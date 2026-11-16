@@ -64,6 +64,9 @@ public class FinancialLegacyImportService(IUnitOfWork db, IConfiguration configu
                 await db.BeginTransactionAsync();
                 (created, skipped, settlements, noReference) = await ImportOneAsync(item, accountCodes);
                 await db.CommitAsync();
+                // Solta o que o item rastreou: sem isto o DetectChanges cresce com o lote (O(n²)). Nada depois depende de
+                // entidade rastreada (accountCodes é HashSet; título, parceiro e baixas conhecidas são relidos por item).
+                context.ChangeTracker.Clear();
                 result.Created += created;
                 result.Skipped += skipped;
                 result.SettlementsCreated += settlements;

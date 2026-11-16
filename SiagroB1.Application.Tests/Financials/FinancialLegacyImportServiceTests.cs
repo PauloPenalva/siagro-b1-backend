@@ -273,4 +273,23 @@ public class FinancialLegacyImportServiceTests
         Assert.Single(result.Errors);
         Assert.Empty(await _db.Context.FinancialDocuments.ToListAsync());
     }
+
+    [Fact]
+    public async Task Tracker_is_cleared_after_each_item_and_next_item_still_works()
+    {
+        await SeedAsync();
+
+        // O mesmo título duas vezes no lote: o segundo precisa reler do banco (pular e só somar a baixa nova).
+        var result = await Service().ImportAsync([
+            Title("LEG-CP-1", settlements: Alloc(40m, "B1")),
+            Title("LEG-CP-1", settlements: [Alloc(40m, "B1"), Alloc(60m, "B2")]),
+            Title("LEG-CP-2")]);
+
+        Assert.Empty(_db.Context.ChangeTracker.Entries());
+        Assert.Equal(2, result.Created);
+        Assert.Equal(1, result.Skipped);
+        Assert.Equal(2, result.SettlementsCreated);
+        Assert.Empty(result.Errors);
+        Assert.Equal(100m, (await _db.Context.FinancialDocuments.AsNoTracking().SingleAsync(x => x.Code == "LEG-CP-1")).SettledAmount);
+    }
 }
