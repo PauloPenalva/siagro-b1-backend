@@ -1,5 +1,9 @@
 using System.Reflection;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.OData.Query;
+using Microsoft.EntityFrameworkCore;
+using SiagroB1.Infra;
+using SiagroB1.Infra.Context;
 using SiagroB1.Application.Services.LegacyNfes;
 using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Entities;
@@ -75,5 +79,49 @@ public class LegacyNfeGetServiceTests
             .ToList();
 
         Assert.Empty(writes);
+    }
+
+    [Fact]
+    public void Acoes_de_leitura_bloqueiam_expand()
+    {
+        var actions = typeof(LegacyNfesController).GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
+            .Where(m => m.GetCustomAttribute<EnableQueryAttribute>() != null).ToList();
+
+        Assert.NotEmpty(actions);
+        Assert.All(actions, m =>
+            Assert.Equal(AllowedQueryOptions.None,
+                m.GetCustomAttribute<EnableQueryAttribute>()!.AllowedQueryOptions & AllowedQueryOptions.Expand));
+    }
+
+    [Fact]
+    public void Rota_de_eventos_nunca_devolve_xml()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var note = new LegacyNfe { Number = 1, Series = 1, AccessKey = new string('2', 44) };
+        note.Events.Add(new LegacyNfeEvent { Sequence = 1, Description = "Cancelamento", Xml = "<evento/>" });
+        db.Context.LegacyNfes.Add(note);
+        db.Context.SaveChanges();
+
+        var events = new LegacyNfeGetService(db).QueryEvents(note.Key).ToList();
+
+        Assert.Single(events);
+        Assert.All(events, e => Assert.Null(e.Xml));
+    }
+
+    [Fact]
+    public void Lista_traduz_HasXml_para_SQL_sem_selecionar_a_coluna_Xml()
+    {
+        // Provedor SQL Server só para gerar o SQL (nada conecta).
+        using var context = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+            .UseSqlServer("Server=.;Database=model_only;").Options);
+        var service = new LegacyNfeGetService(new UnitOfWork(context));
+
+        var filtered = service.Query().Where(x => x.HasXml == true).ToQueryString();
+        var ordered = service.Query().OrderBy(x => x.HasXml).ToQueryString();
+
+        Assert.Contains("[Xml] IS NOT NULL", filtered);
+        Assert.Contains("[Xml] IS NOT NULL", ordered);
+        // Dentro do SELECT só aparece em predicado/CASE, nunca como coluna projetada.
+        Assert.DoesNotMatch(new System.Text.RegularExpressions.Regex(@"\[\w+\]\.\[Xml\]\s*(,|FROM)"), filtered);
     }
 }
