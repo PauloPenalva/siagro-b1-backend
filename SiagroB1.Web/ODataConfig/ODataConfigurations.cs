@@ -354,6 +354,12 @@ public static class ODataConfigurations
         modelBuilder.EntitySet<PurchaseContractWashout>("PurchaseContractsWashouts");
         modelBuilder.EntitySet<SalesContractWashout>("SalesContractsWashouts");
         modelBuilder.EntitySet<Tax>("Taxes");
+        // Histórico de NF-e do legado: somente leitura. HasXml é [NotMapped] (some do EDM) e a tela precisa dele.
+        modelBuilder.EntitySet<LegacyNfe>("LegacyNfes");
+        modelBuilder.EntitySet<LegacyNfeItem>("LegacyNfeItems");
+        modelBuilder.EntitySet<LegacyNfeEvent>("LegacyNfeEvents");
+        modelBuilder.StructuralTypes.First(t => t.ClrType == typeof(LegacyNfe))
+            .AddProperty(typeof(LegacyNfe).GetProperty(nameof(LegacyNfe.HasXml)));
         modelBuilder.EntitySet<StorageAddress>("StorageAddresses");
         modelBuilder.StructuralTypes.First(t => t.ClrType == typeof(StorageAddress))
             .AddProperty(typeof(StorageAddress).GetProperty(nameof(StorageAddress.Balance)));

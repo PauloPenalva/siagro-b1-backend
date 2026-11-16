@@ -91,6 +91,8 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ICostCenterService, Application.Services.CostCenterService>();
         services.AddScoped<ILedgerAccountService, Application.Services.LedgerAccountService>();
         services.AddScoped<IUsage, Application.Services.UsageService>();
+        // Histórico de NF-e do legado (Caché): só existe em STANDALONE.
+        services.AddScoped<Application.Services.LegacyNfes.LegacyNfeGetService>();
 
         return services;
     }

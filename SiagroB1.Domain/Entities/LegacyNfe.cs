@@ -55,8 +55,12 @@ public class LegacyNfe : BaseEntity
     [Column(TypeName = "NVARCHAR(MAX)")]
     public string? Xml { get; set; }
 
+    /// <summary>
+    /// Só existe na projeção da consulta (a lista nunca carrega o XML, que é nvarchar(max)). [NotMapped] tira a
+    /// propriedade do EDM, então o ODataConfigurations a readiciona à mão.
+    /// </summary>
     [NotMapped]
-    public bool HasXml => Xml != null;
+    public bool HasXml { get; set; }
 
     public virtual ICollection<LegacyNfeItem> Items { get; set; } = new List<LegacyNfeItem>();
 
