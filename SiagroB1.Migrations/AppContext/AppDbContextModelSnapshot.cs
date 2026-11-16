@@ -2920,6 +2920,235 @@ namespace SiagroB1.Migrations.AppContext
                     b.ToTable("LEDGER_ACCOUNTS");
                 });
 
+            modelBuilder.Entity("SiagroB1.Domain.Entities.LegacyNfe", b =>
+                {
+                    b.Property<Guid>("Key")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("AccessKey")
+                        .IsRequired()
+                        .HasColumnType("VARCHAR(44)");
+
+                    b.Property<string>("AdditionalInfo")
+                        .HasColumnType("VARCHAR(2000)");
+
+                    b.Property<DateTime?>("ApprovedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("ApprovedBy")
+                        .HasColumnType("VARCHAR(100)");
+
+                    b.Property<string>("BranchCode")
+                        .HasColumnType("VARCHAR(20)");
+
+                    b.Property<DateTime?>("CanceledAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("CanceledBy")
+                        .HasColumnType("VARCHAR(100)");
+
+                    b.Property<DateTime?>("CreatedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("CreatedBy")
+                        .HasColumnType("VARCHAR(100)");
+
+                    b.Property<DateTime>("IssueDate")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("IssuerName")
+                        .IsRequired()
+                        .HasColumnType("VARCHAR(200)");
+
+                    b.Property<string>("IssuerTaxId")
+                        .IsRequired()
+                        .HasColumnType("VARCHAR(14)");
+
+                    b.Property<int>("Number")
+                        .HasColumnType("int");
+
+                    b.Property<string>("Protocol")
+                        .HasColumnType("VARCHAR(20)");
+
+                    b.Property<string>("RecipientName")
+                        .HasColumnType("VARCHAR(200)");
+
+                    b.Property<string>("RecipientTaxId")
+                        .HasColumnType("VARCHAR(14)");
+
+                    b.Property<int>("RowId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("RowId"));
+
+                    b.Property<int>("Series")
+                        .HasColumnType("int");
+
+                    b.Property<int>("Status")
+                        .HasColumnType("int");
+
+                    b.Property<decimal>("TotalAmount")
+                        .HasColumnType("DECIMAL(18,2) DEFAULT 0");
+
+                    b.Property<DateTime?>("UpdatedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("UpdatedBy")
+                        .HasColumnType("VARCHAR(100)");
+
+                    b.Property<string>("UsageName")
+                        .HasColumnType("VARCHAR(200)");
+
+                    b.Property<string>("Xml")
+                        .HasColumnType("NVARCHAR(MAX)");
+
+                    b.HasKey("Key");
+
+                    b.HasIndex("AccessKey")
+                        .IsUnique();
+
+                    b.HasIndex("IssuerTaxId", "IssueDate");
+
+                    b.ToTable("LEGACY_NFES");
+                });
+
+            modelBuilder.Entity("SiagroB1.Domain.Entities.LegacyNfeEvent", b =>
+                {
+                    b.Property<Guid>("Key")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime?>("ApprovedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("ApprovedBy")
+                        .HasColumnType("VARCHAR(100)");
+
+                    b.Property<DateTime?>("CanceledAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("CanceledBy")
+                        .HasColumnType("VARCHAR(100)");
+
+                    b.Property<DateTime?>("CreatedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("CreatedBy")
+                        .HasColumnType("VARCHAR(100)");
+
+                    b.Property<string>("Description")
+                        .HasColumnType("VARCHAR(1000)");
+
+                    b.Property<DateTime>("EventDate")
+                        .HasColumnType("datetime2");
+
+                    b.Property<Guid>("LegacyNfeKey")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("RowId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("RowId"));
+
+                    b.Property<int>("Sequence")
+                        .HasColumnType("int");
+
+                    b.Property<int>("Type")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime?>("UpdatedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("UpdatedBy")
+                        .HasColumnType("VARCHAR(100)");
+
+                    b.Property<string>("Xml")
+                        .HasColumnType("NVARCHAR(MAX)");
+
+                    b.HasKey("Key");
+
+                    b.HasIndex("LegacyNfeKey");
+
+                    b.ToTable("LEGACY_NFE_EVENTS");
+                });
+
+            modelBuilder.Entity("SiagroB1.Domain.Entities.LegacyNfeItem", b =>
+                {
+                    b.Property<Guid>("Key")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime?>("ApprovedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("ApprovedBy")
+                        .HasColumnType("VARCHAR(100)");
+
+                    b.Property<DateTime?>("CanceledAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("CanceledBy")
+                        .HasColumnType("VARCHAR(100)");
+
+                    b.Property<string>("Cfop")
+                        .HasColumnType("VARCHAR(4)");
+
+                    b.Property<DateTime?>("CreatedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("CreatedBy")
+                        .HasColumnType("VARCHAR(100)");
+
+                    b.Property<string>("Cst")
+                        .HasColumnType("VARCHAR(4)");
+
+                    b.Property<string>("Description")
+                        .IsRequired()
+                        .HasColumnType("VARCHAR(500)");
+
+                    b.Property<string>("ItemCode")
+                        .HasColumnType("VARCHAR(60)");
+
+                    b.Property<Guid>("LegacyNfeKey")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("LineNumber")
+                        .HasColumnType("int");
+
+                    b.Property<decimal>("Quantity")
+                        .HasColumnType("DECIMAL(18,4) DEFAULT 0");
+
+                    b.Property<int>("RowId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("RowId"));
+
+                    b.Property<decimal>("TotalAmount")
+                        .HasColumnType("DECIMAL(18,2) DEFAULT 0");
+
+                    b.Property<string>("Unit")
+                        .HasColumnType("VARCHAR(10)");
+
+                    b.Property<decimal>("UnitPrice")
+                        .HasColumnType("DECIMAL(18,4) DEFAULT 0");
+
+                    b.Property<DateTime?>("UpdatedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("UpdatedBy")
+                        .HasColumnType("VARCHAR(100)");
+
+                    b.HasKey("Key");
+
+                    b.HasIndex("LegacyNfeKey");
+
+                    b.ToTable("LEGACY_NFE_ITEMS");
+                });
+
             modelBuilder.Entity("SiagroB1.Domain.Entities.LogisticRegion", b =>
                 {
                     b.Property<string>("Code")
@@ -12517,6 +12746,28 @@ namespace SiagroB1.Migrations.AppContext
                         .IsRequired();
                 });
 
+            modelBuilder.Entity("SiagroB1.Domain.Entities.LegacyNfeEvent", b =>
+                {
+                    b.HasOne("SiagroB1.Domain.Entities.LegacyNfe", "LegacyNfe")
+                        .WithMany("Events")
+                        .HasForeignKey("LegacyNfeKey")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired();
+
+                    b.Navigation("LegacyNfe");
+                });
+
+            modelBuilder.Entity("SiagroB1.Domain.Entities.LegacyNfeItem", b =>
+                {
+                    b.HasOne("SiagroB1.Domain.Entities.LegacyNfe", "LegacyNfe")
+                        .WithMany("Items")
+                        .HasForeignKey("LegacyNfeKey")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired();
+
+                    b.Navigation("LegacyNfe");
+                });
+
             modelBuilder.Entity("SiagroB1.Domain.Entities.ManagementViewLine", b =>
                 {
                     b.HasOne("SiagroB1.Domain.Entities.ManagementView", null)
@@ -14668,6 +14919,13 @@ namespace SiagroB1.Migrations.AppContext
             modelBuilder.Entity("SiagroB1.Domain.Entities.JournalEntry", b =>
                 {
                     b.Navigation("Lines");
+                });
+
+            modelBuilder.Entity("SiagroB1.Domain.Entities.LegacyNfe", b =>
+                {
+                    b.Navigation("Events");
+
+                    b.Navigation("Items");
                 });
 
             modelBuilder.Entity("SiagroB1.Domain.Entities.ManagementView", b =>

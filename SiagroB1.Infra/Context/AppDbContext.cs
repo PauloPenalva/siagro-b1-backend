@@ -223,6 +223,9 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<FinancialAccount> FinancialAccounts { get; set; }
     public DbSet<FinancialDocument> FinancialDocuments { get; set; }
     public DbSet<FinancialSettlement> FinancialSettlements { get; set; }
+    public DbSet<LegacyNfe> LegacyNfes { get; set; }
+    public DbSet<LegacyNfeItem> LegacyNfeItems { get; set; }
+    public DbSet<LegacyNfeEvent> LegacyNfeEvents { get; set; }
     public DbSet<FinancialDocumentChangeLog> FinancialDocumentChangeLogs { get; set; }
     public DbSet<FinancialDocumentComposition> FinancialDocumentCompositions { get; set; }
     public DbSet<FinancialAccountEntry> FinancialAccountEntries { get; set; }
