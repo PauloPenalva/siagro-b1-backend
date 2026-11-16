@@ -54,6 +54,22 @@ public class DanfeReportService(IUnitOfWork db, IWebHostEnvironment env, ReportH
         return Render(xml, cancelled);
     }
 
+    /// <summary>
+    /// DANFE de uma NF-e do histórico importado do legado (LEGACY_NFES), a partir do XML guardado. Sem logo: o
+    /// emitente pode ser qualquer uma das empresas do legado, e o logo da instância seria o de outra empresa.
+    /// Nota sem XML (a importação nem sempre o traz) é 404, nunca 500.
+    /// </summary>
+    public async Task<(byte[] Pdf, string FileName)> GenerateLegacyPdfAsync(Guid legacyNfeKey)
+    {
+        var nfe = await db.Context.LegacyNfes.AsNoTracking()
+            .Where(x => x.Key == legacyNfeKey)
+            .Select(x => new { x.Xml, x.Status })
+            .FirstOrDefaultAsync() ?? throw new NotFoundException("NF-e do histórico não encontrada.");
+        if (string.IsNullOrWhiteSpace(nfe.Xml))
+            throw new NotFoundException("A NF-e do histórico não tem XML guardado para gerar o DANFE.");
+        return Render(nfe.Xml, nfe.Status == LegacyNfeStatus.Cancelled, includeLogo: false);
+    }
+
     /// <summary>PDF de uma CC-e do documento de saída: procNFe autorizado + procEventoNFe da carta (NFeEvento.frx da Zeus).</summary>
     public async Task<(byte[] Pdf, string FileName)> GenerateCorrectionPdfAsync(Guid invoiceKey, int sequence)
     {
@@ -92,7 +108,7 @@ public class DanfeReportService(IUnitOfWork db, IWebHostEnvironment env, ReportH
         return (PdfExporter.Export(relatorio, null), $"{proc.protNFe.infProt.chNFe}-cce-{sequence}.pdf");
     }
 
-    private (byte[] Pdf, string FileName) Render(string xml, bool cancelled)
+    private (byte[] Pdf, string FileName) Render(string xml, bool cancelled, bool includeLogo = true)
     {
         var proc = new nfeProc().CarregarDeXmlString(xml);
         var template = Path.Combine(env.ContentRootPath, "ThirdParty", "Zeus-LGPL", "NFe.Danfe.Base", "NFe", "NFeRetrato.frx");
@@ -101,7 +117,7 @@ public class DanfeReportService(IUnitOfWork db, IWebHostEnvironment env, ReportH
 
         // Precisão e unidades vêm do próprio XML (spec 2026-10-14 §1): o padrão da Zeus (2 casas) arredonda o que foi autorizado.
         var precision = DanfeItemPrecision.From(proc.NFe.infNFe.det.Select(d => d.prod));
-        var configuration = new ConfiguracaoDanfeNfe(DanfeLogo.FitToBox(header.LogoBytes()), documentoCancelado: cancelled)
+        var configuration = new ConfiguracaoDanfeNfe(includeLogo ? DanfeLogo.FitToBox(header.LogoBytes()) : null, documentoCancelado: cancelled)
         {
             DecimaisQuantidadeItem = precision.QuantityDecimals,
             DecimaisValorUnitario = precision.UnitPriceDecimals,

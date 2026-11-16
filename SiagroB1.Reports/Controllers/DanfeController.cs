@@ -16,6 +16,10 @@ public class DanfeController(DanfeReportService service) : ControllerBase
     public async Task<IActionResult> PurchaseReport(Guid key) =>
         await ExecuteReportAsync(() => service.GeneratePurchasePdfAsync(key));
 
+    [HttpPost("legacy/{key:guid}/print")]
+    public async Task<IActionResult> LegacyReport(Guid key) =>
+        await ExecuteReportAsync(() => service.GenerateLegacyPdfAsync(key));
+
     [HttpPost("{key:guid}/cce/{sequence:int}/print")]
     public async Task<IActionResult> CorrectionReport(Guid key, int sequence) =>
         await ExecuteReportAsync(() => service.GenerateCorrectionPdfAsync(key, sequence));

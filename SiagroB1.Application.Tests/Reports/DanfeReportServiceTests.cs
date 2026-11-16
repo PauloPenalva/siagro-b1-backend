@@ -147,6 +147,74 @@ public class DanfeReportServiceTests
         Assert.Equal("%PDF", System.Text.Encoding.ASCII.GetString(pdf, 0, 4));
     }
 
+    private static (DanfeReportService Service, string Xml, string AccessKey, IUnitOfWork Db) LegacyDanfeSetup()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        using var certificate = CertificateLoader.Load(TestCertificates.CreatePfx(), TestCertificates.Password);
+        var settings = new NfeServiceSettings(NfeEnvironment.Homologation, "SP", certificate, NfeServiceSettings.DefaultSchemasDirectory);
+        var signed = NfeSigner.BuildSignAndValidate(NfeTestData.Input(), settings);
+        var xml = NfeProcComposer.Compose(signed.Xml, FakeNfeSefazClient.Authorized(signed.AccessKey).ProtocolXml!);
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["CompanyLogoPath"] = "wwwroot/images/logo.png" })
+            .Build();
+        var environment = new TestWebHostEnvironment(Path.Combine(AppContext.BaseDirectory, "ReportsContentRoot"));
+        var header = new ReportHeaderService(environment, configuration, NullLogger<ReportHeaderService>.Instance, FakeCompanyContext.Unresolved());
+        return (new DanfeReportService(db, environment, header), xml, signed.AccessKey, db);
+    }
+
+    [Fact]
+    public async Task Legacy_history_danfe_renders_a_pdf_from_the_xml()
+    {
+        var (service, xml, accessKey, db) = LegacyDanfeSetup();
+        var key = Guid.NewGuid();
+        db.Context.LegacyNfes.Add(new LegacyNfe { Key = key, AccessKey = accessKey, Status = LegacyNfeStatus.Authorized, Xml = xml });
+        await db.SaveChangesAsync();
+
+        var (pdf, fileName) = await service.GenerateLegacyPdfAsync(key);
+
+        Assert.Equal("%PDF", System.Text.Encoding.ASCII.GetString(pdf, 0, 4));
+        Assert.Equal($"{accessKey}-danfe.pdf", fileName);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task Legacy_history_danfe_without_xml_is_not_found(string? xml)
+    {
+        var (service, _, accessKey, db) = LegacyDanfeSetup();
+        var key = Guid.NewGuid();
+        db.Context.LegacyNfes.Add(new LegacyNfe { Key = key, AccessKey = accessKey, Status = LegacyNfeStatus.Authorized, Xml = xml });
+        await db.SaveChangesAsync();
+
+        await Assert.ThrowsAsync<NotFoundException>(() => service.GenerateLegacyPdfAsync(key));
+    }
+
+    [Fact]
+    public async Task Legacy_history_danfe_of_unknown_nfe_is_not_found()
+    {
+        var (service, _, _, _) = LegacyDanfeSetup();
+
+        await Assert.ThrowsAsync<NotFoundException>(() => service.GenerateLegacyPdfAsync(Guid.NewGuid()));
+    }
+
+    [Fact]
+    public async Task Legacy_history_danfe_of_cancelled_nfe_is_marked_cancelled()
+    {
+        var (service, xml, accessKey, db) = LegacyDanfeSetup();
+        var authorizedKey = Guid.NewGuid();
+        var cancelledKey = Guid.NewGuid();
+        db.Context.LegacyNfes.Add(new LegacyNfe { Key = authorizedKey, AccessKey = accessKey, Status = LegacyNfeStatus.Authorized, Xml = xml });
+        db.Context.LegacyNfes.Add(new LegacyNfe { Key = cancelledKey, AccessKey = accessKey + "X", Status = LegacyNfeStatus.Cancelled, Xml = xml });
+        await db.SaveChangesAsync();
+
+        var (authorized, _) = await service.GenerateLegacyPdfAsync(authorizedKey);
+        var (cancelled, _) = await service.GenerateLegacyPdfAsync(cancelledKey);
+
+        // O carimbo "DOCUMENTO CANCELADO" da Zeus muda o conteúdo do PDF.
+        Assert.NotEqual(authorized.Length, cancelled.Length);
+    }
+
     [Fact]
     public async Task Registered_correction_renders_a_pdf()
     {
