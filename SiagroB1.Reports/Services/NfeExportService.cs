@@ -14,6 +14,7 @@ namespace SiagroB1.Reports.Services;
 /// ZIP para o contador com as NF-e do período: emitidas pelo Siagro (saída e entrada própria) com procNFe,
 /// evento de cancelamento, CC-e, inutilizações e DANFE; e os XMLs de terceiros da Distribuição de DF-e.
 /// O período segue a data de autorização (inutilização: data do retorno; terceiros: data de emissão).
+/// As NF-e do sistema legado (Caché) com XML vão em <c>Historico/</c> (data de emissão), sem DANFE.
 /// Um <c>resumo.csv</c> lista tudo o que foi exportado para conferência.
 /// </summary>
 public partial class NfeExportService(IUnitOfWork db, DanfeReportService danfe)
@@ -172,11 +173,18 @@ public partial class NfeExportService(IUnitOfWork db, DanfeReportService danfe)
         {
             Write(zip, $"Historico/{x.AccessKey}.xml", x.Xml!);
             summary.AppendLine(Csv("Histórico", x.BranchCode, x.Series.ToString(), x.Number.ToString(), x.AccessKey, x.IssueDate,
-                x.RecipientTaxId, x.RecipientName, x.TotalAmount, x.Status.ToString(), null));
+                x.RecipientTaxId, x.RecipientName, x.TotalAmount, LegacyStatusText(x.Status), null));
         }
 
         return legacy.Count;
     }
+
+    private static string LegacyStatusText(LegacyNfeStatus status) => status switch
+    {
+        LegacyNfeStatus.Cancelled => "Cancelada",
+        LegacyNfeStatus.Voided => "Inutilizada",
+        _ => "Autorizada",
+    };
 
     private Source Sales() => new()
     {

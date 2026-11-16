@@ -201,6 +201,54 @@ public class NfeExportServiceTests
     }
 
     [Fact]
+    public async Task periodo_so_com_historico_nao_da_erro_de_nada_encontrado()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var legacyKey = "9".PadLeft(44, '9');
+        AddLegacy(db, legacyKey, "<nfeProc>legado</nfeProc>", Day);
+        await db.SaveChangesAsync();
+
+        var (bytes, _) = await Service(db).BuildAsync(Request(danfe: false));
+
+        using var zip = Open(bytes);
+        Assert.Equal("<nfeProc>legado</nfeProc>", Read(zip, $"Historico/{legacyKey}.xml"));
+    }
+
+    [Fact]
+    public async Task nota_do_historico_no_ultimo_dia_do_periodo_entra()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var legacyKey = "3".PadLeft(44, '3');
+        AddLegacy(db, legacyKey, "<x/>", new DateTime(2026, 10, 31, 23, 59, 0));
+        AddLegacy(db, "2".PadLeft(44, '2'), "<x/>", new DateTime(2026, 11, 1, 0, 0, 0));
+        await db.SaveChangesAsync();
+
+        var (bytes, _) = await Service(db).BuildAsync(Request(danfe: false));
+
+        using var zip = Open(bytes);
+        Assert.Single(zip.Entries, e => e.FullName.StartsWith("Historico/"));
+        Assert.True(zip.GetEntry($"Historico/{legacyKey}.xml") != null);
+    }
+
+    [Theory]
+    [InlineData(LegacyNfeStatus.Authorized, "Autorizada")]
+    [InlineData(LegacyNfeStatus.Cancelled, "Cancelada")]
+    [InlineData(LegacyNfeStatus.Voided, "Inutilizada")]
+    public async Task resumo_traduz_a_situacao_do_historico(LegacyNfeStatus status, string expected)
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var nfe = AddLegacy(db, "1".PadLeft(44, '1'), "<x/>", Day);
+        nfe.Status = status;
+        await db.SaveChangesAsync();
+
+        var (bytes, _) = await Service(db).BuildAsync(Request(danfe: false));
+
+        using var zip = Open(bytes);
+        var line = Read(zip, "resumo.csv").Split((char)10).Single(l => l.StartsWith("Histórico"));
+        Assert.Contains(";" + expected + ";", line);
+    }
+
+    [Fact]
     public async Task nota_do_historico_sem_XML_nao_entra()
     {
         var db = TestDb.CreateUnitOfWork();
