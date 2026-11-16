@@ -93,6 +93,8 @@ public static class ServiceCollectionExtensions
         services.AddScoped<IUsage, Application.Services.UsageService>();
         // Histórico de NF-e do legado (Caché): só existe em STANDALONE.
         services.AddScoped<Application.Services.LegacyNfes.LegacyNfeGetService>();
+        // Carga de títulos e baixas do legado: só STANDALONE (e ainda ligada por Migration:LegacyImportEnabled).
+        services.AddScoped<Application.Services.Financials.LegacyImport.FinancialLegacyImportService>();
 
         return services;
     }
