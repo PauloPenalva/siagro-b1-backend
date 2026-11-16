@@ -63,6 +63,8 @@ public partial class NfeExportService(IUnitOfWork db, DanfeReportService danfe)
             if (request.IncludeReceived)
                 count += await AddReceivedAsync(zip, from, to, branch, summary);
 
+            count += await AddLegacyAsync(zip, from, to, branch, summary);
+
             if (count == 0)
                 throw new DefaultException(NothingFound);
 
@@ -151,6 +153,29 @@ public partial class NfeExportService(IUnitOfWork db, DanfeReportService danfe)
         }
 
         return received.Count;
+    }
+
+    /// <summary>
+    /// XMLs das NF-e do sistema legado (Caché) em <c>Historico/</c>, só as do período (data de emissão) que têm XML.
+    /// Filial informada: só as notas dessa filial. Sem DANFE (a consulta gera sob demanda). A exportação só roda em
+    /// STANDALONE (o controller recusa SAPB1), onde a tabela existe; sem notas a pasta nem é criada.
+    /// </summary>
+    private async Task<int> AddLegacyAsync(ZipArchive zip, DateTime from, DateTime to, string? branch, StringBuilder summary)
+    {
+        var legacy = await db.Context.LegacyNfes.AsNoTracking()
+            .Where(x => x.Xml != null && x.IssueDate >= from && x.IssueDate < to && (branch == null || x.BranchCode == branch))
+            .OrderBy(x => x.IssueDate)
+            .Select(x => new { x.BranchCode, x.Series, x.Number, x.AccessKey, x.IssueDate, x.RecipientTaxId, x.RecipientName, x.TotalAmount, x.Status, x.Xml })
+            .ToListAsync();
+
+        foreach (var x in legacy)
+        {
+            Write(zip, $"Historico/{x.AccessKey}.xml", x.Xml!);
+            summary.AppendLine(Csv("Histórico", x.BranchCode, x.Series.ToString(), x.Number.ToString(), x.AccessKey, x.IssueDate,
+                x.RecipientTaxId, x.RecipientName, x.TotalAmount, x.Status.ToString(), null));
+        }
+
+        return legacy.Count;
     }
 
     private Source Sales() => new()

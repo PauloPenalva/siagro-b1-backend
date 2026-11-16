@@ -169,6 +169,83 @@ public class NfeExportServiceTests
         await Assert.ThrowsAsync<DefaultException>(() => Service(db).BuildAsync(Request(received: false)));
     }
 
+    private static LegacyNfe AddLegacy(UnitOfWork db, string accessKey, string? xml, DateTime issueDate, string? branch = "01")
+    {
+        var nfe = new LegacyNfe
+        {
+            IssuerTaxId = "12345678000199", IssuerName = "Atacadao", BranchCode = branch, Number = 1, Series = 1,
+            IssueDate = issueDate, AccessKey = accessKey, Xml = xml, Status = LegacyNfeStatus.Authorized,
+        };
+        db.Context.LegacyNfes.Add(nfe);
+        return nfe;
+    }
+
+    [Fact]
+    public async Task zip_traz_Historico_com_o_XML_das_notas_do_periodo()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var (accessKey, xml) = AuthorizedProc();
+        AddSales(db, accessKey, xml, NfeStatus.Authorized, Day);
+        var legacyKey = "4".PadLeft(44, '4');
+        AddLegacy(db, legacyKey, "<nfeProc>legado</nfeProc>", Day);
+        AddLegacy(db, "5".PadLeft(44, '5'), "<x/>", new DateTime(2026, 11, 2));
+        AddLegacy(db, "6".PadLeft(44, '6'), "<x/>", Day, branch: "02");
+        await db.SaveChangesAsync();
+
+        var (bytes, _) = await Service(db).BuildAsync(Request(danfe: false, branch: "01"));
+
+        using var zip = Open(bytes);
+        Assert.Equal("<nfeProc>legado</nfeProc>", Read(zip, $"Historico/{legacyKey}.xml"));
+        Assert.Single(zip.Entries, e => e.FullName.StartsWith("Historico/"));
+        Assert.Contains(legacyKey, Read(zip, "resumo.csv"));
+    }
+
+    [Fact]
+    public async Task nota_do_historico_sem_XML_nao_entra()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var (accessKey, xml) = AuthorizedProc();
+        AddSales(db, accessKey, xml, NfeStatus.Authorized, Day);
+        AddLegacy(db, "7".PadLeft(44, '7'), null, Day);
+        await db.SaveChangesAsync();
+
+        var (bytes, _) = await Service(db).BuildAsync(Request(danfe: false));
+
+        using var zip = Open(bytes);
+        Assert.DoesNotContain(zip.Entries, e => e.FullName.StartsWith("Historico/"));
+    }
+
+    [Fact]
+    public async Task periodo_sem_historico_nao_cria_a_pasta()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var (accessKey, xml) = AuthorizedProc();
+        AddSales(db, accessKey, xml, NfeStatus.Authorized, Day);
+        AddLegacy(db, "8".PadLeft(44, '8'), "<x/>", new DateTime(2026, 9, 1));
+        await db.SaveChangesAsync();
+
+        var (bytes, _) = await Service(db).BuildAsync(Request(danfe: false));
+
+        using var zip = Open(bytes);
+        Assert.DoesNotContain(zip.Entries, e => e.FullName.StartsWith("Historico"));
+    }
+
+    [Fact]
+    public async Task exportacao_existente_continua_igual()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var (accessKey, xml) = AuthorizedProc();
+        AddSales(db, accessKey, xml, NfeStatus.Authorized, Day);
+        await db.SaveChangesAsync();
+
+        var (bytes, _) = await Service(db).BuildAsync(Request(danfe: false));
+
+        using var zip = Open(bytes);
+        Assert.Equal(
+            [$"Saidas/XML/{accessKey}-procNFe.xml", "resumo.csv"],
+            zip.Entries.Select(e => e.FullName).OrderBy(n => n, StringComparer.Ordinal).ToList());
+    }
+
     [Fact]
     public async Task Empty_period_is_refused()
     {
