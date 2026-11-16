@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Configuration;
@@ -291,5 +293,25 @@ public class FinancialLegacyImportServiceTests
         Assert.Equal(2, result.SettlementsCreated);
         Assert.Empty(result.Errors);
         Assert.Equal(100m, (await _db.Context.FinancialDocuments.AsNoTracking().SingleAsync(x => x.Code == "LEG-CP-1")).SettledAmount);
+    }
+
+    [Theory]
+    [InlineData("1", FinancialDirection.Payable)]
+    [InlineData("0", FinancialDirection.Receivable)]
+    [InlineData("\"Payable\"", FinancialDirection.Payable)]
+    [InlineData("\"Receivable\"", FinancialDirection.Receivable)]
+    public void Direction_accepts_number_and_enum_name(string json, FinancialDirection expected)
+    {
+        // Mesmas opções do AddJsonOptions do Web.
+        var options = new JsonSerializerOptions
+        {
+            NumberHandling = JsonNumberHandling.AllowReadingFromString,
+            PropertyNameCaseInsensitive = true
+        };
+
+        var batch = JsonSerializer.Deserialize<List<LegacyTitleImportDto>>(
+            "[{\"code\":\"LEG-CP-1\",\"direction\":" + json + "}]", options);
+
+        Assert.Equal(expected, Assert.Single(batch!).Direction);
     }
 }

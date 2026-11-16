@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using SiagroB1.Domain.Enums;
 
 namespace SiagroB1.Domain.Dtos.LegacyImport;
@@ -17,6 +18,8 @@ public class LegacyAllocationDto
 public class LegacyTitleImportDto
 {
     public string Code { get; set; } = string.Empty;
+    /// <summary>Aceita o número (Receivable=0, Payable=1) ou o nome do enum.</summary>
+    [JsonConverter(typeof(JsonStringEnumConverter))]
     public FinancialDirection Direction { get; set; }
     public string CardCode { get; set; } = string.Empty;
     public string BranchCode { get; set; } = string.Empty;
