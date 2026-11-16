@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Configuration;
 using SiagroB1.Application.Services.Financials.LegacyImport;
 using SiagroB1.Application.Tests.Support;
@@ -175,5 +176,101 @@ public class FinancialLegacyImportServiceTests
         await SeedAsync();
         var batch = Enumerable.Range(1, 501).Select(i => Title($"LEG-CP-{i}")).ToList();
         await Assert.ThrowsAsync<DefaultException>(() => Service().ImportAsync(batch));
+    }
+
+    /// <summary>Simula falha do banco no SaveChanges de um título específico, DEPOIS de ele já estar no contexto.</summary>
+    private sealed class FailOnCodeInterceptor(string code) : SaveChangesInterceptor
+    {
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (eventData.Context!.ChangeTracker.Entries<FinancialDocument>()
+                .Any(e => e.State == EntityState.Added && e.Entity.Code == code))
+                throw new DbUpdateException("falha simulada");
+            return base.SavingChangesAsync(eventData, result, cancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task Failure_after_document_is_added_leaves_nothing_of_that_item_and_keeps_neighbors()
+    {
+        // InMemory ignora transações; a atomicidade vem de UM SaveChanges por item (título + baixas + saldo) e do
+        // ChangeTracker.Clear() no erro. A falha injetada acontece com o título e a baixa já no contexto.
+        var db = TestDb.CreateUnitOfWork(new FailOnCodeInterceptor("LEG-CP-2"));
+        db.Context.Branchs.Add(new Branch { Code = "01", BranchName = "Matriz", ShortName = "MTZ", TaxId = "1" });
+        db.Context.BusinessPartners.Add(new BusinessPartner { CardCode = "F0001", CardName = "Fornecedor" });
+        await db.Context.SaveChangesAsync();
+        var service = new FinancialLegacyImportService(db, new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["Migration:LegacyImportEnabled"] = "true" }).Build());
+
+        var result = await service.ImportAsync([
+            Title("LEG-CP-1", settlements: Alloc(100m, "B1")),
+            Title("LEG-CP-2", settlements: Alloc(100m, "B2")),
+            Title("LEG-CP-3", settlements: Alloc(100m, "B3"))]);
+
+        Assert.Equal(2, result.Created);
+        Assert.Equal(2, result.SettlementsCreated);
+        Assert.Equal("LEG-CP-2", Assert.Single(result.Errors).Code);
+        var codes = await db.Context.FinancialDocuments.AsNoTracking().Select(x => x.Code).OrderBy(x => x).ToListAsync();
+        Assert.Equal(["LEG-CP-1", "LEG-CP-3"], codes);
+        Assert.DoesNotContain(await db.Context.FinancialSettlements.AsNoTracking().ToListAsync(), x => x.DocumentReference == "B2");
+    }
+
+    [Fact]
+    public async Task Long_reference_is_idempotent_on_rerun()
+    {
+        await SeedAsync();
+        var reference = new string('r', 70);
+        await Service().ImportAsync([Title(settlements: Alloc(100m, reference))]);
+
+        var second = await Service().ImportAsync([Title(settlements: Alloc(100m, reference))]);
+
+        Assert.Equal(0, second.SettlementsCreated);
+        Assert.Equal(1, await _db.Context.FinancialSettlements.CountAsync());
+    }
+
+    [Fact]
+    public async Task Duplicate_reference_inside_same_title_enters_once()
+    {
+        await SeedAsync();
+        var result = await Service().ImportAsync([Title(settlements: [Alloc(50m, "B1"), Alloc(50m, "B1")])]);
+
+        Assert.Equal(1, result.SettlementsCreated);
+        Assert.Equal(50m, (await _db.Context.FinancialDocuments.SingleAsync()).SettledAmount);
+    }
+
+    [Fact]
+    public async Task Settlement_without_reference_on_existing_title_is_counted_not_silent()
+    {
+        await SeedAsync();
+        await Service().ImportAsync([Title(settlements: Alloc(40m, "B1"))]);
+
+        var second = await Service().ImportAsync([Title(settlements: [Alloc(40m, "B1"), Alloc(10m, "  ")])]);
+
+        Assert.Equal(1, second.SettlementsWithoutReference);
+        Assert.Equal(0, second.SettlementsCreated);
+        Assert.Equal(1, await _db.Context.FinancialSettlements.CountAsync());
+    }
+
+    [Fact]
+    public async Task Settlement_without_reference_on_new_title_is_accepted()
+    {
+        await SeedAsync();
+        var result = await Service().ImportAsync([Title(settlements: Alloc(100m, ""))]);
+
+        Assert.Equal(1, result.SettlementsCreated);
+        Assert.Equal(0, result.SettlementsWithoutReference);
+    }
+
+    [Fact]
+    public async Task Negative_interest_or_discount_goes_to_errors()
+    {
+        await SeedAsync();
+        var a = Alloc(10m, "B1");
+        a.InterestAmount = -1m;
+        var result = await Service().ImportAsync([Title(settlements: a)]);
+
+        Assert.Single(result.Errors);
+        Assert.Empty(await _db.Context.FinancialDocuments.ToListAsync());
     }
 }

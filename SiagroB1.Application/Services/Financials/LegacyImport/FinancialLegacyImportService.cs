@@ -36,27 +36,38 @@ public class FinancialLegacyImportService(IUnitOfWork db, IConfiguration configu
         var accountCodes = (await context.FinancialAccounts.AsNoTracking().Select(x => x.Code).ToListAsync()).ToHashSet();
         if (!accountCodes.Contains(FallbackAccountCode))
         {
-            context.FinancialAccounts.Add(new FinancialAccount
+            var fallback = new FinancialAccount
             {
                 Code = FallbackAccountCode, Name = "Legado", Type = FinancialAccountType.Bank, Currency = CurrencyType.Brl
-            });
-            await context.SaveChangesAsync();
+            };
+            context.FinancialAccounts.Add(fallback);
+            try
+            {
+                await context.SaveChangesAsync();
+            }
+            catch (DbUpdateException)
+            {
+                // Lote concorrente criou a conta primeiro: solta a nossa e segue com a existente.
+                context.Entry(fallback).State = EntityState.Detached;
+                if (!await context.FinancialAccounts.AnyAsync(x => x.Code == FallbackAccountCode)) throw;
+            }
             accountCodes.Add(FallbackAccountCode);
         }
 
         foreach (var item in batch)
         {
             // Contadores locais: só entram no resultado se o item comitar.
-            int created = 0, skipped = 0, settlements = 0;
+            int created = 0, skipped = 0, settlements = 0, noReference = 0;
             try
             {
                 await ValidateAsync(item);
                 await db.BeginTransactionAsync();
-                (created, skipped, settlements) = await ImportOneAsync(item, accountCodes);
+                (created, skipped, settlements, noReference) = await ImportOneAsync(item, accountCodes);
                 await db.CommitAsync();
                 result.Created += created;
                 result.Skipped += skipped;
                 result.SettlementsCreated += settlements;
+                result.SettlementsWithoutReference += noReference;
             }
             catch (Exception e)
             {
@@ -79,13 +90,15 @@ public class FinancialLegacyImportService(IUnitOfWork db, IConfiguration configu
             throw new DefaultException("Valor do título negativo.");
         if (item.Settlements.Any(s => s.Amount < 0m))
             throw new DefaultException("Baixa com valor negativo.");
+        if (item.Settlements.Any(s => s.InterestAmount < 0m || s.DiscountAmount < 0m))
+            throw new DefaultException("Baixa com juros ou desconto negativo.");
         if (!await db.Context.BusinessPartners.AnyAsync(x => x.CardCode == item.CardCode))
             throw new DefaultException($"Parceiro {item.CardCode} não encontrado.");
         if (!await db.Context.Branchs.AnyAsync(x => x.Code == item.BranchCode))
             throw new DefaultException($"Filial {item.BranchCode} não encontrada.");
     }
 
-    private async Task<(int Created, int Skipped, int Settlements)> ImportOneAsync(
+    private async Task<(int Created, int Skipped, int Settlements, int NoReference)> ImportOneAsync(
         LegacyTitleImportDto item, HashSet<string> accountCodes)
     {
         var context = db.Context;
@@ -94,7 +107,7 @@ public class FinancialLegacyImportService(IUnitOfWork db, IConfiguration configu
 
         IEnumerable<LegacyAllocationDto> newSettlements = item.Settlements;
         Guid documentKey;
-        int created = 0, skipped = 0;
+        int created = 0, skipped = 0, noReference = 0;
         if (existing is null)
         {
             var partner = await context.BusinessPartners.AsNoTracking().FirstAsync(x => x.CardCode == item.CardCode);
@@ -127,14 +140,18 @@ public class FinancialLegacyImportService(IUnitOfWork db, IConfiguration configu
             var known = (await context.FinancialSettlements.AsNoTracking()
                 .Where(x => x.FinancialDocumentKey == documentKey && x.DocumentReference != null)
                 .Select(x => x.DocumentReference!).ToListAsync()).ToHashSet();
-            // Sem Reference não há como saber se a baixa já entrou: em título existente, só entram as identificáveis.
-            newSettlements = item.Settlements.Where(s => !string.IsNullOrWhiteSpace(s.Reference) && !known.Contains(s.Reference!.Trim()));
+            // Sem Reference não há como saber se a baixa já entrou: em título existente é contada e não gravada.
+            noReference = item.Settlements.Count(s => Cut(s.Reference, 50) is null);
+            newSettlements = item.Settlements.Where(s => Cut(s.Reference, 50) is { } r && !known.Contains(r));
             skipped = 1;
         }
 
         var added = 0;
+        // Mesma Reference repetida no próprio item entra uma vez só (comparação já com o corte de 50).
+        var seen = new HashSet<string>();
         foreach (var s in newSettlements)
         {
+            if (Cut(s.Reference, 50) is { } reference && !seen.Add(reference)) continue;
             var account = !string.IsNullOrWhiteSpace(s.FinancialAccountCode) && accountCodes.Contains(s.FinancialAccountCode.Trim())
                 ? s.FinancialAccountCode.Trim()
                 : FallbackAccountCode;
@@ -154,10 +171,10 @@ public class FinancialLegacyImportService(IUnitOfWork db, IConfiguration configu
             added++;
         }
 
-        await context.SaveChangesAsync();
+        // Recalcula sobre as linhas ainda pendentes e grava TUDO num SaveChanges só: título, baixas e saldo são atômicos.
         await FinancialDocumentsRecalculateBalanceService.RecalculateAsync(context, documentKey);
         await context.SaveChangesAsync();
-        return (created, skipped, added);
+        return (created, skipped, added, noReference);
     }
 
     private static string? Cut(string? value, int max)

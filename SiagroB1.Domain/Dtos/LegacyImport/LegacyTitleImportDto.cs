@@ -46,5 +46,8 @@ public class LegacyImportResult
     /// <summary>Baixas gravadas (de títulos novos e de títulos já existentes).</summary>
     public int SettlementsCreated { get; set; }
 
+    /// <summary>Baixas sem Reference de título já existente: não dá para saber se já entraram, então não são gravadas.</summary>
+    public int SettlementsWithoutReference { get; set; }
+
     public List<LegacyImportError> Errors { get; set; } = [];
 }
