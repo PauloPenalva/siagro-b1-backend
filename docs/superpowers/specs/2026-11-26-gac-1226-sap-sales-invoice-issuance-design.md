@@ -1,9 +1,9 @@
 # GAC-1226 fase B — Nota de venda criada no SAP pela Service Layer (fatia 1: venda a partir da carga)
 
 Data: 26/11/2026. Cliente: Yokotobi. Modo `Erp = SAPB1`, com um ponto que também muda o STANDALONE (observações
-da nota, seção 9). Continua a série `2026-11-16…2026-11-24-gac-1226-*`. O vínculo manual e o registro de
-divergência daquelas specs **continuam valendo** para notas que nascem no SAP; este documento acrescenta o caminho
-em que a nota nasce no Siagro.
+da nota, seção 9). Sucede a série `2026-11-16…2026-11-24-gac-1226-*`: **o vínculo manual daquelas specs é
+desligado** (seção 2A) e, onde este documento as contradiz, vale este. A nota passa a nascer no Siagro; para a
+nota que ainda nascer no SAP, o usuário digita o número em "Informar Nota Fiscal".
 
 Marcação usada abaixo: **[usuário]** = decisão do usuário nesta data; **[proposta]** = escolha minha, a conferir na
 leitura.
@@ -27,6 +27,32 @@ e SPED continuam no SAP e no add-on fiscal InvOne. **[usuário]**
 5. Devolução de compra.
 
 Cada fatia tem spec própria e é verificada na base de teste do SAP antes da seguinte. **[usuário]**
+
+## 2A. Fatia 0 — desligar o vínculo e reabilitar "Informar Nota Fiscal"
+
+O vínculo de NF do SAP não se mostrou eficiente e é desligado. **[usuário]** Ele está na `main` e nunca foi
+implantado na Yokotobi, então não há documento vinculado em produção.
+
+Entrega própria, **antes da fatia 1 e independente dela**, para que o próximo deploy da `main` não leve o
+vínculo para a Yokotobi. **[proposta]**
+
+- **Carga:** os botões "Vincular NF do SAP" e "Desvincular NFs do SAP" e a tabela de divergências saem da tela.
+  As ações do backend (`ShipmentLoadsLinkSapInvoice`, `ShipmentLoadsUnlinkSapInvoices`, as funções de lista e de
+  prévia) passam a recusar com "Vínculo de NF do SAP desativado". **[proposta: desligar, sem apagar código nem
+  tabelas; a remoção fica para depois que a fatia 1 estiver em produção]**
+- **"Faturar" em SAPB1:** deixa de forçar "Outros / Sem NF" (`ShipmentBillingCreateSalesInvoiceService` 83-96). O
+  documento nasce do tipo NF-e, sem número, à espera do "Informar Nota Fiscal", como era antes do GAC-1226; o
+  aviso "use Vincular NF do SAP" sai do diálogo. **[proposta]**
+- **"Informar Nota Fiscal" volta em SAPB1.** **[usuário]** O botão e o diálogo foram removidos da lista de
+  Documentos de Saída no commit `c9cd231` do frontend; a ação `SalesInvoicesSetDocumentNumber` continua no
+  backend. Restaurar botão, diálogo (`NotaFiscalDialog.fragment.xml`), auxiliares e testes a partir daquele
+  commit, visíveis **só em SAPB1**. Em STANDALONE o botão continua oculto (decisão de 16/11).
+- **Sincronização:** o job e a tela "Integração SAP" ficam; passam a servir à fatia 1.
+- **Frentes 2 a 6 de divergência:** canceladas junto com o vínculo. O registro de divergência deixa de receber
+  linhas.
+
+Verificação: lista de Documentos de Saída em SAPB1 com o botão e o diálogo gravando número, série e chave;
+"Faturar" em SAPB1 gerando documento NF-e sem número; carga sem os botões de vínculo; STANDALONE sem mudança.
 
 ## 3. Objetivos
 
@@ -54,7 +80,7 @@ Cada fatia tem spec própria e é verificada na base de teste do SAP antes da se
 - Documento de saída avulso (sem carga) em SAPB1: continua como hoje, sem NF-e. **[proposta]**
 - Mais de uma empresa do SAP no mesmo deploy (seção 8.2).
 - Pedido do cliente (`xPed`/`nItemPed`) em SAPB1.
-- Frentes 2 a 6 de divergência; remover o vínculo manual.
+- Apagar o código e as tabelas do vínculo e da divergência (a fatia 0 só desliga).
 - Conferir saldo de estoque no SAP antes de enviar. **[usuário: ignorar]**
 
 ## 5. Anti-objetivos
@@ -136,7 +162,7 @@ Só os pontos da venda normal passam a perguntar ao portão novo nesta fatia:
 
 | Ponto | Hoje | Passa a |
 |---|---|---|
-| `ShipmentBillingCreateSalesInvoiceService` 83-96 (força "sem NF" em SAPB1) | sempre em SAPB1 | só com o portão novo desligado |
+| `ShipmentBillingCreateSalesInvoiceService` 83-96 (força "sem NF" em SAPB1) | sempre em SAPB1 | removido na fatia 0; com o portão novo ligado, cria o esboço (8.4) |
 | `SalesInvoicesFiscalComplementApplier` (natureza, condição e texto do contrato) | portão de imposto | portão novo |
 | `SalesInvoiceNfeLock.IsConfirmedFrozen` e seus quatro chamadores | portão de imposto | portão novo |
 | `SalesInvoicesConfirmService` 189 (NF-e denegada/cancelada não confirma) | portão de imposto | portão novo |
@@ -145,10 +171,12 @@ Só os pontos da venda normal passam a perguntar ao portão novo nesta fatia:
 Os demais usos (devolução, complemento de ICMS, recusa em duas etapas, Documento de Entrada, financeiro) ficam no
 portão de imposto e mudam nas fatias deles. `NfeIssueServiceBase` continua no portão de imposto.
 
-**Alcance em SAPB1.** As regras novas valem só para o documento **nascido do "Faturar" da carga**. O documento
-nascido do "Vincular NF do SAP" continua **idêntico a hoje**, mesmo em filial ligada: não exige Complemento
-Fiscal, não tem condição nem texto sobrescritos e não fica congelado. O documento avulso também não muda.
-**[proposta]**
+**Alcance em SAPB1.** As regras novas valem só para o documento **nascido do "Faturar" da carga em filial
+ligada**. Em filial desligada vale a fatia 0: o documento nasce sem número e o usuário usa "Informar Nota
+Fiscal". O documento avulso não muda. **[proposta]**
+
+"Informar Nota Fiscal" recusa documento emitido pelo Siagro (`SapDraftEntry` preenchido): número, série e chave
+dele vêm do SAP.
 
 ### 8.2 Cliente da Service Layer
 
@@ -271,17 +299,15 @@ Na Yokotobi o contrato é feito num cliente e o faturamento pode sair em outro (
 "Faturar", em SAPB1, ganha o campo "Cliente da nota", preenchido com o cliente do contrato e editável. O saldo
 continua baixando no contrato da liberação escolhida. **[proposta]**
 
-### 8.8 Estorno, exclusão e desvínculo
+### 8.8 Estorno e exclusão
 
 - Documento com esboço ainda não efetivado: estornar, cancelar ou excluir no Siagro **apaga o esboço no SAP**; se
   o SAP falhar, a operação do Siagro falha.
 - Documento emitido pelo Siagro cuja nota já existe no SAP (`SapDraftEntry` e `SapDocEntry` preenchidos):
   estornar, excluir e cancelar ficam **bloqueados** no Siagro, em qualquer `NfeStatus`, inclusive Rejeitada; o
   cancelamento é feito no SAP e volta pela sincronização. É trava nova: hoje `SalesInvoicesCancelService`,
-  `SalesInvoicesDeleteService` e `SalesInvoicesReverseConfirmService` não olham `SapDocEntry`, e para o documento
-  do vínculo manual continuam permitindo, como a spec de 16/11 definiu. **[proposta]**
-- "Desvincular NFs do SAP" recusa documento emitido pelo Siagro (deixaria a nota órfã no SAP).
-- Documento emitido pelo Siagro não gera registro de divergência: quantidade e valor da nota são os do documento.
+  `SalesInvoicesDeleteService` e `SalesInvoicesReverseConfirmService` não olham `SapDocEntry`. **[proposta]**
+- Quantidade e valor da nota são os do documento; não há registro de divergência.
 
 ### 8.9 Complemento Fiscal do contrato em SAPB1
 
@@ -315,7 +341,8 @@ Uma migration do `AppDbContext` (aditiva, vale para todo banco de empresa, inclu
 - **Contrato de venda:** seção Complemento Fiscal em SAPB1.
 - **Filial:** seção "Integração SAP".
 - **Carga:** campo "Placas do reboque".
-- **"Vincular NF do SAP"** continua disponível, inclusive em filial ligada.
+- **Lista de Documentos de Saída:** "Informar Nota Fiscal" (fatia 0) não se aplica a documento emitido pelo
+  Siagro.
 
 ## 9. Observações da nota (os dois modos)
 
@@ -327,9 +354,8 @@ O texto que hoje é digitado à mão no SAP passa a ser montado pelo Siagro, e o
   `LOCAL DE ENTREGA: …` (parceiro de entrega: nome, CNPJ, endereço), `MOTORISTA: nome, CPF, CNH` (do cadastro do
   motorista), `PLACA REBOQUE: …` e `LOCAL DE CARREGAMENTO: …` (origem da carga). Parte sem dado é omitida.
   **[proposta: montar no servidor na criação, e não como sugestão editável no diálogo]**
-- O bloco só entra em documento do tipo NF-e, em filial com o portão novo ligado, e não entra em documento do
-  vínculo manual. Filial que não emite pelo Siagro (MH Agro, Rodosil, filial SAPB1 desligada) e documento "Outro"
-  não mudam. **[proposta]**
+- O bloco só entra em documento do tipo NF-e, em filial com o portão novo ligado. Filial que não emite pelo
+  Siagro (MH Agro, Rodosil, filial SAPB1 desligada) e documento "Outro" não mudam. **[proposta]**
 - O bloco fica gravado no documento: o que aparece nele é o que vai para a nota. Em STANDALONE segue para o
   `infCpl` pelo caminho de hoje; em SAPB1, para `ClosingRemarks`.
 - Reboque: campo novo e livre na carga, `TrailerPlates` (por exemplo `AAA1B23/CCC4D56`). **[proposta: texto livre
