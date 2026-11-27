@@ -52,7 +52,8 @@ public class ShipmentBillingCreateSalesInvoiceService(
     FinancialDocumentsSalesFirmSyncService? salesFirmSync = null,
     FiscalStockPeriodGuard? periodGuard = null,
     IConfiguration? configuration = null,
-    SalesInvoiceLoadRemarksService? loadRemarks = null)
+    SalesInvoiceLoadRemarksService? loadRemarks = null,
+    ISalesInvoiceErpDraft? erpDraft = null)
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
@@ -128,6 +129,8 @@ public class ShipmentBillingCreateSalesInvoiceService(
         if (loadRemarks is not null && sapLink is null)
             await loadRemarks.ApplyAsync(salesInvoice);
 
+        var draftsInErp = erpDraft is not null && sapLink is null && commitMode == CommitMode.Auto;
+
         try
         {
             // Tudo numa transação só: sem ela o RollbackAsync abaixo era no-op e uma falha
@@ -189,10 +192,19 @@ public class ShipmentBillingCreateSalesInvoiceService(
                 await db.SaveChangesAsync();
             }
 
+            // Esboço da nota no SAP (GAC-1226 parte B): por último, imediatamente antes do commit, para que uma
+            // recusa do SAP desfaça tudo e para que entre a resposta do SAP e o commit só haja a gravação do
+            // esboço no documento e o fechamento do pedido. Só no faturamento manual: com Deferred quem decide o commit é outro, e o
+            // vínculo de NF do SAP espelha uma nota que já existe lá.
+            if (draftsInErp) await erpDraft!.CreateAsync(salesInvoice, username);
+
             if (commitMode == CommitMode.Auto) await db.CommitAsync();
         }
         catch (Exception e)
         {
+            // Antes do rollback: se o esboço já foi criado e a transação falhou (ex.: no commit), apaga-o no SAP.
+            // Melhor esforço, nunca lança; o que sobrar fica para a limpeza de órfãos.
+            if (draftsInErp) await erpDraft!.CompensateAsync(salesInvoice, username);
             if (commitMode == CommitMode.Auto) await db.RollbackAsync();
             logger.LogError(e, e.Message);
             throw new ApplicationException(e.Message, e);

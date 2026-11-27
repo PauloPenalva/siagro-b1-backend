@@ -93,6 +93,8 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ILedgerAccountService, Application.Services.LedgerAccountService>();
         services.AddScoped<IUsage, Application.Services.UsageService>();
         services.AddScoped<IPaymentConditionLookup, Application.Services.PaymentConditions.LocalPaymentConditionLookup>();
+        // Sem ERP: o documento de saída não tem esboço de nota em lugar nenhum (GAC-1226 parte B).
+        services.AddScoped<Application.Services.SalesInvoices.ISalesInvoiceErpDraft, Application.Services.SalesInvoices.NullSalesInvoiceErpDraft>();
 
         return services;
     }

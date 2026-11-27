@@ -21,9 +21,14 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
     public Exception? FailCreateWith { get; set; }
     public Exception? FailConvertWith { get; set; }
     public Exception? FailDeleteWith { get; set; }
+    public Exception? FailFindDraftWith { get; set; }
+
+    /// <summary>Tentativas de criar esboço, inclusive as que falharam (prova que não houve repetição).</summary>
+    public int CreateAttempts { get; private set; }
 
     public Task<SapDocumentResult> CreateDraftAsync(SapDraftRequest draft, CancellationToken ct = default)
     {
+        CreateAttempts++;
         if (FailCreateWith is not null) throw FailCreateWith;
 
         CreatedDrafts.Add(draft);
@@ -48,7 +53,7 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
     }
 
     public Task<SapDocumentResult?> FindDraftByReferenceAsync(string reference, string cardCode, CancellationToken ct = default) =>
-        Task.FromResult(DraftByReference);
+        FailFindDraftWith is not null ? throw FailFindDraftWith : Task.FromResult(DraftByReference);
 
     public Task<SapDocumentResult?> FindInvoiceByReferenceAsync(string reference, string cardCode, CancellationToken ct = default) =>
         Task.FromResult(InvoiceByReference);

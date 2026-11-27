@@ -146,6 +146,12 @@ switch (erp.ToUpper().Trim())
         builder.Services.AddSingleton(SiagroB1.Infra.Sap.SapServiceLayerOptions.From(builder.Configuration));
         builder.Services.AddSingleton<SiagroB1.Domain.Interfaces.ISapServiceLayerClient, SiagroB1.Infra.Sap.B1SLayerServiceLayerClient>();
 
+        // Esboço da nota de saída no SAP ao faturar (GAC-1226 parte B). O registro de pedidos grava por escopo
+        // próprio (sobrevive ao rollback do faturamento), repetindo a empresa do escopo corrente.
+        builder.Services.AddScoped<SiagroB1.Application.Services.SAP.SapDocumentRequestLog>();
+        builder.Services.AddScoped<SiagroB1.Application.Services.SalesInvoices.ISalesInvoiceErpDraft,
+            SiagroB1.Application.Services.SAP.SapSalesInvoiceDraftService>();
+
         // Add-on fiscal do cliente (chave de acesso e status da NF-e das invoices do SAP).
         if (string.Equals(builder.Configuration["SAPB1:FiscalAddon"]?.Trim(), "InvOne", StringComparison.OrdinalIgnoreCase)
             && !string.IsNullOrWhiteSpace(builder.Configuration.GetConnectionString("SapFiscalAddonDB")))
