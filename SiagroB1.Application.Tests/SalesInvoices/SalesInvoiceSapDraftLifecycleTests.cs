@@ -110,6 +110,27 @@ public class SalesInvoiceSapDraftLifecycleTests : IDisposable
         Assert.Equal(SapDraftBillingScenario.DraftEntry, deletion.SapDraftEntry);
     }
 
+    [Theory]
+    [InlineData("O esboço deste documento não existe mais no SAP: estorne a confirmação e confirme de novo.", false)]
+    [InlineData("Documento de saída possui retorno.", true)]
+    public async Task Reversing_clears_only_the_vanished_draft_pendency(string reason, bool kept)
+    {
+        var invoice = await BilledAsync();
+        invoice.SapCancelPending = true;
+        invoice.SapCancelPendingReason = reason;
+        invoice.SapCancelDetectedAt = new DateTime(2026, 11, 27, 9, 0, 0);
+        await _s.Db.SaveChangesAsync();
+        var db = new Recorder(_s.Db);
+
+        await Reverse(db).ExecuteAsync(invoice.Key, "tester");
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(InvoiceStatus.Pending, saved.InvoiceStatus);
+        Assert.Null(saved.SapDraftEntry);
+        Assert.Equal(kept, saved.SapCancelPending);
+        Assert.Equal(kept ? reason : null, saved.SapCancelPendingReason);
+    }
+
     [Fact]
     public async Task Sap_failure_deleting_the_draft_fails_the_reversal()
     {

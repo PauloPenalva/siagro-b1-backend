@@ -11,4 +11,9 @@ public class NullSapFiscalDocumentSource : ISapFiscalDocumentSource
         IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default) =>
         Task.FromResult<IReadOnlyDictionary<int, SapFiscalDocumentInfo>>(
             new Dictionary<int, SapFiscalDocumentInfo>());
+
+    public Task<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>> GetAllForInvoicesAsync(
+        IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>>(
+            new Dictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>());
 }

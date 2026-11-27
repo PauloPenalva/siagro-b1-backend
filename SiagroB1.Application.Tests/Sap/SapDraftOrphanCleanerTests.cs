@@ -197,17 +197,53 @@ public class SapDraftOrphanCleanerTests
         Assert.Equal(DraftEntry, row.SapDraftEntry);
     }
 
-    [Fact]
-    public async Task Nothing_in_sap_marks_the_request_resolved()
+    [Theory]
+    [InlineData(SapRequestStatus.Unknown, null)]
+    [InlineData(SapRequestStatus.Succeeded, DraftEntry)]
+    public async Task Nothing_in_sap_marks_the_request_resolved_keeping_its_status(SapRequestStatus status, int? draftEntry)
     {
-        var request = await AddRequestAsync(ageMinutes: 20, SapRequestStatus.Unknown, draftEntry: null);
+        var request = await AddRequestAsync(ageMinutes: 20, status, draftEntry: draftEntry);
 
         await Cleaner().ExecuteAsync(CancellationToken.None);
         await Cleaner().ExecuteAsync(CancellationToken.None);
 
         Assert.Empty(_sap.DeletedDrafts);
         Assert.Equal(1, _sap.InvoiceLookups);
-        Assert.Equal(SapRequestStatus.Failed, (await RequestsAsync()).Single(r => r.Key == request.Key).Status);
+        var row = (await RequestsAsync()).Single(r => r.Key == request.Key);
+        Assert.Equal(status, row.Status);
+        Assert.StartsWith("Limpeza de esboços:", row.LastError);
+    }
+
+    [Fact]
+    public async Task Invoice_that_is_the_documents_own_is_not_reported_as_without_document()
+    {
+        var document = await AddDocumentAsync(draftEntry: 131000, docEntry: 310026);
+        var request = await AddRequestAsync(ageMinutes: 20, SapRequestStatus.Unknown, draftEntry: null, documentKey: document.Key);
+        _sap.InvoiceByReference = new SapDocumentResult(310026, 310026, 100m, 198233, "1", []);
+
+        await Cleaner().ExecuteAsync(CancellationToken.None);
+
+        Assert.Empty(_sap.DeletedDrafts);
+        var row = (await RequestsAsync()).Single(r => r.Key == request.Key);
+        Assert.Equal(SapRequestStatus.Succeeded, row.Status);
+        Assert.Equal(310026, row.SapDocEntry);
+        Assert.Null(row.LastError);
+    }
+
+    [Fact]
+    public async Task Extra_invoice_of_an_existing_document_names_the_document()
+    {
+        var document = await AddDocumentAsync(draftEntry: null, docEntry: 310026);
+        var request = await AddRequestAsync(ageMinutes: 20, documentKey: document.Key);
+        _sap.InvoiceByReference = new SapDocumentResult(310099, 310099, 100m, 198240, "1", []);
+
+        await Cleaner().ExecuteAsync(CancellationToken.None);
+
+        Assert.Empty(_sap.DeletedDrafts);
+        var row = (await RequestsAsync()).Single(r => r.Key == request.Key);
+        Assert.Equal(310099, row.SapDocEntry);
+        Assert.DoesNotContain("sem documento no Siagro", row.LastError);
+        Assert.Contains("DS000001", row.LastError);
     }
 
     [Fact]

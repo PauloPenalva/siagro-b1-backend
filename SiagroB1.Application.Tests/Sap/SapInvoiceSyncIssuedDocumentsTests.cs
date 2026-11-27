@@ -48,6 +48,7 @@ public class SapInvoiceSyncIssuedDocumentsTests
     private readonly InMemorySapInvoiceSyncLock _lock = new();
     private readonly FakeSapServiceLayerClient _serviceLayer = new();
     private readonly SapDocumentRequestLog _requests;
+    private readonly FakeNfeNumberReservationService _emission = new();
 
     public SapInvoiceSyncIssuedDocumentsTests()
     {
@@ -72,6 +73,8 @@ public class SapInvoiceSyncIssuedDocumentsTests
         services.AddScoped(sp => new SapDocumentRequestLog(
             sp.GetRequiredService<IServiceScopeFactory>(), sp.GetRequiredService<ICompanyContext>()));
         services.AddScoped<SapDraftOrphanCleaner>();
+        // Trava de emissão do "Transmitir" (resolvida do escopo pelo ramo do esboço).
+        services.AddSingleton<SiagroB1.Application.Services.Nfe.NfeNumberReservationService>(_emission);
         _provider = services.BuildServiceProvider();
         _context = new AppDbContext(TestDb.Options(_dbName));
         _requests = new SapDocumentRequestLog(_provider.GetRequiredService<IServiceScopeFactory>(), new FakeCompanyContext());
@@ -88,6 +91,7 @@ public class SapInvoiceSyncIssuedDocumentsTests
             TimeZoneInfo.CreateCustomTimeZone("test-local", TimeSpan.FromHours(-3), "test-local", "test-local");
     }
 
+    /// <summary>Add-on de mentira: várias linhas por DocEntry (InvOne compartilhado), a linha única é a primeira.</summary>
     private sealed class FakeFiscal(params SapFiscalDocumentInfo[] infos) : ISapFiscalDocumentSource
     {
         public bool IsAvailable => true;
@@ -97,7 +101,16 @@ public class SapInvoiceSyncIssuedDocumentsTests
         {
             var wanted = invoices.Select(i => i.DocEntry).ToHashSet();
             return Task.FromResult<IReadOnlyDictionary<int, SapFiscalDocumentInfo>>(
-                infos.Where(i => wanted.Contains(i.DocEntry)).ToDictionary(i => i.DocEntry));
+                infos.Where(i => wanted.Contains(i.DocEntry)).GroupBy(i => i.DocEntry).ToDictionary(g => g.Key, g => g.First()));
+        }
+
+        public Task<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>> GetAllForInvoicesAsync(
+            IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default)
+        {
+            var wanted = invoices.Select(i => i.DocEntry).ToHashSet();
+            return Task.FromResult<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>>(
+                infos.Where(i => wanted.Contains(i.DocEntry)).GroupBy(i => i.DocEntry)
+                    .ToDictionary(g => g.Key, g => (IReadOnlyList<SapFiscalDocumentInfo>)g.ToList()));
         }
     }
 
@@ -325,18 +338,117 @@ public class SapInvoiceSyncIssuedDocumentsTests
         Assert.False(saved.SapCancelPending);
     }
 
+    private const string InvOneOnlyCancelled =
+        "O InvOne indica a NF-e cancelada, mas a nota não está cancelada no SAP: confira e cancele a nota no SAP.";
+
     [Fact]
-    public async Task Cancelled_in_invone_with_this_invoice_key_cancels_the_document()
+    public async Task Cancelled_only_in_invone_marks_the_pendency_and_does_not_cancel()
     {
-        var invoice = await SeedIssuedAsync(NfeStatus.Processing);
+        // R15: o DBInvOne é compartilhado com a empresa de teste (cópia: mesma chave). Sem OINV cancelada, não cancela.
+        var scenario = await SalesInvoiceDivergenceTestSeed.SeedAsync(_context, sapDocEntry: InvoiceEntry);
+        var stored = await _context.SalesInvoices.SingleAsync(x => x.Key == scenario.InvoiceKey);
+        stored.SapDraftEntry = DraftEntry;
+        stored.NfeStatus = NfeStatus.Authorized;
+        stored.TaxDocumentNumber = "000198233";
+        stored.TaxDocumentSeries = "001";
+        stored.ChaveNFe = AccessKey();
+        await _context.SaveChangesAsync();
+        var loadBefore = await LoadQuantitiesAsync(scenario.LoadKey);
         await AddSapInvoiceAsync(canceled: "N");
         var fiscal = new FakeFiscal(new SapFiscalDocumentInfo(InvoiceEntry, AccessKey(), false, true, null));
 
         await Service(fiscal).ExecuteAsync(CancellationToken.None);
 
+        var saved = await ReloadAsync(scenario.InvoiceKey);
+        Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
+        Assert.Equal(NfeStatus.Authorized, saved.NfeStatus);
+        Assert.Null(saved.CanceledAt);
+        Assert.True(saved.SapCancelPending);
+        Assert.Equal(InvOneOnlyCancelled, saved.SapCancelPendingReason);
+        Assert.Equal(loadBefore, await LoadQuantitiesAsync(scenario.LoadKey));
+    }
+
+    private async Task<(decimal Available, ShipmentLoadStatus Status)> LoadQuantitiesAsync(Guid loadKey)
+    {
+        await using var fresh = new AppDbContext(TestDb.Options(_dbName));
+        var load = await fresh.ShipmentLoads.AsNoTracking().SingleAsync(l => l.Key == loadKey);
+        return (load.AvailableQuantity, load.Status);
+    }
+
+    [Fact]
+    public async Task Invone_only_pendency_is_cleared_when_the_condition_disappears()
+    {
+        var invoice = await SeedIssuedAsync(NfeStatus.Authorized, chave: AccessKey());
+        await AddSapInvoiceAsync(canceled: "N");
+        await Service(new FakeFiscal(new SapFiscalDocumentInfo(InvoiceEntry, AccessKey(), false, true, null)))
+            .ExecuteAsync(CancellationToken.None, force: true);
+        Assert.True((await ReloadAsync(invoice.Key)).SapCancelPending);
+
+        await Service(new FakeFiscal(new SapFiscalDocumentInfo(InvoiceEntry, AccessKey(), true, false, Protocol)))
+            .ExecuteAsync(CancellationToken.None, force: true);
+
         var saved = await ReloadAsync(invoice.Key);
-        Assert.Equal(NfeStatus.Cancelled, saved.NfeStatus);
+        Assert.False(saved.SapCancelPending);
+        Assert.Null(saved.SapCancelPendingReason);
+        Assert.Null(saved.SapCancelDetectedAt);
+        Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
+    }
+
+    [Fact]
+    public async Task Invone_only_pendency_gives_way_to_the_cancellation_once_oinv_is_cancelled()
+    {
+        var invoice = await SeedIssuedAsync(NfeStatus.Authorized, chave: AccessKey());
+        await AddSapInvoiceAsync(canceled: "N");
+        var fiscal = new FakeFiscal(new SapFiscalDocumentInfo(InvoiceEntry, AccessKey(), false, true, null));
+        await Service(fiscal).ExecuteAsync(CancellationToken.None, force: true);
+        Assert.True((await ReloadAsync(invoice.Key)).SapCancelPending);
+
+        (await _sap.SapInvoices.SingleAsync(i => i.DocEntry == InvoiceEntry)).Canceled = "Y";
+        await _sap.SaveChangesAsync();
+        await Service(fiscal).ExecuteAsync(CancellationToken.None, force: true);
+
+        var saved = await ReloadAsync(invoice.Key);
         Assert.Equal(InvoiceStatus.Cancelled, saved.InvoiceStatus);
+        Assert.Equal(NfeStatus.Cancelled, saved.NfeStatus);
+        Assert.Equal("Cancelada no SAP", saved.NfeCancellationReason);
+        Assert.False(saved.SapCancelPending);
+    }
+
+    // ---------- InvOne compartilhado: todas as linhas do DocEntry (R16) ----------
+
+    [Fact]
+    public async Task Authorized_row_of_another_company_does_not_hide_this_documents_row()
+    {
+        var invoice = await SeedIssuedAsync();
+        await AddSapInvoiceAsync();
+        var otherCompany = AccessKey(number: "000198777");
+        var fiscal = new FakeFiscal(
+            new SapFiscalDocumentInfo(InvoiceEntry, otherCompany, true, false, "135269999999999"),
+            new SapFiscalDocumentInfo(InvoiceEntry, AccessKey(), true, false, Protocol));
+
+        await Service(fiscal).ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(NfeStatus.Authorized, saved.NfeStatus);
+        Assert.Equal(AccessKey(), saved.ChaveNFe);
+        Assert.Equal(Protocol, saved.NfeProtocol);
+    }
+
+    [Fact]
+    public async Task Only_the_row_of_another_company_keeps_the_document_processing()
+    {
+        var invoice = await SeedIssuedAsync();
+        await AddSapInvoiceAsync();
+        var fiscal = new FakeFiscal(
+            new SapFiscalDocumentInfo(InvoiceEntry, AccessKey(number: "000198777"), true, false, "135269999999999"),
+            new SapFiscalDocumentInfo(InvoiceEntry, null, true, false, "135260000000001"));
+
+        await Service(fiscal).ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(NfeStatus.Processing, saved.NfeStatus);
+        Assert.Null(saved.ChaveNFe);
+        Assert.Null(saved.NfeProtocol);
     }
 
     [Fact]
@@ -425,6 +537,50 @@ public class SapInvoiceSyncIssuedDocumentsTests
         var saved = await ReloadAsync(invoice.Key);
         Assert.False(saved.SapCancelPending);
         Assert.Null(saved.SapDocEntry);
+    }
+
+    [Fact]
+    public async Task After_the_first_service_layer_failure_the_other_drafts_wait_for_the_next_round()
+    {
+        var first = await SeedDraftOnlyAsync();
+        var second = await SeedDraftOnlyAsync();
+        _serviceLayer.FailFindInvoiceWith = new HttpRequestException("SAP fora do ar");
+
+        await Service().ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal(1, _serviceLayer.InvoiceLookups);
+        Assert.False((await ReloadAsync(first.Key)).SapCancelPending);
+        Assert.False((await ReloadAsync(second.Key)).SapCancelPending);
+    }
+
+    [Fact]
+    public async Task Cancelled_original_adopted_in_the_round_is_cancelled_in_the_same_round()
+    {
+        // A busca pela referência devolve a original cancelada quando é a única; OINV cancelada → pode cancelar.
+        var invoice = await SeedDraftOnlyAsync();
+        _serviceLayer.InvoiceByReference = SapInvoiceResult();
+        await AddSapInvoiceAsync(canceled: "Y");
+
+        await Service().ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(InvoiceEntry, saved.SapDocEntry);
+        Assert.Equal(NfeStatus.Cancelled, saved.NfeStatus);
+        Assert.Equal(InvoiceStatus.Cancelled, saved.InvoiceStatus);
+    }
+
+    [Fact]
+    public async Task Refresh_while_the_nfe_is_being_transmitted_says_so()
+    {
+        var invoice = await SeedDraftOnlyAsync();
+        _emission.EmissionBusy = true;
+        _serviceLayer.InvoiceByReference = SapInvoiceResult();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service().RefreshOneAsync(invoice.Key));
+
+        Assert.Equal(SapSalesInvoiceDraftService.TransmittingMessage, e.Message);
+        Assert.Equal(0, _serviceLayer.InvoiceLookups);
+        Assert.Null((await ReloadAsync(invoice.Key)).SapDocEntry);
     }
 
     [Fact]

@@ -31,9 +31,11 @@ namespace SiagroB1.Application.Services.SAP;
 /// <list type="bullet">
 /// <item>esboço apagado → pedido <c>DeleteDraft</c> <c>Succeeded</c> com a mesma referência e documento (o mesmo rastro
 /// que o estorno deixa, e por isso o esboço apagado pelo estorno também não é candidato);</item>
-/// <item>virou nota → <c>SapDocEntry</c> gravado no próprio pedido de criação (com o aviso em <c>LastError</c>);</item>
+/// <item>virou nota → <c>SapDocEntry</c> gravado no próprio pedido de criação (com o aviso em <c>LastError</c> quando
+/// a nota não é a do documento);</item>
 /// <item>é o esboço atual do documento → pedido de criação completado (<c>Succeeded</c> com o esboço);</item>
-/// <item>nada no SAP → pedido de criação encerrado como <c>Failed</c>, com o motivo em <c>LastError</c>.</item>
+/// <item>nada no SAP → o status do pedido fica como está (o esboço FOI criado, se era Succeeded) e o <c>LastError</c>
+/// recebe o texto começando por <see cref="ResolvedPrefix"/>, que a consulta dos candidatos exclui.</item>
 /// </list>
 /// <para>
 /// O cliente do documento estreita a busca pela referência; sem documento (faturamento desfeito) a busca é só pela
@@ -48,6 +50,9 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
 
     private const string CleanerUser = SapInvoiceSyncService.SyncUser;
 
+    /// <summary>Começo do <c>LastError</c> do pedido já tratado por esta limpeza: marca de "resolvido", sem coluna nova.</summary>
+    public const string ResolvedPrefix = "Limpeza de esboços:";
+
     public async Task ExecuteAsync(CancellationToken ct)
     {
         if (options.WriteBlockReason is not null)
@@ -61,6 +66,7 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
                         && r.Operation == SapRequestOperation.CreateDraft
                         && r.CreatedAt <= cutoff
                         && r.SapDocEntry == null
+                        && (r.LastError == null || !r.LastError.StartsWith(ResolvedPrefix))
                         && ((r.Status == SapRequestStatus.Succeeded && r.SapDraftEntry != null)
                             || r.Status == SapRequestStatus.Pending
                             || r.Status == SapRequestStatus.Unknown))
@@ -94,22 +100,27 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
     {
         var document = await context.SalesInvoices.AsNoTracking()
             .Where(s => s.Key == request.DocumentKey)
-            .Select(s => new { s.CardCode, s.SapDraftEntry, s.SapDocEntry })
+            .Select(s => new { s.CardCode, s.SapDraftEntry, s.SapDocEntry, s.InvoiceNumber })
             .FirstOrDefaultAsync(ct);
         var cardCode = string.IsNullOrWhiteSpace(document?.CardCode) ? null : document.CardCode;
 
         var invoice = await serviceLayer.FindInvoiceByReferenceAsync(request.Reference, cardCode, ct);
         if (invoice is not null)
         {
-            await InvoiceFoundAsync(request, invoice, document?.SapDocEntry);
+            if (document is null)
+                await InvoiceWithoutDocumentAsync(request, invoice);
+            else
+                await InvoiceOfExistingDocumentAsync(request, invoice, document.SapDocEntry, document.SapDraftEntry,
+                    document.InvoiceNumber);
             return;
         }
 
         var draft = await serviceLayer.FindDraftByReferenceAsync(request.Reference, cardCode, ct);
         if (draft is null)
         {
-            await requests.CloseAsync(request.Key, SapRequestStatus.Failed,
-                error: "Limpeza de esboços: nenhum esboço aberto nem nota com esta referência no SAP.");
+            // Nada a apagar. O status fica: um pedido Succeeded criou mesmo o esboço (apagado depois por outro caminho).
+            await requests.CloseAsync(request.Key, request.Status,
+                error: $"{ResolvedPrefix} nenhum esboço aberto nem nota com esta referência no SAP; nada a apagar.");
             return;
         }
 
@@ -123,22 +134,43 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
         await DeleteAsync(request, draft.DocEntry, ct);
     }
 
-    private async Task InvoiceFoundAsync(SapDocumentRequest request, SapDocumentResult invoice, int? documentDocEntry)
+    /// <summary>Nunca apaga: uma nota existe no SAP sem documento no Siagro. Só uma pessoa resolve.</summary>
+    private async Task InvoiceWithoutDocumentAsync(SapDocumentRequest request, SapDocumentResult invoice)
     {
-        if (documentDocEntry == invoice.DocEntry)
-        {
-            // O esboço virou a nota do próprio documento: não é órfão.
-            await requests.CloseAsync(request.Key, SapRequestStatus.Succeeded, docEntry: invoice.DocEntry);
-            return;
-        }
-
-        // Nunca apaga: uma nota existe no SAP sem documento no Siagro. Só uma pessoa resolve.
         logger.LogError(
             "Esboço do pedido {RequestKey} (referência {Reference}) virou a nota {DocEntry}/{DocNum} no SAP sem documento no Siagro: precisa de análise.",
             request.Key, request.Reference, invoice.DocEntry, invoice.DocNum);
         // Succeeded: o esboço foi criado (e virou nota); o SapDocEntry no pedido o tira dos candidatos.
         await requests.CloseAsync(request.Key, SapRequestStatus.Succeeded, docEntry: invoice.DocEntry,
-            error: $"Limpeza de esboços: o esboço virou a nota {invoice.DocNum} (DocEntry {invoice.DocEntry}) no SAP sem documento no Siagro. Precisa de análise.");
+            error: $"{ResolvedPrefix} o esboço virou a nota {invoice.DocNum} (DocEntry {invoice.DocEntry}) no SAP sem documento no Siagro. Precisa de análise.");
+    }
+
+    /// <summary>
+    /// O documento existe. A nota é dele quando já está nele, ou quando ele ainda não tem nota e o esboço atual dele é o
+    /// deste pedido (a sincronização a adota). Senão, é uma nota a mais para o documento: só uma pessoa resolve.
+    /// </summary>
+    private async Task InvoiceOfExistingDocumentAsync(SapDocumentRequest request, SapDocumentResult invoice,
+        int? documentDocEntry, int? documentDraftEntry, string? invoiceNumber)
+    {
+        var own = documentDocEntry == invoice.DocEntry;
+        if (!own && documentDocEntry is null && documentDraftEntry is { } current)
+        {
+            var currentReference = await requests.FindDraftReferenceAsync(request.DocumentKey, current);
+            own = currentReference is null || currentReference == request.Reference;
+        }
+
+        if (own)
+        {
+            await requests.CloseAsync(request.Key, SapRequestStatus.Succeeded,
+                draftEntry: request.SapDraftEntry is null ? documentDraftEntry : null, docEntry: invoice.DocEntry);
+            return;
+        }
+
+        logger.LogError(
+            "Esboço do pedido {RequestKey} (referência {Reference}) virou a nota {DocEntry}/{DocNum} no SAP, que não é a do documento {Document}: precisa de análise.",
+            request.Key, request.Reference, invoice.DocEntry, invoice.DocNum, invoiceNumber);
+        await requests.CloseAsync(request.Key, SapRequestStatus.Succeeded, docEntry: invoice.DocEntry,
+            error: $"{ResolvedPrefix} o esboço virou a nota {invoice.DocNum} (DocEntry {invoice.DocEntry}) no SAP, que não é a do documento {invoiceNumber}. Precisa de análise.");
     }
 
     private async Task DeleteAsync(SapDocumentRequest request, int draftEntry, CancellationToken ct)

@@ -133,6 +133,16 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
             await EnsureNotConvertedMeanwhileAsync(invoice, requestKey, draftEntry, conversion.Reference);
 
         invoice.SapDraftEntry = null;
+
+        // A pendência "o esboço não existe mais" (sincronização, B12) é resolvida justamente por este estorno/
+        // cancelamento/exclusão. Só ela: outra pendência do documento fica.
+        if (invoice.SapCancelPending && invoice.SapCancelPendingReason == SapInvoiceSyncService.VanishedDraftMessage)
+        {
+            invoice.SapCancelPending = false;
+            invoice.SapCancelPendingReason = null;
+            invoice.SapCancelDetectedAt = null;
+        }
+
         await db.SaveChangesAsync();
         await log.CloseAsync(requestKey, SapRequestStatus.Succeeded, draftEntry: draftEntry);
 

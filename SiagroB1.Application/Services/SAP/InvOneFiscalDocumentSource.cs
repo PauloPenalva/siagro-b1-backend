@@ -40,6 +40,43 @@ public class InvOneFiscalDocumentSource(InvOneDbContext db) : ISapFiscalDocument
         IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default) =>
         GetAsync(invoices, BuildQuery, ct);
 
+    /// <summary>
+    /// Todas as linhas de cada invoice (DocType 13), sem a escolha de <see cref="GetForInvoicesAsync"/>: o DBInvOne é
+    /// compartilhado entre a empresa de produção e a de teste (cópia: mesmo CNPJ, série, DocEntry e numeração), e a
+    /// linha autorizada da outra empresa venceria a desta para sempre. A sincronização do documento emitido pelo Siagro
+    /// escolhe pela chave. Mesmas colunas, lotes e filtro de filial.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>> GetAllForInvoicesAsync(
+        IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default)
+    {
+        var result = new Dictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>();
+
+        var wanted = invoices.Where(i => i.BranchId.HasValue)
+            .Select(i => (i.DocEntry, Branch: i.BranchId!.Value))
+            .Distinct()
+            .ToList();
+        var branches = wanted.Select(w => w.Branch).Distinct().ToList();
+        var pairs = wanted.ToHashSet();
+
+        foreach (var batch in wanted.Select(w => w.DocEntry).Distinct().Chunk(BatchSize))
+        {
+            var rows = await BuildStatusQuery(BuildQuery(db, batch, branches)).ToListAsync(ct);
+
+            foreach (var group in rows.Where(p => p.DocEntry.HasValue && p.CompanyId.HasValue
+                                             && pairs.Contains((p.DocEntry.Value, p.CompanyId.Value)))
+                         .GroupBy(p => p.DocEntry!.Value))
+            {
+                // TODO B12: rejeição, motivo e data de autorização — ver o TODO de GetAsync.
+                result[group.Key] = group
+                    .Select(p => new SapFiscalDocumentInfo(group.Key, NormalizeKey(p.KeyNfe), IsAuthorized(p),
+                        IsCancelled(p), p.ProtocolNumber))
+                    .ToList();
+            }
+        }
+
+        return result;
+    }
+
     /// <summary>Mesma leitura para as NF de devolução (A/R Credit Memo): só muda o DocType.</summary>
     public Task<IReadOnlyDictionary<int, SapFiscalDocumentInfo>> GetForCreditMemosAsync(
         IReadOnlyCollection<SapInvoiceRef> creditMemos, CancellationToken ct = default) =>
