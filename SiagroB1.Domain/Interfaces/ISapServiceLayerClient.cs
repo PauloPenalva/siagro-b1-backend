@@ -1,0 +1,28 @@
+using SiagroB1.Domain.Dtos.Sap;
+
+namespace SiagroB1.Domain.Interfaces;
+
+/// <summary>
+/// Gravação no SAP Business One pela Service Layer (GAC-1226 parte B). Até aqui o SiagroB1 só LIA
+/// o SAP por SQL; este é o único caminho que grava.
+/// Contrato de erro: recusa do SAP vira <c>DefaultException("O SAP recusou: ...")</c>; timeout ou
+/// falha de conexão numa gravação vira <c>SapResultUnknownException</c> — quem chama procura o
+/// documento pela referência gravada em <c>Comments</c> antes de tentar de novo.
+/// </summary>
+public interface ISapServiceLayerClient
+{
+    /// <summary><c>POST /Drafts</c> → 201 com o documento completo.</summary>
+    Task<SapDocumentResult> CreateDraftAsync(SapDraftRequest draft, CancellationToken ct = default);
+
+    /// <summary><c>DELETE /Drafts(n)</c> → 204; 404 também é sucesso (já não existe).</summary>
+    Task DeleteDraftAsync(int draftEntry, CancellationToken ct = default);
+
+    /// <summary><c>POST /DraftsService_SaveDraftToDocument</c> → 204, sem corpo.</summary>
+    Task ConvertDraftAsync(int draftEntry, CancellationToken ct = default);
+
+    /// <summary>Esboço de nota ABERTO mais recente cujo <c>Comments</c> contém "SIAGRO {reference}".</summary>
+    Task<SapDocumentResult?> FindDraftByReferenceAsync(string reference, string cardCode, CancellationToken ct = default);
+
+    /// <summary>Nota mais recente cujo <c>Comments</c> contém "SIAGRO {reference}" (sem o documento de cancelamento).</summary>
+    Task<SapDocumentResult?> FindInvoiceByReferenceAsync(string reference, string cardCode, CancellationToken ct = default);
+}

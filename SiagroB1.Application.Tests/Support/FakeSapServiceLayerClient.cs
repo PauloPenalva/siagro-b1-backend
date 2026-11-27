@@ -1,0 +1,55 @@
+using SiagroB1.Domain.Dtos.Sap;
+using SiagroB1.Domain.Interfaces;
+
+namespace SiagroB1.Application.Tests.Support;
+
+/// <summary>
+/// Service Layer de mentira (nenhum teste fala com o SAP). Registra o que foi pedido, devolve o que
+/// foi programado e, se houver falha programada, lança a exceção ANTES de registrar a chamada.
+/// </summary>
+public class FakeSapServiceLayerClient : ISapServiceLayerClient
+{
+    public List<SapDraftRequest> CreatedDrafts { get; } = [];
+    public List<int> DeletedDrafts { get; } = [];
+    public List<int> ConvertedDrafts { get; } = [];
+
+    /// <summary>Documento devolvido por <see cref="CreateDraftAsync"/>.</summary>
+    public SapDocumentResult? NextDraft { get; set; }
+    public SapDocumentResult? InvoiceByReference { get; set; }
+    public SapDocumentResult? DraftByReference { get; set; }
+
+    public Exception? FailCreateWith { get; set; }
+    public Exception? FailConvertWith { get; set; }
+    public Exception? FailDeleteWith { get; set; }
+
+    public Task<SapDocumentResult> CreateDraftAsync(SapDraftRequest draft, CancellationToken ct = default)
+    {
+        if (FailCreateWith is not null) throw FailCreateWith;
+
+        CreatedDrafts.Add(draft);
+        return Task.FromResult(NextDraft
+            ?? throw new InvalidOperationException("Programe FakeSapServiceLayerClient.NextDraft antes de criar o esboço."));
+    }
+
+    public Task DeleteDraftAsync(int draftEntry, CancellationToken ct = default)
+    {
+        if (FailDeleteWith is not null) throw FailDeleteWith;
+
+        DeletedDrafts.Add(draftEntry);
+        return Task.CompletedTask;
+    }
+
+    public Task ConvertDraftAsync(int draftEntry, CancellationToken ct = default)
+    {
+        if (FailConvertWith is not null) throw FailConvertWith;
+
+        ConvertedDrafts.Add(draftEntry);
+        return Task.CompletedTask;
+    }
+
+    public Task<SapDocumentResult?> FindDraftByReferenceAsync(string reference, string cardCode, CancellationToken ct = default) =>
+        Task.FromResult(DraftByReference);
+
+    public Task<SapDocumentResult?> FindInvoiceByReferenceAsync(string reference, string cardCode, CancellationToken ct = default) =>
+        Task.FromResult(InvoiceByReference);
+}

@@ -46,6 +46,7 @@ public static class ServiceSettingsMapper
                 if (s.IsSapB1)
                 {
                     edits["SAPB1:ServiceLayerUrl"] = s.SapServiceLayerUrl;
+                    AddServiceLayerLogin(edits, s);
                 }
                 edits["Reports:InternalBaseUrl"] = $"http://localhost:{s.ReportsPort}";
                 edits["Reports:InternalApiKey"] = s.ReportsInternalApiKey;
@@ -112,6 +113,10 @@ public static class ServiceSettingsMapper
 
         s.ErpMode = string.Equals(First("Erp"), "SAPB1", StringComparison.OrdinalIgnoreCase) ? "SAPB1" : "STANDALONE";
         s.SapServiceLayerUrl = First("SAPB1:ServiceLayerUrl") ?? "";
+        s.SapCompanyDb = First("SAPB1:CompanyDB") ?? "";
+        s.SapUserName = First("SAPB1:UserName") ?? "";
+        s.SapPassword = First("SAPB1:Password") ?? "";
+        s.SapAllowUntrustedCertificate = bool.TryParse(First("SAPB1:AllowUntrustedCertificate"), out var untrusted) && untrusted;
         s.CompanyName = First("CompanyName") ?? "";
         s.PublicBaseUrl = (gateway is null ? null : Read(gateway, "Security:AppBaseUrl"))
                           ?? First("Notifications:AppBaseUrl") ?? "";
@@ -124,6 +129,33 @@ public static class ServiceSettingsMapper
         }
 
         return s;
+    }
+
+    /// <summary>
+    /// Login da Service Layer: só o que foi preenchido. Em branco, a chave fica de fora do arquivo do
+    /// cliente e o assistente a oferece em "Configurações novas desta versão" (vem do padrão do pacote).
+    /// </summary>
+    private static void AddServiceLayerLogin(Dictionary<string, JsonNode?> edits, InstallSettings s)
+    {
+        var any = false;
+        foreach (var (path, value) in new[]
+                 {
+                     ("SAPB1:CompanyDB", s.SapCompanyDb),
+                     ("SAPB1:UserName", s.SapUserName),
+                     ("SAPB1:Password", s.SapPassword)
+                 })
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                edits[path] = value;
+                any = true;
+            }
+        }
+
+        if (any || s.SapAllowUntrustedCertificate)
+        {
+            edits["SAPB1:AllowUntrustedCertificate"] = s.SapAllowUntrustedCertificate;
+        }
     }
 
     private static string ConnectionString(InstallSettings s, string name, string database)

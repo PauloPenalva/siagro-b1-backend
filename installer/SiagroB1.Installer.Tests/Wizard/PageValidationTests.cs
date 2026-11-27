@@ -96,6 +96,28 @@ public class PageValidationTests : IDisposable
     }
 
     [Fact]
+    public void Erp_Sapb1_ServiceLayerLoginMustUseTheSapDatabase()
+    {
+        var state = State();
+        var vm = new ErpPageViewModel(state, Services())
+        {
+            IsSapB1 = true,
+            SapDatabase = "SBO_YOKOTOBI_PRD",
+            SapCommonDatabase = "SBO-COMMON",
+            SapServiceLayerUrl = "https://sap:50000/b1s/v2/",
+            SapCompanyDb = "SBO_YOKOTOBI_YJ_TST"
+        };
+
+        Assert.Contains(vm.Validate(), e => e.Contains("SBO_YOKOTOBI_YJ_TST") && e.Contains("SBO_YOKOTOBI_PRD"));
+
+        vm.SapCompanyDb = "sbo_yokotobi_prd";
+        Assert.Empty(vm.Validate());
+
+        vm.SapCompanyDb = "";
+        Assert.Empty(vm.Validate());
+    }
+
+    [Fact]
     public void CompanyPorts_UsesPortChecker()
     {
         var state = State();

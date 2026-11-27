@@ -1,0 +1,241 @@
+using System.Globalization;
+using Microsoft.Extensions.Configuration;
+using SiagroB1.Domain.Dtos.Sap;
+using SiagroB1.Domain.Exceptions;
+using SiagroB1.Infra.Sap;
+
+namespace SiagroB1.Application.Tests.Sap;
+
+/// <summary>
+/// Peças puras do cliente da Service Layer (GAC-1226 parte B): guarda de ambiente, leitura do
+/// erro do SAP, tradução de falha em exceção e o JSON trocado com a Service Layer. Nenhum teste
+/// fala com o SAP.
+/// </summary>
+public class SapServiceLayerOptionsTests
+{
+    private const string Url = "https://sap.local:50000/b1s/v2/";
+
+    private static SapServiceLayerOptions Options(
+        string? companyDb = "SBO_YOKOTOBI_PRD",
+        string? password = "x",
+        string? sapDb = "Server=sap.local,1433;Database=SBO_YOKOTOBI_PRD;User Id=u;TrustServerCertificate=True;")
+    {
+        var values = new Dictionary<string, string?>
+        {
+            ["SAPB1:ServiceLayerUrl"] = Url,
+            ["SAPB1:CompanyDB"] = companyDb,
+            ["SAPB1:UserName"] = "manager",
+            ["SAPB1:Password"] = password,
+            ["SAPB1:AllowUntrustedCertificate"] = "true",
+            ["ConnectionStrings:SapDB"] = sapDb
+        };
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+        return SapServiceLayerOptions.From(configuration);
+    }
+
+    [Fact]
+    public void Configuration_is_read_from_the_sapb1_section_and_the_sql_connection_string()
+    {
+        var options = Options();
+
+        Assert.Equal(Url, options.Url);
+        Assert.Equal("SBO_YOKOTOBI_PRD", options.CompanyDb);
+        Assert.Equal("manager", options.UserName);
+        Assert.True(options.AllowUntrustedCertificate);
+        Assert.Equal("SBO_YOKOTOBI_PRD", options.SapDatabase);
+        Assert.True(options.IsConfigured);
+        Assert.Null(options.WriteBlockReason);
+    }
+
+    [Fact]
+    public void Company_db_different_from_the_sql_database_blocks_writing()
+    {
+        var options = Options(companyDb: "SBO_YOKOTOBI_YJ_TST");
+
+        Assert.Contains("SBO_YOKOTOBI_YJ_TST", options.WriteBlockReason);
+        Assert.Contains("SBO_YOKOTOBI_PRD", options.WriteBlockReason);
+        Assert.Throws<DefaultException>(options.EnsureWritable);
+    }
+
+    [Fact]
+    public void Same_database_in_another_case_allows_writing()
+    {
+        var options = Options(companyDb: "sbo_yokotobi_prd");
+
+        Assert.Null(options.WriteBlockReason);
+        options.EnsureWritable();
+    }
+
+    [Fact]
+    public void Missing_password_is_not_configured()
+    {
+        var options = Options(password: "");
+
+        Assert.False(options.IsConfigured);
+        Assert.NotNull(options.WriteBlockReason);
+        Assert.Contains("SAPB1:Password", options.WriteBlockReason);
+        Assert.Throws<DefaultException>(options.EnsureWritable);
+    }
+
+    [Fact]
+    public void Missing_sql_database_blocks_writing_because_the_environment_cannot_be_checked()
+    {
+        var options = Options(sapDb: null);
+
+        Assert.True(options.IsConfigured);
+        Assert.NotNull(options.WriteBlockReason);
+    }
+
+    [Fact]
+    public void Password_never_appears_in_the_text_of_the_options()
+    {
+        var options = Options(password: "s3gr3do-sap", companyDb: "OUTRO");
+
+        Assert.DoesNotContain("s3gr3do-sap", options.ToString());
+        Assert.DoesNotContain("s3gr3do-sap", options.WriteBlockReason);
+    }
+
+    [Fact]
+    public void Error_body_of_the_service_layer_yields_the_original_message()
+    {
+        var body = """{"error":{"code":"-5002","message":"1320000258 - Select business partner assigned to specified branch '3'"}}""";
+
+        Assert.Equal("1320000258 - Select business partner assigned to specified branch '3'", SapServiceLayerError.Parse(body));
+    }
+
+    [Fact]
+    public void Error_body_with_the_message_as_an_object_yields_its_value()
+    {
+        var body = """{"error":{"code":-5002,"message":{"lang":"en-us","value":"Invalid BP code"}}}""";
+
+        Assert.Equal("Invalid BP code", SapServiceLayerError.Parse(body));
+    }
+
+    [Theory]
+    [InlineData("<html>Bad Gateway</html>")]
+    [InlineData("")]
+    [InlineData(null)]
+    [InlineData("""{"value":[]}""")]
+    public void Body_that_is_not_json_yields_null(string? body)
+    {
+        Assert.Null(SapServiceLayerError.Parse(body));
+    }
+
+    [Fact]
+    public void Refusal_with_a_sap_message_is_a_definite_error()
+    {
+        var error = SapServiceLayerError.Translate(400, "Invalid BP code", isWrite: true);
+
+        var refusal = Assert.IsType<DefaultException>(error);
+        Assert.Equal("O SAP recusou: Invalid BP code", refusal.Message);
+    }
+
+    [Theory]
+    [InlineData(null)]   // timeout ou falha de conexão: nenhuma resposta
+    [InlineData(500)]
+    [InlineData(502)]
+    [InlineData(504)]
+    public void Write_without_an_answer_from_sap_has_an_unknown_result(int? status)
+    {
+        Assert.IsType<SapResultUnknownException>(SapServiceLayerError.Translate(status, null, isWrite: true));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(503)]
+    public void Read_without_an_answer_from_sap_is_a_plain_error(int? status)
+    {
+        Assert.IsType<DefaultException>(SapServiceLayerError.Translate(status, null, isWrite: false));
+    }
+
+    [Fact]
+    public void Client_error_without_a_sap_message_is_a_definite_error()
+    {
+        var error = SapServiceLayerError.Translate(405, null, isWrite: true);
+
+        Assert.IsType<DefaultException>(error);
+        Assert.Contains("405", error.Message);
+    }
+
+    [Fact]
+    public void Draft_json_uses_invariant_numbers_and_omits_missing_optional_fields()
+    {
+        var previous = CultureInfo.CurrentCulture;
+        CultureInfo.CurrentCulture = new CultureInfo("pt-BR");
+        try
+        {
+            var draft = new SapDraftRequest("oInvoices", "C0001", 3, "2026-11-27", 42, -1, "SIAGRO CG000123", null,
+                new SapDraftTaxExtension("CIF", null, null, null, 30000.5m, 30120.25m),
+                [new SapDraftLine("SOJA", 500.125m, 150.75m, "01", 9)]);
+
+            var json = B1SLayerServiceLayerClient.SerializeDraft(draft);
+
+            Assert.Contains("\"Quantity\":500.125", json);
+            Assert.Contains("\"UnitPrice\":150.75", json);
+            Assert.Contains("\"NetWeight\":30000.5", json);
+            Assert.Contains("\"BPL_IDAssignedToInvoice\":3", json);
+            Assert.DoesNotContain("ClosingRemarks", json);
+            Assert.DoesNotContain("Carrier", json);
+            Assert.DoesNotContain("VehicleState", json);
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = previous;
+        }
+    }
+
+    [Fact]
+    public void Created_document_is_read_from_the_service_layer_answer()
+    {
+        var json = """
+            {"odata.metadata":"x","DocEntry":77,"DocNum":1500,"DocTotal":75375.5,"SequenceSerial":9001,"SeriesString":"1",
+             "Comments":"SIAGRO CG000123","DocumentLines":[{"LineNum":0,"TaxCode":"5101-001","CFOPCode":"5101"}]}
+            """;
+
+        var document = B1SLayerServiceLayerClient.ParseDocument(json);
+
+        Assert.Equal(77, document.DocEntry);
+        Assert.Equal(1500, document.DocNum);
+        Assert.Equal(75375.5m, document.DocTotal);
+        Assert.Equal(9001, document.SequenceSerial);
+        Assert.Equal("1", document.SeriesString);
+        Assert.Equal("5101", Assert.Single(document.DocumentLines).CFOPCode);
+    }
+
+    [Fact]
+    public void Draft_search_takes_the_most_recent_open_invoice_draft()
+    {
+        var json = """
+            {"value":[
+              {"DocEntry":10,"DocTotal":1,"DocumentStatus":"bost_Open","DocObjectCode":"oInvoices","DocumentLines":[]},
+              {"DocEntry":30,"DocTotal":3,"DocumentStatus":"bost_Close","DocObjectCode":"oInvoices","DocumentLines":[]},
+              {"DocEntry":25,"DocTotal":2,"DocumentStatus":"bost_Open","DocObjectCode":"oInvoices","DocumentLines":[]},
+              {"DocEntry":40,"DocTotal":4,"DocumentStatus":"bost_Open","DocObjectCode":"oOrders","DocumentLines":[]}
+            ]}
+            """;
+
+        Assert.Equal(25, B1SLayerServiceLayerClient.PickLatestDraft(json)!.DocEntry);
+    }
+
+    [Fact]
+    public void Invoice_search_ignores_the_cancellation_document_and_takes_the_most_recent()
+    {
+        var json = """
+            {"value":[
+              {"DocEntry":5,"DocNum":100,"DocTotal":10,"CancelStatus":"csNo","DocumentLines":[]},
+              {"DocEntry":9,"DocNum":101,"DocTotal":10,"CancelStatus":"csCancellation","DocumentLines":[]},
+              {"DocEntry":7,"DocNum":102,"DocTotal":10,"CancelStatus":"csNo","DocumentLines":[]}
+            ]}
+            """;
+
+        Assert.Equal(7, B1SLayerServiceLayerClient.PickLatestInvoice(json)!.DocEntry);
+        Assert.Null(B1SLayerServiceLayerClient.PickLatestInvoice("""{"value":[]}"""));
+    }
+
+    [Fact]
+    public void Reference_filter_escapes_quotes()
+    {
+        Assert.Equal("contains(Comments,'SIAGRO O''BRIEN') and CardCode eq 'C''1'",
+            B1SLayerServiceLayerClient.ReferenceFilter("O'BRIEN", "C'1"));
+    }
+}

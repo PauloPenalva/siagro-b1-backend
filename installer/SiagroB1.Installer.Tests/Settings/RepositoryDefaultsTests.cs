@@ -65,6 +65,10 @@ public class RepositoryDefaultsTests
     [Theory]
     [InlineData("ConnectionStrings:SapFiscalAddonDB")]
     [InlineData("SAPB1:FiscalAddon")]
+    [InlineData("SAPB1:CompanyDB")]
+    [InlineData("SAPB1:UserName")]
+    [InlineData("SAPB1:Password")]
+    [InlineData("SAPB1:AllowUntrustedCertificate")]
     public void Web_SapFiscalAddonKeysAreOfferedAsNewOnUpdate(string key)
     {
         // GAC-1226: sem estas chaves no arquivo base, o assistente não as mostra em "Configurações novas

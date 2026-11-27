@@ -139,6 +139,12 @@ switch (erp.ToUpper().Trim())
         builder.Services.AddScoped<SiagroB1.Application.Services.SAP.ISapInvoiceSyncLock, SiagroB1.Application.Services.SAP.SqlServerSapInvoiceSyncLock>();
         builder.Services.AddScoped<SiagroB1.Application.Jobs.SapInvoiceSyncJob>();
 
+        // Gravação no SAP pela Service Layer (GAC-1226 parte B). Singleton: o B1SLayer exige uma
+        // única conexão por empresa/usuário. A guarda de ambiente (CompanyDB = banco do SapDB) é
+        // conferida a cada gravação, não na subida: sem senha o app sobe e só a gravação recusa.
+        builder.Services.AddSingleton(SiagroB1.Infra.Sap.SapServiceLayerOptions.From(builder.Configuration));
+        builder.Services.AddSingleton<SiagroB1.Domain.Interfaces.ISapServiceLayerClient, SiagroB1.Infra.Sap.B1SLayerServiceLayerClient>();
+
         // Add-on fiscal do cliente (chave de acesso e status da NF-e das invoices do SAP).
         if (string.Equals(builder.Configuration["SAPB1:FiscalAddon"]?.Trim(), "InvOne", StringComparison.OrdinalIgnoreCase)
             && !string.IsNullOrWhiteSpace(builder.Configuration.GetConnectionString("SapFiscalAddonDB")))
