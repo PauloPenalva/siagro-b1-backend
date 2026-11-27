@@ -2,6 +2,12 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+> **Mudança de 27/11/2026 (usuário):** isto **não é mais entrega própria**. As tarefas abaixo são executadas como
+> a primeira parte do plano da fatia 1, no mesmo branch, e saem junto com ela. Duas correções valem sobre o texto
+> abaixo: (1) no diálogo de "Faturar" em SAPB1 o seletor "Tipo de documento" fica visível com "NF-e" e
+> "Outros / Sem NF" (Task 3, Step 4: seletor e rótulo visíveis quando `TaxLocked === true` **ou** `SapMode === true`; padrão "NF-e"); (2) o aviso de
+> SAPB1 no diálogo é removido, sem texto novo no lugar.
+
 **Goal:** Em SAPB1, tirar de cena o vínculo de NF do SAP (telas e ações) e devolver ao usuário a digitação de número, série e chave pelo "Informar Nota Fiscal".
 
 **Architecture:** Desliga sem apagar: os serviços, entidades e tabelas do vínculo e da divergência ficam intactos; as quatro ações OData recusam na entrada do controller e a tela da carga esconde botões e a tabela de divergências por uma constante única. O "Faturar" em SAPB1 volta ao comportamento anterior ao GAC-1226 (documento NF-e sem número). O diálogo "Informar Nota Fiscal" é restaurado do histórico do frontend.

@@ -33,16 +33,22 @@ Cada fatia tem spec própria e é verificada na base de teste do SAP antes da se
 O vínculo de NF do SAP não se mostrou eficiente e é desligado. **[usuário]** Ele está na `main` e nunca foi
 implantado na Yokotobi, então não há documento vinculado em produção.
 
-Entrega própria, **antes da fatia 1 e independente dela**, para que o próximo deploy da `main` não leve o
-vínculo para a Yokotobi. **[proposta]**
+**Sai junto com a fatia 1, numa entrega só.** **[usuário, 27/11/2026]** Consequência: até essa entrega, a `main`
+não pode ser implantada na Yokotobi, ou o vínculo vai junto.
+
+O "Faturar" em SAPB1 oferece o seletor "Tipo de documento" com **"NF-e"** e **"Outros / Sem NF"**. **[usuário]**
+Quando for NF-e em filial ligada, número, série, chave e autorização são preenchidos sozinhos pelo retorno do
+SAP, como no STANDALONE (seções 8.4 a 8.6); "Informar Nota Fiscal" fica para o documento "Outros" e para a nota
+emitida à mão no SAP em filial desligada.
 
 - **Carga:** os botões "Vincular NF do SAP" e "Desvincular NFs do SAP" e a tabela de divergências saem da tela.
   As ações do backend (`ShipmentLoadsLinkSapInvoice`, `ShipmentLoadsUnlinkSapInvoices`, as funções de lista e de
   prévia) passam a recusar com "Vínculo de NF do SAP desativado". **[proposta: desligar, sem apagar código nem
   tabelas; a remoção fica para depois que a fatia 1 estiver em produção]**
 - **"Faturar" em SAPB1:** deixa de forçar "Outros / Sem NF" (`ShipmentBillingCreateSalesInvoiceService` 83-96). O
-  documento nasce do tipo NF-e, sem número, à espera do "Informar Nota Fiscal", como era antes do GAC-1226; o
-  aviso "use Vincular NF do SAP" sai do diálogo. **[proposta]**
+  documento nasce com o tipo escolhido no seletor; o aviso "use Vincular NF do SAP" sai do diálogo e nenhum
+  aviso entra no lugar. Em filial desligada, o documento NF-e nasce sem número, à espera do "Informar Nota
+  Fiscal", como era antes do GAC-1226. **[proposta]**
 - **"Informar Nota Fiscal" volta em SAPB1.** **[usuário]** O botão e o diálogo foram removidos da lista de
   Documentos de Saída no commit `c9cd231` do frontend; a ação `SalesInvoicesSetDocumentNumber` continua no
   backend. Restaurar botão, diálogo (`NotaFiscalDialog.fragment.xml`), auxiliares e testes a partir daquele
