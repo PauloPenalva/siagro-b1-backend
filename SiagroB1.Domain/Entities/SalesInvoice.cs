@@ -181,6 +181,12 @@ public class SalesInvoice : DocumentEntity, INfeDocument, IAccountingAssignment
     public int? SapDocEntry { get; set; }
 
     /// <summary>
+    /// DocEntry do rascunho de invoice criado no SAP pela Service Layer (GAC-1226 parte B). Nulo = sem rascunho.
+    /// Só o serviço de emissão grava; create e PATCH da API nunca (<c>SalesInvoiceNfeLock</c>).
+    /// </summary>
+    public int? SapDraftEntry { get; set; }
+
+    /// <summary>
     /// Tipo do vínculo com a invoice do SAP (GAC-1226): normal ou divergente em valor / quantidade e valor.
     /// Nulo = sem vínculo.
     /// </summary>

@@ -152,6 +152,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<PurchaseInvoiceNfeXml> PurchaseInvoiceNfeXmls { get; set; }
     public DbSet<SalesInvoiceNfeCorrection> SalesInvoiceNfeCorrections { get; set; }
     public DbSet<SalesInvoiceDivergence> SalesInvoiceDivergences { get; set; }
+    public DbSet<SapDocumentRequest> SapDocumentRequests { get; set; }
     public DbSet<PurchaseInvoiceNfeCorrection> PurchaseInvoiceNfeCorrections { get; set; }
     public DbSet<PurchaseInvoiceTransportedDocument> PurchaseInvoiceTransportedDocuments { get; set; }
     public DbSet<SalesInvoiceChangeLog> SalesInvoicesChangeLogs { get; set; }
@@ -590,6 +591,12 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             .HasIndex(x => x.SalesInvoiceKey)
             .IsUnique()
             .HasFilter($"[Status] = {(int)SalesInvoiceDivergenceStatus.Open}");
+
+        // GAC-1226 parte B: registro de cada escrita no SAP. Sem FK (o documento pode sumir; o log fica). Índices de consulta.
+        modelBuilder.Entity<SapDocumentRequest>()
+            .HasIndex(x => new { x.DocumentType, x.DocumentKey });
+        modelBuilder.Entity<SapDocumentRequest>()
+            .HasIndex(x => x.Reference);
 
         modelBuilder.Entity<PurchaseInvoiceNfeXml>()
             .HasIndex(x => new { x.PurchaseInvoiceKey, x.Kind });
