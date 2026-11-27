@@ -41,8 +41,15 @@ public class SalesInvoiceSapConversionGuardTests : IDisposable
 
     private static SapDocumentResult SapInvoice() => new(310026, 310026, SapDraftBillingScenario.Total, 198233, "1", []);
 
-    /// <summary>Carga faturada (Confirmado com o esboço 131416) e uma efetivação desse esboço no estado pedido.</summary>
-    private async Task<SalesInvoice> BilledWithConversionAsync(SapRequestStatus? conversion)
+    /// <summary>Mais velho que o tempo mínimo para aceitar "esboço aberto ⇒ a efetivação não aconteceu".</summary>
+    private static readonly TimeSpan Settled = SapSalesInvoiceDraftService.ConversionSettleTime + TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// Carga faturada (Confirmado com o esboço 131416) e uma efetivação no estado pedido, gravada há <paramref name="age"/>
+    /// (nulo = agora). <paramref name="reference"/> nulo = a do esboço atual; outra = efetivação de um esboço ANTERIOR.
+    /// </summary>
+    private async Task<SalesInvoice> BilledWithConversionAsync(SapRequestStatus? conversion, TimeSpan? age = null,
+        string? reference = null)
     {
         await _s.SeedAsync();
         _s.Sap.NextDraft = SapDraftBillingScenario.SapDraft(SapDraftBillingScenario.Total);
@@ -51,14 +58,27 @@ public class SalesInvoiceSapConversionGuardTests : IDisposable
 
         if (conversion is { } status)
         {
-            var reference = await _s.Log.FindDraftReferenceAsync(invoice.Key, DraftEntry);
+            reference ??= await _s.Log.FindDraftReferenceAsync(invoice.Key, DraftEntry);
             var request = await _s.Log.OpenAsync(invoice.Key, SapRequestOperation.ConvertDraft, reference!, "tester");
             if (status != SapRequestStatus.Pending)
                 await _s.Log.CloseAsync(request, status, DraftEntry, error: "timeout");
+
+            if (age is { } elapsed)
+            {
+                // Datas do pedido na hora local, como o registro grava (DateTime.Now).
+                await using var other = new SiagroB1.Infra.Context.AppDbContext(TestDb.Options(_s.DatabaseName));
+                var row = await other.SapDocumentRequests.SingleAsync(r => r.Key == request);
+                row.CreatedAt = DateTime.Now - elapsed;
+                row.UpdatedAt = row.UpdatedAt is null ? null : DateTime.Now - elapsed;
+                await other.SaveChangesAsync();
+            }
         }
 
         return await _s.Db.Context.SalesInvoices.Include(i => i.Items).SingleAsync();
     }
+
+    private async Task<SapDocumentRequest> ConversionAsync() =>
+        Assert.Single(await _s.RequestsAsync(), r => r.Operation == SapRequestOperation.ConvertDraft);
 
     private SalesInvoicesReverseConfirmService Reverse(Recorder db, NfeNumberReservationService? emissionLock = null) => new(db,
         new SalesContractsAllocationDeleteForInvoiceService(db),
@@ -108,7 +128,7 @@ public class SalesInvoiceSapConversionGuardTests : IDisposable
     [Fact]
     public async Task Unknown_conversion_with_the_draft_still_open_lets_the_reversal_delete_it()
     {
-        var invoice = await BilledWithConversionAsync(SapRequestStatus.Unknown);
+        var invoice = await BilledWithConversionAsync(SapRequestStatus.Unknown, Settled);
         _s.Sap.DraftByReference = SapDraftBillingScenario.SapDraft(SapDraftBillingScenario.Total);
         var db = new Recorder(_s.Db);
 
@@ -254,5 +274,111 @@ public class SalesInvoiceSapConversionGuardTests : IDisposable
         var e = await Assert.ThrowsAsync<DefaultException>(() => draft.DeleteAsync(invoice, "tester"));
 
         Assert.Equal("A NF-e deste documento está sendo transmitida. Aguarde e tente de novo.", e.Message);
+    }
+
+    // ─── Rodada 2: tempo mínimo, conferência depois da exclusão, esboço anterior, falha da trava ───
+
+    [Fact]
+    public async Task Recent_unknown_conversion_with_the_draft_still_open_refuses_the_reversal()
+    {
+        // O SaveDraftToDocument pode ainda estar rodando: esboço aberto não prova nada antes do tempo mínimo.
+        var invoice = await BilledWithConversionAsync(SapRequestStatus.Unknown, TimeSpan.FromMinutes(1));
+        _s.Sap.DraftByReference = SapDraftBillingScenario.SapDraft(SapDraftBillingScenario.Total);
+        var db = new Recorder(_s.Db);
+
+        var e = await Assert.ThrowsAnyAsync<Exception>(() => Reverse(db).ExecuteAsync(invoice.Key, "tester"));
+
+        Assert.Equal(Unconfirmed, e.Message);
+        await AssertUntouchedAsync(invoice, db);
+        Assert.Equal(SapRequestStatus.Unknown, (await ConversionAsync()).Status);
+    }
+
+    [Fact]
+    public async Task Invoice_appearing_after_the_draft_deletion_refuses_the_reversal_and_keeps_the_conversion_unknown()
+    {
+        var invoice = await BilledWithConversionAsync(SapRequestStatus.Unknown, Settled);
+        _s.Sap.DraftByReference = SapDraftBillingScenario.SapDraft(SapDraftBillingScenario.Total);
+        // A efetivação terminou antes do DELETE, que respondeu 404 (= sucesso): a nota aparece na segunda busca.
+        _s.Sap.InvoiceAfterDelete = SapInvoice();
+        var db = new Recorder(_s.Db);
+
+        var e = await Assert.ThrowsAnyAsync<Exception>(() => Reverse(db).ExecuteAsync(invoice.Key, "tester"));
+
+        Assert.Equal(InvoiceExists, e.Message);
+        Assert.Equal("Rollback", db.Log.Last());
+        Assert.DoesNotContain("Commit", db.Log);
+        Assert.Equal(2, _s.Sap.InvoiceLookups);
+        // Fica Unknown: o "Transmitir", o "Atualizar situação" e a sincronização adotam a nota pela referência.
+        Assert.Equal(SapRequestStatus.Unknown, (await ConversionAsync()).Status);
+        Assert.Equal(DraftEntry, (await ReloadAsync(invoice.Key)).SapDraftEntry);
+        var deletion = Assert.Single(await _s.RequestsAsync(), r => r.Operation == SapRequestOperation.DeleteDraft);
+        Assert.Equal(SapRequestStatus.Failed, deletion.Status);
+    }
+
+    [Fact]
+    public async Task Lookup_failing_after_the_draft_deletion_refuses_the_reversal_and_keeps_the_conversion_unknown()
+    {
+        var invoice = await BilledWithConversionAsync(SapRequestStatus.Unknown, Settled);
+        _s.Sap.DraftByReference = SapDraftBillingScenario.SapDraft(SapDraftBillingScenario.Total);
+        _s.Sap.FailFindInvoiceAfterDeleteWith = new SapResultUnknownException("SAP fora do ar");
+        var db = new Recorder(_s.Db);
+
+        var e = await Assert.ThrowsAnyAsync<Exception>(() => Reverse(db).ExecuteAsync(invoice.Key, "tester"));
+
+        Assert.Equal(Unconfirmed, e.Message);
+        Assert.Equal("Rollback", db.Log.Last());
+        Assert.Equal(SapRequestStatus.Unknown, (await ConversionAsync()).Status);
+        var deletion = Assert.Single(await _s.RequestsAsync(), r => r.Operation == SapRequestOperation.DeleteDraft);
+        Assert.Equal(SapRequestStatus.Unknown, deletion.Status);
+    }
+
+    [Fact]
+    public async Task Unknown_conversion_of_an_earlier_draft_whose_invoice_exists_refuses_the_reversal()
+    {
+        var invoice = await BilledWithConversionAsync(SapRequestStatus.Unknown, reference: "0123456789AB");
+        _s.Sap.InvoiceByReference = SapInvoice();
+        var db = new Recorder(_s.Db);
+
+        var e = await Assert.ThrowsAnyAsync<Exception>(() => Reverse(db).ExecuteAsync(invoice.Key, "tester"));
+
+        Assert.Equal(InvoiceExists, e.Message);
+        await AssertUntouchedAsync(invoice, db);
+    }
+
+    [Fact]
+    public async Task Unknown_conversion_of_an_earlier_draft_without_invoice_does_not_block_the_current_draft()
+    {
+        // Recente e sem esboço aberto: para o esboço ATUAL isso recusaria; para o anterior, só a nota importa.
+        var invoice = await BilledWithConversionAsync(SapRequestStatus.Unknown, reference: "0123456789AB");
+        var db = new Recorder(_s.Db);
+
+        await Reverse(db).ExecuteAsync(invoice.Key, "tester");
+
+        Assert.Equal(["Begin", "Commit"], db.Log);
+        Assert.Equal([DraftEntry], _s.Sap.DeletedDrafts);
+        Assert.Equal(1, _s.Sap.InvoiceLookups);
+        // Não é encerrada aqui: diz respeito a outro esboço.
+        Assert.Equal(SapRequestStatus.Unknown, (await ConversionAsync()).Status);
+    }
+
+    [Fact]
+    public async Task Failure_opening_the_emission_lock_is_a_business_message()
+    {
+        var invoice = await BilledWithConversionAsync(conversion: null);
+        var db = new Recorder(_s.Db);
+
+        var e = await Assert.ThrowsAnyAsync<Exception>(() =>
+            Reverse(db, new BrokenEmissionLock()).ExecuteAsync(invoice.Key, "tester"));
+
+        Assert.IsType<DefaultException>(e);
+        Assert.Equal("Não foi possível obter a trava de emissão deste documento. Tente de novo.", e.Message);
+        await AssertUntouchedAsync(invoice, db);
+    }
+
+    /// <summary>Trava cuja conexão não abre (no real, SqlException ao abrir a conexão da sp_getapplock).</summary>
+    private sealed class BrokenEmissionLock() : NfeNumberReservationService(null!, null!)
+    {
+        public override Task<IAsyncDisposable> AcquireEmissionLockAsync(Guid invoiceKey) =>
+            throw new InvalidOperationException("A network-related error occurred while establishing a connection.");
     }
 }

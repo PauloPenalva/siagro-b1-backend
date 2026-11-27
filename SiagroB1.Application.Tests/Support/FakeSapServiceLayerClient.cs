@@ -33,6 +33,15 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
     /// <summary>Nota que passa a ser achada pela referência só depois de uma efetivação (o SAP real é assim).</summary>
     public SapDocumentResult? InvoiceAfterConvert { get; set; }
 
+    /// <summary>
+    /// Nota que passa a ser achada pela referência depois de uma exclusão de esboço: a efetivação incerta terminou no
+    /// SAP antes do DELETE, que respondeu 404 (= sucesso para o cliente).
+    /// </summary>
+    public SapDocumentResult? InvoiceAfterDelete { get; set; }
+
+    /// <summary>Falha que as buscas de nota passam a ter depois de uma exclusão de esboço.</summary>
+    public Exception? FailFindInvoiceAfterDeleteWith { get; set; }
+
     /// <summary>Buscas de nota pela referência, inclusive as que falharam.</summary>
     public int InvoiceLookups { get; private set; }
 
@@ -54,6 +63,8 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
         if (FailDeleteWith is not null) throw FailDeleteWith;
 
         DeletedDrafts.Add(draftEntry);
+        if (InvoiceAfterDelete is not null) InvoiceByReference = InvoiceAfterDelete;
+        if (FailFindInvoiceAfterDeleteWith is not null) FailFindInvoiceWith = FailFindInvoiceAfterDeleteWith;
         return Task.CompletedTask;
     }
 

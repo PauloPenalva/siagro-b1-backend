@@ -88,6 +88,22 @@ public class SapSalesInvoiceIssueServiceTests : IDisposable
         return await _s.Db.Context.SalesInvoices.AsNoTracking().SingleAsync(i => i.Key == key);
     }
 
+    /// <summary>
+    /// Regrava as datas dos pedidos de efetivação como se tivessem sido gravados há <paramref name="age"/>, na hora local
+    /// do relógio do teste (o registro grava DateTime.Now; o serviço compara com o relógio injetado).
+    /// </summary>
+    private async Task AgeConversionsAsync(TimeSpan age)
+    {
+        var at = new BrasiliaClock().GetLocalNow().DateTime - age;
+        await using var other = new SiagroB1.Infra.Context.AppDbContext(TestDb.Options(_s.DatabaseName));
+        foreach (var row in await other.SapDocumentRequests.Where(r => r.Operation == SapRequestOperation.ConvertDraft).ToListAsync())
+        {
+            row.CreatedAt = at;
+            row.UpdatedAt = row.UpdatedAt is null ? null : at;
+        }
+        await other.SaveChangesAsync();
+    }
+
     private async Task<List<SapDocumentRequest>> ConversionsAsync() =>
         (await _s.RequestsAsync()).Where(r => r.Operation == SapRequestOperation.ConvertDraft).ToList();
 
@@ -197,8 +213,9 @@ public class SapSalesInvoiceIssueServiceTests : IDisposable
 
         _s.Sap.FailConvertWith = null;
         _s.Sap.InvoiceAfterConvert = SapInvoice();
-        // O esboço continua ABERTO no SAP: prova de que a efetivação incerta não aconteceu.
+        // O esboço continua ABERTO no SAP, e o pedido incerto já passou do tempo mínimo: a efetivação não aconteceu.
         _s.Sap.DraftByReference = SapDraftBillingScenario.SapDraft(SapDraftBillingScenario.Total);
+        await AgeConversionsAsync(SapSalesInvoiceDraftService.ConversionSettleTime + TimeSpan.FromMinutes(1));
         await Service().IssueAsync(invoice.Key, "tester", null);
 
         Assert.Equal([DraftEntry], _s.Sap.ConvertedDrafts);
@@ -223,6 +240,24 @@ public class SapSalesInvoiceIssueServiceTests : IDisposable
         Assert.Empty(_s.Sap.ConvertedDrafts);
         Assert.Single(await ConversionsAsync());
         Assert.Null((await ReloadAsync(invoice.Key)).SapDocEntry);
+    }
+
+    [Fact]
+    public async Task Recent_unknown_result_with_the_draft_still_open_does_not_convert_again()
+    {
+        var invoice = await ConfirmedAsync();
+        _s.Sap.FailConvertWith = new SapResultUnknownException("timeout");
+        await Assert.ThrowsAsync<DefaultException>(() => Service().IssueAsync(invoice.Key, "tester", null));
+
+        // Esboço aberto, mas o pedido incerto é de 1 minuto atrás: o SaveDraftToDocument pode ainda estar rodando.
+        _s.Sap.FailConvertWith = null;
+        _s.Sap.DraftByReference = SapDraftBillingScenario.SapDraft(SapDraftBillingScenario.Total);
+        await AgeConversionsAsync(TimeSpan.FromMinutes(1));
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service().IssueAsync(invoice.Key, "tester", null));
+
+        Assert.Equal(Unconfirmed, e.Message);
+        Assert.Empty(_s.Sap.ConvertedDrafts);
+        Assert.Single(await ConversionsAsync());
     }
 
     [Fact]

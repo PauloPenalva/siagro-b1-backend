@@ -132,7 +132,9 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
     private async Task<(Guid? RequestKey, SapDocumentResult? Found)> AdoptPreviousAsync(SalesInvoice invoice, string reference)
     {
         var previous = await log.LastAsync(invoice.Key, SapRequestOperation.ConvertDraft);
-        if (previous is null || previous.Status == SapRequestStatus.Succeeded)
+        // Pedido de um esboço anterior (outra referência) não diz nada sobre o esboço atual: a nota dele, se existisse,
+        // teria recusado o estorno que apagou aquele esboço (SapSalesInvoiceDraftService.DeleteAsync).
+        if (previous is null || previous.Status == SapRequestStatus.Succeeded || previous.Reference != reference)
             return (null, null);
 
         SapDocumentResult? found;
@@ -156,7 +158,10 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
 
         if (found is null)
         {
-            if (previous.Status != SapRequestStatus.Failed && openDraft?.DocEntry != invoice.SapDraftEntry)
+            // Esboço aberto só prova que a efetivação não terminou AINDA: com o pedido recente, a Service Layer pode
+            // estar rodando o SaveDraftToDocument. Mesmo tempo mínimo do estorno.
+            if (previous.Status != SapRequestStatus.Failed &&
+                (openDraft?.DocEntry != invoice.SapDraftEntry || !SapSalesInvoiceDraftService.HasSettled(previous, clock)))
                 throw new DefaultException(UnconfirmedMessage);
 
             return (null, null);

@@ -28,7 +28,7 @@ namespace SiagroB1.Application.Services.SAP;
 /// </remarks>
 public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, ISapServiceLayerClient sap,
     SapDocumentRequestLog log, ILogger<SapSalesInvoiceDraftService> logger,
-    NfeNumberReservationService? emissionLock = null) : ISalesInvoiceErpDraft
+    NfeNumberReservationService? emissionLock = null, TimeProvider? clock = null) : ISalesInvoiceErpDraft
 {
     /// <summary>Diferença aceita entre o total do SAP e o do documento (arredondamento de linha).</summary>
     public const decimal TotalTolerance = 0.01m;
@@ -112,9 +112,10 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         if (storedDocEntry is not null)
             throw new DefaultException(SalesInvoiceNfeLock.SapIssuedInvoiceMessage);
 
-        var ambiguousConversion = await EnsureNoAmbiguousConversionAsync(invoice, draftEntry);
+        var draftReference = await log.FindDraftReferenceAsync(invoice.Key, draftEntry);
+        var ambiguous = await EnsureNoAmbiguousConversionAsync(invoice, draftEntry, draftReference);
 
-        var reference = await log.FindDraftReferenceAsync(invoice.Key, draftEntry) ?? SapDocumentRequestLog.NewReference();
+        var reference = draftReference ?? SapDocumentRequestLog.NewReference();
         var requestKey = await log.OpenAsync(invoice.Key, SapRequestOperation.DeleteDraft, reference, userName);
 
         try
@@ -128,14 +129,18 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
             throw;
         }
 
+        if (ambiguous is { } conversion)
+            await EnsureNotConvertedMeanwhileAsync(invoice, requestKey, draftEntry, conversion.Reference);
+
         invoice.SapDraftEntry = null;
         await db.SaveChangesAsync();
         await log.CloseAsync(requestKey, SapRequestStatus.Succeeded, draftEntry: draftEntry);
 
-        // O esboço estava aberto e foi apagado: a efetivação incerta não aconteceu (e não acontece mais). Sem isso o
-        // pedido Unknown travaria o próximo estorno do documento reconfirmado, cujo esboço novo tem outra referência.
-        if (ambiguousConversion is { } conversionKey)
-            await CloseQuietlyAsync(conversionKey, SapRequestStatus.Failed, draftEntry,
+        // Só agora, com a nota procurada DEPOIS da exclusão e não achada: a efetivação incerta não aconteceu (e não
+        // acontece mais). Sem isso o pedido Unknown travaria o próximo estorno do documento reconfirmado, cujo esboço
+        // novo tem outra referência.
+        if (ambiguous is { } closed)
+            await CloseQuietlyAsync(closed.Key, SapRequestStatus.Failed, draftEntry,
                 $"Esboço {draftEntry} apagado no SAP ainda aberto: a efetivação não aconteceu.");
     }
 
@@ -145,6 +150,22 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
     public const string ConvertedInvoiceExistsMessage = "A nota fiscal deste documento já existe no SAP: use Atualizar situação.";
 
     public const string TransmittingMessage = "A NF-e deste documento está sendo transmitida. Aguarde e tente de novo.";
+
+    public const string LockUnavailableMessage = "Não foi possível obter a trava de emissão deste documento. Tente de novo.";
+
+    /// <summary>
+    /// Tempo mínimo desde a última gravação do pedido de efetivação incerto para aceitar "esboço aberto ⇒ a efetivação
+    /// não aconteceu". Unknown costuma ser timeout do lado do Siagro e Pending uma queda no meio da chamada: a Service
+    /// Layer pode ainda estar rodando o <c>SaveDraftToDocument</c> (lento com o add-on fiscal).
+    /// </summary>
+    public static readonly TimeSpan ConversionSettleTime = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// O pedido já passou do <see cref="ConversionSettleTime"/>? As datas do pedido são gravadas na hora local
+    /// (<c>DateTime.Now</c>); o "agora" vem do relógio na mesma hora local.
+    /// </summary>
+    internal static bool HasSettled(SapDocumentRequest request, TimeProvider clock) =>
+        clock.GetLocalNow().DateTime - (request.UpdatedAt ?? request.CreatedAt) >= ConversionSettleTime;
 
     private async Task<IAsyncDisposable?> AcquireEmissionLockAsync(Guid key)
     {
@@ -157,30 +178,46 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         }
         catch (DefaultException)
         {
+            // A trava devolve DefaultException só quando já está tomada por outra requisição.
             throw new DefaultException(TransmittingMessage);
+        }
+        catch (Exception e)
+        {
+            // Falha de conexão/SQL ao abrir a trava: mensagem de negócio, nunca a SqlException crua.
+            logger.LogError(e, "Falha ao obter a trava de emissão do documento {Key}.", key);
+            throw new DefaultException(LockUnavailableMessage);
         }
     }
 
     /// <summary>
     /// Última efetivação do documento pendente ou incerta (timeout, busca sem resultado, queda antes de gravar): a nota
     /// pode existir no SAP com o documento ainda sem <c>SapDocEntry</c>. Apagar o esboço "já consumido" responde 404 =
-    /// sucesso, o documento voltaria a Pendente e a reconfirmação criaria OUTRO esboço — duas notas. Só segue se o
-    /// esboço comprovadamente continua ABERTO no SAP; devolve o pedido incerto para ser encerrado depois da exclusão.
-    /// Efetivação recusada (Failed) é recusa definitiva do SAP e não trava.
+    /// sucesso, o documento voltaria a Pendente e a reconfirmação criaria OUTRO esboço — duas notas. Efetivação recusada
+    /// (Failed) é recusa definitiva do SAP e não trava.
+    /// <list type="bullet">
+    /// <item>Pedido de um esboço ANTERIOR (outra referência): se existir nota para aquela referência, recusa (alguém
+    /// precisa resolver); sem nota, não trava o esboço atual.</item>
+    /// <item>Pedido do esboço atual: só segue com o esboço comprovadamente ABERTO e o pedido mais velho que
+    /// <see cref="ConversionSettleTime"/>; devolve o pedido para a conferência depois da exclusão.</item>
+    /// </list>
     /// </summary>
-    private async Task<Guid?> EnsureNoAmbiguousConversionAsync(SalesInvoice invoice, int draftEntry)
+    private async Task<SapDocumentRequest?> EnsureNoAmbiguousConversionAsync(SalesInvoice invoice, int draftEntry,
+        string? draftReference)
     {
         var last = await log.LastAsync(invoice.Key, SapRequestOperation.ConvertDraft);
         if (last is null || last.Status is not (SapRequestStatus.Pending or SapRequestStatus.Unknown))
             return null;
 
+        var earlierDraft = draftReference is not null && last.Reference != draftReference;
+
         SapDocumentResult? converted;
-        SapDocumentResult? openDraft;
+        SapDocumentResult? openDraft = null;
         try
         {
             // A referência do próprio pedido incerto: é a que o SAP copiou para a nota, se ela existir.
             converted = await sap.FindInvoiceByReferenceAsync(last.Reference, invoice.CardCode!);
-            openDraft = converted is null ? await sap.FindDraftByReferenceAsync(last.Reference, invoice.CardCode!) : null;
+            if (converted is null && !earlierDraft)
+                openDraft = await sap.FindDraftByReferenceAsync(last.Reference, invoice.CardCode!);
         }
         catch (Exception e)
         {
@@ -191,11 +228,49 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         if (converted is not null)
             throw new DefaultException(ConvertedInvoiceExistsMessage);
 
-        // Sem nota e sem esboço aberto (ou um esboço que não é este): o SAP pode estar efetivando agora.
-        if (openDraft is null || openDraft.DocEntry != draftEntry)
+        // Esboço anterior, sem nota da referência dele: o esboço atual é outro e a efetivação incerta não o tocou.
+        if (earlierDraft)
+            return null;
+
+        // Sem esboço aberto (ou um esboço que não é este): o SAP pode estar efetivando agora. Esboço aberto mas pedido
+        // recente: a efetivação pode estar em andamento e ainda gravar.
+        if (openDraft is null || openDraft.DocEntry != draftEntry || !HasSettled(last, clock ?? TimeProvider.System))
             throw new DefaultException(ConversionUnconfirmedMessage);
 
-        return last.Key;
+        return last;
+    }
+
+    /// <summary>
+    /// Depois da exclusão do esboço com efetivação incerta: a efetivação pode ter terminado antes do DELETE (que então
+    /// respondeu 404 = sucesso). Procura a nota de novo pela mesma referência; achou, recusa — o rollback do chamador
+    /// mantém o documento com o esboço, e o pedido de efetivação continua Unknown para o "Transmitir", o "Atualizar
+    /// situação" e a sincronização adotarem a nota.
+    /// </summary>
+    private async Task EnsureNotConvertedMeanwhileAsync(SalesInvoice invoice, Guid deleteRequestKey, int draftEntry,
+        string conversionReference)
+    {
+        SapDocumentResult? converted;
+        try
+        {
+            converted = await sap.FindInvoiceByReferenceAsync(conversionReference, invoice.CardCode!);
+        }
+        catch (Exception e)
+        {
+            logger.LogError(e, "Esboço {DraftEntry} apagado, mas a conferência da nota {Reference} falhou.", draftEntry,
+                conversionReference);
+            await CloseQuietlyAsync(deleteRequestKey, SapRequestStatus.Unknown, draftEntry,
+                $"{ConversionUnconfirmedMessage} (busca da nota depois da exclusão falhou: {e.Message})");
+            throw new DefaultException(ConversionUnconfirmedMessage);
+        }
+
+        if (converted is null)
+            return;
+
+        logger.LogError("Esboço {DraftEntry} efetivado na nota {DocEntry} antes da exclusão; estorno recusado.",
+            draftEntry, converted.DocEntry);
+        await CloseQuietlyAsync(deleteRequestKey, SapRequestStatus.Failed, draftEntry,
+            $"O esboço {draftEntry} já tinha virado a nota {converted.DocEntry} no SAP: nada foi apagado.");
+        throw new DefaultException(ConvertedInvoiceExistsMessage);
     }
 
     public async Task CompensateAsync(SalesInvoice invoice, string userName)
