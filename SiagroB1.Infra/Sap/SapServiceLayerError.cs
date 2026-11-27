@@ -46,8 +46,11 @@ public static class SapServiceLayerError
 
     /// <summary>
     /// Regra única de tradução. <paramref name="statusCode"/> nulo = nenhuma resposta (timeout ou
-    /// conexão). Mensagem do SAP presente = recusa definitiva. Numa gravação, sem resposta ou 5xx sem
-    /// mensagem do SAP o resultado é desconhecido: o documento pode existir.
+    /// conexão).
+    /// - Mensagem do SAP presente = recusa definitiva, INCLUSIVE em 5xx (decisão registrada): o corpo de
+    ///   erro do SAP diz que ele avaliou e rejeitou o pedido.
+    /// - Numa gravação sem mensagem do SAP, só 4xx é recusa. Sem resposta, 5xx ou até status de sucesso
+    ///   (corpo do 201 truncado ou ilegível) deixam o resultado desconhecido: o documento pode existir.
     /// </summary>
     public static Exception Translate(int? statusCode, string? sapMessage, bool isWrite, Exception? inner = null)
     {
@@ -56,18 +59,21 @@ public static class SapServiceLayerError
             return new DefaultException("O SAP recusou: " + sapMessage);
         }
 
-        var noAnswer = statusCode is null || statusCode >= 500;
-        if (noAnswer && isWrite)
+        var definiteRefusal = statusCode is >= 400 and < 500;
+        if (!definiteRefusal && isWrite)
         {
             return new SapResultUnknownException(
                 statusCode is null
                     ? "O SAP não respondeu a tempo; não se sabe se a gravação foi feita."
-                    : $"O SAP respondeu com erro HTTP {statusCode} sem explicação; não se sabe se a gravação foi feita.",
+                    : $"O SAP respondeu HTTP {statusCode} sem uma resposta legível; não se sabe se a gravação foi feita.",
                 inner);
         }
 
-        return new DefaultException(statusCode is null
-            ? "Não foi possível falar com o SAP pela Service Layer (sem resposta)."
-            : $"O SAP recusou a requisição (HTTP {statusCode}).");
+        return new DefaultException(statusCode switch
+        {
+            null => "Não foi possível falar com o SAP pela Service Layer (sem resposta).",
+            >= 400 and < 500 => $"O SAP recusou a requisição (HTTP {statusCode}).",
+            _ => $"A Service Layer do SAP falhou (HTTP {statusCode})."
+        });
     }
 }

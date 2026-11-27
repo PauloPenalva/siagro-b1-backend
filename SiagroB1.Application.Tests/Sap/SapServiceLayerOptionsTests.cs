@@ -207,14 +207,31 @@ public class SapServiceLayerOptionsTests
     {
         var json = """
             {"value":[
-              {"DocEntry":10,"DocTotal":1,"DocumentStatus":"bost_Open","DocObjectCode":"oInvoices","DocumentLines":[]},
-              {"DocEntry":30,"DocTotal":3,"DocumentStatus":"bost_Close","DocObjectCode":"oInvoices","DocumentLines":[]},
-              {"DocEntry":25,"DocTotal":2,"DocumentStatus":"bost_Open","DocObjectCode":"oInvoices","DocumentLines":[]},
-              {"DocEntry":40,"DocTotal":4,"DocumentStatus":"bost_Open","DocObjectCode":"oOrders","DocumentLines":[]}
+              {"DocEntry":10,"DocTotal":1,"Comments":"SIAGRO CG1","DocumentStatus":"bost_Open","DocObjectCode":"oInvoices","DocumentLines":[]},
+              {"DocEntry":30,"DocTotal":3,"Comments":"SIAGRO CG1","DocumentStatus":"bost_Close","DocObjectCode":"oInvoices","DocumentLines":[]},
+              {"DocEntry":25,"DocTotal":2,"Comments":"SIAGRO CG1","DocumentStatus":"bost_Open","DocObjectCode":"oInvoices","DocumentLines":[]},
+              {"DocEntry":40,"DocTotal":4,"Comments":"SIAGRO CG1","DocumentStatus":"bost_Open","DocObjectCode":"oOrders","DocumentLines":[]}
             ]}
             """;
 
-        Assert.Equal(25, B1SLayerServiceLayerClient.PickLatestDraft(json)!.DocEntry);
+        Assert.Equal(25, B1SLayerServiceLayerClient.PickLatestDraft(json, "CG1")!.DocEntry);
+    }
+
+    [Fact]
+    public void Reference_that_is_a_prefix_of_another_does_not_pick_the_other_document()
+    {
+        // contains(Comments,'SIAGRO CG1') no servidor também traz "SIAGRO CG12".
+        var json = """
+            {"value":[
+              {"DocEntry":50,"DocTotal":1,"Comments":"SIAGRO CG12 carga 12","DocumentStatus":"bost_Open","DocObjectCode":"oInvoices","DocumentLines":[]},
+              {"DocEntry":20,"DocTotal":1,"Comments":"Venda SIAGRO CG1\nplaca ABC","DocumentStatus":"bost_Open","DocObjectCode":"oInvoices","DocumentLines":[]},
+              {"DocEntry":60,"DocTotal":1,"Comments":"SIAGRO CG1-X","DocumentStatus":"bost_Open","DocObjectCode":"oInvoices","DocumentLines":[]}
+            ]}
+            """;
+
+        Assert.Equal(20, B1SLayerServiceLayerClient.PickLatestDraft(json, "CG1")!.DocEntry);
+        Assert.Equal(50, B1SLayerServiceLayerClient.PickLatestDraft(json, "CG12")!.DocEntry);
+        Assert.Null(B1SLayerServiceLayerClient.PickLatestDraft(json, "CG"));
     }
 
     [Fact]
@@ -222,14 +239,78 @@ public class SapServiceLayerOptionsTests
     {
         var json = """
             {"value":[
-              {"DocEntry":5,"DocNum":100,"DocTotal":10,"CancelStatus":"csNo","DocumentLines":[]},
-              {"DocEntry":9,"DocNum":101,"DocTotal":10,"CancelStatus":"csCancellation","DocumentLines":[]},
-              {"DocEntry":7,"DocNum":102,"DocTotal":10,"CancelStatus":"csNo","DocumentLines":[]}
+              {"DocEntry":5,"DocNum":100,"DocTotal":10,"Comments":"SIAGRO CG1","CancelStatus":"csNo","DocumentLines":[]},
+              {"DocEntry":9,"DocNum":101,"DocTotal":10,"Comments":"SIAGRO CG1","CancelStatus":"csCancellation","DocumentLines":[]},
+              {"DocEntry":7,"DocNum":102,"DocTotal":10,"Comments":"SIAGRO CG1","CancelStatus":"csNo","DocumentLines":[]}
             ]}
             """;
 
-        Assert.Equal(7, B1SLayerServiceLayerClient.PickLatestInvoice(json)!.DocEntry);
-        Assert.Null(B1SLayerServiceLayerClient.PickLatestInvoice("""{"value":[]}"""));
+        Assert.Equal(7, B1SLayerServiceLayerClient.PickLatestInvoice(json, "CG1")!.DocEntry);
+        Assert.Null(B1SLayerServiceLayerClient.PickLatestInvoice("""{"value":[]}""", "CG1"));
+    }
+
+    [Fact]
+    public void Invoice_search_prefers_the_invoice_that_is_not_cancelled()
+    {
+        var json = """
+            {"value":[
+              {"DocEntry":8,"DocTotal":10,"Comments":"SIAGRO CG1","CancelStatus":"csYes","DocumentLines":[]},
+              {"DocEntry":9,"DocTotal":10,"Comments":"SIAGRO CG1","CancelStatus":"csCancellation","DocumentLines":[]},
+              {"DocEntry":6,"DocTotal":10,"Comments":"SIAGRO CG1","CancelStatus":"csNo","DocumentLines":[]}
+            ]}
+            """;
+
+        Assert.Equal(6, B1SLayerServiceLayerClient.PickLatestInvoice(json, "CG1")!.DocEntry);
+    }
+
+    [Fact]
+    public void Invoice_search_still_returns_a_cancelled_original_when_it_is_the_only_one()
+    {
+        var json = """
+            {"value":[
+              {"DocEntry":8,"DocTotal":10,"Comments":"SIAGRO CG1","CancelStatus":"csYes","DocumentLines":[]},
+              {"DocEntry":9,"DocTotal":10,"Comments":"SIAGRO CG1","CancelStatus":"csCancellation","DocumentLines":[]}
+            ]}
+            """;
+
+        Assert.Equal(8, B1SLayerServiceLayerClient.PickLatestInvoice(json, "CG1")!.DocEntry);
+    }
+
+    [Theory]
+    [InlineData("""{"DocNum":1500,"DocTotal":10,"DocumentLines":[]}""")]
+    [InlineData("""{"DocEntry":0,"DocTotal":10}""")]
+    [InlineData("""{"DocEntry":77,"DocTot""")]
+    [InlineData("null")]
+    public void Created_draft_answer_without_a_valid_doc_entry_has_an_unknown_result(string json)
+    {
+        Assert.Throws<SapResultUnknownException>(() => B1SLayerServiceLayerClient.ParseDocument(json));
+    }
+
+    [Fact]
+    public void Write_with_a_success_status_but_unreadable_answer_has_an_unknown_result()
+    {
+        // FlurlParsingException de um 201 truncado: o esboço foi criado.
+        Assert.IsType<SapResultUnknownException>(SapServiceLayerError.Translate(201, null, isWrite: true));
+    }
+
+    [Fact]
+    public void Server_error_with_a_sap_message_is_a_definite_refusal()
+    {
+        // Decisão registrada: corpo de erro do SAP = ele avaliou e recusou, mesmo com 5xx.
+        var error = SapServiceLayerError.Translate(500, "-5002 Invalid tax code", isWrite: true);
+
+        Assert.Equal("O SAP recusou: -5002 Invalid tax code", Assert.IsType<DefaultException>(error).Message);
+    }
+
+    [Fact]
+    public void Unexpected_failure_while_writing_has_an_unknown_result_but_caller_cancellation_does_not()
+    {
+        Assert.True(B1SLayerServiceLayerClient.IsUnexpectedWriteFailure(new IOException("reset"), isWrite: true, cancelledByCaller: false));
+        Assert.True(B1SLayerServiceLayerClient.IsUnexpectedWriteFailure(new TaskCanceledException(), isWrite: true, cancelledByCaller: false));
+        Assert.False(B1SLayerServiceLayerClient.IsUnexpectedWriteFailure(new TaskCanceledException(), isWrite: true, cancelledByCaller: true));
+        Assert.False(B1SLayerServiceLayerClient.IsUnexpectedWriteFailure(new DefaultException("x"), isWrite: true, cancelledByCaller: false));
+        Assert.False(B1SLayerServiceLayerClient.IsUnexpectedWriteFailure(new SapResultUnknownException("x"), isWrite: true, cancelledByCaller: false));
+        Assert.False(B1SLayerServiceLayerClient.IsUnexpectedWriteFailure(new IOException("reset"), isWrite: false, cancelledByCaller: false));
     }
 
     [Fact]

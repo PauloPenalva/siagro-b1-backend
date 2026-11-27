@@ -41,19 +41,11 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
         options.EnsureWritable();
         ct.ThrowIfCancellationRequested();
 
-        var answer = await RunAsync(isWrite: true, () => Request("Drafts")
+        var answer = await RunAsync(isWrite: true, ct, () => Request("Drafts")
             .WithJsonSerializerOptions(JsonOptions)
             .PostAsync<JsonElement>(draft, unwrapCollection: false));
 
-        try
-        {
-            return ParseDocument(answer.GetRawText());
-        }
-        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
-        {
-            // O SAP respondeu 201: o esboço existe, só não deu para ler a resposta.
-            throw new SapResultUnknownException("O SAP criou o esboço, mas a resposta não pôde ser lida.", ex);
-        }
+        return ParseDocument(answer.GetRawText());
     }
 
     public async Task DeleteDraftAsync(int draftEntry, CancellationToken ct = default)
@@ -62,7 +54,7 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
         ct.ThrowIfCancellationRequested();
 
         // 404: o esboço já não existe, que é o que se queria.
-        await RunAsync(isWrite: true, async () =>
+        await RunAsync(isWrite: true, ct, async () =>
         {
             await Request("Drafts", draftEntry).AllowHttpStatus(HttpStatusCode.NotFound).DeleteAsync();
             return true;
@@ -74,7 +66,7 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
         options.EnsureWritable();
         ct.ThrowIfCancellationRequested();
 
-        await RunAsync(isWrite: true, async () =>
+        await RunAsync(isWrite: true, ct, async () =>
         {
             await Request("DraftsService_SaveDraftToDocument").PostAsync(new { Document = new { DocEntry = draftEntry } });
             return true;
@@ -86,19 +78,24 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
         EnsureConfigured();
         ct.ThrowIfCancellationRequested();
 
-        var json = await RunAsync(isWrite: false, () => Request("Drafts")
+        var json = await RunAsync(isWrite: false, ct, () => Request("Drafts")
             .Filter(ReferenceFilter(reference, cardCode)).OrderBy("DocEntry desc").Top(20).GetStringAsync());
-        return PickLatestDraft(json);
+        return PickLatestDraft(json, reference);
     }
 
+    /// <summary>
+    /// Nunca devolve o documento de cancelamento. Prefere a nota não cancelada; se só existir a original
+    /// cancelada (<c>CancelStatus = csYes</c>), devolve-a assim mesmo — o cancelamento é tratado pela
+    /// sincronização das invoices, não aqui.
+    /// </summary>
     public async Task<SapDocumentResult?> FindInvoiceByReferenceAsync(string reference, string cardCode, CancellationToken ct = default)
     {
         EnsureConfigured();
         ct.ThrowIfCancellationRequested();
 
-        var json = await RunAsync(isWrite: false, () => Request("Invoices")
+        var json = await RunAsync(isWrite: false, ct, () => Request("Invoices")
             .Filter(ReferenceFilter(reference, cardCode)).OrderBy("DocEntry desc").Top(20).GetStringAsync());
-        return PickLatestInvoice(json);
+        return PickLatestInvoice(json, reference);
     }
 
     // ---- Peças puras (testadas sem rede) ----
@@ -108,26 +105,50 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
 
     internal static string SerializeDraft(SapDraftRequest draft) => JsonSerializer.Serialize(draft, JsonOptions);
 
-    internal static SapDocumentResult ParseDocument(string json) =>
-        Normalize(JsonSerializer.Deserialize<SapDocumentResult>(json, JsonOptions)
-                  ?? throw new InvalidOperationException("Resposta vazia da Service Layer."));
+    /// <summary>
+    /// Lê o 201 do <c>POST /Drafts</c>. O SAP já criou o esboço: resposta ilegível ou sem
+    /// <c>DocEntry</c> positivo é resultado DESCONHECIDO (procurar pela referência), nunca DocEntry 0.
+    /// </summary>
+    internal static SapDocumentResult ParseDocument(string json)
+    {
+        SapDocumentResult? document;
+        try
+        {
+            document = JsonSerializer.Deserialize<SapDocumentResult>(json, JsonOptions);
+        }
+        catch (JsonException ex)
+        {
+            throw new SapResultUnknownException("O SAP criou o esboço, mas a resposta não pôde ser lida.", ex);
+        }
+
+        if (document is null || document.DocEntry <= 0)
+        {
+            throw new SapResultUnknownException("O SAP respondeu à criação do esboço sem informar o DocEntry.");
+        }
+        return Normalize(document);
+    }
 
     // Resposta sem DocumentLines vira lista vazia, nunca null.
     private static SapDocumentResult Normalize(SapDocumentResult document) =>
         document.DocumentLines is null ? document with { DocumentLines = [] } : document;
 
-    /// <summary>Só esboço ABERTO de nota (o convertido fica fechado); o mais recente.</summary>
-    internal static SapDocumentResult? PickLatestDraft(string json) =>
-        PickLatest(json, row => Is(row, "DocumentStatus", "bost_Open") && Is(row, "DocObjectCode", "oInvoices"));
+    /// <summary>Só esboço ABERTO de nota (o convertido fica fechado) com a referência exata; o mais recente.</summary>
+    internal static SapDocumentResult? PickLatestDraft(string json, string reference) =>
+        PickLatest(json, reference,
+            row => Is(row, "DocumentStatus", "bost_Open") && Is(row, "DocObjectCode", "oInvoices"),
+            _ => 0);
 
     /// <summary>
-    /// A nota mais recente, sem o documento de cancelamento: no SAP ele é outra linha de OINV com o
-    /// mesmo <c>Comments</c> e <c>DocEntry</c> maior.
+    /// Sem o documento de cancelamento (no SAP ele é outra linha de OINV com o mesmo <c>Comments</c> e
+    /// <c>DocEntry</c> maior); a nota não cancelada vence a original cancelada; depois, a mais recente.
     /// </summary>
-    internal static SapDocumentResult? PickLatestInvoice(string json) =>
-        PickLatest(json, row => !Is(row, "CancelStatus", "csCancellation", missingMatches: false));
+    internal static SapDocumentResult? PickLatestInvoice(string json, string reference) =>
+        PickLatest(json, reference,
+            row => !Is(row, "CancelStatus", "csCancellation", missingMatches: false),
+            row => Is(row, "CancelStatus", "csYes", missingMatches: false) ? 1 : 0);
 
-    private static SapDocumentResult? PickLatest(string json, Func<JsonElement, bool> keep)
+    private static SapDocumentResult? PickLatest(
+        string json, string reference, Func<JsonElement, bool> keep, Func<JsonElement, int> rank)
     {
         using var document = JsonDocument.Parse(json);
         if (!document.RootElement.TryGetProperty("value", out var rows) || rows.ValueKind != JsonValueKind.Array)
@@ -136,10 +157,37 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
         }
 
         return rows.EnumerateArray()
-            .Where(keep)
-            .Select(row => Normalize(row.Deserialize<SapDocumentResult>(JsonOptions)!))
-            .OrderByDescending(d => d.DocEntry)
+            .Where(row => keep(row) && HasExactReference(row, reference))
+            .Select(row => (Rank: rank(row), Document: Normalize(row.Deserialize<SapDocumentResult>(JsonOptions)!)))
+            .OrderBy(r => r.Rank)
+            .ThenByDescending(r => r.Document.DocEntry)
+            .Select(r => r.Document)
             .FirstOrDefault();
+    }
+
+    /// <summary>
+    /// O <c>contains</c> do servidor é substring: "SIAGRO CG1" também acharia "SIAGRO CG12". Aqui a
+    /// referência tem de ser o token inteiro: "SIAGRO {reference}" seguido de fim de texto ou espaço.
+    /// </summary>
+    private static bool HasExactReference(JsonElement row, string reference)
+    {
+        if (!row.TryGetProperty("Comments", out var value) || value.ValueKind != JsonValueKind.String)
+        {
+            return false;
+        }
+
+        var comments = value.GetString()!;
+        var token = "SIAGRO " + reference;
+        for (var at = comments.IndexOf(token, StringComparison.Ordinal); at >= 0;
+             at = comments.IndexOf(token, at + 1, StringComparison.Ordinal))
+        {
+            var end = at + token.Length;
+            if (end == comments.Length || char.IsWhiteSpace(comments[end]))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Campo ausente na resposta não descarta a linha (filtro só no que veio).
@@ -164,7 +212,7 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
 
     private SLRequest Request(string resource, object id) => _connection.Value.Request(resource, id).WithTimeout(RequestTimeout);
 
-    private static async Task<T> RunAsync<T>(bool isWrite, Func<Task<T>> call)
+    private static async Task<T> RunAsync<T>(bool isWrite, CancellationToken ct, Func<Task<T>> call)
     {
         try
         {
@@ -174,7 +222,21 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
         {
             throw await TranslateAsync(ex, isWrite);
         }
+        catch (Exception ex) when (IsUnexpectedWriteFailure(ex, isWrite, ct.IsCancellationRequested))
+        {
+            // IOException, erro interno da biblioteca...: a requisição pode ter chegado ao SAP.
+            throw new SapResultUnknownException("Falha inesperada ao gravar no SAP; não se sabe se a gravação foi feita.", ex);
+        }
     }
+
+    /// <summary>
+    /// Numa gravação, qualquer exceção que não seja uma resposta já traduzida nem o cancelamento pedido
+    /// por quem chama deixa o resultado desconhecido.
+    /// </summary>
+    internal static bool IsUnexpectedWriteFailure(Exception ex, bool isWrite, bool cancelledByCaller) =>
+        isWrite
+        && ex is not (DefaultException or SapResultUnknownException)
+        && !(ex is OperationCanceledException && cancelledByCaller);
 
     private static async Task<Exception> TranslateAsync(Exception ex, bool isWrite)
     {
