@@ -238,7 +238,13 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
         && ex is not (DefaultException or SapResultUnknownException)
         && !(ex is OperationCanceledException && cancelledByCaller);
 
-    private static async Task<Exception> TranslateAsync(Exception ex, bool isWrite)
+    /// <summary>
+    /// Mensagem do SAP = só o texto lido do corpo de erro (<c>ErrorDetails.Message.Value</c> ou o corpo
+    /// cru). NUNCA <c>Exception.Message</c>: ele nunca é vazio (sem texto, o .NET põe "Exception of type
+    /// ..."), e usá-lo transformaria qualquer falha em "recusa definitiva", pulando a regra do status.
+    /// O status vem sempre da <see cref="FlurlHttpException"/> interna.
+    /// </summary>
+    internal static async Task<Exception> TranslateAsync(Exception ex, bool isWrite)
     {
         switch (ex)
         {
@@ -246,25 +252,46 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
                 // Só acontece no novo login depois de um 401: vale a última tentativa.
                 return await TranslateAsync(aggregate.InnerExceptions[^1], isWrite);
             case SLException sl:
-                return SapServiceLayerError.Translate(
-                    (sl.InnerException as FlurlHttpException)?.StatusCode,
-                    sl.ErrorDetails?.Message?.Value ?? sl.Message, isWrite, sl);
+                var inner = sl.InnerException as FlurlHttpException;
+                var detailsText = sl.ErrorDetails?.Message?.Value;
+                var body = string.IsNullOrWhiteSpace(detailsText) ? await ReadBodyAsync(inner) : null;
+                return TranslateSlError(inner?.StatusCode, detailsText, body, isWrite, sl);
             case FlurlHttpException http:
-                string? body = null;
-                if (http.StatusCode is not null)
-                {
-                    try
-                    {
-                        body = await http.GetResponseStringAsync();
-                    }
-                    catch (Exception)
-                    {
-                        // Corpo ilegível: segue sem a mensagem do SAP.
-                    }
-                }
-                return SapServiceLayerError.Translate(http.StatusCode, SapServiceLayerError.Parse(body), isWrite, http);
+                return SapServiceLayerError.Translate(
+                    http.StatusCode, SapServiceLayerError.Parse(await ReadBodyAsync(http)), isWrite, http);
             default:
                 return SapServiceLayerError.Translate(null, null, isWrite, ex);
+        }
+    }
+
+    /// <summary>
+    /// Parte pura da tradução de um <see cref="SLException"/>: o texto do SAP é o de
+    /// <c>ErrorDetails.Message.Value</c>; vazio, cai no corpo cru; sem nenhum dos dois, a regra do status decide.
+    /// </summary>
+    internal static Exception TranslateSlError(
+        int? statusCode, string? errorDetailsText, string? responseBody, bool isWrite, Exception original)
+    {
+        var sapMessage = string.IsNullOrWhiteSpace(errorDetailsText)
+            ? SapServiceLayerError.Parse(responseBody)
+            : errorDetailsText;
+        return SapServiceLayerError.Translate(statusCode, sapMessage, isWrite, original);
+    }
+
+    private static async Task<string?> ReadBodyAsync(FlurlHttpException? http)
+    {
+        if (http?.StatusCode is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return await http.GetResponseStringAsync();
+        }
+        catch (Exception)
+        {
+            // Corpo ilegível: segue sem a mensagem do SAP.
+            return null;
         }
     }
 

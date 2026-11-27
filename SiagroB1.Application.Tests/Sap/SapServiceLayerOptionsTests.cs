@@ -302,6 +302,51 @@ public class SapServiceLayerOptionsTests
         Assert.Equal("O SAP recusou: -5002 Invalid tax code", Assert.IsType<DefaultException>(error).Message);
     }
 
+    // SLException sem texto do SAP: Exception.Message nunca é vazio, e não pode virar
+    // "O SAP recusou: Exception of type ...". Testa a parte pura (sem montar Flurl/SLException).
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("", null)]
+    [InlineData("  ", "<html>Bad gateway</html>")]
+    [InlineData(null, 503)]
+    public void Sl_error_without_a_sap_text_on_a_write_has_an_unknown_result(string? detailsText, object? statusOrBody)
+    {
+        int? status = statusOrBody as int?;
+        var body = statusOrBody as string;
+
+        var error = B1SLayerServiceLayerClient.TranslateSlError(
+            status, detailsText, body, isWrite: true, new Exception("Exception of type 'B1SLayer.SLException' was thrown."));
+
+        Assert.IsType<SapResultUnknownException>(error);
+    }
+
+    [Fact]
+    public void Sl_error_with_a_sap_text_is_a_definite_refusal()
+    {
+        var error = B1SLayerServiceLayerClient.TranslateSlError(null, "Invalid BP code", null, isWrite: true, new Exception());
+
+        Assert.Equal("O SAP recusou: Invalid BP code", Assert.IsType<DefaultException>(error).Message);
+    }
+
+    [Fact]
+    public void Sl_error_with_empty_details_falls_back_to_the_raw_body()
+    {
+        var error = B1SLayerServiceLayerClient.TranslateSlError(
+            500, "", """{"error":{"code":-1,"message":{"lang":"en-us","value":"-10 Item inactive"}}}""",
+            isWrite: true, new Exception());
+
+        Assert.Equal("O SAP recusou: -10 Item inactive", Assert.IsType<DefaultException>(error).Message);
+    }
+
+    [Fact]
+    public void Sl_error_without_a_sap_text_on_a_4xx_is_a_refusal_without_the_exception_message()
+    {
+        var error = B1SLayerServiceLayerClient.TranslateSlError(
+            400, null, null, isWrite: true, new Exception("Exception of type 'B1SLayer.SLException' was thrown."));
+
+        Assert.Equal("O SAP recusou a requisição (HTTP 400).", Assert.IsType<DefaultException>(error).Message);
+    }
+
     [Fact]
     public void Unexpected_failure_while_writing_has_an_unknown_result_but_caller_cancellation_does_not()
     {
