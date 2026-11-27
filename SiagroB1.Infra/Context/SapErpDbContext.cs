@@ -47,6 +47,12 @@ namespace SiagroB1.Infra.Context
         /// <summary>Linhas do A/R Credit Memo (RIN1), somente leitura.</summary>
         public DbSet<SapCreditMemoLine> SapCreditMemoLines { get; set; }
 
+        /// <summary>Sequências de numeração de NF (NFN1), somente leitura, sem chave.</summary>
+        public DbSet<SapNfSequence> NfSequences { get; set; }
+
+        /// <summary>Depósitos de estoque do SAP (OWHS), somente leitura.</summary>
+        public DbSet<SapStockWarehouse> StockWarehouses { get; set; }
+
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
             modelBuilder.Entity<Address>()

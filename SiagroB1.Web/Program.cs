@@ -136,6 +136,7 @@ switch (erp.ToUpper().Trim())
 
         // Sincronização do cancelamento das invoices vinculadas (GAC-1226): também lê o SAP.
         builder.Services.AddScoped<SiagroB1.Application.Services.SAP.SapInvoiceSyncService>();
+        builder.Services.AddScoped<SiagroB1.Application.Services.SAP.SapIssuanceLookupService>();
         builder.Services.AddScoped<SiagroB1.Application.Services.SAP.ISapInvoiceSyncLock, SiagroB1.Application.Services.SAP.SqlServerSapInvoiceSyncLock>();
         builder.Services.AddScoped<SiagroB1.Application.Jobs.SapInvoiceSyncJob>();
 

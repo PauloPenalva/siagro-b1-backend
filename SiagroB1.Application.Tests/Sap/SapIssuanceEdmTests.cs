@@ -23,4 +23,22 @@ public class SapIssuanceEdmTests
         Assert.Equal("Edm.String", function.Parameters.Single(p => p.Name == "BranchCode").Type.FullName());
         Assert.Equal("Edm.Boolean", function.ReturnType.FullName());
     }
+
+    [Fact]
+    public void SapNfSequences_is_a_parameterless_function_returning_a_collection_of_options()
+    {
+        var function = Model().SchemaElements.OfType<IEdmFunction>().Single(f => f.Name == "SapNfSequences");
+
+        Assert.Empty(function.Parameters);
+        Assert.True(function.ReturnType.IsCollection());
+    }
+
+    [Fact]
+    public void SapWarehouses_is_a_function_taking_the_branch_and_returning_a_collection_of_options()
+    {
+        var function = Model().SchemaElements.OfType<IEdmFunction>().Single(f => f.Name == "SapWarehouses");
+
+        Assert.Equal("Edm.String", function.Parameters.Single(p => p.Name == "BranchCode").Type.FullName());
+        Assert.True(function.ReturnType.IsCollection());
+    }
 }

@@ -72,10 +72,11 @@ public class BranchServiceIssuesNfeTests
     }
 
     [Fact]
-    public async Task Sapb1_ignores_the_switch()
+    public async Task Sapb1_does_not_apply_the_standalone_tax_rule_but_needs_the_sap_fields()
     {
+        // A regra de CRT/UF é só do STANDALONE; em SAPB1 a chave ligada exige o SAP (BranchServiceSapIssuanceTests).
         var db = TestDb.CreateUnitOfWork();
-        var created = await Service(db, "SAPB1").CreateAsync(NewBranch(true, null, null));
-        Assert.True(created.IssuesNfe);
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => Service(db, "SAPB1").CreateAsync(NewBranch(true, null, null)));
+        Assert.DoesNotContain("regime tributário", ex.Message);
     }
 }
