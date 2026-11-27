@@ -207,8 +207,10 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
     /// <list type="bullet">
     /// <item>Pedido de um esboço ANTERIOR (outra referência): se existir nota para aquela referência, recusa (alguém
     /// precisa resolver); sem nota, não trava o esboço atual.</item>
-    /// <item>Pedido do esboço atual: só segue com o esboço comprovadamente ABERTO e o pedido mais velho que
-    /// <see cref="ConversionSettleTime"/>; devolve o pedido para a conferência depois da exclusão.</item>
+    /// <item>Pedido do esboço atual: só segue com o pedido mais velho que <see cref="ConversionSettleTime"/> e a busca
+    /// da nota pela referência dele bem-sucedida e vazia — a Service Layer lê o mesmo banco da empresa, então passado o
+    /// tempo mínimo "sem nota" é "não efetivou", com o esboço aberto ou não (apagado à mão no SAP, ou por uma tentativa
+    /// anterior cuja conferência falhou). Devolve o pedido para a conferência depois da exclusão.</item>
     /// </list>
     /// </summary>
     private async Task<SapDocumentRequest?> EnsureNoAmbiguousConversionAsync(SalesInvoice invoice, int draftEntry,
@@ -221,13 +223,10 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         var earlierDraft = draftReference is not null && last.Reference != draftReference;
 
         SapDocumentResult? converted;
-        SapDocumentResult? openDraft = null;
         try
         {
             // A referência do próprio pedido incerto: é a que o SAP copiou para a nota, se ela existir.
             converted = await sap.FindInvoiceByReferenceAsync(last.Reference, invoice.CardCode!);
-            if (converted is null && !earlierDraft)
-                openDraft = await sap.FindDraftByReferenceAsync(last.Reference, invoice.CardCode!);
         }
         catch (Exception e)
         {
@@ -242,9 +241,10 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         if (earlierDraft)
             return null;
 
-        // Sem esboço aberto (ou um esboço que não é este): o SAP pode estar efetivando agora. Esboço aberto mas pedido
-        // recente: a efetivação pode estar em andamento e ainda gravar.
-        if (openDraft is null || openDraft.DocEntry != draftEntry || !HasSettled(last, clock ?? TimeProvider.System))
+        // Pedido recente: a Service Layer pode ainda estar rodando o SaveDraftToDocument (esboço aberto não prova nada).
+        // Passado o tempo mínimo, sem nota = não efetivou; a exclusão segue (404 = sucesso se o esboço já sumiu) e a nota
+        // é procurada de novo depois dela.
+        if (!HasSettled(last, clock ?? TimeProvider.System))
             throw new DefaultException(ConversionUnconfirmedMessage);
 
         return last;

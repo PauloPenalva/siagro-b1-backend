@@ -232,14 +232,32 @@ public class SapSalesInvoiceIssueServiceTests : IDisposable
         _s.Sap.FailConvertWith = new SapResultUnknownException("timeout");
         await Assert.ThrowsAsync<DefaultException>(() => Service().IssueAsync(invoice.Key, "tester", null));
 
-        // Nem nota nem esboço aberto: o SAP pode estar atrasado ou ainda efetivando.
+        // Nem nota nem esboço aberto, pedido recente: o SAP pode estar atrasado ou ainda efetivando.
         _s.Sap.FailConvertWith = null;
+        await AgeConversionsAsync(TimeSpan.FromMinutes(1));
         var e = await Assert.ThrowsAsync<DefaultException>(() => Service().IssueAsync(invoice.Key, "tester", null));
 
         Assert.Equal(Unconfirmed, e.Message);
         Assert.Empty(_s.Sap.ConvertedDrafts);
         Assert.Single(await ConversionsAsync());
         Assert.Null((await ReloadAsync(invoice.Key)).SapDocEntry);
+    }
+
+    [Fact]
+    public async Task Settled_unknown_result_without_invoice_nor_open_draft_asks_to_reverse_and_confirm_again()
+    {
+        var invoice = await ConfirmedAsync();
+        _s.Sap.FailConvertWith = new SapResultUnknownException("timeout");
+        await Assert.ThrowsAsync<DefaultException>(() => Service().IssueAsync(invoice.Key, "tester", null));
+
+        // Passado o tempo mínimo e sem nota, não efetivou; mas o esboço sumiu do SAP: não há o que efetivar.
+        _s.Sap.FailConvertWith = null;
+        await AgeConversionsAsync(SapSalesInvoiceDraftService.ConversionSettleTime + TimeSpan.FromMinutes(1));
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service().IssueAsync(invoice.Key, "tester", null));
+
+        Assert.Equal("Este documento não tem esboço no SAP: estorne a confirmação e confirme de novo.", e.Message);
+        Assert.Empty(_s.Sap.ConvertedDrafts);
+        Assert.Single(await ConversionsAsync());
     }
 
     [Fact]

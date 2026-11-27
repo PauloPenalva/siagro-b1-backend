@@ -158,11 +158,18 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
 
         if (found is null)
         {
-            // Esboço aberto só prova que a efetivação não terminou AINDA: com o pedido recente, a Service Layer pode
-            // estar rodando o SaveDraftToDocument. Mesmo tempo mínimo do estorno.
-            if (previous.Status != SapRequestStatus.Failed &&
-                (openDraft?.DocEntry != invoice.SapDraftEntry || !SapSalesInvoiceDraftService.HasSettled(previous, clock)))
-                throw new DefaultException(UnconfirmedMessage);
+            if (previous.Status != SapRequestStatus.Failed)
+            {
+                // Esboço aberto só prova que a efetivação não terminou AINDA: com o pedido recente, a Service Layer pode
+                // estar rodando o SaveDraftToDocument. Mesmo tempo mínimo do estorno.
+                if (!SapSalesInvoiceDraftService.HasSettled(previous, clock))
+                    throw new DefaultException(UnconfirmedMessage);
+
+                // Passado o tempo mínimo e sem nota, a efetivação não aconteceu; sem o esboço aberto não há o que
+                // efetivar — o estorno agora segue nesse caso e a reconfirmação cria outro esboço.
+                if (openDraft?.DocEntry != invoice.SapDraftEntry)
+                    throw new DefaultException(NoDraftMessage);
+            }
 
             return (null, null);
         }

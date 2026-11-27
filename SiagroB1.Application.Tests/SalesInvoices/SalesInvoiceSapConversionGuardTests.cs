@@ -147,7 +147,8 @@ public class SalesInvoiceSapConversionGuardTests : IDisposable
     [Fact]
     public async Task Unknown_conversion_without_invoice_nor_open_draft_refuses_the_reversal()
     {
-        var invoice = await BilledWithConversionAsync(SapRequestStatus.Unknown);
+        // Recente: a efetivação pode estar em andamento (rodada 3: passado o tempo mínimo, o estorno segue).
+        var invoice = await BilledWithConversionAsync(SapRequestStatus.Unknown, TimeSpan.FromMinutes(1));
         var db = new Recorder(_s.Db);
 
         var e = await Assert.ThrowsAnyAsync<Exception>(() => Reverse(db).ExecuteAsync(invoice.Key, "tester"));
@@ -291,6 +292,26 @@ public class SalesInvoiceSapConversionGuardTests : IDisposable
         Assert.Equal(Unconfirmed, e.Message);
         await AssertUntouchedAsync(invoice, db);
         Assert.Equal(SapRequestStatus.Unknown, (await ConversionAsync()).Status);
+    }
+
+    [Fact]
+    public async Task Settled_unknown_conversion_without_invoice_nor_open_draft_lets_the_reversal_proceed()
+    {
+        // Rodada 3: esboço apagado à mão no SAP, ou por uma tentativa anterior cuja conferência falhou. Passado o tempo
+        // mínimo, sem nota pela referência = não efetivou: o estorno segue (sem isso o usuário ficava num beco).
+        var invoice = await BilledWithConversionAsync(SapRequestStatus.Unknown, Settled);
+        var db = new Recorder(_s.Db);
+
+        await Reverse(db).ExecuteAsync(invoice.Key, "tester");
+
+        Assert.Equal(["Begin", "Commit"], db.Log);
+        // O DELETE do esboço que já não existe responde 404 = sucesso (aqui o falso completa).
+        Assert.Equal([DraftEntry], _s.Sap.DeletedDrafts);
+        Assert.Equal(2, _s.Sap.InvoiceLookups);
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(InvoiceStatus.Pending, saved.InvoiceStatus);
+        Assert.Null(saved.SapDraftEntry);
+        Assert.Equal(SapRequestStatus.Failed, (await ConversionAsync()).Status);
     }
 
     [Fact]
