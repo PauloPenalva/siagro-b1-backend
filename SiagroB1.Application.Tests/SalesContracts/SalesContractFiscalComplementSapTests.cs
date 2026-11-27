@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 
 using SiagroB1.Application.Interfaces;
@@ -14,6 +15,7 @@ using SiagroB1.Domain.Entities.SAP;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Interfaces;
+using SiagroB1.Domain.Models;
 using SiagroB1.Infra;
 
 namespace SiagroB1.Application.Tests.SalesContracts;
@@ -124,5 +126,63 @@ public class SalesContractFiscalComplementSapTests
         Assert.Equal(string.Empty, list[0].Name);
         Assert.Null(await lookup.FindAsync(99));
         Assert.Equal("À Vista", (await lookup.FindAsync(-1))!.Name);
+    }
+
+    private static IConfiguration Erp(string erp) =>
+        new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["Erp"] = erp }).Build();
+
+    [Fact]
+    public async Task Sapb1_saves_a_sap_usage_that_has_no_direction()
+    {
+        // GAC-1226 (R21): o OUSG não tem direção; a natureza do SAP chega com Direction nulo.
+        var key = await SeedContractAsync();
+        var sapContext = SapLookupTestContext.Create(paymentTerms: [new SapPaymentTerm { GroupNum = -1, PymntGroup = "À Vista" }]);
+        sapContext.Usages.Add(new SiagroB1.Domain.Entities.SAP.Usage { Code = 70, Name = "Venda de grãos", CfopOutgoingInState = "5102" });
+        await sapContext.SaveChangesAsync();
+        var sapUsages = new Application.Services.SAP.UsageService(sapContext, _db,
+            NullLogger<Application.Services.SAP.UsageService>.Instance);
+        Assert.Null((await sapUsages.GetByIdAsync(70))!.Direction);
+        var service = new SalesContractFiscalComplementService(_db, sapUsages,
+            new FakeUserPermissions(PermissionCodes.SalesContractFiscalEdit), new SapPaymentConditionLookup(sapContext), Erp("SAPB1"));
+
+        var saved = await service.SetAsync(key, new SalesContractFiscalComplementInput(70, -1, null, null, null), "ana");
+
+        Assert.Equal(70, saved.UsageCode);
+        Assert.Equal("Venda de grãos", saved.UsageName);
+        Assert.Equal("Venda de grãos", (await service.GetAsync(key))!.UsageName);
+    }
+
+    [Fact]
+    public async Task Sapb1_still_refuses_a_usage_that_does_not_exist()
+    {
+        var key = await SeedContractAsync();
+        var sapContext = SapLookupTestContext.Create();
+        var sapUsages = new Application.Services.SAP.UsageService(sapContext, _db,
+            NullLogger<Application.Services.SAP.UsageService>.Instance);
+        var service = new SalesContractFiscalComplementService(_db, sapUsages,
+            new FakeUserPermissions(PermissionCodes.SalesContractFiscalEdit), new SapPaymentConditionLookup(sapContext), Erp("SAPB1"));
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            service.SetAsync(key, new SalesContractFiscalComplementInput(70, null, null, null, null), "ana"));
+
+        Assert.Equal("A natureza de operação 70 não é uma natureza de saída ativa.", e.Message);
+    }
+
+    [Fact]
+    public async Task Standalone_with_the_mode_informed_still_refuses_an_incoming_usage()
+    {
+        var key = await SeedContractAsync();
+        var usages = new Application.Services.UsageService(_db, NullLogger<Application.Services.UsageService>.Instance);
+        var incoming = (await usages.CreateAsync(new UsageModel
+        {
+            Name = "Compra", Direction = UsageDirection.Incoming, CfopIncomingInState = "1102", CfopIncomingOutState = "2102",
+        })).Code;
+        var service = new SalesContractFiscalComplementService(_db, usages,
+            new FakeUserPermissions(PermissionCodes.SalesContractFiscalEdit), new LocalPaymentConditionLookup(_db), Erp("STANDALONE"));
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            service.SetAsync(key, new SalesContractFiscalComplementInput(incoming, null, null, null, null), "ana"));
+
+        Assert.Equal($"A natureza de operação {incoming} não é uma natureza de saída ativa.", e.Message);
     }
 }

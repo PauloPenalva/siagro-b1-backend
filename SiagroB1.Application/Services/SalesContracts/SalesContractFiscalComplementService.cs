@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 
 using SiagroB1.Application.Interfaces;
 using SiagroB1.Domain.Dtos;
@@ -14,7 +15,12 @@ public record SalesContractFiscalComplementInput(
     int? UsageCode, int? PaymentConditionCode, string? AdditionalInfo, string? CustomerOrderNumber, string? CustomerOrderItem);
 
 /// <summary>Complemento fiscal do contrato de venda (spec 2026-10-07 §4.1). Só quem tem SALES_CONTRACT_FISCAL_EDIT grava.</summary>
-public class SalesContractFiscalComplementService(IUnitOfWork db, IUsage usageService, IUserPermissions permissions, IPaymentConditionLookup paymentConditions)
+/// <remarks>
+/// Em SAPB1 a natureza vem do OUSG, que não tem direção (entrada/saída): lá só se confere que a natureza existe — o SAP
+/// recusa a natureza errada ao criar o esboço (GAC-1226, R21). Sem <paramref name="configuration"/> vale o STANDALONE.
+/// </remarks>
+public class SalesContractFiscalComplementService(IUnitOfWork db, IUsage usageService, IUserPermissions permissions,
+    IPaymentConditionLookup paymentConditions, IConfiguration? configuration = null)
 {
     public async Task<SalesContractFiscalComplementDto?> GetAsync(Guid salesContractKey)
     {
@@ -55,7 +61,8 @@ public class SalesContractFiscalComplementService(IUnitOfWork db, IUsage usageSe
         if (input.UsageCode is { } usageCode)
         {
             var usage = await usageService.GetByIdAsync(usageCode);
-            if (usage is null || usage.Inactive || usage.Direction != UsageDirection.Outgoing)
+            var wrongDirection = !ErpMode.IsSapB1(configuration) && usage?.Direction != UsageDirection.Outgoing;
+            if (usage is null || usage.Inactive || wrongDirection)
                 throw new DefaultException($"A natureza de operação {usageCode} não é uma natureza de saída ativa.");
         }
 
