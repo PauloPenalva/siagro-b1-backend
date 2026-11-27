@@ -19,6 +19,7 @@ public class ShipmentLoadsGetLinkableSapInvoicesController(
     /// <summary>
     /// Rota declarada à mão, como todas as funções deste projeto: a forma não declarada toma 404.
     /// </summary>
+    #pragma warning disable CS0162 // código inalcançável: vínculo desligado, corpo mantido
     [EnableQuery]
     [HttpGet("odata/ShipmentLoadsGetLinkableSapInvoices(Key={key},DateFrom={dateFrom},DateTo={dateTo})")]
     public async Task<ActionResult<IEnumerable<SapLinkableInvoiceDto>>> Get(
@@ -27,6 +28,9 @@ public class ShipmentLoadsGetLinkableSapInvoicesController(
         [FromRoute] string? dateTo,
         CancellationToken ct)
     {
+        if (!SapInvoiceLinkFeature.Enabled)
+            return BadRequest(SapInvoiceLinkFeature.DisabledMessage);
+
         // Resolvido sob demanda: só existe no ramo SAPB1 do Program.
         var service = services.GetService<SapLinkableInvoicesService>();
         if (service == null)
@@ -46,6 +50,7 @@ public class ShipmentLoadsGetLinkableSapInvoicesController(
             return BadRequest(e.Message);
         }
     }
+    #pragma warning restore CS0162
 
     private static bool TryParse(string? raw, out DateTime value) =>
         DateTime.TryParseExact(raw?.Trim('\''), "yyyy-MM-dd", CultureInfo.InvariantCulture,

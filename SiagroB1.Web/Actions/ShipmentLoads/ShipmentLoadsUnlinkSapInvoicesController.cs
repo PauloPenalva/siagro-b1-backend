@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.OData.Formatter;
 using Microsoft.AspNetCore.OData.Routing.Controllers;
 using Microsoft.EntityFrameworkCore;
+using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Services.ShipmentLoads;
 using SiagroB1.Domain.Exceptions;
 
@@ -13,9 +14,13 @@ namespace SiagroB1.Web.Actions.ShipmentLoads;
 /// </summary>
 public class ShipmentLoadsUnlinkSapInvoicesController(IServiceProvider services) : ODataController
 {
+    #pragma warning disable CS0162 // código inalcançável: vínculo desligado, corpo mantido
     [HttpPost("odata/ShipmentLoadsUnlinkSapInvoices")]
     public async Task<ActionResult> Unlink(ODataActionParameters parameters)
     {
+        if (!SapInvoiceLinkFeature.Enabled)
+            return BadRequest(SapInvoiceLinkFeature.DisabledMessage);
+
         // Resolvido sob demanda: só existe no ramo SAPB1 do Program.
         var service = services.GetService<ShipmentLoadsUnlinkSapInvoicesService>();
         if (service == null)
@@ -46,4 +51,5 @@ public class ShipmentLoadsUnlinkSapInvoicesController(IServiceProvider services)
             return StatusCode(500, e.Message);
         }
     }
+    #pragma warning restore CS0162
 }
