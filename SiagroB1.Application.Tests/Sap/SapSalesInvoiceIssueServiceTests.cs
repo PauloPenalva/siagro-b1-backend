@@ -197,6 +197,8 @@ public class SapSalesInvoiceIssueServiceTests : IDisposable
 
         _s.Sap.FailConvertWith = null;
         _s.Sap.InvoiceAfterConvert = SapInvoice();
+        // O esboço continua ABERTO no SAP: prova de que a efetivação incerta não aconteceu.
+        _s.Sap.DraftByReference = SapDraftBillingScenario.SapDraft(SapDraftBillingScenario.Total);
         await Service().IssueAsync(invoice.Key, "tester", null);
 
         Assert.Equal([DraftEntry], _s.Sap.ConvertedDrafts);
@@ -204,6 +206,23 @@ public class SapSalesInvoiceIssueServiceTests : IDisposable
         Assert.Equal(2, _s.Sap.InvoiceLookups);
         Assert.Equal(InvoiceEntry, (await ReloadAsync(invoice.Key)).SapDocEntry);
         Assert.Equal([SapRequestStatus.Unknown, SapRequestStatus.Succeeded], (await ConversionsAsync()).Select(r => r.Status));
+    }
+
+    [Fact]
+    public async Task Unknown_result_without_invoice_nor_open_draft_does_not_convert_again()
+    {
+        var invoice = await ConfirmedAsync();
+        _s.Sap.FailConvertWith = new SapResultUnknownException("timeout");
+        await Assert.ThrowsAsync<DefaultException>(() => Service().IssueAsync(invoice.Key, "tester", null));
+
+        // Nem nota nem esboço aberto: o SAP pode estar atrasado ou ainda efetivando.
+        _s.Sap.FailConvertWith = null;
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service().IssueAsync(invoice.Key, "tester", null));
+
+        Assert.Equal(Unconfirmed, e.Message);
+        Assert.Empty(_s.Sap.ConvertedDrafts);
+        Assert.Single(await ConversionsAsync());
+        Assert.Null((await ReloadAsync(invoice.Key)).SapDocEntry);
     }
 
     [Fact]

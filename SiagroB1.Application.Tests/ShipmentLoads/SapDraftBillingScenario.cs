@@ -54,6 +54,7 @@ public sealed class SapDraftBillingScenario : IDisposable
     }
 
     public UnitOfWork Db { get; }
+    public string DatabaseName => _dbName;
     public FakeSapServiceLayerClient Sap { get; } = new();
     public SapDocumentRequestLog Log { get; }
     public RecordingUnitOfWork? Recorder { get; private set; }
@@ -127,8 +128,9 @@ public sealed class SapDraftBillingScenario : IDisposable
         return invoice;
     }
 
-    public SapSalesInvoiceDraftService DraftService(IUnitOfWork db, string erp = "SAPB1") =>
-        new(db, TaxTestServices.IssuanceGate(Db, erp), Sap, Log, NullLogger<SapSalesInvoiceDraftService>.Instance);
+    public SapSalesInvoiceDraftService DraftService(IUnitOfWork db, string erp = "SAPB1",
+        Application.Services.Nfe.NfeNumberReservationService? emissionLock = null) =>
+        new(db, TaxTestServices.IssuanceGate(Db, erp), Sap, Log, NullLogger<SapSalesInvoiceDraftService>.Instance, emissionLock);
 
     public ShipmentBillingCreateSalesInvoiceService Billing(bool failCommit = false, string erp = "SAPB1", bool withDraft = true)
     {

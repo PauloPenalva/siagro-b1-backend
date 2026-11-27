@@ -25,8 +25,11 @@ namespace SiagroB1.Application.Services.SAP;
 /// <item>a efetivação responde 204 sem corpo: a nota é achada pela referência que o SAP copiou do <c>Comments</c> do
 /// esboço — a mesma do pedido que criou o esboço;</item>
 /// <item>se o último pedido de efetivação do documento não terminou em <c>Succeeded</c> (pendente de uma queda,
-/// incerto ou recusado), a nota é procurada ANTES de efetivar de novo e, achada, é adotada sem nova efetivação; se
-/// a própria busca falhar, nada é efetivado.</item>
+/// incerto ou recusado), a nota é procurada ANTES de efetivar de novo e, achada, é adotada sem nova efetivação; não
+/// achada depois de um pedido pendente/incerto, só efetiva de novo se o esboço continua ABERTO no SAP; se a própria
+/// busca falhar, nada é efetivado;</item>
+/// <item>o documento é lido do banco só DEPOIS da trava (a requisição tem escopo próprio, nada rastreado antes): o
+/// estorno/cancelamento/exclusão, que tomam a mesma trava para apagar o esboço, nunca correm junto.</item>
 /// </list>
 /// <para>
 /// Sem transação de negócio: a gravação no Siagro é a atualização de uma linha só, num <c>SaveChanges</c> só, depois
@@ -132,9 +135,15 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
             return (null, null);
 
         SapDocumentResult? found;
+        SapDocumentResult? openDraft = null;
         try
         {
             found = await sap.FindInvoiceByReferenceAsync(reference, invoice.CardCode!);
+
+            // Pendente/incerto sem nota achada não basta: o SAP pode estar atrasado ou ainda efetivando. Só efetiva de
+            // novo se o esboço comprovadamente continua ABERTO. Recusa (Failed) é definitiva: nada foi efetivado.
+            if (found is null && previous.Status != SapRequestStatus.Failed)
+                openDraft = await sap.FindDraftByReferenceAsync(reference, invoice.CardCode!);
         }
         catch (Exception e)
         {
@@ -145,7 +154,12 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
         }
 
         if (found is null)
+        {
+            if (previous.Status != SapRequestStatus.Failed && openDraft?.DocEntry != invoice.SapDraftEntry)
+                throw new DefaultException(UnconfirmedMessage);
+
             return (null, null);
+        }
 
         logger.LogWarning("Nota {DocEntry} do documento {Key} adotada pela referência {Reference}, sem nova efetivação.",
             found.DocEntry, invoice.Key, reference);

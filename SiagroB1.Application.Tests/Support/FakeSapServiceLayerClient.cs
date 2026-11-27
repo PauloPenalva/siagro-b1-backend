@@ -62,6 +62,8 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
         if (FailConvertWith is not null) throw FailConvertWith;
 
         ConvertedDrafts.Add(draftEntry);
+        // O esboço efetivado deixa de estar aberto (o SAP real o fecha).
+        if (DraftByReference?.DocEntry == draftEntry) DraftByReference = null;
         if (InvoiceAfterConvert is not null) InvoiceByReference = InvoiceAfterConvert;
         if (ConvertThenFailWith is not null) throw ConvertThenFailWith;
         return Task.CompletedTask;
