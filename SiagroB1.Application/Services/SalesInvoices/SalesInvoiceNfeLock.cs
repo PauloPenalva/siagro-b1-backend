@@ -254,6 +254,19 @@ public static class SalesInvoiceNfeLock
             throw new DefaultException(SapIssuedInvoiceMessage);
     }
 
+    /// <summary>
+    /// GAC-1226 parte B: documento com esboço no SAP que ainda não virou nota não tem nota fiscal nenhuma. Recusar a
+    /// carga dele o marcaria devolvido com o esboço vivo no SAP, que ainda poderia ser efetivado. O operador estorna a
+    /// confirmação (apaga o esboço) ou transmite primeiro.
+    /// </summary>
+    public static void EnsureNoUntransmittedSapDraft(SalesInvoice invoice)
+    {
+        if (invoice.SapDraftEntry is not null && invoice.SapDocEntry is null)
+            throw new DefaultException(
+                $"O documento {invoice.InvoiceNumber} tem esboço no SAP e ainda não foi transmitido: " +
+                "estorne a confirmação ou transmita a NF-e antes de recusar a carga.");
+    }
+
     public static void EnsureManualTaxDocument(SalesInvoice invoice)
     {
         // Emitido pelo Siagro em SAPB1 (GAC-1226 parte B): número, série e chave vêm da nota do SAP, em qualquer

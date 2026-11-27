@@ -1263,4 +1263,30 @@ public class ShipmentLoadsRefuseServiceTests
 
         Assert.Equal(expectedPhysical, (await ReturnEntryAsync()).NetWeight);
     }
+
+    /// <summary>
+    /// GAC-1226 parte B (R13): documento com esboço no SAP ainda não transmitido não tem nota fiscal nenhuma — recusá-lo
+    /// o marcaria devolvido com o esboço vivo no SAP, que ainda poderia virar nota. Recusado antes de qualquer escrita.
+    /// </summary>
+    [Fact]
+    public async Task Refusing_a_document_with_an_untransmitted_sap_draft_is_refused_before_any_write()
+    {
+        var (load, invoice) = await BilledLoadAsync();
+        invoice.SapDraftEntry = 131416;
+        await _db.SaveChangesAsync();
+
+        var error = await Assert.ThrowsAnyAsync<Exception>(
+            () => Service().ExecuteAsync(Request(load, invoice, 40_000m, RefusalDestination.Rebilling), "tester"));
+
+        Assert.Equal(
+            $"O documento {invoice.InvoiceNumber} tem esboço no SAP e ainda não foi transmitido: estorne a confirmação ou transmita a NF-e antes de recusar a carga.",
+            error.Message);
+        _db.Context.ChangeTracker.Clear();
+        Assert.Equal(InvoiceStatus.Confirmed,
+            (await _db.Context.SalesInvoices.AsNoTracking().SingleAsync(x => x.Key == invoice.Key)).InvoiceStatus);
+        Assert.DoesNotContain(await _db.Context.SalesInvoices.AsNoTracking().ToListAsync(),
+            x => x.InvoiceType == SalesInvoiceType.Return);
+        Assert.Empty(await _db.Context.ShipmentLoadMovements.AsNoTracking()
+            .Where(m => m.ShipmentLoadKey == load.Key && m.MovementType == ShipmentLoadMovementType.Refused).ToListAsync());
+    }
 }

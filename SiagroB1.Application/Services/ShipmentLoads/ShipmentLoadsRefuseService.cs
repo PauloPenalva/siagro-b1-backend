@@ -438,6 +438,9 @@ public class ShipmentLoadsRefuseService(
                     $"O documento de saída {invoice.InvoiceNumber} está em situação " +
                     $"{invoice.InvoiceStatus} — só documentos confirmados podem ser recusados.");
 
+            // GAC-1226 parte B: esboço no SAP sem nota ainda — antes de qualquer escrita, nos dois tempos.
+            SalesInvoiceNfeLock.EnsureNoUntransmittedSapDraft(invoice);
+
             var (quantities, remainingAfterRefusal) = await ResolveItemQuantitiesAsync(invoice, line.Quantity);
 
             resolved.Add(new ResolvedLine(invoice, line.Quantity, quantities, remainingAfterRefusal));
