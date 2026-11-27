@@ -63,7 +63,7 @@ public class ShipmentLoad : DocumentEntity
     [Column(TypeName = "VARCHAR(100)")]
     public string? TruckDriverName { get; set; }
 
-    /// <summary>Placas das carretas/reboques (GAC-1226 parte B), texto livre; vai ao SAP junto com a placa do cavalo.</summary>
+    /// <summary>Placas das carretas/reboques (GAC-1226 parte B), texto livre; vai ao SAP só no texto das observações da nota (a placa do cavalo segue no campo próprio).</summary>
     [Column(TypeName = "VARCHAR(60)")]
     public string? TrailerPlates { get; set; }
 

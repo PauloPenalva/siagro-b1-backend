@@ -176,7 +176,8 @@ public class SalesInvoice : DocumentEntity, INfeDocument, IAccountingAssignment
 
     /// <summary>
     /// DocEntry da invoice de venda (OINV) do SAP B1 vinculada a este documento (GAC-1226). Nulo = sem vínculo.
-    /// Só a ação de vincular grava; create e PATCH da API nunca (<c>SalesInvoiceNfeLock</c>).
+    /// Gravam a ação de vincular (vínculo manual antigo) e, no documento emitido pelo Siagro (parte B), o "Transmitir
+    /// NF-e" e a adoção pela sincronização; create e PATCH da API nunca (<c>SalesInvoiceNfeLock</c>).
     /// </summary>
     public int? SapDocEntry { get; set; }
 

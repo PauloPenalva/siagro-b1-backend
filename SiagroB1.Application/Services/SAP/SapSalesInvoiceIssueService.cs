@@ -30,7 +30,9 @@ namespace SiagroB1.Application.Services.SAP;
 /// achada depois de um pedido pendente/incerto, só efetiva de novo se o esboço continua ABERTO no SAP; se a própria
 /// busca falhar, nada é efetivado;</item>
 /// <item>o documento é lido do banco só DEPOIS da trava (a requisição tem escopo próprio, nada rastreado antes): o
-/// estorno/cancelamento/exclusão, que tomam a mesma trava para apagar o esboço, nunca correm junto.</item>
+/// estorno/cancelamento/exclusão, que tomam a mesma trava para apagar o esboço, nunca correm junto;</item>
+/// <item>a nota deixada por uma tentativa anterior é adotada ANTES da conferência da data (no dia seguinte a tela não
+/// pode mandar estornar com a nota viva no SAP); a data só vale para uma efetivação NOVA.</item>
 /// </list>
 /// <para>
 /// Sem transação de negócio: a gravação no Siagro é a atualização de uma linha só, num <c>SaveChanges</c> só, depois
@@ -50,6 +52,9 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
         "O SAP não confirmou a efetivação do esboço. Use Atualizar situação antes de transmitir de novo.";
     public const string SentReason = "Nota enviada ao SAP. Aguardando autorização.";
 
+    public const string ManualTaxDocumentMessage =
+        "Este documento tem nota fiscal informada à mão e não é transmitido pelo Siagro.";
+
     public const string SaveFailedMessage =
         "A nota foi criada no SAP, mas o Siagro não conseguiu gravá-la no documento. Transmita de novo para concluir: " +
         "a nota existente é adotada, sem criar outra.";
@@ -61,7 +66,8 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
         // Antes de ler o documento: a segunda requisição de um duplo clique leria o documento ainda sem a nota.
         await using var _ = await emissionLock.AcquireEmissionLockAsync(key);
 
-        var invoice = await db.Context.SalesInvoices.FirstOrDefaultAsync(i => i.Key == key)
+        // Com as linhas: a adoção compara o total da nota do SAP com o do documento.
+        var invoice = await db.Context.SalesInvoices.Include(i => i.Items).FirstOrDefaultAsync(i => i.Key == key)
             ?? throw new NotFoundException("Documento de saída não encontrado.");
 
         await EnsurePreconditionsAsync(invoice);
@@ -70,10 +76,12 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
         var reference = await log.FindDraftReferenceAsync(invoice.Key, draftEntry)
             ?? throw new DefaultException(NoDraftMessage);
 
+        // Antes da data: a nota de uma tentativa anterior existe no SAP, qualquer que seja o dia de hoje.
         var (requestKey, found) = await AdoptPreviousAsync(invoice, reference);
 
         if (found is null)
         {
+            await EnsureNewConversionAllowedAsync(invoice);
             requestKey = await log.OpenAsync(invoice.Key, SapRequestOperation.ConvertDraft, reference, userName);
             found = await ConvertAndFindAsync(invoice, requestKey.Value, draftEntry, reference);
         }
@@ -102,14 +110,23 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
         }
 
         if (invoice.SapDraftEntry is null)
+        {
+            // R18: nota digitada (faturado antes de ligar a filial, ou "Informar Nota Fiscal" no Pendente).
+            if (SapSalesInvoiceDraftService.HasManualTaxDocument(invoice))
+                throw new DefaultException(ManualTaxDocumentMessage);
             throw new DefaultException(NoDraftMessage);
+        }
 
         // Em qualquer NfeStatus, inclusive Rejeitada: depois da nota no SAP, rejeição é tratada pelo Fiscal no SAP.
         if (invoice.SapDocEntry is not null || invoice.NfeStatus != NfeStatus.None)
             throw new DefaultException(AlreadyIssuedMessage);
+    }
 
-        // Mesma conferência e mesmo texto do STANDALONE (NfeIssueServiceBase): hoje em Brasília, e a data gravada no
-        // fuso do servidor (o do relógio) convertida para Brasília.
+    /// <summary>Só para uma efetivação NOVA (a adoção da nota de tentativa anterior vem antes e não passa por aqui).</summary>
+    private async Task EnsureNewConversionAllowedAsync(SalesInvoice invoice)
+    {
+        // Mesma conferência do STANDALONE (NfeIssueServiceBase): hoje em Brasília, e a data gravada no fuso do servidor
+        // (o do relógio) convertida para Brasília. O texto é outro: em SAPB1 o Siagro não recalcula impostos.
         var brasilia = NfeIssueInputAssembler.BrasiliaZone;
         var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(clock.GetUtcNow(), brasilia).DateTime);
         DateOnly? invoiceDay = invoice.InvoiceDate is { } stored
@@ -119,8 +136,8 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
 
         if (invoiceDay != today)
             throw new DefaultException(
-                $"A data do documento ({invoiceDay:dd/MM/yyyy}) precisa ser a de hoje para emitir a NF-e: " +
-                "estorne a confirmação, altere a data e salve (os impostos são recalculados).");
+                $"A data do documento ({invoiceDay:dd/MM/yyyy}) precisa ser a de hoje para transmitir a NF-e: " +
+                "estorne a confirmação, altere a data e confirme de novo.");
 
         await new FiscalStockPeriodGuard(db).EnsureOpenAsync(invoice);
     }
@@ -229,7 +246,7 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
     {
         // Mesma gravação da adoção pela sincronização ("Atualizar situação"): um lugar só.
         await WarnRepeatedNumberAsync(db.Context, invoice, found, logger);
-        AdoptFoundInvoice(invoice, found, userName);
+        AdoptFoundInvoice(invoice, found, userName, logger);
 
         try
         {
@@ -258,9 +275,24 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
     /// <remarks>
     /// A nota achada pode ser uma original já cancelada no SAP (a busca a devolve se for a única). Grava assim mesmo:
     /// com SapDocEntry, a sincronização acompanha o cancelamento (CancelAfterNfeAsync). Cancelar não é daqui.
+    /// <para>
+    /// Total da nota diferente do total do documento (as linhas precisam estar carregadas): grava assim mesmo — a nota
+    /// existe — e marca a pendência para conferir no SAP. As limpezas automáticas de pendência comparam o próprio texto
+    /// delas e não a tiram.
+    /// </para>
     /// </remarks>
-    internal static void AdoptFoundInvoice(SalesInvoice invoice, SapDocumentResult found, string userName)
+    internal static void AdoptFoundInvoice(SalesInvoice invoice, SapDocumentResult found, string userName, ILogger logger)
     {
+        if (Math.Abs(found.DocTotal - invoice.GrandTotal) > SapSalesInvoiceDraftService.TotalTolerance)
+        {
+            var reason = TotalMismatchMessage(found.DocTotal, invoice.GrandTotal);
+            logger.LogWarning("Nota {DocEntry} do SAP adotada no documento {Key} com total divergente: {Reason}",
+                found.DocEntry, invoice.Key, reason);
+            invoice.SapCancelPending = true;
+            invoice.SapCancelPendingReason = reason;
+            invoice.SapCancelDetectedAt ??= DateTime.Now;
+        }
+
         invoice.SapDocEntry = found.DocEntry;
         invoice.SapDocNum = found.DocNum;
         invoice.TaxDocumentNumber = found.SequenceSerial is { } serial ? SapTaxDocumentFormat.Number(serial) : null;
@@ -271,6 +303,13 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
         invoice.UpdatedBy = userName;
         invoice.UpdatedAt = DateTime.Now;
     }
+
+    /// <summary>
+    /// Pendência da nota do SAP com total diferente do documento. Mesma formatação da recusa do total do esboço
+    /// (<c>C2</c> na cultura corrente, pt-BR no servidor).
+    /// </summary>
+    public static string TotalMismatchMessage(decimal sapTotal, decimal siagroTotal) =>
+        $"O total da nota no SAP ({sapTotal:C2}) difere do total do documento ({siagroTotal:C2}): confira a nota no SAP.";
 
     /// <summary>
     /// Número repetido na filial não impede: a nota já existe no SAP e o documento tem de apontar para ela. A trava

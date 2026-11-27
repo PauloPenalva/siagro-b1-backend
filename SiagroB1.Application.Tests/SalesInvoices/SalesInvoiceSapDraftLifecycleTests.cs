@@ -9,6 +9,7 @@ using SiagroB1.Application.Services.ShipmentReleases;
 using SiagroB1.Application.Tests.ShipmentLoads;
 using SiagroB1.Application.Tests.Support;
 using SiagroB1.Commons.Resources;
+using SiagroB1.Domain.Dtos.Sap;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
@@ -208,6 +209,135 @@ public class SalesInvoiceSapDraftLifecycleTests : IDisposable
         Assert.Equal(SapRequestOperation.CreateDraft, creation.Operation);
         Assert.Equal(SapRequestStatus.Succeeded, creation.Status);
         Assert.Equal(NewDraftEntry, creation.SapDraftEntry);
+    }
+
+    /// <summary>
+    /// F1 (R18): estornado e com a NF informada à mão no Pendente (ou faturado antes de a filial ser ligada), o documento
+    /// já tem a nota dele — um esboço viraria uma segunda nota no "Transmitir".
+    /// </summary>
+    [Theory]
+    [InlineData("4512", null)]
+    [InlineData(null, "43261112345678000195550010000045121000045120")]
+    public async Task Reconfirming_a_document_with_a_manually_informed_tax_document_creates_no_draft(string? number,
+        string? accessKey)
+    {
+        var invoice = await BilledAsync();
+        await Reverse(new Recorder(_s.Db)).ExecuteAsync(invoice.Key, "tester");
+        var pending = await _s.Db.Context.SalesInvoices.SingleAsync(i => i.Key == invoice.Key);
+        pending.TaxDocumentNumber = number;
+        pending.ChaveNFe = accessKey;
+        await _s.Db.SaveChangesAsync();
+
+        var db = new Recorder(_s.Db);
+        await Confirm(db).ExecuteAsync(invoice.Key, "tester");
+
+        Assert.Equal(["Begin", "Commit"], db.Log);
+        Assert.Single(_s.Sap.CreatedDrafts);
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
+        Assert.Null(saved.SapDraftEntry);
+        Assert.Equal(number, saved.TaxDocumentNumber);
+        Assert.Single(await _s.RequestsAsync(), r => r.Operation == SapRequestOperation.CreateDraft);
+    }
+
+    /// <summary>
+    /// F2 (R19): esboço FECHADO no SAP sem nota achada pela referência — alguém editou o Comments e adicionou a nota no
+    /// SAP. Apagar (404/204) devolveria o documento a Pendente com a nota viva e a reconfirmação criaria a segunda.
+    /// </summary>
+    [Fact]
+    public async Task Reversing_a_draft_closed_outside_siagro_without_an_invoice_found_is_refused()
+    {
+        var invoice = await BilledAsync();
+        _s.Sap.DraftStates[SapDraftBillingScenario.DraftEntry] = SapDraftState.Closed;
+        var db = new Recorder(_s.Db);
+
+        var e = await Assert.ThrowsAnyAsync<Exception>(() => Reverse(db).ExecuteAsync(invoice.Key, "tester"));
+
+        Assert.Equal(
+            "O esboço deste documento foi fechado no SAP fora do Siagro: confira no SAP se a nota foi lançada antes de estornar, cancelar ou excluir.",
+            e.Message);
+        Assert.Equal("Rollback", db.Log.Last());
+        Assert.Empty(_s.Sap.DeletedDrafts);
+        Assert.Equal(1, _s.Sap.InvoiceLookups);
+        Assert.Equal(SapDraftBillingScenario.DraftEntry, (await ReloadAsync(invoice.Key)).SapDraftEntry);
+        Assert.DoesNotContain(await _s.RequestsAsync(), r => r.Operation == SapRequestOperation.DeleteDraft);
+    }
+
+    [Fact]
+    public async Task Cancelling_a_draft_closed_whose_invoice_is_found_is_refused_with_update_status()
+    {
+        var invoice = await BilledAsync();
+        _s.Sap.DraftStates[SapDraftBillingScenario.DraftEntry] = SapDraftState.Closed;
+        _s.Sap.InvoiceByReference = new SapDocumentResult(SapInvoiceEntry, SapInvoiceEntry, SapDraftBillingScenario.Total,
+            198233, "1", []);
+        var db = new Recorder(_s.Db);
+
+        var e = await Assert.ThrowsAnyAsync<Exception>(() => Cancel(db).ExecuteAsync(invoice.Key, "tester"));
+
+        Assert.Equal("A nota fiscal deste documento já existe no SAP: use Atualizar situação.", e.Message);
+        Assert.Empty(_s.Sap.DeletedDrafts);
+    }
+
+    [Fact]
+    public async Task Reversing_a_draft_that_no_longer_exists_proceeds()
+    {
+        var invoice = await BilledAsync();
+        _s.Sap.DraftStates[SapDraftBillingScenario.DraftEntry] = SapDraftState.NotFound;
+        var db = new Recorder(_s.Db);
+
+        await Reverse(db).ExecuteAsync(invoice.Key, "tester");
+
+        Assert.Equal(["Begin", "Commit"], db.Log);
+        Assert.Equal([SapDraftBillingScenario.DraftEntry], _s.Sap.DeletedDrafts);
+        Assert.Null((await ReloadAsync(invoice.Key)).SapDraftEntry);
+        Assert.Equal(1, _s.Sap.DraftStateLookups);
+    }
+
+    [Fact]
+    public async Task Reversing_when_the_draft_state_cannot_be_read_is_refused()
+    {
+        var invoice = await BilledAsync();
+        _s.Sap.FailDraftStateWith = new DefaultException("Não foi possível falar com o SAP pela Service Layer (sem resposta).");
+        var db = new Recorder(_s.Db);
+
+        var e = await Assert.ThrowsAnyAsync<Exception>(() => Reverse(db).ExecuteAsync(invoice.Key, "tester"));
+
+        Assert.Equal(
+            "O SAP não confirmou a efetivação do esboço. Use Atualizar situação antes de estornar, cancelar ou excluir.",
+            e.Message);
+        Assert.Empty(_s.Sap.DeletedDrafts);
+    }
+
+    [Fact]
+    public async Task Reversing_clears_the_draft_closed_outside_pendency_once_the_draft_is_deleted()
+    {
+        var invoice = await BilledAsync();
+        invoice.SapCancelPending = true;
+        invoice.SapCancelPendingReason = SiagroB1.Application.Services.SAP.SapInvoiceSyncService.DraftClosedOutsideMessage;
+        await _s.Db.SaveChangesAsync();
+
+        await Reverse(new Recorder(_s.Db)).ExecuteAsync(invoice.Key, "tester");
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.False(saved.SapCancelPending);
+        Assert.Null(saved.SapCancelPendingReason);
+    }
+
+    /// <summary>F11: timeout ao apagar o esboço chega ao usuário como mensagem de negócio, não como erro 500.</summary>
+    [Fact]
+    public async Task Timeout_deleting_the_draft_fails_the_reversal_with_a_business_message()
+    {
+        var invoice = await BilledAsync();
+        _s.Sap.FailDeleteWith = new SapResultUnknownException("O SAP não respondeu a tempo; não se sabe se a gravação foi feita.");
+        var db = new Recorder(_s.Db);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Reverse(db).ExecuteAsync(invoice.Key, "tester"));
+
+        Assert.Equal("O SAP não respondeu ao apagar o esboço. Use Atualizar situação e tente de novo.", e.Message);
+        Assert.Equal("Rollback", db.Log.Last());
+        var deletion = (await _s.RequestsAsync()).Last();
+        Assert.Equal(SapRequestOperation.DeleteDraft, deletion.Operation);
+        Assert.Equal(SapRequestStatus.Unknown, deletion.Status);
     }
 
     [Fact]

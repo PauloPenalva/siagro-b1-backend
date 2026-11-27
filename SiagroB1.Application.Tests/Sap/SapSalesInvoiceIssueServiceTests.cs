@@ -389,17 +389,96 @@ public class SapSalesInvoiceIssueServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task Document_dated_yesterday_is_refused_with_the_standalone_message()
+    public async Task Document_dated_yesterday_is_refused_with_the_sapb1_message()
     {
         var invoice = await ConfirmedAsync(adjust: i => i.InvoiceDate = Today.AddDays(-1));
 
         var e = await Assert.ThrowsAsync<DefaultException>(() => Service().IssueAsync(invoice.Key, "tester", null));
 
+        // Em SAPB1 o Siagro não recalcula impostos: o texto do STANDALONE ("salve (os impostos são recalculados)") mentia.
         Assert.Equal(
-            "A data do documento (26/11/2026) precisa ser a de hoje para emitir a NF-e: estorne a confirmação, altere a data e salve (os impostos são recalculados).",
+            "A data do documento (26/11/2026) precisa ser a de hoje para transmitir a NF-e: estorne a confirmação, altere a data e confirme de novo.",
             e.Message);
         Assert.Empty(_s.Sap.ConvertedDrafts);
         Assert.Empty(await ConversionsAsync());
+    }
+
+    [Fact]
+    public async Task Yesterdays_document_with_an_unknown_conversion_whose_invoice_exists_is_adopted()
+    {
+        // F8: a nota da tentativa de ontem existe no SAP; mandar estornar seria pedir uma segunda nota.
+        var invoice = await ConfirmedAsync(adjust: i => i.InvoiceDate = Today.AddDays(-1));
+        var request = await _s.Log.OpenAsync(invoice.Key, SapRequestOperation.ConvertDraft, "A1B2C3D4E5F6", "tester");
+        await _s.Log.CloseAsync(request, SapRequestStatus.Unknown, DraftEntry, error: "timeout");
+        _s.Sap.InvoiceByReference = SapInvoice();
+
+        var outcome = await Service().IssueAsync(invoice.Key, "tester", null);
+
+        Assert.Empty(_s.Sap.ConvertedDrafts);
+        Assert.Equal(NfeStatus.Processing, outcome.NfeStatus);
+        Assert.Equal(InvoiceEntry, (await ReloadAsync(invoice.Key)).SapDocEntry);
+        Assert.Equal(SapRequestStatus.Succeeded, Assert.Single(await ConversionsAsync()).Status);
+    }
+
+    [Fact]
+    public async Task Yesterdays_document_without_a_previous_invoice_is_still_refused_before_converting()
+    {
+        var invoice = await ConfirmedAsync(adjust: i => i.InvoiceDate = Today.AddDays(-1));
+        var request = await _s.Log.OpenAsync(invoice.Key, SapRequestOperation.ConvertDraft, "A1B2C3D4E5F6", "tester");
+        await _s.Log.CloseAsync(request, SapRequestStatus.Failed, DraftEntry, error: "recusa");
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service().IssueAsync(invoice.Key, "tester", null));
+
+        Assert.StartsWith("A data do documento (26/11/2026) precisa ser a de hoje", e.Message);
+        Assert.Empty(_s.Sap.ConvertedDrafts);
+    }
+
+    [Fact]
+    public async Task Document_with_a_manually_informed_tax_document_and_no_draft_is_not_transmitted()
+    {
+        // F1 (R18): faturado antes de ligar a filial, ou "Informar Nota Fiscal" no Pendente.
+        var invoice = await ConfirmedAsync(adjust: i =>
+        {
+            i.SapDraftEntry = null;
+            i.TaxDocumentNumber = "4512";
+            i.TaxDocumentSeries = "1";
+        });
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service().IssueAsync(invoice.Key, "tester", null));
+
+        Assert.Equal("Este documento tem nota fiscal informada à mão e não é transmitido pelo Siagro.", e.Message);
+        Assert.Empty(_s.Sap.ConvertedDrafts);
+        Assert.Equal("4512", (await ReloadAsync(invoice.Key)).TaxDocumentNumber);
+    }
+
+    [Fact]
+    public async Task Invoice_whose_total_differs_is_stored_with_a_pendency()
+    {
+        // F4: a nota existe no SAP — grava, mas marca para conferir.
+        var invoice = await ConfirmedAsync();
+        _s.Sap.InvoiceAfterConvert = SapInvoice() with { DocTotal = SapDraftBillingScenario.Total + 7.5m };
+
+        await Service().IssueAsync(invoice.Key, "tester", null);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(InvoiceEntry, saved.SapDocEntry);
+        Assert.Equal(NfeStatus.Processing, saved.NfeStatus);
+        Assert.True(saved.SapCancelPending);
+        Assert.Equal(
+            $"O total da nota no SAP ({SapDraftBillingScenario.Total + 7.5m:C2}) difere do total do documento ({SapDraftBillingScenario.Total:C2}): confira a nota no SAP.",
+            saved.SapCancelPendingReason);
+        Assert.NotNull(saved.SapCancelDetectedAt);
+    }
+
+    [Fact]
+    public async Task Invoice_total_within_one_cent_sets_no_pendency()
+    {
+        var invoice = await ConfirmedAsync();
+        _s.Sap.InvoiceAfterConvert = SapInvoice() with { DocTotal = SapDraftBillingScenario.Total + 0.01m };
+
+        await Service().IssueAsync(invoice.Key, "tester", null);
+
+        Assert.False((await ReloadAsync(invoice.Key)).SapCancelPending);
     }
 
     [Fact]

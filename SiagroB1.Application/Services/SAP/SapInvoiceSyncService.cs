@@ -52,7 +52,14 @@ public class SapInvoiceStatus
 /// enquanto o esboço não foi efetivado, a adoção da nota criada no SAP ou a pendência do esboço que sumiu. O documento
 /// do vínculo manual antigo (<c>SapDocEntry</c> sem <c>SapDraftEntry</c>) segue o código de antes, sem mudança. As
 /// perguntas sobre o esboço vão pela Service Layer (<c>serviceLayer</c>/<c>requests</c>, opcionais): sem elas o ramo do
-/// esboço e a limpeza de órfãos não rodam.
+/// esboço e a limpeza de órfãos não rodam. Com a guarda de ambiente fechada (<c>WriteBlockReason</c>, ex.: CompanyDB
+/// diferente do banco lido por SQL) também não: a Service Layer responderia pela outra empresa.
+/// </para>
+/// <para>
+/// Esboço não efetivado que não é achado pela referência (nem nota nem esboço aberto) é lido pelo DocEntry (R19):
+/// fechado = efetivado/fechado fora do Siagro (pendência própria); inexistente = sumiu (pendência de estornar); aberto =
+/// o texto do <c>Comments</c> mudou, nada a fazer. Que o SAP devolve <c>bost_Close</c> para o esboço efetivado foi visto
+/// num experimento só (27/11): reconfirmar no teste real (B17).
 /// </para>
 /// </remarks>
 public class SapInvoiceSyncService(
@@ -65,7 +72,8 @@ public class SapInvoiceSyncService(
     ICompanyContext companyContext,
     ISapInvoiceSyncLock syncLock,
     ISapServiceLayerClient? serviceLayer = null,
-    SapDocumentRequestLog? requests = null)
+    SapDocumentRequestLog? requests = null,
+    SapServiceLayerOptions? serviceLayerOptions = null)
 {
     /// <summary>Resposta do "Sincronizar agora" quando outra execução da mesma empresa está em andamento.</summary>
     public const string BusyMessage = "Já existe uma sincronização em andamento. Tente novamente em instantes.";
@@ -84,6 +92,16 @@ public class SapInvoiceSyncService(
     /// <summary>Pendência do esboço não efetivado que não existe mais no SAP (nem virou nota).</summary>
     public const string VanishedDraftMessage =
         "O esboço deste documento não existe mais no SAP: estorne a confirmação e confirme de novo.";
+
+    /// <summary>Pendência do esboço FECHADO no SAP sem nota achada pela referência (efetivado/fechado fora do Siagro).</summary>
+    public const string DraftClosedOutsideMessage =
+        "O esboço deste documento foi fechado no SAP fora do Siagro: localize a nota no SAP.";
+
+    /// <summary>
+    /// Pendências do esboço não efetivado (sumiu / fechado fora do Siagro): saem quando a situação se resolve (esboço
+    /// achado aberto, nota adotada, esboço apagado pelo estorno). Comparação pelo texto exato: outra pendência fica.
+    /// </summary>
+    public static bool IsDraftPendency(string? reason) => reason is VanishedDraftMessage or DraftClosedOutsideMessage;
 
     /// <summary>Motivo gravado na autorização quando o add-on não informa um (texto do cStat 100 da SEFAZ).</summary>
     public const string AuthorizedReason = "Autorizado o uso da NF-e.";
@@ -174,6 +192,19 @@ public class SapInvoiceSyncService(
 
         var withServiceLayer = serviceLayer is not null && requests is not null;
 
+        // Guarda de ambiente fechada: a Service Layer pode estar apontada para outra empresa (CompanyDB diferente do
+        // SapDB) — perguntar a ela marcaria pendências falsas ou adotaria a nota errada. Um log por rodada.
+        if (withServiceLayer && serviceLayerOptions?.WriteBlockReason is { } blocked)
+        {
+            logger.LogWarning(
+                "Service Layer bloqueada pela guarda de ambiente: esboços e limpeza de órfãos ficam fora desta rodada. {Reason}",
+                blocked);
+            withServiceLayer = false;
+        }
+
+        // Conectividade ou login recusado nos esboços: a limpeza de órfãos também fica para a próxima rodada.
+        var serviceLayerDown = false;
+
         // Esboços primeiro: o documento cuja nota é adotada agora já tem a situação lida do add-on nesta rodada.
         if (withServiceLayer)
         {
@@ -188,8 +219,9 @@ public class SapInvoiceSyncService(
                     if (await SyncDraftAsync(drafts[i], interactive: false, ct) is { } unreachable)
                     {
                         logger.LogWarning(unreachable,
-                            "Service Layer indisponível: {Count} esboço(s) de documento de saída ficam para a próxima rodada.",
+                            "Service Layer indisponível: {Count} esboço(s) de documento de saída e a limpeza de órfãos ficam para a próxima rodada.",
                             drafts.Count - i);
+                        serviceLayerDown = true;
                         break;
                     }
                 }
@@ -232,7 +264,7 @@ public class SapInvoiceSyncService(
             }
         }
 
-        if (withServiceLayer)
+        if (withServiceLayer && !serviceLayerDown)
             await CleanOrphanDraftsAsync(ct);
 
         if (settings is null)
@@ -420,6 +452,11 @@ public class SapInvoiceSyncService(
         if (invoice is null || invoice.InvoiceStatus is not (InvoiceStatus.Pending or InvoiceStatus.Confirmed))
             return;
 
+        // Nunca troca uma pendência por outra em silêncio (ex.: a do total divergente da nota adotada).
+        if (invoice.SapCancelPending && invoice.SapCancelPendingReason is { } previous && previous != reason)
+            logger.LogWarning("Pendência SAP do documento {Key} substituída: \"{Previous}\" → \"{Reason}\".", key, previous,
+                reason);
+
         invoice.SapCancelPending = true;
         invoice.SapCancelPendingReason = reason.Length > ReasonMaxLength ? reason[..ReasonMaxLength] : reason;
         // A primeira detecção é a que vale para o usuário, mesmo que a recusa se repita.
@@ -540,6 +577,14 @@ public class SapInvoiceSyncService(
                 {
                     if (serviceLayer is null || requests is null)
                         throw new DefaultException(SapUnavailableMessage);
+
+                    // Mesma guarda da rodada: com a Service Layer de outra empresa a resposta não vale nada.
+                    if (serviceLayerOptions?.WriteBlockReason is { } blocked)
+                    {
+                        logger.LogWarning("Atualizar situação do documento {Key}: Service Layer bloqueada. {Reason}",
+                            invoiceKey, blocked);
+                        throw new DefaultException(SapUnavailableMessage);
+                    }
 
                     await SyncDraftAsync(new DraftOnlyInvoice(document.Key, draftEntry), interactive: true, ct);
                 }
@@ -767,23 +812,29 @@ public class SapInvoiceSyncService(
             await using var _ = emissionLock;
 
             var db = sp.GetRequiredService<AppDbContext>();
-            var invoice = await db.SalesInvoices.FirstOrDefaultAsync(x => x.Key == item.Key, ct);
+            // Com as linhas: a adoção compara o total da nota do SAP com o do documento.
+            var invoice = await db.SalesInvoices.Include(x => x.Items).FirstOrDefaultAsync(x => x.Key == item.Key, ct);
             if (invoice is null || invoice.InvoiceStatus != InvoiceStatus.Confirmed || invoice.SapDocEntry is not null
                 || invoice.SapDraftEntry != item.DraftEntry)
                 return;
 
             SapDocumentResult? found;
             SapDocumentResult? openDraft = null;
+            SapDraftState? state = null;
             try
             {
                 found = await serviceLayer!.FindInvoiceByReferenceAsync(reference, invoice.CardCode, ct);
                 if (found is null)
                     openDraft = await serviceLayer.FindDraftByReferenceAsync(reference, invoice.CardCode, ct);
+
+                // Nem nota nem esboço aberto pela referência: o DocEntry decide (R19) — o texto pode ter sido editado.
+                if (found is null && openDraft?.DocEntry != item.DraftEntry)
+                    state = await serviceLayer.GetDraftStateAsync(item.DraftEntry, ct);
             }
             catch (Exception e) when (!ct.IsCancellationRequested)
             {
                 // Sem resposta não há como saber se o esboço sumiu: nenhuma pendência, tenta na próxima rodada.
-                var connectivity = IsServiceLayerUnreachable(e);
+                var connectivity = SapServiceLayerError.StopsTheRound(e);
 
                 if (interactive)
                 {
@@ -805,8 +856,9 @@ public class SapInvoiceSyncService(
             if (found is not null)
             {
                 await SapSalesInvoiceIssueService.WarnRepeatedNumberAsync(db, invoice, found, logger);
-                SapSalesInvoiceIssueService.AdoptFoundInvoice(invoice, found, SyncUser);
+                // A pendência do esboço sai ANTES da adoção: a do total divergente, se houver, é gravada por ela e fica.
                 ClearVanishedDraftPendency(invoice);
+                SapSalesInvoiceIssueService.AdoptFoundInvoice(invoice, found, SyncUser, logger);
                 await db.SaveChangesAsync(ct);
 
                 logger.LogWarning("Nota {DocEntry} do documento {Key} adotada pela sincronização (referência {Reference}).",
@@ -815,39 +867,33 @@ public class SapInvoiceSyncService(
                 return;
             }
 
-            if (openDraft?.DocEntry == item.DraftEntry)
+            if (openDraft?.DocEntry == item.DraftEntry || state == SapDraftState.Open)
             {
+                if (state == SapDraftState.Open)
+                    logger.LogWarning(
+                        "Esboço {DraftEntry} do documento {Key} continua aberto no SAP, mas não é achado pela referência {Reference} (Comments editado?).",
+                        item.DraftEntry, item.Key, reference);
+
                 if (ClearVanishedDraftPendency(invoice))
                     await db.SaveChangesAsync(ct);
                 return;
             }
 
             // O documento continua como está (Confirmado, com o esboço): quem resolve é o usuário.
-            await MarkCancelPendingAsync(db, item.Key, VanishedDraftMessage, ct);
+            await MarkCancelPendingAsync(db, item.Key,
+                state == SapDraftState.Closed ? DraftClosedOutsideMessage : VanishedDraftMessage, ct);
         });
 
         return unreachable;
     }
 
     /// <summary>
-    /// Falha de conectividade ou de resultado desconhecido da Service Layer (vale para a rodada inteira), em oposição a
-    /// um erro ligado a um documento. A Service Layer traduz a leitura sem resposta e o 5xx sem texto em
-    /// <see cref="DefaultException"/> com mensagens próprias; a configuração ausente também (até a leitura recusa).
+    /// A pendência do esboço (sumido ou fechado fora do Siagro) some quando o esboço volta a ser achado aberto ou a nota
+    /// dele é adotada. Só ela: outra pendência (ex.: total divergente) fica.
     /// </summary>
-    private static bool IsServiceLayerUnreachable(Exception e) => e switch
-    {
-        SapResultUnknownException or HttpRequestException or TimeoutException or OperationCanceledException
-            or IOException => true,
-        DefaultException d => d.Message.StartsWith(SapServiceLayerError.NoResponseMessage, StringComparison.Ordinal)
-                              || d.Message.StartsWith(SapServiceLayerError.ServiceFailedPrefix, StringComparison.Ordinal)
-                              || d.Message.StartsWith(SapServiceLayerOptions.NotConfiguredPrefix, StringComparison.Ordinal),
-        _ => false,
-    };
-
-    /// <summary>A pendência do esboço sumido some quando o esboço (ou a nota dele) volta a ser achado.</summary>
     private static bool ClearVanishedDraftPendency(SalesInvoice invoice)
     {
-        if (!invoice.SapCancelPending || invoice.SapCancelPendingReason != VanishedDraftMessage)
+        if (!invoice.SapCancelPending || !IsDraftPendency(invoice.SapCancelPendingReason))
             return false;
 
         invoice.SapCancelPending = false;

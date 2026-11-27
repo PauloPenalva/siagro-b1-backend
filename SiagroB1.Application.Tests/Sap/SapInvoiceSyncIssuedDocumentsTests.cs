@@ -115,11 +115,11 @@ public class SapInvoiceSyncIssuedDocumentsTests
     }
 
     private SapInvoiceSyncService Service(ISapFiscalDocumentSource? fiscal = null, bool withServiceLayer = true,
-        ISapServiceLayerClient? serviceLayer = null) =>
+        ISapServiceLayerClient? serviceLayer = null, SapServiceLayerOptions? options = null) =>
         new(new AppDbContext(TestDb.Options(_dbName)), _sap, fiscal ?? new FakeFiscal(),
             _provider.GetRequiredService<IServiceScopeFactory>(), _clock, NullLogger<SapInvoiceSyncService>.Instance,
             new FakeCompanyContext(), _lock,
-            withServiceLayer ? serviceLayer ?? _serviceLayer : null, withServiceLayer ? _requests : null);
+            withServiceLayer ? serviceLayer ?? _serviceLayer : null, withServiceLayer ? _requests : null, options);
 
     /// <summary>
     /// Chave de acesso: cUF(2) AAMM(4) CNPJ(14) mod(2) série(3) nNF(9) tpEmis(1) cNF(8) cDV(1).
@@ -154,8 +154,11 @@ public class SapInvoiceSyncIssuedDocumentsTests
         return invoice;
     }
 
-    /// <summary>Documento Confirmado com esboço ainda não efetivado, e o pedido que criou o esboço.</summary>
-    private async Task<SalesInvoice> SeedDraftOnlyAsync()
+    /// <summary>
+    /// Documento Confirmado com esboço ainda não efetivado, e o pedido que criou o esboço. <paramref name="withItem"/>:
+    /// uma linha de total 100,00 (o mesmo da nota de <see cref="SapInvoiceResult"/>).
+    /// </summary>
+    private async Task<SalesInvoice> SeedDraftOnlyAsync(bool withItem = false)
     {
         var invoice = new SalesInvoice
         {
@@ -166,6 +169,11 @@ public class SapInvoiceSyncIssuedDocumentsTests
             InvoiceStatus = InvoiceStatus.Confirmed,
             SapDraftEntry = DraftEntry,
         };
+        if (withItem)
+            invoice.AddItem(new SalesInvoiceItem
+            {
+                Key = Guid.NewGuid(), ItemCode = "SOJA", UnitOfMeasureCode = "KG", Quantity = 10m, UnitPrice = 10m,
+            });
         _context.SalesInvoices.Add(invoice);
         await _context.SaveChangesAsync();
 
@@ -591,6 +599,161 @@ public class SapInvoiceSyncIssuedDocumentsTests
         await Service().ExecuteAsync(CancellationToken.None);
 
         Assert.Equal(1, _serviceLayer.InvoiceLookups);
+    }
+
+    // ---------- F2 (R19): esboço lido pelo DocEntry ----------
+
+    [Fact]
+    public async Task Draft_closed_in_sap_without_an_invoice_found_marks_its_own_pendency()
+    {
+        // Comments editado no SAP e o esboço adicionado lá: a referência não acha nada, o DocEntry diz fechado.
+        var invoice = await SeedDraftOnlyAsync();
+        _serviceLayer.DraftStates[DraftEntry] = SapDraftState.Closed;
+
+        await Service().ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.True(saved.SapCancelPending);
+        Assert.Equal("O esboço deste documento foi fechado no SAP fora do Siagro: localize a nota no SAP.",
+            saved.SapCancelPendingReason);
+        Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
+        Assert.Null(saved.SapDocEntry);
+        Assert.Empty(_serviceLayer.DeletedDrafts);
+    }
+
+    [Fact]
+    public async Task Draft_still_open_by_doc_entry_but_not_by_reference_is_left_alone_and_clears_the_draft_pendency()
+    {
+        var invoice = await SeedDraftOnlyAsync();
+        var tracked = await _context.SalesInvoices.SingleAsync(x => x.Key == invoice.Key);
+        tracked.SapCancelPending = true;
+        tracked.SapCancelPendingReason = VanishedDraft;
+        await _context.SaveChangesAsync();
+        _serviceLayer.DraftStates[DraftEntry] = SapDraftState.Open;
+
+        await Service().ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.False(saved.SapCancelPending);
+        Assert.Null(saved.SapCancelPendingReason);
+        Assert.Null(saved.SapDocEntry);
+        Assert.Equal(1, _serviceLayer.DraftStateLookups);
+    }
+
+    [Fact]
+    public async Task Closed_draft_pendency_is_cleared_when_the_invoice_is_adopted()
+    {
+        var invoice = await SeedDraftOnlyAsync(withItem: true);
+        var tracked = await _context.SalesInvoices.SingleAsync(x => x.Key == invoice.Key);
+        tracked.SapCancelPending = true;
+        tracked.SapCancelPendingReason = SapInvoiceSyncService.DraftClosedOutsideMessage;
+        await _context.SaveChangesAsync();
+        _serviceLayer.InvoiceByReference = SapInvoiceResult();
+
+        await Service().ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(InvoiceEntry, saved.SapDocEntry);
+        Assert.False(saved.SapCancelPending);
+    }
+
+    // ---------- F4: total da nota adotada ----------
+
+    [Fact]
+    public async Task Adopted_invoice_whose_total_differs_keeps_a_pendency_that_the_next_round_does_not_clear()
+    {
+        var invoice = await SeedDraftOnlyAsync(withItem: true);
+        _serviceLayer.InvoiceByReference = SapInvoiceResult() with { DocTotal = 112.34m };
+        await AddSapInvoiceAsync();
+
+        await Service().ExecuteAsync(CancellationToken.None, force: true);
+
+        var expected = $"O total da nota no SAP ({112.34m:C2}) difere do total do documento ({100m:C2}): confira a nota no SAP.";
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(InvoiceEntry, saved.SapDocEntry);
+        Assert.Equal(NfeStatus.Processing, saved.NfeStatus);
+        Assert.True(saved.SapCancelPending);
+        Assert.Equal(expected, saved.SapCancelPendingReason);
+
+        // Rodada seguinte: o documento já tem a nota (ramo do emitido); nenhuma limpeza automática tira esta pendência.
+        await Service().ExecuteAsync(CancellationToken.None, force: true);
+
+        saved = await ReloadAsync(invoice.Key);
+        Assert.True(saved.SapCancelPending);
+        Assert.Equal(expected, saved.SapCancelPendingReason);
+    }
+
+    [Fact]
+    public async Task Adopted_invoice_with_the_same_total_sets_no_pendency()
+    {
+        var invoice = await SeedDraftOnlyAsync(withItem: true);
+        _serviceLayer.InvoiceByReference = SapInvoiceResult();
+
+        await Service().ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(InvoiceEntry, saved.SapDocEntry);
+        Assert.False(saved.SapCancelPending);
+    }
+
+    // ---------- F7 / F9: guarda de ambiente e login recusado ----------
+
+    [Fact]
+    public async Task Blocked_environment_guard_skips_drafts_and_orphan_cleaner()
+    {
+        // CompanyDB diferente do banco lido por SQL: a Service Layer responderia pela outra empresa.
+        var invoice = await SeedDraftOnlyAsync();
+        var otherCompany = new SapServiceLayerOptions("https://sap:50000/b1s/v1/", "SBO_PROD", "manager", "secret", false,
+            "SBO_TEST");
+
+        await Service(options: otherCompany).ExecuteAsync(CancellationToken.None, force: true);
+
+        Assert.Equal(0, _serviceLayer.InvoiceLookups);
+        Assert.Equal(0, _serviceLayer.DraftStateLookups);
+        Assert.False((await ReloadAsync(invoice.Key)).SapCancelPending);
+    }
+
+    [Fact]
+    public async Task Blocked_environment_guard_refuses_refresh_of_a_draft_only_document()
+    {
+        var invoice = await SeedDraftOnlyAsync();
+        var otherCompany = new SapServiceLayerOptions("https://sap:50000/b1s/v1/", "SBO_PROD", "manager", "secret", false,
+            "SBO_TEST");
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service(options: otherCompany).RefreshOneAsync(invoice.Key));
+
+        Assert.Equal(SapInvoiceSyncService.SapUnavailableMessage, e.Message);
+        Assert.Equal(0, _serviceLayer.InvoiceLookups);
+    }
+
+    [Fact]
+    public async Task Writable_environment_guard_still_checks_drafts()
+    {
+        var invoice = await SeedDraftOnlyAsync();
+
+        await Service(options: WritableServiceLayer).ExecuteAsync(CancellationToken.None, force: true);
+
+        Assert.Equal(VanishedDraft, (await ReloadAsync(invoice.Key)).SapCancelPendingReason);
+    }
+
+    [Fact]
+    public async Task Refused_login_stops_the_draft_round_and_skips_the_orphan_cleaner()
+    {
+        await SeedDraftOnlyAsync();
+        await SeedDraftOnlyAsync();
+        _serviceLayer.FailFindInvoiceWith = SapServiceLayerError.LoginRefused("Invalid login credential");
+        // Órfão que a limpeza apagaria se rodasse.
+        var orphan = await _requests.OpenAsync(Guid.NewGuid(), SapRequestOperation.CreateDraft, "0FF0FF0FF0FF", "tester");
+        await _requests.CloseAsync(orphan, SapRequestStatus.Succeeded, draftEntry: 131999);
+        var row = await _context.SapDocumentRequests.SingleAsync(r => r.Key == orphan);
+        row.CreatedAt = _clock.GetLocalNow().DateTime.AddMinutes(-20);
+        await _context.SaveChangesAsync();
+        _serviceLayer.DraftByReference = new SapDocumentResult(131999, null, 100m, null, null, []);
+
+        await Service().ExecuteAsync(CancellationToken.None, force: true);
+
+        Assert.Equal(1, _serviceLayer.InvoiceLookups);
+        Assert.Empty(_serviceLayer.DeletedDrafts);
     }
 
     /// <summary>Service Layer que falha só na primeira busca de nota; o resto vai para a de mentira.</summary>

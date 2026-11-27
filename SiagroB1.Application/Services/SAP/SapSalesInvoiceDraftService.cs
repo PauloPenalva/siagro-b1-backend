@@ -25,6 +25,16 @@ namespace SiagroB1.Application.Services.SAP;
 /// depois dele, <see cref="CompensateAsync"/> apaga exatamente esse esboço, sem depender do estado desfeito pelo
 /// rollback. Esboço que já existia antes da operação nunca é compensado.
 /// </para>
+/// <para>
+/// Documento com nota fiscal informada à mão (número ou chave preenchidos sem esboço: faturado antes de a filial ser
+/// ligada, ou estornado e com "Informar Nota Fiscal" no Pendente) fica fora do envio ao SAP (R18): não ganha esboço.
+/// </para>
+/// <para>
+/// Antes de apagar o esboço (estorno, cancelamento, exclusão) a situação dele é lida pelo DocEntry (R19): fechado no SAP
+/// sem nota achada pela referência é esboço efetivado/fechado fora do Siagro (alguém pode ter editado o <c>Comments</c>),
+/// e a exclusão é recusada. Que o SAP devolve <c>bost_Close</c> para o esboço efetivado foi visto num experimento só
+/// (27/11): reconfirmar no teste real (B17).
+/// </para>
 /// </remarks>
 public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, ISapServiceLayerClient sap,
     SapDocumentRequestLog log, ILogger<SapSalesInvoiceDraftService> logger,
@@ -42,6 +52,10 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
     public async Task CreateAsync(SalesInvoice invoice, string userName)
     {
         if (invoice.SapDraftEntry is not null || !gate.IsSapB1 || !await gate.IsActiveForDocumentAsync(invoice))
+            return;
+
+        // R18: nota informada à mão — o documento já tem a nota dele; um esboço viraria uma segunda nota no "Transmitir".
+        if (HasManualTaxDocument(invoice))
             return;
 
         SapSalesInvoiceDraftBuilder.EnsureSupported(invoice, await ContractCurrencyAsync(invoice));
@@ -114,6 +128,7 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
 
         var draftReference = await log.FindDraftReferenceAsync(invoice.Key, draftEntry);
         var ambiguous = await EnsureNoAmbiguousConversionAsync(invoice, draftEntry, draftReference);
+        await EnsureDraftNotClosedOutsideAsync(invoice, draftEntry, draftReference);
 
         var reference = draftReference ?? SapDocumentRequestLog.NewReference();
         var requestKey = await log.OpenAsync(invoice.Key, SapRequestOperation.DeleteDraft, reference, userName);
@@ -122,10 +137,18 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         {
             await sap.DeleteDraftAsync(draftEntry);
         }
+        catch (SapResultUnknownException e)
+        {
+            // O esboço pode ter sido apagado ou não: o pedido fica Unknown e o usuário recebe mensagem de negócio. O
+            // "Atualizar situação" (esboço sumido → pendência) e o estorno de novo (404 = apagado) resolvem.
+            logger.LogWarning(e, "Resultado desconhecido ao apagar o esboço {DraftEntry} do documento {Key}.", draftEntry,
+                invoice.Key);
+            await CloseQuietlyAsync(requestKey, SapRequestStatus.Unknown, draftEntry, e.Message);
+            throw new DefaultException(DeleteUnknownMessage);
+        }
         catch (Exception e)
         {
-            var status = e is SapResultUnknownException ? SapRequestStatus.Unknown : SapRequestStatus.Failed;
-            await CloseQuietlyAsync(requestKey, status, draftEntry, e.Message);
+            await CloseQuietlyAsync(requestKey, SapRequestStatus.Failed, draftEntry, e.Message);
             throw;
         }
 
@@ -135,8 +158,8 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         invoice.SapDraftEntry = null;
 
         // A pendência "o esboço não existe mais" (sincronização, B12) é resolvida justamente por este estorno/
-        // cancelamento/exclusão. Só ela: outra pendência do documento fica.
-        if (invoice.SapCancelPending && invoice.SapCancelPendingReason == SapInvoiceSyncService.VanishedDraftMessage)
+        // cancelamento/exclusão. Só ela (e a do esboço fechado fora do Siagro): outra pendência do documento fica.
+        if (invoice.SapCancelPending && SapInvoiceSyncService.IsDraftPendency(invoice.SapCancelPendingReason))
         {
             invoice.SapCancelPending = false;
             invoice.SapCancelPendingReason = null;
@@ -162,6 +185,61 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
     public const string TransmittingMessage = "A NF-e deste documento está sendo transmitida. Aguarde e tente de novo.";
 
     public const string LockUnavailableMessage = "Não foi possível obter a trava de emissão deste documento. Tente de novo.";
+
+    public const string DraftClosedOutsideMessage =
+        "O esboço deste documento foi fechado no SAP fora do Siagro: confira no SAP se a nota foi lançada antes de " +
+        "estornar, cancelar ou excluir.";
+
+    public const string DeleteUnknownMessage = "O SAP não respondeu ao apagar o esboço. Use Atualizar situação e tente de novo.";
+
+    /// <summary>Nota fiscal informada à mão (número ou chave) — R18: fora do envio ao SAP pelo Siagro.</summary>
+    public static bool HasManualTaxDocument(SalesInvoice invoice) =>
+        !string.IsNullOrWhiteSpace(invoice.TaxDocumentNumber) || !string.IsNullOrWhiteSpace(invoice.ChaveNFe);
+
+    /// <summary>
+    /// R19: o elo esboço → nota pelo DocEntry, sem depender do texto do <c>Comments</c>. Esboço FECHADO no SAP: se a nota
+    /// é achada pela referência, "já existe no SAP"; se não, foi efetivado/fechado fora do Siagro — apagar devolveria o
+    /// documento a Pendente com a nota viva no SAP. Inexistente (404) ou aberto: a exclusão segue como sempre. Sem
+    /// resposta do SAP, nada se apaga.
+    /// </summary>
+    private async Task EnsureDraftNotClosedOutsideAsync(SalesInvoice invoice, int draftEntry, string? draftReference)
+    {
+        SapDraftState state;
+        try
+        {
+            state = await sap.GetDraftStateAsync(draftEntry);
+        }
+        catch (Exception e)
+        {
+            logger.LogError(e, "Falha ao ler a situação do esboço {DraftEntry} do documento {Key}.", draftEntry, invoice.Key);
+            throw new DefaultException(ConversionUnconfirmedMessage);
+        }
+
+        if (state != SapDraftState.Closed)
+            return;
+
+        SapDocumentResult? converted = null;
+        if (draftReference is not null)
+        {
+            try
+            {
+                converted = await sap.FindInvoiceByReferenceAsync(draftReference, invoice.CardCode!);
+            }
+            catch (Exception e)
+            {
+                logger.LogError(e, "Esboço {DraftEntry} fechado no SAP; a busca da nota {Reference} falhou.", draftEntry,
+                    draftReference);
+                throw new DefaultException(ConversionUnconfirmedMessage);
+            }
+        }
+
+        if (converted is not null)
+            throw new DefaultException(ConvertedInvoiceExistsMessage);
+
+        logger.LogError("Esboço {DraftEntry} do documento {Key} fechado no SAP sem nota achada pela referência {Reference}.",
+            draftEntry, invoice.Key, draftReference);
+        throw new DefaultException(DraftClosedOutsideMessage);
+    }
 
     /// <summary>
     /// Tempo mínimo desde a última gravação do pedido de efetivação incerto para aceitar "esboço aberto ⇒ a efetivação
