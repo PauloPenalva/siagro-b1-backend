@@ -298,4 +298,19 @@ public class SalesInvoicesNfeCorrectionServiceTests
         Assert.StartsWith("A SEFAZ informou evento duplicado, mas a consulta não trouxe a carta nº 1:", ex.Message);
         Assert.False(await scenario.Db.Context.SalesInvoiceNfeCorrections.AnyAsync());
     }
+
+    [Fact]
+    public async Task Document_issued_through_sap_gets_no_correction_letter_from_siagro()
+    {
+        var (scenario, sefaz) = await AuthorizedAsync();
+        (await scenario.Db.Context.SalesInvoices.SingleAsync(x => x.Key == scenario.InvoiceKey)).SapDraftEntry = 77;
+        await scenario.Db.SaveChangesAsync();
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            SalesCorrection(scenario.Db, sefaz).ExecuteAsync(scenario.InvoiceKey, Text, "tester"));
+
+        Assert.Equal("A NF-e deste documento foi emitida pelo SAP: cancele ou corrija a nota no SAP.", ex.Message);
+        Assert.Empty(sefaz.CorrectionRequests);
+        Assert.False(await scenario.Db.Context.SalesInvoiceNfeCorrections.AnyAsync());
+    }
 }
