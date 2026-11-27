@@ -149,6 +149,10 @@ switch (erp.ToUpper().Trim())
         // Esboço da nota de saída no SAP ao faturar (GAC-1226 parte B). O registro de pedidos grava por escopo
         // próprio (sobrevive ao rollback do faturamento), repetindo a empresa do escopo corrente.
         builder.Services.AddScoped<SiagroB1.Application.Services.SAP.SapDocumentRequestLog>();
+
+        // Limpeza dos esboços órfãos no SAP: a sincronização a chama no fim de cada rodada (a sincronização recebe a
+        // Service Layer e o registro de pedidos pelos parâmetros opcionais do construtor, registrados aqui).
+        builder.Services.AddScoped<SiagroB1.Application.Services.SAP.SapDraftOrphanCleaner>();
         builder.Services.AddScoped<SiagroB1.Application.Services.SalesInvoices.ISalesInvoiceErpDraft,
             SiagroB1.Application.Services.SAP.SapSalesInvoiceDraftService>();
 

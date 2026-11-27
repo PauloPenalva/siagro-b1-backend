@@ -64,6 +64,18 @@ public class SapIssuanceEdmTests
     }
 
     [Fact]
+    public void SalesInvoicesRefreshSapStatus_takes_the_key_and_returns_the_nfe_outcome()
+    {
+        var action = Model().SchemaElements.OfType<IEdmAction>().Single(a => a.Name == "SalesInvoicesRefreshSapStatus");
+
+        var key = Assert.Single(action.Parameters);
+        Assert.Equal("Key", key.Name);
+        Assert.Equal("Edm.Guid", key.Type.FullName());
+        Assert.EndsWith("NfeIssueOutcomeDto", action.ReturnType.FullName());
+        Assert.False(action.IsBound);
+    }
+
+    [Fact]
     public void SalesInvoicesSapLastError_is_a_function_taking_the_key_and_returning_string()
     {
         var function = Model().SchemaElements.OfType<IEdmFunction>().Single(f => f.Name == "SalesInvoicesSapLastError");

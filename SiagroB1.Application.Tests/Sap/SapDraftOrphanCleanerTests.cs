@@ -1,0 +1,266 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using SiagroB1.Application.Services.SAP;
+using SiagroB1.Application.Tests.Support;
+using SiagroB1.Domain.Dtos.Sap;
+using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
+using SiagroB1.Domain.Interfaces;
+using SiagroB1.Infra.Companies;
+using SiagroB1.Infra.Context;
+using SiagroB1.Infra.Sap;
+
+namespace SiagroB1.Application.Tests.Sap;
+
+/// <summary>
+/// Limpeza dos esboços órfãos do SAP (GAC-1226 parte B, B12): esboço criado pelo faturamento cujo documento não
+/// existe (faturamento desfeito com a compensação falhando, timeout, queda do processo). Nunca apaga o esboço de um
+/// faturamento em andamento (15 minutos), nem o esboço atual de um documento, nem um esboço que virou nota.
+/// </summary>
+public class SapDraftOrphanCleanerTests
+{
+    private const int DraftEntry = 131416;
+
+    private readonly string _dbName = Guid.NewGuid().ToString();
+    private readonly ServiceProvider _provider;
+    private readonly FakeSapServiceLayerClient _sap = new();
+    private readonly SapDocumentRequestLog _log;
+
+    private static readonly DateTime Now = new(2026, 11, 27, 9, 0, 0);
+
+    public SapDraftOrphanCleanerTests()
+    {
+        var services = new ServiceCollection();
+        services.AddScoped(_ => new AppDbContext(TestDb.Options(_dbName)));
+        services.AddScoped<ICompanyContext>(_ => new FakeCompanyContext());
+        _provider = services.BuildServiceProvider();
+        _log = new SapDocumentRequestLog(_provider.GetRequiredService<IServiceScopeFactory>(), new FakeCompanyContext());
+    }
+
+    /// <summary>Relógio cujo horário local é <see cref="Now"/> (o registro grava CreatedAt em horário local).</summary>
+    private sealed class LocalClock : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => new(DateTime.SpecifyKind(Now.AddHours(3), DateTimeKind.Utc));
+        public override TimeZoneInfo LocalTimeZone { get; } =
+            TimeZoneInfo.CreateCustomTimeZone("test-local", TimeSpan.FromHours(-3), "test-local", "test-local");
+    }
+
+    private static readonly SapServiceLayerOptions Writable =
+        new("https://sap:50000/b1s/v1/", "SBO_TEST", "manager", "secret", false, "SBO_TEST");
+
+    private SapDraftOrphanCleaner Cleaner(ISapServiceLayerClient? sap = null, SapServiceLayerOptions? options = null) =>
+        new(new AppDbContext(TestDb.Options(_dbName)), sap ?? _sap, _log, new LocalClock(),
+            NullLogger<SapDraftOrphanCleaner>.Instance, options ?? Writable);
+
+    private async Task<SapDocumentRequest> AddRequestAsync(int ageMinutes, SapRequestStatus status = SapRequestStatus.Succeeded,
+        int? draftEntry = DraftEntry, Guid? documentKey = null, string reference = "A1B2C3D4E5F6",
+        SapRequestOperation operation = SapRequestOperation.CreateDraft)
+    {
+        await using var db = new AppDbContext(TestDb.Options(_dbName));
+        var request = new SapDocumentRequest
+        {
+            DocumentType = SapRequestDocumentType.SalesInvoice,
+            DocumentKey = documentKey ?? Guid.NewGuid(),
+            Operation = operation,
+            Reference = reference,
+            Status = status,
+            SapDraftEntry = draftEntry,
+            CreatedBy = "tester",
+            CreatedAt = Now.AddMinutes(-ageMinutes),
+        };
+        db.SapDocumentRequests.Add(request);
+        await db.SaveChangesAsync();
+        return request;
+    }
+
+    private async Task<SalesInvoice> AddDocumentAsync(int? draftEntry, int? docEntry = null)
+    {
+        await using var db = new AppDbContext(TestDb.Options(_dbName));
+        var invoice = new SalesInvoice
+        {
+            Key = Guid.NewGuid(), CardCode = "C0001", BranchCode = "3", InvoiceNumber = "DS000001",
+            InvoiceStatus = InvoiceStatus.Confirmed, SapDraftEntry = draftEntry, SapDocEntry = docEntry,
+        };
+        db.SalesInvoices.Add(invoice);
+        await db.SaveChangesAsync();
+        return invoice;
+    }
+
+    private async Task<List<SapDocumentRequest>> RequestsAsync()
+    {
+        await using var db = new AppDbContext(TestDb.Options(_dbName));
+        return await db.SapDocumentRequests.AsNoTracking().ToListAsync();
+    }
+
+    private static SapDocumentResult Draft(int entry = DraftEntry) => new(entry, null, 100m, null, null, []);
+
+    [Fact]
+    public async Task Orphan_draft_is_deleted_once()
+    {
+        var request = await AddRequestAsync(ageMinutes: 20);
+        _sap.DraftByReference = Draft();
+
+        await Cleaner().ExecuteAsync(CancellationToken.None);
+        await Cleaner().ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal([DraftEntry], _sap.DeletedDrafts);
+        Assert.Equal(1, _sap.InvoiceLookups);
+        var deletion = Assert.Single(await RequestsAsync(), r => r.Operation == SapRequestOperation.DeleteDraft);
+        Assert.Equal(SapRequestStatus.Succeeded, deletion.Status);
+        Assert.Equal(request.Reference, deletion.Reference);
+        Assert.Equal(request.DocumentKey, deletion.DocumentKey);
+        Assert.Equal(DraftEntry, deletion.SapDraftEntry);
+    }
+
+    [Fact]
+    public async Task Draft_of_a_billing_still_in_flight_is_not_deleted()
+    {
+        await AddRequestAsync(ageMinutes: 1);
+        await AddRequestAsync(ageMinutes: 1, SapRequestStatus.Pending, draftEntry: null, reference: "000000000001");
+        _sap.DraftByReference = Draft();
+
+        await Cleaner().ExecuteAsync(CancellationToken.None);
+
+        Assert.Empty(_sap.DeletedDrafts);
+        Assert.Equal(0, _sap.InvoiceLookups);
+    }
+
+    [Fact]
+    public async Task Draft_that_became_an_invoice_is_never_deleted()
+    {
+        var request = await AddRequestAsync(ageMinutes: 20);
+        _sap.InvoiceByReference = new SapDocumentResult(310026, 310026, 100m, 198233, "1", []);
+        _sap.DraftByReference = Draft();
+
+        await Cleaner().ExecuteAsync(CancellationToken.None);
+        await Cleaner().ExecuteAsync(CancellationToken.None);
+
+        Assert.Empty(_sap.DeletedDrafts);
+        Assert.Equal(1, _sap.InvoiceLookups);
+        var row = (await RequestsAsync()).Single(r => r.Key == request.Key);
+        Assert.Equal(310026, row.SapDocEntry);
+        Assert.Contains("sem documento no Siagro", row.LastError);
+    }
+
+    [Fact]
+    public async Task Current_draft_of_an_existing_document_is_never_looked_up()
+    {
+        var document = await AddDocumentAsync(DraftEntry);
+        await AddRequestAsync(ageMinutes: 60, documentKey: document.Key);
+        _sap.DraftByReference = Draft();
+
+        await Cleaner().ExecuteAsync(CancellationToken.None);
+
+        Assert.Empty(_sap.DeletedDrafts);
+        Assert.Equal(0, _sap.InvoiceLookups);
+    }
+
+    [Fact]
+    public async Task Draft_already_deleted_by_the_reversal_is_not_looked_up_again()
+    {
+        var document = await AddDocumentAsync(draftEntry: null);
+        await AddRequestAsync(ageMinutes: 60, documentKey: document.Key);
+        await AddRequestAsync(ageMinutes: 30, documentKey: document.Key, operation: SapRequestOperation.DeleteDraft);
+
+        await Cleaner().ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal(0, _sap.InvoiceLookups);
+    }
+
+    [Fact]
+    public async Task Pending_request_whose_draft_exists_in_sap_is_deleted()
+    {
+        // R12: queda do processo entre a resposta do SAP e o fechamento do pedido — o esboço existe sem o Siagro saber.
+        await AddRequestAsync(ageMinutes: 20, SapRequestStatus.Pending, draftEntry: null);
+        _sap.DraftByReference = Draft(131500);
+
+        await Cleaner().ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal([131500], _sap.DeletedDrafts);
+    }
+
+    [Fact]
+    public async Task Unknown_request_of_the_documents_current_draft_is_kept_and_completed()
+    {
+        var document = await AddDocumentAsync(DraftEntry);
+        var request = await AddRequestAsync(ageMinutes: 20, SapRequestStatus.Unknown, draftEntry: null, documentKey: document.Key);
+        _sap.DraftByReference = Draft();
+
+        await Cleaner().ExecuteAsync(CancellationToken.None);
+        await Cleaner().ExecuteAsync(CancellationToken.None);
+
+        Assert.Empty(_sap.DeletedDrafts);
+        Assert.Equal(1, _sap.InvoiceLookups);
+        var row = (await RequestsAsync()).Single(r => r.Key == request.Key);
+        Assert.Equal(SapRequestStatus.Succeeded, row.Status);
+        Assert.Equal(DraftEntry, row.SapDraftEntry);
+    }
+
+    [Fact]
+    public async Task Nothing_in_sap_marks_the_request_resolved()
+    {
+        var request = await AddRequestAsync(ageMinutes: 20, SapRequestStatus.Unknown, draftEntry: null);
+
+        await Cleaner().ExecuteAsync(CancellationToken.None);
+        await Cleaner().ExecuteAsync(CancellationToken.None);
+
+        Assert.Empty(_sap.DeletedDrafts);
+        Assert.Equal(1, _sap.InvoiceLookups);
+        Assert.Equal(SapRequestStatus.Failed, (await RequestsAsync()).Single(r => r.Key == request.Key).Status);
+    }
+
+    [Fact]
+    public async Task Failure_on_one_request_does_not_stop_the_others()
+    {
+        await AddRequestAsync(ageMinutes: 30, reference: "BAD000000000");
+        await AddRequestAsync(ageMinutes: 20, draftEntry: 131500, reference: "GOOD00000000");
+        var sap = new ScriptedSap { Failing = { "BAD000000000" }, Drafts = { ["GOOD00000000"] = Draft(131500) } };
+
+        await Cleaner(sap).ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal([131500], sap.DeletedDrafts);
+        // O que falhou continua candidato para a próxima rodada.
+        Assert.DoesNotContain(await RequestsAsync(), r => r.Reference == "BAD000000000" && r.Operation == SapRequestOperation.DeleteDraft);
+    }
+
+    [Fact]
+    public async Task Service_layer_not_writable_does_nothing()
+    {
+        await AddRequestAsync(ageMinutes: 20);
+        _sap.DraftByReference = Draft();
+        var notWritable = new SapServiceLayerOptions("https://sap:50000/b1s/v1/", "SBO_PROD", "manager", "secret", false, "SBO_TEST");
+
+        await Cleaner(options: notWritable).ExecuteAsync(CancellationToken.None);
+
+        Assert.Empty(_sap.DeletedDrafts);
+        Assert.Equal(0, _sap.InvoiceLookups);
+    }
+
+    /// <summary>Service Layer de mentira com resposta por referência.</summary>
+    private sealed class ScriptedSap : ISapServiceLayerClient
+    {
+        public HashSet<string> Failing { get; } = [];
+        public Dictionary<string, SapDocumentResult> Drafts { get; } = [];
+        public List<int> DeletedDrafts { get; } = [];
+
+        public Task<SapDocumentResult> CreateDraftAsync(SapDraftRequest draft, CancellationToken ct = default) =>
+            throw new InvalidOperationException("a limpeza nunca cria esboço");
+
+        public Task DeleteDraftAsync(int draftEntry, CancellationToken ct = default)
+        {
+            DeletedDrafts.Add(draftEntry);
+            return Task.CompletedTask;
+        }
+
+        public Task ConvertDraftAsync(int draftEntry, CancellationToken ct = default) =>
+            throw new InvalidOperationException("a limpeza nunca efetiva esboço");
+
+        public Task<SapDocumentResult?> FindDraftByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default) =>
+            Failing.Contains(reference) ? throw new HttpRequestException("SAP fora do ar")
+                : Task.FromResult(Drafts.GetValueOrDefault(reference));
+
+        public Task<SapDocumentResult?> FindInvoiceByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default) =>
+            Failing.Contains(reference) ? throw new HttpRequestException("SAP fora do ar") : Task.FromResult<SapDocumentResult?>(null);
+    }
+}

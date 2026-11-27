@@ -43,6 +43,25 @@ public class InvOneFiscalDocumentSourceTests
     }
 
     [Fact]
+    public async Task Never_reports_rejection_date_or_reason_until_the_real_columns_are_known()
+    {
+        // B12: StatusId de rejeitada/denegada/erro e as colunas de data e motivo do Process não foram conferidos no
+        // banco real; a fonte não inventa nada (a sincronização trata esses campos quando vierem).
+        using var db = CreateDb();
+        db.Processes.AddRange(P(1), P(2, status: 5), P(3, status: 7));
+        await db.SaveChangesAsync();
+
+        var result = await new InvOneFiscalDocumentSource(db).GetForInvoicesAsync(Refs([1, 2, 3]));
+
+        Assert.All(result.Values, info =>
+        {
+            Assert.False(info.Rejected);
+            Assert.Null(info.StatusReason);
+            Assert.Null(info.AuthorizedAt);
+        });
+    }
+
+    [Fact]
     public async Task Marks_cancelled_by_status_or_flag()
     {
         using var db = CreateDb();

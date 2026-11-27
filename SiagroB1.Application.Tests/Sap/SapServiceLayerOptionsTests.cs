@@ -364,4 +364,14 @@ public class SapServiceLayerOptionsTests
         Assert.Equal("contains(Comments,'SIAGRO O''BRIEN') and CardCode eq 'C''1'",
             B1SLayerServiceLayerClient.ReferenceFilter("O'BRIEN", "C'1"));
     }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("  ")]
+    public void Reference_filter_without_card_code_searches_by_the_reference_only(string? cardCode)
+    {
+        // Limpeza de órfãos (B12): o documento do esboço órfão pode não existir mais, e com ele o cliente.
+        Assert.Equal("contains(Comments,'SIAGRO A1B2C3D4E5F6')",
+            B1SLayerServiceLayerClient.ReferenceFilter("A1B2C3D4E5F6", cardCode));
+    }
 }

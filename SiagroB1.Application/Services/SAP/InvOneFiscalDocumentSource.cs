@@ -155,6 +155,10 @@ public class InvOneFiscalDocumentSource(InvOneDbContext db) : ISapFiscalDocument
                     .ThenByDescending(p => p.KeyNfe, StringComparer.Ordinal)
                     .First();
 
+                // TODO GAC-1226 parte B (B12): conferir no DBInvOne real (somente leitura) e então mapear aqui:
+                // (1) os StatusId de rejeitada, denegada e erro → Rejected; (2) a coluna do motivo/mensagem da SEFAZ →
+                // StatusReason; (3) a coluna da data/hora de autorização → AuthorizedAt. Até lá a fonte não inventa
+                // nada: Rejected = false e os dois campos nulos (a sincronização grava a hora da rodada na autorização).
                 result[group.Key] = new SapFiscalDocumentInfo(
                     group.Key,
                     NormalizeKey(chosen.KeyNfe),

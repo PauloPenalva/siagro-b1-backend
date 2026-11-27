@@ -9,6 +9,7 @@ using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra;
+using SiagroB1.Infra.Context;
 using SiagroB1.Infra.FiscalStock;
 
 namespace SiagroB1.Application.Services.SAP;
@@ -214,31 +215,9 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
     private async Task<NfeIssueOutcomeDto> StoreAsync(SalesInvoice invoice, Guid requestKey, int draftEntry,
         SapDocumentResult found, string userName)
     {
-        var number = found.SequenceSerial is { } serial ? SapTaxDocumentFormat.Number(serial) : null;
-        var series = found.SeriesString is null ? null : SapTaxDocumentFormat.Series(found.SeriesString);
-
-        // Número repetido na filial não impede: a nota já existe no SAP e o documento tem de apontar para ela. A trava
-        // de duplicidade (SalesInvoiceTaxDocumentDuplicateGuard) é chamada por quem informa à mão, não no SaveChanges,
-        // então de propósito não é chamada aqui; só o aviso.
-        if (number is not null && series is not null && await db.Context.SalesInvoices.AsNoTracking().AnyAsync(x =>
-                x.BranchCode == invoice.BranchCode && x.TaxDocumentNumber == number && x.TaxDocumentSeries == series &&
-                x.Key != invoice.Key && x.InvoiceStatus != InvoiceStatus.Cancelled && x.InvoiceStatus != InvoiceStatus.Returned))
-        {
-            logger.LogWarning("NF {Number} série {Series} da nota {DocEntry} do SAP já está em outro documento da filial {Branch}.",
-                number, series, found.DocEntry, invoice.BranchCode);
-        }
-
-        // A nota achada pode ser uma original já cancelada no SAP (a busca a devolve se for a única). Grava assim
-        // mesmo: com SapDocEntry, a sincronização acompanha o cancelamento (CancelAfterNfeAsync). Cancelar não é daqui.
-        invoice.SapDocEntry = found.DocEntry;
-        invoice.SapDocNum = found.DocNum;
-        invoice.TaxDocumentNumber = number;
-        invoice.TaxDocumentSeries = series;
-        invoice.NfeStatus = NfeStatus.Processing;
-        invoice.NfeStatusCode = null;
-        invoice.NfeStatusReason = SentReason;
-        invoice.UpdatedBy = userName;
-        invoice.UpdatedAt = DateTime.Now;
+        // Mesma gravação da adoção pela sincronização ("Atualizar situação"): um lugar só.
+        await WarnRepeatedNumberAsync(db.Context, invoice, found, logger);
+        AdoptFoundInvoice(invoice, found, userName);
 
         try
         {
@@ -258,6 +237,47 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
         await CloseQuietlyAsync(requestKey, SapRequestStatus.Succeeded, draftEntry, found.DocEntry);
 
         return NfeIssueOutcomeDto.From(invoice);
+    }
+
+    /// <summary>
+    /// Grava no documento a nota achada no SAP pela referência do esboço: a do "Transmitir" e a da adoção pela
+    /// sincronização (esboço efetivado pelo SAP sem o Siagro saber). Só altera a entidade; quem chama grava.
+    /// </summary>
+    /// <remarks>
+    /// A nota achada pode ser uma original já cancelada no SAP (a busca a devolve se for a única). Grava assim mesmo:
+    /// com SapDocEntry, a sincronização acompanha o cancelamento (CancelAfterNfeAsync). Cancelar não é daqui.
+    /// </remarks>
+    internal static void AdoptFoundInvoice(SalesInvoice invoice, SapDocumentResult found, string userName)
+    {
+        invoice.SapDocEntry = found.DocEntry;
+        invoice.SapDocNum = found.DocNum;
+        invoice.TaxDocumentNumber = found.SequenceSerial is { } serial ? SapTaxDocumentFormat.Number(serial) : null;
+        invoice.TaxDocumentSeries = found.SeriesString is null ? null : SapTaxDocumentFormat.Series(found.SeriesString);
+        invoice.NfeStatus = NfeStatus.Processing;
+        invoice.NfeStatusCode = null;
+        invoice.NfeStatusReason = SentReason;
+        invoice.UpdatedBy = userName;
+        invoice.UpdatedAt = DateTime.Now;
+    }
+
+    /// <summary>
+    /// Número repetido na filial não impede: a nota já existe no SAP e o documento tem de apontar para ela. A trava
+    /// de duplicidade (SalesInvoiceTaxDocumentDuplicateGuard) é chamada por quem informa à mão, não no SaveChanges,
+    /// então de propósito não é chamada aqui; só o aviso.
+    /// </summary>
+    internal static async Task WarnRepeatedNumberAsync(AppDbContext context, SalesInvoice invoice, SapDocumentResult found,
+        ILogger logger)
+    {
+        var number = found.SequenceSerial is { } serial ? SapTaxDocumentFormat.Number(serial) : null;
+        var series = found.SeriesString is null ? null : SapTaxDocumentFormat.Series(found.SeriesString);
+
+        if (number is not null && series is not null && await context.SalesInvoices.AsNoTracking().AnyAsync(x =>
+                x.BranchCode == invoice.BranchCode && x.TaxDocumentNumber == number && x.TaxDocumentSeries == series &&
+                x.Key != invoice.Key && x.InvoiceStatus != InvoiceStatus.Cancelled && x.InvoiceStatus != InvoiceStatus.Returned))
+        {
+            logger.LogWarning("NF {Number} série {Series} da nota {DocEntry} do SAP já está em outro documento da filial {Branch}.",
+                number, series, found.DocEntry, invoice.BranchCode);
+        }
     }
 
     /// <summary>Fecha o pedido sem mascarar o erro original: falha do registro só vai para o log.</summary>

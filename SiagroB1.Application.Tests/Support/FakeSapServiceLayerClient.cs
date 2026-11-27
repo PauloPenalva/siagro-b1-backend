@@ -69,10 +69,10 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
         return Task.CompletedTask;
     }
 
-    public Task<SapDocumentResult?> FindDraftByReferenceAsync(string reference, string cardCode, CancellationToken ct = default) =>
+    public Task<SapDocumentResult?> FindDraftByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default) =>
         FailFindDraftWith is not null ? throw FailFindDraftWith : Task.FromResult(DraftByReference);
 
-    public Task<SapDocumentResult?> FindInvoiceByReferenceAsync(string reference, string cardCode, CancellationToken ct = default)
+    public Task<SapDocumentResult?> FindInvoiceByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default)
     {
         InvoiceLookups++;
         return FailFindInvoiceWith is not null ? throw FailFindInvoiceWith : Task.FromResult(InvoiceByReference);

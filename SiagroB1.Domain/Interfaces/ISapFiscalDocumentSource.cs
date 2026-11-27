@@ -1,7 +1,12 @@
 namespace SiagroB1.Domain.Interfaces;
 
 /// <summary>Situação fiscal de uma A/R Invoice do SAP, vinda do add-on fiscal do cliente.</summary>
-public record SapFiscalDocumentInfo(int DocEntry, string? AccessKey, bool Authorized, bool Cancelled, string? Protocol);
+/// <param name="Rejected">Rejeitada, denegada ou com erro na SEFAZ (GAC-1226 parte B). Só a fonte que conhece o código
+/// de rejeição do add-on preenche; padrão: não rejeitada.</param>
+/// <param name="StatusReason">Motivo/mensagem do add-on para a situação, quando a fonte o conhece.</param>
+/// <param name="AuthorizedAt">Data/hora da autorização, quando a fonte a conhece.</param>
+public record SapFiscalDocumentInfo(int DocEntry, string? AccessKey, bool Authorized, bool Cancelled, string? Protocol,
+    bool Rejected = false, string? StatusReason = null, DateTime? AuthorizedAt = null);
 
 /// <summary>Invoice a consultar: DocEntry mais a filial (OINV.BPLId) que a identifica no add-on.</summary>
 public record SapInvoiceRef(int DocEntry, int? BranchId);

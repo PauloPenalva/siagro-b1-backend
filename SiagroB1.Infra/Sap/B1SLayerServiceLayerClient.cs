@@ -73,7 +73,7 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
         });
     }
 
-    public async Task<SapDocumentResult?> FindDraftByReferenceAsync(string reference, string cardCode, CancellationToken ct = default)
+    public async Task<SapDocumentResult?> FindDraftByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default)
     {
         EnsureConfigured();
         ct.ThrowIfCancellationRequested();
@@ -88,7 +88,7 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
     /// cancelada (<c>CancelStatus = csYes</c>), devolve-a assim mesmo — o cancelamento é tratado pela
     /// sincronização das invoices, não aqui.
     /// </summary>
-    public async Task<SapDocumentResult?> FindInvoiceByReferenceAsync(string reference, string cardCode, CancellationToken ct = default)
+    public async Task<SapDocumentResult?> FindInvoiceByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default)
     {
         EnsureConfigured();
         ct.ThrowIfCancellationRequested();
@@ -100,8 +100,10 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
 
     // ---- Peças puras (testadas sem rede) ----
 
-    internal static string ReferenceFilter(string reference, string cardCode) =>
-        $"contains(Comments,'SIAGRO {Quote(reference)}') and CardCode eq '{Quote(cardCode)}'";
+    internal static string ReferenceFilter(string reference, string? cardCode) =>
+        string.IsNullOrWhiteSpace(cardCode)
+            ? $"contains(Comments,'SIAGRO {Quote(reference)}')"
+            : $"contains(Comments,'SIAGRO {Quote(reference)}') and CardCode eq '{Quote(cardCode)}'";
 
     internal static string SerializeDraft(SapDraftRequest draft) => JsonSerializer.Serialize(draft, JsonOptions);
 

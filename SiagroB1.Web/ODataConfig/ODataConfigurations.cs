@@ -719,6 +719,12 @@ public static class ODataConfigurations
         salesInvoicesIssueNfe.Parameter<int>("Series").Optional();
         salesInvoicesIssueNfe.Returns<NfeIssueOutcomeDto>();
 
+        // "Atualizar situação" (GAC-1226 parte B, SAPB1): a sincronização com o SAP só deste documento; mesmo desfecho
+        // do "Transmitir NF-e".
+        var salesInvoicesRefreshSapStatus = modelBuilder.Action("SalesInvoicesRefreshSapStatus");
+        salesInvoicesRefreshSapStatus.Parameter<Guid>("Key");
+        salesInvoicesRefreshSapStatus.Returns<NfeIssueOutcomeDto>();
+
         var salesInvoicesConsultNfe = modelBuilder.Action("SalesInvoicesConsultNfe");
         salesInvoicesConsultNfe.Parameter<Guid>("Key");
         salesInvoicesConsultNfe.Returns<NfeIssueOutcomeDto>();

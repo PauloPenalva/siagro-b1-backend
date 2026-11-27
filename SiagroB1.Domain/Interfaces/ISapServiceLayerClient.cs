@@ -20,9 +20,15 @@ public interface ISapServiceLayerClient
     /// <summary><c>POST /DraftsService_SaveDraftToDocument</c> → 204, sem corpo.</summary>
     Task ConvertDraftAsync(int draftEntry, CancellationToken ct = default);
 
-    /// <summary>Esboço de nota ABERTO mais recente cujo <c>Comments</c> contém "SIAGRO {reference}".</summary>
-    Task<SapDocumentResult?> FindDraftByReferenceAsync(string reference, string cardCode, CancellationToken ct = default);
+    /// <summary>
+    /// Esboço de nota ABERTO mais recente cujo <c>Comments</c> contém "SIAGRO {reference}". <paramref name="cardCode"/>
+    /// vazio procura só pela referência (limpeza de órfãos: o documento, e com ele o cliente, pode não existir mais).
+    /// </summary>
+    Task<SapDocumentResult?> FindDraftByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default);
 
-    /// <summary>Nota mais recente cujo <c>Comments</c> contém "SIAGRO {reference}" (sem o documento de cancelamento).</summary>
-    Task<SapDocumentResult?> FindInvoiceByReferenceAsync(string reference, string cardCode, CancellationToken ct = default);
+    /// <summary>
+    /// Nota mais recente cujo <c>Comments</c> contém "SIAGRO {reference}" (sem o documento de cancelamento).
+    /// <paramref name="cardCode"/> vazio procura só pela referência.
+    /// </summary>
+    Task<SapDocumentResult?> FindInvoiceByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default);
 }
