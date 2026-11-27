@@ -1289,4 +1289,30 @@ public class ShipmentLoadsRefuseServiceTests
         Assert.Empty(await _db.Context.ShipmentLoadMovements.AsNoTracking()
             .Where(m => m.ShipmentLoadKey == load.Key && m.MovementType == ShipmentLoadMovementType.Refused).ToListAsync());
     }
+
+    /// <summary>
+    /// GAC-1226 (R20): nota emitida pelo Siagro no SAP aguardando a SEFAZ. Devolvido, o documento sairia da sincronização
+    /// e nunca receberia a autorização: recusado antes de qualquer escrita.
+    /// </summary>
+    [Fact]
+    public async Task Refusing_a_document_whose_sap_nfe_awaits_authorization_is_refused_before_any_write()
+    {
+        var (load, invoice) = await BilledLoadAsync();
+        invoice.SapDraftEntry = 131416;
+        invoice.SapDocEntry = 98765;
+        invoice.NfeStatus = NfeStatus.Processing;
+        await _db.SaveChangesAsync();
+
+        var error = await Assert.ThrowsAnyAsync<Exception>(
+            () => Service().ExecuteAsync(Request(load, invoice, 40_000m, RefusalDestination.Rebilling), "tester"));
+
+        Assert.Equal(
+            $"O documento {invoice.InvoiceNumber} está aguardando a autorização da NF-e no SAP: use Atualizar situação e tente de novo depois de autorizada.",
+            error.Message);
+        _db.Context.ChangeTracker.Clear();
+        Assert.Equal(InvoiceStatus.Confirmed,
+            (await _db.Context.SalesInvoices.AsNoTracking().SingleAsync(x => x.Key == invoice.Key)).InvoiceStatus);
+        Assert.DoesNotContain(await _db.Context.SalesInvoices.AsNoTracking().ToListAsync(),
+            x => x.InvoiceType == SalesInvoiceType.Return);
+    }
 }
