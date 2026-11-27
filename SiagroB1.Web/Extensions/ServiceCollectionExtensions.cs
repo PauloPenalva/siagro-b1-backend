@@ -95,6 +95,8 @@ public static class ServiceCollectionExtensions
         services.AddScoped<IPaymentConditionLookup, Application.Services.PaymentConditions.LocalPaymentConditionLookup>();
         // Sem ERP: o documento de saída não tem esboço de nota em lugar nenhum (GAC-1226 parte B).
         services.AddScoped<Application.Services.SalesInvoices.ISalesInvoiceErpDraft, Application.Services.SalesInvoices.NullSalesInvoiceErpDraft>();
+        // "Transmitir NF-e": o Siagro assina e envia à SEFAZ (GAC-1226 parte B; em SAPB1, efetiva o esboço no SAP).
+        services.AddScoped<Application.Services.Nfe.ISalesInvoiceNfeIssuer, Application.Services.Nfe.SefazSalesInvoiceNfeIssuer>();
 
         return services;
     }

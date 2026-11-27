@@ -715,7 +715,8 @@ public static class ODataConfigurations
 
         var salesInvoicesIssueNfe = modelBuilder.Action("SalesInvoicesIssueNfe");
         salesInvoicesIssueNfe.Parameter<Guid>("Key");
-        salesInvoicesIssueNfe.Parameter<int>("Series");
+        // Opcional desde GAC-1226 parte B: em SAPB1 a série vem da sequência do SAP; o controller a exige em STANDALONE.
+        salesInvoicesIssueNfe.Parameter<int>("Series").Optional();
         salesInvoicesIssueNfe.Returns<NfeIssueOutcomeDto>();
 
         var salesInvoicesConsultNfe = modelBuilder.Action("SalesInvoicesConsultNfe");
@@ -2145,6 +2146,11 @@ public static class ODataConfigurations
         var sapWarehouses = modelBuilder.Function("SapWarehouses");
         sapWarehouses.Parameter<string>("BranchCode");
         sapWarehouses.ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
+
+        // Último erro do SAP no documento de saída (faixa da tela; vazio em STANDALONE). GAC-1226 parte B.
+        var salesInvoicesSapLastError = modelBuilder.Function("SalesInvoicesSapLastError");
+        salesInvoicesSapLastError.Parameter<Guid>("Key");
+        salesInvoicesSapLastError.Returns<string>();
 
         // Prévia do CFOP para a tela; a gravação continua sendo do serviço de criação.
         var salesInvoicesResolveCfop = modelBuilder.Function("SalesInvoicesResolveCfop");

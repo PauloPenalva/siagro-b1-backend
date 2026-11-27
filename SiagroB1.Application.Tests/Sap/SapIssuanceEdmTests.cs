@@ -50,4 +50,27 @@ public class SapIssuanceEdmTests
         Assert.Empty(function.Parameters);
         Assert.True(function.ReturnType.IsCollection());
     }
+
+    [Fact]
+    public void SalesInvoicesIssueNfe_takes_the_key_and_an_optional_series()
+    {
+        var action = Model().SchemaElements.OfType<IEdmAction>().Single(a => a.Name == "SalesInvoicesIssueNfe");
+
+        Assert.Equal("Edm.Guid", action.Parameters.Single(p => p.Name == "Key").Type.FullName());
+        Assert.IsNotAssignableFrom<IEdmOptionalParameter>(action.Parameters.Single(p => p.Name == "Key"));
+        var series = action.Parameters.Single(p => p.Name == "Series");
+        Assert.Equal("Edm.Int32", series.Type.FullName());
+        Assert.IsAssignableFrom<IEdmOptionalParameter>(series);
+    }
+
+    [Fact]
+    public void SalesInvoicesSapLastError_is_a_function_taking_the_key_and_returning_string()
+    {
+        var function = Model().SchemaElements.OfType<IEdmFunction>().Single(f => f.Name == "SalesInvoicesSapLastError");
+
+        Assert.Equal("Edm.Guid", function.Parameters.Single().Type.FullName());
+        Assert.Equal("Key", function.Parameters.Single().Name);
+        Assert.Equal("Edm.String", function.ReturnType.FullName());
+        Assert.False(function.IsBound);
+    }
 }

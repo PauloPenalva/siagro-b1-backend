@@ -1,0 +1,262 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.Taxes;
+using SiagroB1.Domain.Dtos.Nfe;
+using SiagroB1.Domain.Dtos.Sap;
+using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
+using SiagroB1.Domain.Exceptions;
+using SiagroB1.Domain.Interfaces;
+using SiagroB1.Infra;
+using SiagroB1.Infra.FiscalStock;
+
+namespace SiagroB1.Application.Services.SAP;
+
+/// <summary>
+/// "Transmitir NF-e" em SAPB1 (GAC-1226 parte B, spec §8.5): efetiva o esboço do documento em nota no SAP pela Service
+/// Layer. O add-on fiscal do SAP (InvOne) transmite a nota à SEFAZ sozinho; a situação volta pela sincronização.
+/// </summary>
+/// <remarks>
+/// <b>Uma efetivação a mais é uma NF-e a mais na base do cliente.</b> Por isso:
+/// <list type="bullet">
+/// <item>a trava de emissão do documento (a mesma <c>sp_getapplock</c> do STANDALONE) segura o duplo clique: duas
+/// requisições simultâneas nunca chegam juntas à efetivação;</item>
+/// <item>a efetivação responde 204 sem corpo: a nota é achada pela referência que o SAP copiou do <c>Comments</c> do
+/// esboço — a mesma do pedido que criou o esboço;</item>
+/// <item>se o último pedido de efetivação do documento não terminou em <c>Succeeded</c> (pendente de uma queda,
+/// incerto ou recusado), a nota é procurada ANTES de efetivar de novo e, achada, é adotada sem nova efetivação; se
+/// a própria busca falhar, nada é efetivado.</item>
+/// </list>
+/// <para>
+/// Sem transação de negócio: a gravação no Siagro é a atualização de uma linha só, num <c>SaveChanges</c> só, depois
+/// das chamadas ao SAP (como no STANDALONE, que também grava sem transação). Segurar uma transação aberta durante as
+/// chamadas HTTP só travaria a linha sem proteger nada — o SAP não desfaz a nota com o rollback do Siagro. O que
+/// protege a queda entre a resposta do SAP e a gravação é o pedido, que fica não-<c>Succeeded</c> e faz a próxima
+/// tentativa adotar a nota.
+/// </para>
+/// </remarks>
+public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, ISapServiceLayerClient sap,
+    SapDocumentRequestLog log, TimeProvider clock, ILogger<SapSalesInvoiceIssueService> logger,
+    NfeNumberReservationService emissionLock) : ISalesInvoiceNfeIssuer
+{
+    public const string NoDraftMessage = "Este documento não tem esboço no SAP: estorne a confirmação e confirme de novo.";
+    public const string AlreadyIssuedMessage = "A nota fiscal deste documento já existe no SAP.";
+    public const string UnconfirmedMessage =
+        "O SAP não confirmou a efetivação do esboço. Use Atualizar situação antes de transmitir de novo.";
+    public const string SentReason = "Nota enviada ao SAP. Aguardando autorização.";
+
+    public const string SaveFailedMessage =
+        "A nota foi criada no SAP, mas o Siagro não conseguiu gravá-la no documento. Transmita de novo para concluir: " +
+        "a nota existente é adotada, sem criar outra.";
+
+    public bool RequiresSeries => false;
+
+    public async Task<NfeIssueOutcomeDto> IssueAsync(Guid key, string userName, int? series)
+    {
+        // Antes de ler o documento: a segunda requisição de um duplo clique leria o documento ainda sem a nota.
+        await using var _ = await emissionLock.AcquireEmissionLockAsync(key);
+
+        var invoice = await db.Context.SalesInvoices.FirstOrDefaultAsync(i => i.Key == key)
+            ?? throw new NotFoundException("Documento de saída não encontrado.");
+
+        await EnsurePreconditionsAsync(invoice);
+        var draftEntry = invoice.SapDraftEntry!.Value;
+
+        var reference = await log.FindDraftReferenceAsync(invoice.Key, draftEntry)
+            ?? throw new DefaultException(NoDraftMessage);
+
+        var (requestKey, found) = await AdoptPreviousAsync(invoice, reference);
+
+        if (found is null)
+        {
+            requestKey = await log.OpenAsync(invoice.Key, SapRequestOperation.ConvertDraft, reference, userName);
+            found = await ConvertAndFindAsync(invoice, requestKey.Value, draftEntry, reference);
+        }
+
+        return await StoreAsync(invoice, requestKey!.Value, draftEntry, found, userName);
+    }
+
+    private async Task EnsurePreconditionsAsync(SalesInvoice invoice)
+    {
+        if (!gate.IsSapB1 || !await gate.IsActiveAsync(invoice.BranchCode))
+            throw new DefaultException($"A filial {invoice.BranchCode} não emite NF-e pelo Siagro.");
+
+        if (invoice.InvoiceStatus != InvoiceStatus.Confirmed)
+            throw new DefaultException("Só documento Confirmado pode ter a NF-e transmitida: confirme o documento antes.");
+
+        if (!await gate.IsActiveForDocumentAsync(invoice))
+        {
+            // Mesmos textos do STANDALONE para o tipo; o resto do alcance (documento de carga, Normal, sem devolução)
+            // é da regra da filial.
+            throw new DefaultException(invoice.TaxDocumentKind switch
+            {
+                TaxDocumentKind.Nfse => "Documento do tipo NFS não é transmitido como NF-e.",
+                not TaxDocumentKind.Nfe => "Documento do tipo Outro não é transmitido como NF-e.",
+                _ => $"A filial {invoice.BranchCode} não emite NF-e pelo Siagro.",
+            });
+        }
+
+        if (invoice.SapDraftEntry is null)
+            throw new DefaultException(NoDraftMessage);
+
+        // Em qualquer NfeStatus, inclusive Rejeitada: depois da nota no SAP, rejeição é tratada pelo Fiscal no SAP.
+        if (invoice.SapDocEntry is not null || invoice.NfeStatus != NfeStatus.None)
+            throw new DefaultException(AlreadyIssuedMessage);
+
+        // Mesma conferência e mesmo texto do STANDALONE (NfeIssueServiceBase): hoje em Brasília, e a data gravada no
+        // fuso do servidor (o do relógio) convertida para Brasília.
+        var brasilia = NfeIssueInputAssembler.BrasiliaZone;
+        var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(clock.GetUtcNow(), brasilia).DateTime);
+        DateOnly? invoiceDay = invoice.InvoiceDate is { } stored
+            ? DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(
+                DateTime.SpecifyKind(stored, DateTimeKind.Unspecified), clock.LocalTimeZone, brasilia))
+            : null;
+
+        if (invoiceDay != today)
+            throw new DefaultException(
+                $"A data do documento ({invoiceDay:dd/MM/yyyy}) precisa ser a de hoje para emitir a NF-e: " +
+                "estorne a confirmação, altere a data e salve (os impostos são recalculados).");
+
+        await new FiscalStockPeriodGuard(db).EnsureOpenAsync(invoice);
+    }
+
+    /// <summary>
+    /// Último pedido de efetivação sem <c>Succeeded</c>: a nota pode existir no SAP sem estar no documento (queda
+    /// entre a resposta e a gravação, timeout). Procura antes de efetivar; achou, adota pelo mesmo pedido.
+    /// </summary>
+    private async Task<(Guid? RequestKey, SapDocumentResult? Found)> AdoptPreviousAsync(SalesInvoice invoice, string reference)
+    {
+        var previous = await log.LastAsync(invoice.Key, SapRequestOperation.ConvertDraft);
+        if (previous is null || previous.Status == SapRequestStatus.Succeeded)
+            return (null, null);
+
+        SapDocumentResult? found;
+        try
+        {
+            found = await sap.FindInvoiceByReferenceAsync(reference, invoice.CardCode!);
+        }
+        catch (Exception e)
+        {
+            // Sem saber se a nota existe, efetivar de novo poderia criar a segunda.
+            logger.LogError(e, "Falha ao procurar a nota {Reference} do documento {Key} antes de efetivar de novo.",
+                reference, invoice.Key);
+            throw new DefaultException(UnconfirmedMessage);
+        }
+
+        if (found is null)
+            return (null, null);
+
+        logger.LogWarning("Nota {DocEntry} do documento {Key} adotada pela referência {Reference}, sem nova efetivação.",
+            found.DocEntry, invoice.Key, reference);
+        return (previous.Key, found);
+    }
+
+    private async Task<SapDocumentResult> ConvertAndFindAsync(SalesInvoice invoice, Guid requestKey, int draftEntry,
+        string reference)
+    {
+        try
+        {
+            await sap.ConvertDraftAsync(draftEntry);
+        }
+        catch (DefaultException e)
+        {
+            // Recusa definitiva do SAP (ex.: estoque insuficiente): nada foi efetivado. O documento segue Confirmado
+            // com o esboço, e o erro fica no pedido para a tela mostrar.
+            await CloseQuietlyAsync(requestKey, SapRequestStatus.Failed, draftEntry, error: e.Message);
+            throw;
+        }
+        catch (Exception e)
+        {
+            // Timeout/queda (SapResultUnknownException) ou qualquer falha que não seja recusa: a nota pode ter sido
+            // criada. Unknown faz a próxima tentativa procurar antes de efetivar.
+            logger.LogWarning(e, "Resultado desconhecido ao efetivar o esboço {DraftEntry} ({Reference}).", draftEntry, reference);
+            await CloseQuietlyAsync(requestKey, SapRequestStatus.Unknown, draftEntry, error: $"{UnconfirmedMessage} ({e.Message})");
+            throw new DefaultException(UnconfirmedMessage);
+        }
+
+        SapDocumentResult? found;
+        try
+        {
+            found = await sap.FindInvoiceByReferenceAsync(reference, invoice.CardCode!);
+        }
+        catch (Exception e)
+        {
+            logger.LogError(e, "Esboço {DraftEntry} efetivado, mas a busca da nota {Reference} falhou.", draftEntry, reference);
+            found = null;
+        }
+
+        if (found is null)
+        {
+            // A efetivação ACONTECEU (204): Unknown, nunca Failed — a próxima tentativa adota a nota, não efetiva.
+            await CloseQuietlyAsync(requestKey, SapRequestStatus.Unknown, draftEntry,
+                error: $"{UnconfirmedMessage} (esboço efetivado; nota ainda não localizada pela referência {reference})");
+            throw new DefaultException(UnconfirmedMessage);
+        }
+
+        return found;
+    }
+
+    private async Task<NfeIssueOutcomeDto> StoreAsync(SalesInvoice invoice, Guid requestKey, int draftEntry,
+        SapDocumentResult found, string userName)
+    {
+        var number = found.SequenceSerial is { } serial ? SapTaxDocumentFormat.Number(serial) : null;
+        var series = found.SeriesString is null ? null : SapTaxDocumentFormat.Series(found.SeriesString);
+
+        // Número repetido na filial não impede: a nota já existe no SAP e o documento tem de apontar para ela. A trava
+        // de duplicidade (SalesInvoiceTaxDocumentDuplicateGuard) é chamada por quem informa à mão, não no SaveChanges,
+        // então de propósito não é chamada aqui; só o aviso.
+        if (number is not null && series is not null && await db.Context.SalesInvoices.AsNoTracking().AnyAsync(x =>
+                x.BranchCode == invoice.BranchCode && x.TaxDocumentNumber == number && x.TaxDocumentSeries == series &&
+                x.Key != invoice.Key && x.InvoiceStatus != InvoiceStatus.Cancelled && x.InvoiceStatus != InvoiceStatus.Returned))
+        {
+            logger.LogWarning("NF {Number} série {Series} da nota {DocEntry} do SAP já está em outro documento da filial {Branch}.",
+                number, series, found.DocEntry, invoice.BranchCode);
+        }
+
+        // A nota achada pode ser uma original já cancelada no SAP (a busca a devolve se for a única). Grava assim
+        // mesmo: com SapDocEntry, a sincronização acompanha o cancelamento (CancelAfterNfeAsync). Cancelar não é daqui.
+        invoice.SapDocEntry = found.DocEntry;
+        invoice.SapDocNum = found.DocNum;
+        invoice.TaxDocumentNumber = number;
+        invoice.TaxDocumentSeries = series;
+        invoice.NfeStatus = NfeStatus.Processing;
+        invoice.NfeStatusCode = null;
+        invoice.NfeStatusReason = SentReason;
+        invoice.UpdatedBy = userName;
+        invoice.UpdatedAt = DateTime.Now;
+
+        try
+        {
+            await db.SaveChangesAsync();
+        }
+        catch (Exception e)
+        {
+            // A nota existe no SAP e o documento não a tem: o pedido fica Unknown (com a nota), e a próxima tentativa
+            // a acha pela referência e adota — nunca efetiva de novo.
+            logger.LogError(e, "Nota {DocEntry} criada no SAP, mas o documento {Key} não foi gravado.", found.DocEntry, invoice.Key);
+            await CloseQuietlyAsync(requestKey, SapRequestStatus.Unknown, draftEntry, found.DocEntry,
+                $"{SaveFailedMessage} ({e.Message})");
+            throw new DefaultException(SaveFailedMessage);
+        }
+
+        // Quietly: o documento já tem a nota e é ele quem bloqueia uma nova transmissão; o pedido é só registro.
+        await CloseQuietlyAsync(requestKey, SapRequestStatus.Succeeded, draftEntry, found.DocEntry);
+
+        return NfeIssueOutcomeDto.From(invoice);
+    }
+
+    /// <summary>Fecha o pedido sem mascarar o erro original: falha do registro só vai para o log.</summary>
+    private async Task CloseQuietlyAsync(Guid requestKey, SapRequestStatus status, int? draftEntry = null,
+        int? docEntry = null, string? error = null)
+    {
+        try
+        {
+            await log.CloseAsync(requestKey, status, draftEntry, docEntry, error);
+        }
+        catch (Exception e)
+        {
+            logger.LogError(e, "Não foi possível atualizar o pedido {RequestKey} ao SAP para {Status}.", requestKey, status);
+        }
+    }
+}

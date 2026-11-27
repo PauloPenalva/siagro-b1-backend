@@ -75,6 +75,33 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
             .OrderByDescending(r => r.CreatedAt)
             .FirstOrDefaultAsync());
 
+    public const string UnknownWithoutErrorMessage =
+        "O SAP não confirmou a última operação deste documento. Use Atualizar situação.";
+
+    public const string FailedWithoutErrorMessage = "O SAP recusou a última operação deste documento.";
+
+    /// <summary>
+    /// Erro a mostrar no documento: o do pedido MAIS RECENTE (de qualquer operação), se ele recusou ou ficou incerto.
+    /// Pedido bem-sucedido ou pendente depois de um erro apaga a faixa: vazio.
+    /// </summary>
+    public Task<string> LastErrorAsync(Guid documentKey) =>
+        RunAsync(async db =>
+        {
+            var last = await db.SapDocumentRequests.AsNoTracking()
+                .Where(r => r.DocumentType == SapRequestDocumentType.SalesInvoice && r.DocumentKey == documentKey)
+                .OrderByDescending(r => r.CreatedAt)
+                .Select(r => new { r.Status, r.LastError })
+                .FirstOrDefaultAsync();
+
+            if (last is null || last.Status is not (SapRequestStatus.Failed or SapRequestStatus.Unknown))
+                return string.Empty;
+
+            if (!string.IsNullOrWhiteSpace(last.LastError))
+                return last.LastError;
+
+            return last.Status == SapRequestStatus.Unknown ? UnknownWithoutErrorMessage : FailedWithoutErrorMessage;
+        });
+
     private async Task<T> RunAsync<T>(Func<AppDbContext, Task<T>> work)
     {
         var current = company.Current;

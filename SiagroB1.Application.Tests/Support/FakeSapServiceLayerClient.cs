@@ -22,6 +22,19 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
     public Exception? FailConvertWith { get; set; }
     public Exception? FailDeleteWith { get; set; }
     public Exception? FailFindDraftWith { get; set; }
+    public Exception? FailFindInvoiceWith { get; set; }
+
+    /// <summary>
+    /// Efetivação que o SAP FAZ mas cuja resposta se perde (timeout depois de gravar): registra a efetivação e só
+    /// então lança. Diferente de <see cref="FailConvertWith"/>, que lança antes (nada foi efetivado).
+    /// </summary>
+    public Exception? ConvertThenFailWith { get; set; }
+
+    /// <summary>Nota que passa a ser achada pela referência só depois de uma efetivação (o SAP real é assim).</summary>
+    public SapDocumentResult? InvoiceAfterConvert { get; set; }
+
+    /// <summary>Buscas de nota pela referência, inclusive as que falharam.</summary>
+    public int InvoiceLookups { get; private set; }
 
     /// <summary>Tentativas de criar esboço, inclusive as que falharam (prova que não houve repetição).</summary>
     public int CreateAttempts { get; private set; }
@@ -49,12 +62,17 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
         if (FailConvertWith is not null) throw FailConvertWith;
 
         ConvertedDrafts.Add(draftEntry);
+        if (InvoiceAfterConvert is not null) InvoiceByReference = InvoiceAfterConvert;
+        if (ConvertThenFailWith is not null) throw ConvertThenFailWith;
         return Task.CompletedTask;
     }
 
     public Task<SapDocumentResult?> FindDraftByReferenceAsync(string reference, string cardCode, CancellationToken ct = default) =>
         FailFindDraftWith is not null ? throw FailFindDraftWith : Task.FromResult(DraftByReference);
 
-    public Task<SapDocumentResult?> FindInvoiceByReferenceAsync(string reference, string cardCode, CancellationToken ct = default) =>
-        Task.FromResult(InvoiceByReference);
+    public Task<SapDocumentResult?> FindInvoiceByReferenceAsync(string reference, string cardCode, CancellationToken ct = default)
+    {
+        InvoiceLookups++;
+        return FailFindInvoiceWith is not null ? throw FailFindInvoiceWith : Task.FromResult(InvoiceByReference);
+    }
 }
