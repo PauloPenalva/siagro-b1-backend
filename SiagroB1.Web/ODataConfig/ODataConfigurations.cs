@@ -2135,6 +2135,8 @@ public static class ODataConfigurations
 
         // Listas do SAP para a filial (sequência de NF e depósito); só SAPB1.
         modelBuilder.ComplexType<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
+        // Condições de pagamento para o complemento fiscal, nos dois modos (local ou OCTG do SAP).
+        modelBuilder.Function("PaymentConditionOptions").ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
         modelBuilder.Function("SapNfSequences").ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
         var sapWarehouses = modelBuilder.Function("SapWarehouses");
         sapWarehouses.Parameter<string>("BranchCode");

@@ -53,6 +53,9 @@ namespace SiagroB1.Infra.Context
         /// <summary>Depósitos de estoque do SAP (OWHS), somente leitura.</summary>
         public DbSet<SapStockWarehouse> StockWarehouses { get; set; }
 
+        /// <summary>Condições de pagamento do SAP (OCTG), somente leitura.</summary>
+        public DbSet<SapPaymentTerm> PaymentTerms { get; set; }
+
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
             modelBuilder.Entity<Address>()

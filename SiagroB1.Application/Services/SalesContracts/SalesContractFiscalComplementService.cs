@@ -14,7 +14,7 @@ public record SalesContractFiscalComplementInput(
     int? UsageCode, int? PaymentConditionCode, string? AdditionalInfo, string? CustomerOrderNumber, string? CustomerOrderItem);
 
 /// <summary>Complemento fiscal do contrato de venda (spec 2026-10-07 §4.1). Só quem tem SALES_CONTRACT_FISCAL_EDIT grava.</summary>
-public class SalesContractFiscalComplementService(IUnitOfWork db, IUsage usageService, IUserPermissions permissions)
+public class SalesContractFiscalComplementService(IUnitOfWork db, IUsage usageService, IUserPermissions permissions, IPaymentConditionLookup paymentConditions)
 {
     public async Task<SalesContractFiscalComplementDto?> GetAsync(Guid salesContractKey)
     {
@@ -22,10 +22,10 @@ public class SalesContractFiscalComplementService(IUnitOfWork db, IUsage usageSe
             .FirstOrDefaultAsync(x => x.SalesContractKey == salesContractKey);
         if (entity is null) return null;
 
-        // Nomes só para exibição. A natureza pelo IUsage (dual-mode: USAGES ou OUSG); a condição é tabela local.
+        // Nomes só para exibição. A natureza pelo IUsage (dual-mode: USAGES ou OUSG); a condição pela fonte do modo (tabela local ou OCTG do SAP).
         var usageName = entity.UsageCode is { } usageCode ? (await usageService.GetByIdAsync(usageCode))?.Name : null;
         var conditionName = entity.PaymentConditionCode is { } conditionCode
-            ? await db.Context.PaymentConditions.AsNoTracking().Where(x => x.Code == conditionCode).Select(x => x.Name).FirstOrDefaultAsync()
+            ? (await paymentConditions.FindAsync(conditionCode))?.Name
             : null;
 
         return new SalesContractFiscalComplementDto
@@ -60,7 +60,7 @@ public class SalesContractFiscalComplementService(IUnitOfWork db, IUsage usageSe
         }
 
         if (input.PaymentConditionCode is { } conditionCode &&
-            !await db.Context.PaymentConditions.AnyAsync(x => x.Code == conditionCode))
+            await paymentConditions.FindAsync(conditionCode) is null)
             throw new DefaultException($"Condição de pagamento {conditionCode} não encontrada.");
 
         var orderNumber = CustomerOrderRules.NormalizeNumber(input.CustomerOrderNumber);

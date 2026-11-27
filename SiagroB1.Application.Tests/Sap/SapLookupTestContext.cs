@@ -20,7 +20,7 @@ public class SapLookupTestContext(DbContextOptions<SapErpDbContext> options) : S
         sequences.HasKey("TestRowId");
     }
 
-    public static SapLookupTestContext Create(IEnumerable<SapNfSequence>? sequences = null)
+    public static SapLookupTestContext Create(IEnumerable<SapNfSequence>? sequences = null, IEnumerable<SapPaymentTerm>? paymentTerms = null)
     {
         var context = new SapLookupTestContext(
             new DbContextOptionsBuilder<SapErpDbContext>().UseInMemoryDatabase($"sap-{Guid.NewGuid()}").Options);
@@ -28,6 +28,12 @@ public class SapLookupTestContext(DbContextOptions<SapErpDbContext> options) : S
         if (sequences is not null)
         {
             context.NfSequences.AddRange(sequences);
+            context.SaveChanges();
+        }
+
+        if (paymentTerms is not null)
+        {
+            context.PaymentTerms.AddRange(paymentTerms);
             context.SaveChanges();
         }
 

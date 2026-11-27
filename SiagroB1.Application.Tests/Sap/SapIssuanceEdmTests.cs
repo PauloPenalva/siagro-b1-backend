@@ -41,4 +41,13 @@ public class SapIssuanceEdmTests
         Assert.Equal("Edm.String", function.Parameters.Single(p => p.Name == "BranchCode").Type.FullName());
         Assert.True(function.ReturnType.IsCollection());
     }
+
+    [Fact]
+    public void PaymentConditionOptions_is_a_parameterless_function_returning_a_collection_of_options()
+    {
+        var function = Model().SchemaElements.OfType<IEdmFunction>().Single(f => f.Name == "PaymentConditionOptions");
+
+        Assert.Empty(function.Parameters);
+        Assert.True(function.ReturnType.IsCollection());
+    }
 }

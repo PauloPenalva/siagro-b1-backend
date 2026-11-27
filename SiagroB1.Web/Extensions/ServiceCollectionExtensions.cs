@@ -75,6 +75,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ICostCenterService, Application.Services.SAP.CostCenterService>();
         services.AddScoped<ILedgerAccountService, Application.Services.SAP.LedgerAccountService>();
         services.AddScoped<IUsage, Application.Services.SAP.UsageService>();
+        services.AddScoped<IPaymentConditionLookup, Application.Services.SAP.SapPaymentConditionLookup>();
 
         return services;
     }
@@ -91,6 +92,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ICostCenterService, Application.Services.CostCenterService>();
         services.AddScoped<ILedgerAccountService, Application.Services.LedgerAccountService>();
         services.AddScoped<IUsage, Application.Services.UsageService>();
+        services.AddScoped<IPaymentConditionLookup, Application.Services.PaymentConditions.LocalPaymentConditionLookup>();
 
         return services;
     }

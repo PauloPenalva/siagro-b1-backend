@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 using SiagroB1.Application.Interfaces;
 using SiagroB1.Application.Services;
+using SiagroB1.Application.Services.PaymentConditions;
 using SiagroB1.Application.Services.Security;
 using SiagroB1.Application.Services.SalesContracts;
 using SiagroB1.Application.Tests.Support;
@@ -22,7 +23,8 @@ public class SalesContractFiscalComplementServiceTests
 
     private SalesContractFiscalComplementService Service(bool granted = true) =>
         new(_db, new UsageService(_db, NullLogger<UsageService>.Instance),
-            granted ? new FakeUserPermissions(PermissionCodes.SalesContractFiscalEdit) : new FakeUserPermissions());
+            granted ? new FakeUserPermissions(PermissionCodes.SalesContractFiscalEdit) : new FakeUserPermissions(),
+            new LocalPaymentConditionLookup(_db));
 
     private async Task<Guid> SeedContractAsync()
     {
@@ -123,7 +125,8 @@ public class SalesContractFiscalComplementServiceTests
         await common.SaveChangesAsync();
 
         var service = new SalesContractFiscalComplementService(
-            _db, new UsageService(_db, NullLogger<UsageService>.Instance), new UserPermissionsService(common, new FakeCompanyContext("0001")));
+            _db, new UsageService(_db, NullLogger<UsageService>.Instance), new UserPermissionsService(common, new FakeCompanyContext("0001")),
+            new LocalPaymentConditionLookup(_db));
 
         var saved = await service.SetAsync(key, Input(order: "PED-9"), "chefe");
         Assert.Equal("PED-9", saved.CustomerOrderNumber);
