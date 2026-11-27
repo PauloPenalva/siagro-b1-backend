@@ -118,7 +118,13 @@ Lidos pela Service Layer na cópia de teste `SBO_YOKOTOBI_YJ_TST` (cópia da pro
 - Itens de grãos são item de estoque, sem lote, em KG; a empresa bloqueia estoque negativo.
 - 45 condições de pagamento (`PaymentTermsTypes`); filiais 1, 3, 4, 5, 6, 7, 8 com depósito padrão próprio.
 - A sequência de nota fiscal (tabela `NFN1`) **não tem entidade na Service Layer**: leitura por SQL.
-- `DraftsService_SaveDraftToDocument` existe no `$metadata`. **Não foi exercitado.**
+- **Efetivar o esboço foi exercitado em 27/11/2026:** `POST DraftsService_SaveDraftToDocument` com
+  `{"Document":{"DocEntry":131416}}` respondeu 204, sem corpo e sem `Location`; o esboço ficou fechado e nasceu
+  a nota 310026 (NF 198233, série 1, modelo 39). O estoque não barrou nem se moveu. A nota não informa o esboço
+  de origem pela Service Layer. `Comments` é copiado do esboço para a nota e aceita
+  `$filter=contains(Comments,'…') and CardCode eq '…'` nas duas entidades (conferido).
+- O InvOne transmite sozinho a nota criada. **[usuário]** O banco do InvOne é o mesmo para produção e
+  homologação. **[usuário]**
 - O usuário de integração é o `manager`, por orientação da consultoria SAP. **[usuário]** O usuário `idx` da
   Service Layer não enxerga nem grava documentos.
 - O InvOne da base de teste aponta para a homologação da SEFAZ. **[usuário]**
@@ -206,9 +212,12 @@ dele vêm do SAP.
   operação (criar esboço, efetivar, apagar), referência única, estado, `SapDraftEntry`, `SapDocEntry`, último
   erro, usuário e datas.
 - O registro é gravado **fora da transação de negócio**, antes da chamada ao SAP, para sobreviver ao rollback.
-- A referência única vai num campo de usuário do documento do SAP (`U_Siagro_Ref`, nome configurável), que o SAP
-  copia do esboço para a nota. Antes de repetir uma chamada de resultado desconhecido (timeout), o Siagro procura
-  no SAP pela referência. **[proposta — depende de criar o campo no SAP: ver seção 12]**
+- **Nenhum campo novo é criado no SAP.** **[usuário]** O elo fica no Siagro: `SapDraftEntry` (esboço) e
+  `SapDocEntry`/`SapDocNum` (nota), no documento de saída.
+- A referência única vai no texto de `Comments` do esboço, no formato fixo `SIAGRO <referência>` seguido do
+  número do documento e da carga; o SAP copia `Comments` para a nota. Antes de repetir uma chamada de resultado
+  desconhecido (timeout), e para achar a nota depois de efetivar, o Siagro procura no SAP por
+  `contains(Comments,'SIAGRO <referência>')` e o cliente. **[proposta]**
 - O job de sincronização apaga esboços órfãos: pedido com esboço criado cujo documento do Siagro não existe.
 
 ### 8.4 "Faturar" em filial ligada
@@ -241,8 +250,7 @@ Em STANDALONE e em filial desligada a implementação é nula. Em SAPB1:
    | `TaxExtension.Carrier`, `Vehicle`, `VehicleState` | transportadora, placa e UF do veículo |
    | `TaxExtension.NetWeight`, `GrossWeight` | pesos do documento **[proposta: enviar, embora hoje saiam zerados]** |
    | `ClosingRemarks` | observações do documento (`TaxPayerComments`, seção 9) |
-   | `Comments` | número do documento e código da carga no Siagro |
-   | campo de referência | referência do pedido (8.3) |
+   | `Comments` | `SIAGRO <referência>` (8.3), número do documento e código da carga no Siagro |
 
 3. Grava `SalesInvoice.SapDraftEntry` e copia para o item o `CFOPCode` que o SAP devolveu.
 4. Confere o total devolvido pelo SAP com o do documento; diferença acima de R$ 0,01 apaga o esboço e recusa o
@@ -270,7 +278,7 @@ adaptador fino sobre `SalesInvoicesNfeIssueService` (sem mudança de comportamen
    `SapDocEntry`; `NfeStatus` Nenhuma; data do documento igual a hoje, com a mesma mensagem de correção do
    STANDALONE **[proposta]**; período de estoque aberto.
 2. Efetiva o esboço (`DraftsService_SaveDraftToDocument`). A chamada não devolve o número da nota: o Siagro a
-   localiza pela referência (8.3) ou por `OINV.draftKey`.
+   localiza pela referência em `Comments` (8.3).
 3. Grava `SapDocEntry`, `SapDocNum`, `TaxDocumentNumber` (`SequenceSerial`), `TaxDocumentSeries`
    (`SeriesString`) e `NfeStatus = Processing`.
 4. Se o SAP recusar (por exemplo, estoque negativo), o documento continua Confirmado com o esboço, `NfeStatus`
@@ -373,7 +381,7 @@ O texto que hoje é digitado à mão no SAP passa a ser montado pelo Siagro, e o
 ## 10. Implantação
 
 Ordem: migration → backend → frontend. Além disso: appsettings da Yokotobi e instalador com as chaves novas;
-senha do `manager` no ambiente; campo de referência criado no SAP; por filial, escolher sequência e depósito e
+senha do `manager` no ambiente; por filial, escolher sequência e depósito e
 ligar a chave. Filial desligada não muda de comportamento, então o backend pode subir antes de qualquer filial
 ser ligada.
 
@@ -386,18 +394,14 @@ ser ligada.
 - **Navegador com SAP de mentira local** (`STUB_SBO_GAC1226`, `STUB_INVONE_GAC1226`): retorno e telas.
 - **Navegador em STANDALONE** (`CEAGUI_SIAGRO_DEV`): observações novas no XML em homologação e nada mais mudou.
 - **Teste real obrigatório** na base de teste do SAP: faturar uma carga, ver o esboço no SAP, transmitir, InvOne
-  autorizar em homologação, Siagro receber número e chave, cancelar no SAP e o Siagro cancelar. Primeiro passo da
-  implementação: exercitar `DraftsService_SaveDraftToDocument` e confirmar como localizar a nota resultante e se
-  o InvOne transmite sozinho. Sem esse teste a entrega não é dada como verificada.
+  autorizar em homologação, Siagro receber número e chave, cancelar no SAP e o Siagro cancelar. Sem esse teste a
+  entrega não é dada como verificada.
 
 ## 12. Pendências externas
 
-- Criar o campo de referência (`U_Siagro_Ref`) nos documentos de marketing do SAP, na base de teste e na
-  produção.
-- Acesso de leitura por SQL à base de teste do SAP e ao banco do InvOne de teste: o login SQL `idx` não abre
-  `SBO_YOKOTOBI_YJ_TST`, e o Siagro lê cadastros e a situação do InvOne por SQL.
-- Estoque na base de teste: a soja está com saldo zero; efetivar o esboço pode esbarrar no bloqueio de estoque
-  negativo e exigir uma entrada de teste.
+- Acesso de leitura por SQL à base de teste do SAP: o login SQL `idx` não abre `SBO_YOKOTOBI_YJ_TST`, e o Siagro
+  lê cadastros (cliente, natureza, sequência, depósito) por SQL. O banco do InvOne é único (`DBInvOne`), já
+  acessível; falta confirmar como ele distingue a empresa de teste da de produção na tabela `Process`.
 
 ## 13. Fica para quem implementa
 
