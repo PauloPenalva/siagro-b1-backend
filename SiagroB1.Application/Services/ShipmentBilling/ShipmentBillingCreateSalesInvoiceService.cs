@@ -88,6 +88,11 @@ public class ShipmentBillingCreateSalesInvoiceService(
             salesInvoice.TaxDocumentKind = TaxDocumentKind.Nfe;
             salesInvoice.WithoutTaxDocument = false;
         }
+        else if (isSapB1 && salesInvoice.TaxDocumentKind == TaxDocumentKind.Other)
+        {
+            // A tela só manda o tipo ("Outros / Sem NF"); a flag acompanha. Nfe segue como recebido.
+            salesInvoice.WithoutTaxDocument = true;
+        }
 
         var releaseKey = salesInvoice.Items
             .First(i => i.SalesShipmentReleaseKey != null).SalesShipmentReleaseKey!.Value;

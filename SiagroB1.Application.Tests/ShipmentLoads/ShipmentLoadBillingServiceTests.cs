@@ -422,6 +422,20 @@ public class ShipmentLoadBillingServiceTests
     }
 
     [Fact]
+    public async Task Sapb1_billing_with_kind_other_marks_without_tax_document_even_if_flag_not_sent()
+    {
+        var (load, contract, release, _) = await SeedAsync();
+        var invoice = InvoiceFor(load, contract, release, 40_000m);
+        invoice.TaxDocumentKind = TaxDocumentKind.Other;
+
+        await Service(erpMode: "SAPB1").ExecuteAsync(invoice, "tester");
+
+        var saved = await _db.Context.SalesInvoices.AsNoTracking().SingleAsync();
+        Assert.Equal(TaxDocumentKind.Other, saved.TaxDocumentKind);
+        Assert.True(saved.WithoutTaxDocument);
+    }
+
+    [Fact]
     public async Task Billing_in_sapb1_keeps_document_kind_sent_by_the_client()
     {
         // Tela antiga em cache ainda manda "Sem NF": o serviço não corrige mais.
