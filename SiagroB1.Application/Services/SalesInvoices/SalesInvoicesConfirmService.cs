@@ -36,7 +36,8 @@ public class SalesInvoicesConfirmService(
     FiscalStockPeriodGuard? periodGuard = null,
     AccountingAssignmentGuard? dimensionGuard = null,
     SiagroB1.Application.Services.Accounting.Postings.IAccountingPostingService? accounting = null,
-    SiagroB1.Infra.Context.SapErpDbContext? sapErp = null)
+    SiagroB1.Infra.Context.SapErpDbContext? sapErp = null,
+    NfeIssuanceGate? issuanceGate = null)
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
@@ -186,7 +187,9 @@ public class SalesInvoicesConfirmService(
         if (gate is not null &&
             invoice.InvoiceType == SalesInvoiceType.Normal &&
             invoice.NfeStatus is NfeStatus.Denied or NfeStatus.Cancelled &&
-            await gate.IsActiveAsync(invoice.BranchCode))
+            (issuanceGate is not null
+                ? await issuanceGate.IsActiveForDocumentAsync(invoice)
+                : await gate.IsActiveAsync(invoice.BranchCode)))
         {
             throw new DefaultException("A NF-e deste documento foi denegada ou cancelada: cancele o documento.");
         }

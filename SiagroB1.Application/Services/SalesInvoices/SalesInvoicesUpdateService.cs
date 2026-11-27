@@ -47,7 +47,12 @@ public class SalesInvoicesUpdateService(
             var confirmedFrozen = SalesInvoiceNfeLock.IsConfirmedFrozen(
                 (InvoiceStatus?)original[nameof(SalesInvoice.InvoiceStatus)],
                 (SalesInvoiceType)original[nameof(SalesInvoice.InvoiceType)]!,
-                await taxApply.IsBranchActiveAsync((string?)original[nameof(SalesInvoice.BranchCode)]));
+                await taxApply.IsNfeFlowActiveAsync(
+                    (string?)original[nameof(SalesInvoice.BranchCode)],
+                    (Guid?)original[nameof(SalesInvoice.ShipmentLoadKey)],
+                    (SalesInvoiceType)original[nameof(SalesInvoice.InvoiceType)]!,
+                    (TaxDocumentKind)original[nameof(SalesInvoice.TaxDocumentKind)]!,
+                    (bool)original[nameof(SalesInvoice.IsNfeReturn)]!));
 
             // Documento que conta no estoque fiscal: trocar data/filial tira a saída de um mês e põe em outro — os dois
             // precisam estar abertos (pelo gravado: no PATCH a instância já chega mutada).

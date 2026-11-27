@@ -18,7 +18,7 @@ public class SalesInvoicesFiscalComplementApplierTests
     private readonly UnitOfWork _db = TestDb.CreateUnitOfWork();
 
     private SalesInvoicesFiscalComplementApplier Applier(string erp = "STANDALONE") =>
-        new(_db, TaxTestServices.Gate(_db, erp));
+        new(_db, TaxTestServices.IssuanceGate(_db, erp));
 
     private async Task<SalesContract> SeedAsync(
         bool issuesNfe = true, string code = "CT0001", SalesContractFiscalComplement? complement = null)
@@ -330,5 +330,90 @@ public class SalesInvoicesFiscalComplementApplierTests
         var e = await Assert.ThrowsAsync<DefaultException>(() => Applier().ApplyToLineAsync(invoice, item));
 
         Assert.Contains("CT0099", e.Message);
+    }
+
+    // --- GAC-1226 Parte B: em SAPB1 o complemento vale só para o documento de carga, em filial vinculada ao SAP ---
+
+    private async Task LinkBranchToSapAsync()
+    {
+        var branch = _db.Context.Branchs.Single();
+        branch.SapNfSequenceCode = 44;
+        branch.SapWarehouseCode = "02";
+        await _db.SaveChangesAsync();
+    }
+
+    private static (SalesInvoice Invoice, SalesInvoiceItem Item) LoadInvoice(
+        Guid contractKey, TaxDocumentKind kind = TaxDocumentKind.Nfe, bool onLoad = true)
+    {
+        var (invoice, item) = Invoice(contractKey);
+        invoice.ShipmentLoadKey = onLoad ? Guid.NewGuid() : null;
+        invoice.TaxDocumentKind = kind;
+        return (invoice, item);
+    }
+
+    [Fact]
+    public async Task Sapb1_load_document_in_a_linked_branch_takes_usage_and_condition_from_the_contract()
+    {
+        // Código de condição do SAP: -1 ("À Vista") é válido e não pode ser tratado como ausente.
+        var contract = await SeedAsync(complement: Complete(usage: 70, condition: -1));
+        await LinkBranchToSapAsync();
+        var (invoice, item) = LoadInvoice(contract.Key);
+
+        await Applier("SAPB1").ApplyToDocumentAsync(invoice);
+
+        Assert.Equal(70, item.UsageCode);
+        Assert.Equal(-1, invoice.PaymentConditionCode);
+    }
+
+    [Fact]
+    public async Task Sapb1_contract_without_complement_refuses_the_load_document()
+    {
+        var contract = await SeedAsync(code: "CT0042");
+        await LinkBranchToSapAsync();
+        var (invoice, _) = LoadInvoice(contract.Key);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Applier("SAPB1").ApplyToDocumentAsync(invoice));
+
+        Assert.Equal(
+            "O contrato CT0042 não tem complemento fiscal com natureza de operação e condição de pagamento. Peça ao fiscal para completá-lo.",
+            e.Message);
+    }
+
+    [Fact]
+    public async Task Sapb1_loose_document_is_not_touched()
+    {
+        var contract = await SeedAsync();
+        await LinkBranchToSapAsync();
+        var (invoice, item) = LoadInvoice(contract.Key, onLoad: false);
+
+        await Applier("SAPB1").ApplyToDocumentAsync(invoice);
+
+        Assert.Equal(2, item.UsageCode);
+        Assert.Equal(5, invoice.PaymentConditionCode);
+    }
+
+    [Fact]
+    public async Task Sapb1_other_kind_document_is_not_touched()
+    {
+        var contract = await SeedAsync();
+        await LinkBranchToSapAsync();
+        var (invoice, item) = LoadInvoice(contract.Key, TaxDocumentKind.Other);
+
+        await Applier("SAPB1").ApplyToDocumentAsync(invoice);
+
+        Assert.Equal(2, item.UsageCode);
+        Assert.Equal(5, invoice.PaymentConditionCode);
+    }
+
+    [Fact]
+    public async Task Sapb1_unlinked_branch_is_not_touched()
+    {
+        var contract = await SeedAsync(); // filial com o interruptor, mas sem sequência/depósito do SAP
+        var (invoice, item) = LoadInvoice(contract.Key);
+
+        await Applier("SAPB1").ApplyToDocumentAsync(invoice);
+
+        Assert.Equal(2, item.UsageCode);
+        Assert.Equal(5, invoice.PaymentConditionCode);
     }
 }

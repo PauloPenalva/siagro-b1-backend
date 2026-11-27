@@ -330,4 +330,56 @@ public class SalesInvoicesUsageGuardServiceTests
         await Assert.ThrowsAsync<DefaultException>(() =>
             Service(db).ValidateAsync(invoice));
     }
+
+    // --- GAC-1226 Parte B: documento de carga em SAPB1 aceita natureza sem efeito (a do OUSG) ---
+
+    private static SalesInvoicesUsageGuardService ServiceIn(UnitOfWork db, string erp) =>
+        new(Usages(db), TaxTestServices.Config(erp));
+
+    private static async Task<int> SeedEffectlessUsageAsync(UnitOfWork db)
+    {
+        var usageCode = await SeedUsageAsync(db);
+        db.Context.UsageEffects.RemoveRange(db.Context.UsageEffects);
+        await db.SaveChangesAsync();
+        return usageCode;
+    }
+
+    [Fact]
+    public async Task Sapb1_load_document_accepts_a_usage_without_configured_effects()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var usageCode = await SeedEffectlessUsageAsync(db);
+        var invoice = Invoice(usageCode);
+        invoice.ShipmentLoadKey = Guid.NewGuid();
+
+        var resolved = await ServiceIn(db, "SAPB1").ValidateAsync(invoice);
+
+        Assert.Single(resolved);
+    }
+
+    [Fact]
+    public async Task Sapb1_loose_document_still_requires_configured_effects()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var usageCode = await SeedEffectlessUsageAsync(db);
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            ServiceIn(db, "SAPB1").ValidateAsync(Invoice(usageCode)));
+
+        Assert.Contains("sem efeito configurado", ex.Message);
+    }
+
+    [Fact]
+    public async Task Standalone_load_document_still_requires_configured_effects()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var usageCode = await SeedEffectlessUsageAsync(db);
+        var invoice = Invoice(usageCode);
+        invoice.ShipmentLoadKey = Guid.NewGuid();
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            ServiceIn(db, "STANDALONE").ValidateAsync(invoice));
+
+        Assert.Contains("sem efeito configurado", ex.Message);
+    }
 }
