@@ -13,6 +13,7 @@ using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra.Companies;
 using SiagroB1.Infra.Context;
+using SiagroB1.Infra.Sap;
 
 namespace SiagroB1.Application.Services.SAP;
 
@@ -781,16 +782,23 @@ public class SapInvoiceSyncService(
             }
             catch (Exception e) when (!ct.IsCancellationRequested)
             {
-                // Sem resposta não há como saber se o esboço sumiu: nenhuma pendência, tenta na próxima rodada. Na rodada
-                // quem registra é o laço (um log só para todos os esboços pulados).
+                // Sem resposta não há como saber se o esboço sumiu: nenhuma pendência, tenta na próxima rodada.
+                var connectivity = IsServiceLayerUnreachable(e);
+
                 if (interactive)
                 {
-                    logger.LogWarning(e, "Service Layer indisponível ao conferir o esboço {DraftEntry} do documento {Key}.",
+                    logger.LogWarning(e, "Falha da Service Layer ao conferir o esboço {DraftEntry} do documento {Key}.",
                         item.DraftEntry, item.Key);
-                    throw new DefaultException(SapUnavailableMessage);
+                    throw connectivity || e is not DefaultException ? new DefaultException(SapUnavailableMessage) : e;
                 }
 
-                unreachable = e;
+                // Conectividade: o laço encerra a rodada dos esboços com um log só. Erro deste documento (ex.: recusa
+                // definitiva do SAP para o filtro dele): só ele é pulado, os demais seguem.
+                if (connectivity)
+                    unreachable = e;
+                else
+                    logger.LogWarning(e, "Esboço {DraftEntry} do documento de saída {Key} não conferido nesta rodada.",
+                        item.DraftEntry, item.Key);
                 return;
             }
 
@@ -820,6 +828,21 @@ public class SapInvoiceSyncService(
 
         return unreachable;
     }
+
+    /// <summary>
+    /// Falha de conectividade ou de resultado desconhecido da Service Layer (vale para a rodada inteira), em oposição a
+    /// um erro ligado a um documento. A Service Layer traduz a leitura sem resposta e o 5xx sem texto em
+    /// <see cref="DefaultException"/> com mensagens próprias; a configuração ausente também (até a leitura recusa).
+    /// </summary>
+    private static bool IsServiceLayerUnreachable(Exception e) => e switch
+    {
+        SapResultUnknownException or HttpRequestException or TimeoutException or OperationCanceledException
+            or IOException => true,
+        DefaultException d => d.Message.StartsWith(SapServiceLayerError.NoResponseMessage, StringComparison.Ordinal)
+                              || d.Message.StartsWith(SapServiceLayerError.ServiceFailedPrefix, StringComparison.Ordinal)
+                              || d.Message.StartsWith(SapServiceLayerOptions.NotConfiguredPrefix, StringComparison.Ordinal),
+        _ => false,
+    };
 
     /// <summary>A pendência do esboço sumido some quando o esboço (ou a nota dele) volta a ser achado.</summary>
     private static bool ClearVanishedDraftPendency(SalesInvoice invoice)

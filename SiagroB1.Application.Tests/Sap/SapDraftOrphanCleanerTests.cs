@@ -231,6 +231,29 @@ public class SapDraftOrphanCleanerTests
     }
 
     [Fact]
+    public async Task Invoice_is_not_adopted_when_the_current_drafts_reference_is_unknown()
+    {
+        // O pedido do esboço atual D2 perdeu o número (Unknown, sem esboço); o pedido incerto R1 virou a nota I1. Sem
+        // prova de que I1 é do documento, R1 não recebe D2: a sincronização não pode adotar I1 com D2 talvez aberto.
+        const int currentDraft = 131500;
+        var document = await AddDocumentAsync(currentDraft);
+        await AddRequestAsync(ageMinutes: 5, SapRequestStatus.Unknown, draftEntry: null, documentKey: document.Key,
+            reference: "D2D2D2D2D2D2");
+        var r1 = await AddRequestAsync(ageMinutes: 30, SapRequestStatus.Unknown, draftEntry: null, documentKey: document.Key);
+        _sap.InvoiceByReference = new SapDocumentResult(310026, 310026, 100m, 198233, "1", []);
+
+        await Cleaner().ExecuteAsync(CancellationToken.None);
+
+        Assert.Empty(_sap.DeletedDrafts);
+        var row = (await RequestsAsync()).Single(r => r.Key == r1.Key);
+        Assert.Null(row.SapDraftEntry);
+        Assert.Equal(310026, row.SapDocEntry);
+        Assert.Contains("Precisa de conferência", row.LastError);
+        Assert.Contains("DS000001", row.LastError);
+        Assert.Null(await _log.FindDraftReferenceAsync(document.Key, currentDraft));
+    }
+
+    [Fact]
     public async Task Extra_invoice_of_an_existing_document_names_the_document()
     {
         var document = await AddDocumentAsync(draftEntry: null, docEntry: 310026);

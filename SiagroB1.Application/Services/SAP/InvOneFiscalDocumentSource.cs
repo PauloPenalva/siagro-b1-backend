@@ -16,6 +16,11 @@ namespace SiagroB1.Application.Services.SAP;
 /// Como a linha AUTORIZADA vence o desempate, um cancelamento na SEFAZ gravado pelo add-on como NOVA linha de
 /// <c>Process</c> ao lado da autorizada original não é visto por aqui — para esse caso a sincronização conta com
 /// <c>OINV.CANCELED = 'Y'</c> no SAP.
+/// <para>
+/// GAC-1226 parte B: para o documento emitido pelo Siagro, a sincronização NUNCA cancela pelo que o InvOne diz — o
+/// DBInvOne é compartilhado com a empresa de teste, cópia da de produção (mesma chave). Cancelada só aqui vira apenas
+/// a pendência "confira e cancele a nota no SAP"; o cancelamento automático é só com <c>OINV.CANCELED = 'Y'</c>.
+/// </para>
 /// </remarks>
 public class InvOneFiscalDocumentSource(InvOneDbContext db) : ISapFiscalDocumentSource
 {

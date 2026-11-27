@@ -6,6 +6,12 @@ namespace SiagroB1.Infra.Sap;
 /// <summary>Leitura do corpo de erro da Service Layer e tradução de falha HTTP em exceção do SiagroB1.</summary>
 public static class SapServiceLayerError
 {
+    /// <summary>Leitura sem resposta da Service Layer (timeout ou conexão): falha de conectividade, não recusa.</summary>
+    public const string NoResponseMessage = "Não foi possível falar com o SAP pela Service Layer (sem resposta).";
+
+    /// <summary>Começo da mensagem de 5xx sem texto do SAP: a Service Layer falhou, não avaliou o pedido.</summary>
+    public const string ServiceFailedPrefix = "A Service Layer do SAP falhou";
+
     /// <summary>
     /// Texto de <c>error.message</c>. Conforme a versão da Service Layer, <c>message</c> vem como texto
     /// ou como objeto <c>{"lang":"en-us","value":"..."}</c>; aceita os dois. Corpo que não é JSON do
@@ -71,9 +77,9 @@ public static class SapServiceLayerError
 
         return new DefaultException(statusCode switch
         {
-            null => "Não foi possível falar com o SAP pela Service Layer (sem resposta).",
+            null => NoResponseMessage,
             >= 400 and < 500 => $"O SAP recusou a requisição (HTTP {statusCode}).",
-            _ => $"A Service Layer do SAP falhou (HTTP {statusCode})."
+            _ => $"{ServiceFailedPrefix} (HTTP {statusCode})."
         });
     }
 }

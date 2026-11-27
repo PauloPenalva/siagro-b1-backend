@@ -79,6 +79,16 @@ public class SapInvoiceSyncServiceTests
             return Task.FromResult<IReadOnlyDictionary<int, SapFiscalDocumentInfo>>(
                 infos.Where(i => wanted.Contains(i.DocEntry)).ToDictionary(i => i.DocEntry));
         }
+
+        public Task<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>> GetAllForInvoicesAsync(
+            IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default)
+        {
+            if (failure is not null) throw failure;
+            var wanted = invoices.Select(i => i.DocEntry).ToHashSet();
+            return Task.FromResult<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>>(
+                infos.Where(i => wanted.Contains(i.DocEntry)).GroupBy(i => i.DocEntry)
+                    .ToDictionary(g => g.Key, g => (IReadOnlyList<SapFiscalDocumentInfo>)g.ToList()));
+        }
     }
 
     /// <summary>Costura de teste da leitura do SAP: simula o banco fora do ar e registra o tamanho dos lotes.</summary>

@@ -114,11 +114,12 @@ public class SapInvoiceSyncIssuedDocumentsTests
         }
     }
 
-    private SapInvoiceSyncService Service(ISapFiscalDocumentSource? fiscal = null, bool withServiceLayer = true) =>
+    private SapInvoiceSyncService Service(ISapFiscalDocumentSource? fiscal = null, bool withServiceLayer = true,
+        ISapServiceLayerClient? serviceLayer = null) =>
         new(new AppDbContext(TestDb.Options(_dbName)), _sap, fiscal ?? new FakeFiscal(),
             _provider.GetRequiredService<IServiceScopeFactory>(), _clock, NullLogger<SapInvoiceSyncService>.Instance,
             new FakeCompanyContext(), _lock,
-            withServiceLayer ? _serviceLayer : null, withServiceLayer ? _requests : null);
+            withServiceLayer ? serviceLayer ?? _serviceLayer : null, withServiceLayer ? _requests : null);
 
     /// <summary>
     /// Chave de acesso: cUF(2) AAMM(4) CNPJ(14) mod(2) série(3) nNF(9) tpEmis(1) cNF(8) cDV(1).
@@ -352,6 +353,13 @@ public class SapInvoiceSyncIssuedDocumentsTests
         stored.TaxDocumentNumber = "000198233";
         stored.TaxDocumentSeries = "001";
         stored.ChaveNFe = AccessKey();
+        // Saldo do contrato: o documento consome 29.800 kg do contrato pelo ledger.
+        var contract = SiagroB1.Application.Tests.SalesContracts.SalesContractsAllocationTestSupport.NewContract(100_000m);
+        contract.AllocatedVolume = SalesInvoiceDivergenceTestSeed.InvoiceQuantity;
+        _context.SalesContracts.Add(contract);
+        var line = await _context.SalesInvoicesItems.SingleAsync(i => i.SalesInvoiceKey == scenario.InvoiceKey);
+        _context.SalesContractsAllocations.Add(SiagroB1.Application.Tests.SalesContracts.SalesContractsAllocationTestSupport
+            .NewAllocation(contract.Key, line.Key!.Value, SalesInvoiceDivergenceTestSeed.InvoiceQuantity));
         await _context.SaveChangesAsync();
         var loadBefore = await LoadQuantitiesAsync(scenario.LoadKey);
         await AddSapInvoiceAsync(canceled: "N");
@@ -366,6 +374,10 @@ public class SapInvoiceSyncIssuedDocumentsTests
         Assert.True(saved.SapCancelPending);
         Assert.Equal(InvOneOnlyCancelled, saved.SapCancelPendingReason);
         Assert.Equal(loadBefore, await LoadQuantitiesAsync(scenario.LoadKey));
+        await using var fresh = new AppDbContext(TestDb.Options(_dbName));
+        Assert.Equal(SalesInvoiceDivergenceTestSeed.InvoiceQuantity,
+            (await fresh.SalesContracts.AsNoTracking().SingleAsync(c => c.Key == contract.Key)).AllocatedVolume);
+        Assert.Equal(1, await fresh.SalesContractsAllocations.CountAsync(a => a.SalesContractKey == contract.Key));
     }
 
     private async Task<(decimal Available, ShipmentLoadStatus Status)> LoadQuantitiesAsync(Guid loadKey)
@@ -551,6 +563,53 @@ public class SapInvoiceSyncIssuedDocumentsTests
         Assert.Equal(1, _serviceLayer.InvoiceLookups);
         Assert.False((await ReloadAsync(first.Key)).SapCancelPending);
         Assert.False((await ReloadAsync(second.Key)).SapCancelPending);
+    }
+
+    [Fact]
+    public async Task A_refusal_tied_to_one_draft_does_not_stop_the_others()
+    {
+        // Recusa definitiva do SAP só para o filtro de um documento: os demais esboços seguem na mesma rodada.
+        var first = await SeedDraftOnlyAsync();
+        var second = await SeedDraftOnlyAsync();
+        var sap = new FailFirstLookup(_serviceLayer, new DefaultException("O SAP recusou: Invalid filter"));
+
+        await Service(serviceLayer: sap).ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal(2, sap.Lookups);
+        var pending = new[] { await ReloadAsync(first.Key), await ReloadAsync(second.Key) }.Count(x => x.SapCancelPending);
+        Assert.Equal(1, pending);
+    }
+
+    [Fact]
+    public async Task A_no_response_refusal_stops_the_draft_round()
+    {
+        await SeedDraftOnlyAsync();
+        await SeedDraftOnlyAsync();
+        _serviceLayer.FailFindInvoiceWith =
+            new DefaultException(SiagroB1.Infra.Sap.SapServiceLayerError.NoResponseMessage);
+
+        await Service().ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal(1, _serviceLayer.InvoiceLookups);
+    }
+
+    /// <summary>Service Layer que falha só na primeira busca de nota; o resto vai para a de mentira.</summary>
+    private sealed class FailFirstLookup(FakeSapServiceLayerClient inner, Exception failure) : ISapServiceLayerClient
+    {
+        public int Lookups { get; private set; }
+
+        public Task<SapDocumentResult> CreateDraftAsync(SapDraftRequest draft, CancellationToken ct = default) =>
+            inner.CreateDraftAsync(draft, ct);
+
+        public Task DeleteDraftAsync(int draftEntry, CancellationToken ct = default) => inner.DeleteDraftAsync(draftEntry, ct);
+
+        public Task ConvertDraftAsync(int draftEntry, CancellationToken ct = default) => inner.ConvertDraftAsync(draftEntry, ct);
+
+        public Task<SapDocumentResult?> FindDraftByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default) =>
+            inner.FindDraftByReferenceAsync(reference, cardCode, ct);
+
+        public Task<SapDocumentResult?> FindInvoiceByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default) =>
+            ++Lookups == 1 ? throw failure : inner.FindInvoiceByReferenceAsync(reference, cardCode, ct);
     }
 
     [Fact]

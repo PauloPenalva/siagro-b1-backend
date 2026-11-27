@@ -59,6 +59,11 @@ public class ShipmentLoadsLinkSapInvoiceServiceTests
             IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default) =>
             Task.FromResult<IReadOnlyDictionary<int, SapFiscalDocumentInfo>>(infos.ToDictionary(i => i.DocEntry));
 
+        public Task<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>> GetAllForInvoicesAsync(
+            IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>>(
+                new Dictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>());
+
         public Task<IReadOnlyDictionary<int, string>> GetInvoicePurposesAsync(
             IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default) =>
             Task.FromResult<IReadOnlyDictionary<int, string>>(invoices.ToDictionary(i => i.DocEntry, _ => "1"));

@@ -26,13 +26,11 @@ public interface ISapFiscalDocumentSource
     /// <summary>
     /// TODAS as linhas do add-on de cada invoice (DocEntry + filial), sem escolher uma (GAC-1226 parte B): o banco do
     /// add-on pode ser compartilhado entre empresas do SAP com o mesmo DocEntry, e quem chama escolhe a linha cuja chave
-    /// é a da sua nota. Padrão: a linha única de <see cref="GetForInvoicesAsync"/>, para a fonte que não sabe devolver
-    /// todas.
+    /// é a da sua nota. Sem implementação padrão de propósito: cair na linha única escolhida pela fonte esconderia a
+    /// linha desta nota atrás da autorizada de outra empresa.
     /// </summary>
-    async Task<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>> GetAllForInvoicesAsync(
-        IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default) =>
-        (await GetForInvoicesAsync(invoices, ct)).ToDictionary(
-            x => x.Key, x => (IReadOnlyList<SapFiscalDocumentInfo>)[x.Value]);
+    Task<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>> GetAllForInvoicesAsync(
+        IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default);
 
     /// <summary>
     /// O mesmo para as NF de devolução de venda (A/R Credit Memo, ORIN). O DocEntry de ORIN é outra sequência:

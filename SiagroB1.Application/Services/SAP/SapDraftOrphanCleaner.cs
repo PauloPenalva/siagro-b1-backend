@@ -146,31 +146,33 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
     }
 
     /// <summary>
-    /// O documento existe. A nota é dele quando já está nele, ou quando ele ainda não tem nota e o esboço atual dele é o
-    /// deste pedido (a sincronização a adota). Senão, é uma nota a mais para o documento: só uma pessoa resolve.
+    /// O documento existe. A nota é dele quando já está nele, ou quando ele ainda não tem nota e a referência do esboço
+    /// atual dele é a deste pedido (a sincronização a adota). Senão — inclusive quando a referência do esboço atual é
+    /// desconhecida —, é uma nota a conferir: só uma pessoa resolve.
     /// </summary>
     private async Task InvoiceOfExistingDocumentAsync(SapDocumentRequest request, SapDocumentResult invoice,
         int? documentDocEntry, int? documentDraftEntry, string? invoiceNumber)
     {
+        // "Do documento" só com prova: a nota já está nele, ou a referência deste pedido É a do esboço atual dele (casamento
+        // não nulo). Referência do esboço atual desconhecida (o pedido dele perdeu o esboço) NÃO prova nada: carimbar o
+        // esboço atual neste pedido faria a sincronização adotar esta nota com o esboço atual talvez ainda aberto — uma
+        // segunda NF. Nunca se grava esboço no pedido daqui.
         var own = documentDocEntry == invoice.DocEntry;
         if (!own && documentDocEntry is null && documentDraftEntry is { } current)
-        {
-            var currentReference = await requests.FindDraftReferenceAsync(request.DocumentKey, current);
-            own = currentReference is null || currentReference == request.Reference;
-        }
+            own = await requests.FindDraftReferenceAsync(request.DocumentKey, current) is { } currentReference
+                  && currentReference == request.Reference;
 
         if (own)
         {
-            await requests.CloseAsync(request.Key, SapRequestStatus.Succeeded,
-                draftEntry: request.SapDraftEntry is null ? documentDraftEntry : null, docEntry: invoice.DocEntry);
+            await requests.CloseAsync(request.Key, SapRequestStatus.Succeeded, docEntry: invoice.DocEntry);
             return;
         }
 
         logger.LogError(
-            "Esboço do pedido {RequestKey} (referência {Reference}) virou a nota {DocEntry}/{DocNum} no SAP, que não é a do documento {Document}: precisa de análise.",
+            "Esboço do pedido {RequestKey} (referência {Reference}) virou a nota {DocEntry}/{DocNum} no SAP, que não se sabe ser a do documento {Document}: precisa de conferência.",
             request.Key, request.Reference, invoice.DocEntry, invoice.DocNum, invoiceNumber);
         await requests.CloseAsync(request.Key, SapRequestStatus.Succeeded, docEntry: invoice.DocEntry,
-            error: $"{ResolvedPrefix} o esboço virou a nota {invoice.DocNum} (DocEntry {invoice.DocEntry}) no SAP, que não é a do documento {invoiceNumber}. Precisa de análise.");
+            error: $"{ResolvedPrefix} o esboço virou a nota {invoice.DocNum} (DocEntry {invoice.DocEntry}) no SAP, que não se sabe ser a do documento {invoiceNumber}. Precisa de conferência.");
     }
 
     private async Task DeleteAsync(SapDocumentRequest request, int draftEntry, CancellationToken ct)

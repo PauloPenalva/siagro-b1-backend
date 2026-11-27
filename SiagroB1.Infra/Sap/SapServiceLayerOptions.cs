@@ -35,6 +35,9 @@ public sealed record SapServiceLayerOptions(
 
     public bool IsConfigured => MissingKeys().Count == 0;
 
+    /// <summary>Começo da recusa por configuração ausente (o cliente recusa até a leitura).</summary>
+    public const string NotConfiguredPrefix = "A gravação no SAP pela Service Layer não está configurada.";
+
     /// <summary>Por que não pode gravar no SAP; <c>null</c> = pode gravar.</summary>
     public string? WriteBlockReason
     {
@@ -43,7 +46,7 @@ public sealed record SapServiceLayerOptions(
             var missing = MissingKeys();
             if (missing.Count > 0)
             {
-                return "A gravação no SAP pela Service Layer não está configurada. Falta preencher: "
+                return NotConfiguredPrefix + " Falta preencher: "
                        + string.Join(", ", missing) + ".";
             }
 
