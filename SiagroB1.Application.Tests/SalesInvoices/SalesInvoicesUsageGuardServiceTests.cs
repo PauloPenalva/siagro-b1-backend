@@ -331,17 +331,31 @@ public class SalesInvoicesUsageGuardServiceTests
             Service(db).ValidateAsync(invoice));
     }
 
-    // --- GAC-1226 Parte B: documento de carga em SAPB1 aceita natureza sem efeito (a do OUSG) ---
+    // --- GAC-1226 Parte B: documento de carga que entra no fluxo de NF-e em SAPB1 aceita natureza sem efeito (OUSG) ---
 
     private static SalesInvoicesUsageGuardService ServiceIn(UnitOfWork db, string erp) =>
-        new(Usages(db), TaxTestServices.Config(erp));
+        new(Usages(db), TaxTestServices.Config(erp), TaxTestServices.IssuanceGate(db, erp));
 
-    private static async Task<int> SeedEffectlessUsageAsync(UnitOfWork db)
+    private static async Task<int> SeedEffectlessUsageAsync(UnitOfWork db, bool linkedBranch = true)
     {
+        db.Context.Branchs.Add(new Branch
+        {
+            Code = "01", BranchName = "MATRIZ", StateCode = "SP", TaxRegime = TaxRegime.Normal, IssuesNfe = true,
+            SapNfSequenceCode = linkedBranch ? 44 : null, SapWarehouseCode = linkedBranch ? "02" : null,
+        });
         var usageCode = await SeedUsageAsync(db);
         db.Context.UsageEffects.RemoveRange(db.Context.UsageEffects);
         await db.SaveChangesAsync();
         return usageCode;
+    }
+
+    private static SalesInvoice LoadInvoice(int usageCode, TaxDocumentKind kind = TaxDocumentKind.Nfe)
+    {
+        var invoice = Invoice(usageCode);
+        invoice.BranchCode = "01";
+        invoice.ShipmentLoadKey = Guid.NewGuid();
+        invoice.TaxDocumentKind = kind;
+        return invoice;
     }
 
     [Fact]
@@ -349,12 +363,34 @@ public class SalesInvoicesUsageGuardServiceTests
     {
         var db = TestDb.CreateUnitOfWork();
         var usageCode = await SeedEffectlessUsageAsync(db);
-        var invoice = Invoice(usageCode);
-        invoice.ShipmentLoadKey = Guid.NewGuid();
 
-        var resolved = await ServiceIn(db, "SAPB1").ValidateAsync(invoice);
+        var resolved = await ServiceIn(db, "SAPB1").ValidateAsync(LoadInvoice(usageCode));
 
         Assert.Single(resolved);
+    }
+
+    [Fact]
+    public async Task Sapb1_load_document_in_an_unlinked_branch_still_requires_configured_effects()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var usageCode = await SeedEffectlessUsageAsync(db, linkedBranch: false);
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            ServiceIn(db, "SAPB1").ValidateAsync(LoadInvoice(usageCode)));
+
+        Assert.Contains("sem efeito configurado", ex.Message);
+    }
+
+    [Fact]
+    public async Task Sapb1_load_document_of_kind_other_still_requires_configured_effects()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var usageCode = await SeedEffectlessUsageAsync(db);
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            ServiceIn(db, "SAPB1").ValidateAsync(LoadInvoice(usageCode, TaxDocumentKind.Other)));
+
+        Assert.Contains("sem efeito configurado", ex.Message);
     }
 
     [Fact]
@@ -362,9 +398,10 @@ public class SalesInvoicesUsageGuardServiceTests
     {
         var db = TestDb.CreateUnitOfWork();
         var usageCode = await SeedEffectlessUsageAsync(db);
+        var invoice = Invoice(usageCode);
+        invoice.BranchCode = "01";
 
-        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
-            ServiceIn(db, "SAPB1").ValidateAsync(Invoice(usageCode)));
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => ServiceIn(db, "SAPB1").ValidateAsync(invoice));
 
         Assert.Contains("sem efeito configurado", ex.Message);
     }
@@ -374,11 +411,21 @@ public class SalesInvoicesUsageGuardServiceTests
     {
         var db = TestDb.CreateUnitOfWork();
         var usageCode = await SeedEffectlessUsageAsync(db);
-        var invoice = Invoice(usageCode);
-        invoice.ShipmentLoadKey = Guid.NewGuid();
 
         var ex = await Assert.ThrowsAsync<DefaultException>(() =>
-            ServiceIn(db, "STANDALONE").ValidateAsync(invoice));
+            ServiceIn(db, "STANDALONE").ValidateAsync(LoadInvoice(usageCode)));
+
+        Assert.Contains("sem efeito configurado", ex.Message);
+    }
+
+    [Fact]
+    public async Task Sapb1_load_document_without_the_gate_has_no_exemption()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var usageCode = await SeedEffectlessUsageAsync(db);
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            new SalesInvoicesUsageGuardService(Usages(db), TaxTestServices.Config("SAPB1")).ValidateAsync(LoadInvoice(usageCode)));
 
         Assert.Contains("sem efeito configurado", ex.Message);
     }

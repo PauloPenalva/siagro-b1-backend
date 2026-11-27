@@ -10,8 +10,9 @@ namespace SiagroB1.Application.Tests.SalesInvoices;
 
 /// <summary>
 /// Spec 2026-10-07 §4.2: na filial que emite NF-e pelo Siagro, o faturamento aplica o complemento fiscal do contrato —
-/// natureza e condição SOBRESCREVEM o corpo (D6) — e recusa o contrato sem complemento completo. Fora da regra (SAPB1,
-/// STANDALONE sem a chave, devolução, linha sem contrato) nada muda.
+/// natureza e condição SOBRESCREVEM o corpo (D6) — e recusa o contrato sem complemento completo. Em SAPB1 vale só para o
+/// documento de carga, Normal, NF-e, em filial vinculada ao SAP; fora da regra (documento solto, tipo "Outro", filial
+/// desvinculada, STANDALONE sem a chave, devolução, linha sem contrato) nada muda.
 /// </summary>
 public class SalesInvoicesFiscalComplementApplierTests
 {

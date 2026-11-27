@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Configuration;
 using SiagroB1.Application.Services.StorageDeposits;
+using SiagroB1.Application.Services.Taxes;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Interfaces;
@@ -26,12 +27,20 @@ public sealed record SalesInvoiceItemUsage(SalesInvoiceItem Item, UsageModel Usa
 /// A lista devolvida pode ser PARCIAL: a linha de romaneio para a qual não há natureza padrão
 /// fica de fora, e é isso que desliga a resolução de CFOP dela a jusante.
 /// </summary>
-public class SalesInvoicesUsageGuardService(IUsage usageService, IConfiguration? configuration = null)
+public class SalesInvoicesUsageGuardService(
+    IUsage usageService, IConfiguration? configuration = null, NfeIssuanceGate? issuanceGate = null)
 {
     public async Task<IReadOnlyList<SalesInvoiceItemUsage>> ValidateAsync(SalesInvoice invoice)
     {
         var resolved = new List<SalesInvoiceItemUsage>();
         var cache = new Dictionary<int, UsageModel>();
+
+        // Em SAPB1 o documento que entra no fluxo de NF-e do Siagro (carga, Normal, NF-e, filial vinculada ao SAP) emite
+        // a nota por aqui e a natureza do SAP (OUSG) não traz efeito nenhum. Resolvido uma vez; sem o portão não há
+        // exceção. Em STANDALONE nunca se aplica: lá a natureza precisa dos efeitos.
+        var effectsOptional = ErpMode.IsSapB1(configuration)
+            && issuanceGate is not null
+            && await issuanceGate.IsActiveForDocumentAsync(invoice);
 
         foreach (var item in invoice.Items)
         {
@@ -48,8 +57,7 @@ public class SalesInvoicesUsageGuardService(IUsage usageService, IConfiguration?
             // faz a linha nascer com ela (a coluna só é nulável por causa do legado).
             item.UsageCode = usage.Code;
 
-            // Documento de carga em SAPB1: a NF sai pelo Siagro e a natureza do SAP (OUSG) não traz efeito nenhum.
-            ValidateItem(item, usage, effectsOptional: ErpMode.IsSapB1(configuration) && invoice.ShipmentLoadKey is not null);
+            ValidateItem(item, usage, effectsOptional);
 
             resolved.Add(new SalesInvoiceItemUsage(item, usage));
         }
@@ -91,8 +99,8 @@ public class SalesInvoicesUsageGuardService(IUsage usageService, IConfiguration?
         // Natureza sem efeito CONFIGURADO é barrada em vez de valer "não altera nada".
         // Em SAPB1 as naturezas chegam do OUSG sem efeito nenhum: deixá-las passar faria o
         // documento nascer sem tocar no contrato, em silêncio — exatamente o default
-        // silencioso que o desenho proíbe. Exceção: o documento de carga em SAPB1, cuja NF o
-        // Siagro emite e cuja baixa do contrato vem da carga, não da natureza.
+        // silencioso que o desenho proíbe. Exceção: o documento de carga em SAPB1 que entra no
+        // fluxo de NF-e do Siagro, cuja baixa do contrato vem da carga, não da natureza.
         if (!effectsOptional && !usage.HasConfiguredEffects)
         {
             throw new DefaultException(
