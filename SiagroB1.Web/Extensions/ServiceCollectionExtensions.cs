@@ -582,6 +582,7 @@ public static class ServiceCollectionExtensions
         // Sem estado: uma instância serve a todos (a configuração da Zeus é criada por chamada).
         services.AddSingleton<INfeSefazClient, ZeusNfeSefazClient>();
         services.AddScoped<TaxCalculationGate>();
+        services.AddScoped<NfeIssuanceGate>();
         services.AddScoped<SalesInvoicesTaxApplyService>();
         services.AddScoped<SalesInvoicesFiscalComplementApplier>();
         services.AddScoped<PurchaseInvoicesTaxApplyService>();

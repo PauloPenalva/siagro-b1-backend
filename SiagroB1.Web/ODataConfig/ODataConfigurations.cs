@@ -2128,6 +2128,11 @@ public static class ODataConfigurations
         taxCalculationIsActive.Parameter<string>("BranchCode");
         taxCalculationIsActive.Returns<bool>();
 
+        // Emissão de NF-e pelo fluxo do Siagro (vale também em SAPB1; difere do portão de tributos).
+        var nfeIssuanceIsActive = modelBuilder.Function("NfeIssuanceIsActive");
+        nfeIssuanceIsActive.Parameter<string>("BranchCode");
+        nfeIssuanceIsActive.Returns<bool>();
+
         // Prévia do CFOP para a tela; a gravação continua sendo do serviço de criação.
         var salesInvoicesResolveCfop = modelBuilder.Function("SalesInvoicesResolveCfop");
         salesInvoicesResolveCfop.Parameter<int>("UsageCode");
