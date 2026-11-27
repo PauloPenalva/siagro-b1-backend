@@ -403,24 +403,38 @@ public class ShipmentLoadBillingServiceTests
             AccessKey: "35261112345678000199550010000012341000012349", Cfop: cfop);
 
     [Fact]
-    public async Task Sapb1_manual_billing_without_link_is_stored_as_without_tax_document()
+    public async Task Sapb1_manual_billing_without_link_keeps_the_nfe_document_without_number()
     {
         var (load, contract, release, _) = await SeedAsync();
         var invoice = InvoiceFor(load, contract, release, 40_000m);
         invoice.TaxDocumentKind = TaxDocumentKind.Nfe;
-        invoice.TaxDocumentNumber = "99";
-        invoice.TaxDocumentSeries = "1";
-        invoice.ChaveNFe = "X";
+        invoice.WithoutTaxDocument = false;
+
+        await Service(erpMode: "SAPB1").ExecuteAsync(invoice, "tester");
+
+        var saved = await _db.Context.SalesInvoices.AsNoTracking().SingleAsync();
+        Assert.Equal(TaxDocumentKind.Nfe, saved.TaxDocumentKind);
+        Assert.False(saved.WithoutTaxDocument);
+        Assert.Null(saved.TaxDocumentNumber);
+        Assert.Null(saved.TaxDocumentSeries);
+        Assert.Null(saved.ChaveNFe);
+        Assert.Null(saved.SapDocEntry);
+    }
+
+    [Fact]
+    public async Task Billing_in_sapb1_keeps_document_kind_sent_by_the_client()
+    {
+        // Tela antiga em cache ainda manda "Sem NF": o serviço não corrige mais.
+        var (load, contract, release, _) = await SeedAsync();
+        var invoice = InvoiceFor(load, contract, release, 40_000m);
+        invoice.TaxDocumentKind = TaxDocumentKind.Other;
+        invoice.WithoutTaxDocument = true;
 
         await Service(erpMode: "SAPB1").ExecuteAsync(invoice, "tester");
 
         var saved = await _db.Context.SalesInvoices.AsNoTracking().SingleAsync();
         Assert.Equal(TaxDocumentKind.Other, saved.TaxDocumentKind);
         Assert.True(saved.WithoutTaxDocument);
-        Assert.Null(saved.TaxDocumentNumber);
-        Assert.Null(saved.TaxDocumentSeries);
-        Assert.Null(saved.ChaveNFe);
-        Assert.Null(saved.SapDocEntry);
     }
 
     [Theory]

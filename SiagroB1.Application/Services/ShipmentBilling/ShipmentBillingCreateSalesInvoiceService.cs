@@ -80,19 +80,13 @@ public class ShipmentBillingCreateSalesInvoiceService(
         if (sapLink is not null && !isSapB1)
             throw new DefaultException("Vínculo com nota fiscal do SAP disponível somente com integração SAP Business One.");
 
-        if (isSapB1)
+        if (isSapB1 && sapLink is not null)
         {
-            // Em SAPB1 a NF-e é emitida no SAP: o faturamento manual nasce "Sem NF" (coagido, não recusado —
-            // telas em cache ainda mandam Nfe). Com vínculo, o documento espelha a NF-e do SAP e o vínculo vence.
-            salesInvoice.TaxDocumentKind = sapLink is null ? TaxDocumentKind.Other : TaxDocumentKind.Nfe;
-            salesInvoice.WithoutTaxDocument = sapLink is null;
-
-            if (sapLink is null)
-            {
-                salesInvoice.TaxDocumentNumber = null;
-                salesInvoice.TaxDocumentSeries = null;
-                salesInvoice.ChaveNFe = null;
-            }
+            // Com vínculo, o documento espelha a NF-e do SAP e o vínculo vence. Sem vínculo, o faturamento
+            // manual segue o payload: em SAPB1 o documento nasce sem número e recebe a NF pelo "Informar
+            // Nota Fiscal" (GAC-1226 fatia 0).
+            salesInvoice.TaxDocumentKind = TaxDocumentKind.Nfe;
+            salesInvoice.WithoutTaxDocument = false;
         }
 
         var releaseKey = salesInvoice.Items
