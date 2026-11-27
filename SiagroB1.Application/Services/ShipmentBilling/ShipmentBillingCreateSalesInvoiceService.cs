@@ -51,7 +51,8 @@ public class ShipmentBillingCreateSalesInvoiceService(
     ILogger<ShipmentBillingCreateSalesInvoiceService> logger,
     FinancialDocumentsSalesFirmSyncService? salesFirmSync = null,
     FiscalStockPeriodGuard? periodGuard = null,
-    IConfiguration? configuration = null)
+    IConfiguration? configuration = null,
+    SalesInvoiceLoadRemarksService? loadRemarks = null)
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
@@ -120,6 +121,12 @@ public class ShipmentBillingCreateSalesInvoiceService(
 
         // Bloqueia faturar contra liberação finalizada/cancelada/pausada.
         await movementGuard.EnsureCanBillAsync(releaseKey);
+
+        // Dados da carga nas observações da nota (GAC-1226 parte B). ANTES da transação: o limite de 5000
+        // caracteres recusa sem ter gravado nada, e o texto do contrato entra na frente na criação
+        // (contrato | operador | bloco). O vínculo de NF do SAP não passa por aqui: a nota já existe lá.
+        if (loadRemarks is not null && sapLink is null)
+            await loadRemarks.ApplyAsync(salesInvoice);
 
         try
         {

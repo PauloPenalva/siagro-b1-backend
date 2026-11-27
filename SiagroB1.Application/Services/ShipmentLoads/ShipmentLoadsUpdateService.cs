@@ -34,7 +34,12 @@ public class ShipmentLoadsUpdateService(
     ShipmentLoadsMovementLogService movementLog,
     ShipmentLoadsChangeLogService changeLog)
 {
-    public async Task<ShipmentLoad> ExecuteAsync(ShipmentLoad input, string userName)
+    /// <param name="trailerPlatesProvided">
+    /// Falso quando o cliente nem mandou <c>TrailerPlates</c>: o valor gravado fica. Mandado, mesmo vazio, vale
+    /// (vazio limpa) — a tela sempre envia.
+    /// </param>
+    public async Task<ShipmentLoad> ExecuteAsync(
+        ShipmentLoad input, string userName, bool trailerPlatesProvided = true)
     {
         var load = await db.Context.ShipmentLoads
                        .FirstOrDefaultAsync(x => x.Key == input.Key) ??
@@ -45,6 +50,10 @@ public class ShipmentLoadsUpdateService(
                 $"A carga {load.Code} está cancelada e não pode ser alterada.");
 
         Validate(input);
+        if (trailerPlatesProvided)
+            input.TrailerPlates = ShipmentLoadsCreateService.NormalizeTrailerPlates(input.TrailerPlates);
+        else
+            input.TrailerPlates = load.TrailerPlates;
 
         var planningFieldsLocked = load.Status != ShipmentLoadStatus.Planned;
 
@@ -86,6 +95,7 @@ public class ShipmentLoadsUpdateService(
         load.HasExcess = input.HasExcess;
         load.FreightPrice = input.FreightPrice;
         load.Comments = input.Comments;
+        load.TrailerPlates = input.TrailerPlates;
 
         if (!fiscalFieldsLocked)
         {

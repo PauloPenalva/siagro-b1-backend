@@ -637,6 +637,7 @@ public static class ServiceCollectionExtensions
 
         // shipment billing
         services.AddScoped<ShipmentBillingCreateSalesInvoiceService>();
+        services.AddScoped<SalesInvoiceLoadRemarksService>();
         services.AddScoped<ShipmentBillingTransactionGuardService>();
         services.AddScoped<ShippingTransactionsReverseService>();
         services.AddScoped<ShippingTransactionsChangeReleaseService>();

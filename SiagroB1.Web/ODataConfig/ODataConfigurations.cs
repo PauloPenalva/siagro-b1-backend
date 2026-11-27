@@ -1620,6 +1620,8 @@ public static class ODataConfigurations
         // devolve 400 sem nomear o campo.
         shipmentLoadsCreate.Parameter<double>("FreightPrice").Optional();
         shipmentLoadsCreate.Parameter<string>("Comments").Optional();
+        // GAC-1226 parte B: placas das carretas, texto livre (até 60). Ausente no update mantém o gravado.
+        shipmentLoadsCreate.Parameter<string>("TrailerPlates").Optional();
         shipmentLoadsCreate.Returns<IActionResult>();
 
         var shipmentLoadsUpdate = modelBuilder.Action("ShipmentLoadsUpdate");
@@ -1641,6 +1643,8 @@ public static class ODataConfigurations
         shipmentLoadsUpdate.Parameter<bool>("HasExcess").Optional();
         shipmentLoadsUpdate.Parameter<double>("FreightPrice").Optional();
         shipmentLoadsUpdate.Parameter<string>("Comments").Optional();
+        // GAC-1226 parte B: placas das carretas, texto livre (até 60). Ausente no update mantém o gravado.
+        shipmentLoadsUpdate.Parameter<string>("TrailerPlates").Optional();
         shipmentLoadsUpdate.Returns<IActionResult>();
 
         var shipmentLoadsAttach = modelBuilder.Action("ShipmentLoadsAttachTransactions");

@@ -35,6 +35,19 @@ public class ShipmentLoadEdmModelTests
     }
 
     [Fact]
+    public void ShipmentLoads_exposes_the_trailer_plates_and_the_actions_accept_them()
+    {
+        var properties = EntityType(nameof(ShipmentLoad)).Properties().Select(p => p.Name).ToArray();
+        Assert.Contains(nameof(ShipmentLoad.TrailerPlates), properties);
+
+        foreach (var name in new[] { "ShipmentLoadsCreate", "ShipmentLoadsUpdate" })
+        {
+            var action = Model().SchemaElements.OfType<IEdmAction>().Single(a => a.Name == name);
+            Assert.Contains(action.Parameters, p => p.Name == "TrailerPlates");
+        }
+    }
+
+    [Fact]
     public void ShipmentLoads_exposes_the_derived_balance()
     {
         // [NotMapped] tira a propriedade do banco E do EDM — o ODataConventionModelBuilder

@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using SiagroB1.Application.Services.DocNumbers;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
+using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
 
 namespace SiagroB1.Application.Services.ShipmentLoads;
@@ -33,6 +34,7 @@ public class ShipmentLoadsCreateService(
     public async Task<ShipmentLoad> ExecuteAsync(ShipmentLoad load, string userName)
     {
         Validate(load);
+        load.TrailerPlates = NormalizeTrailerPlates(load.TrailerPlates);
 
         // Série e código vêm da tela (opcionais): série manual usa o código digitado.
         var assignment = await docNumberSequence.AssignAsync(new DocNumberRequest(
@@ -84,6 +86,24 @@ public class ShipmentLoadsCreateService(
 
         return load;
     }
+
+    /// <summary>
+    /// Placas das carretas (GAC-1226 parte B): texto livre, aparado e em maiúsculas; vazio vira null. Mais que o
+    /// limite da coluna é recusado em pt-BR em vez de estourar o banco.
+    /// </summary>
+    public static string? NormalizeTrailerPlates(string? plates)
+    {
+        var text = plates?.Trim().ToUpperInvariant();
+
+        if (string.IsNullOrEmpty(text)) return null;
+
+        if (text.Length > TrailerPlatesMaxLength)
+            throw new DefaultException($"As placas do reboque comportam até {TrailerPlatesMaxLength} caracteres.");
+
+        return text;
+    }
+
+    public const int TrailerPlatesMaxLength = 60;
 
     private static void Validate(ShipmentLoad load)
     {
