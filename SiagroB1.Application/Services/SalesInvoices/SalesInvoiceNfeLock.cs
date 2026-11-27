@@ -86,6 +86,12 @@ public static class SalesInvoiceNfeLock
 
     public const string ConfirmedMessage = "Documento confirmado: estorne a confirmação para alterar.";
 
+    public const string SapIssuedInvoiceMessage =
+        "A nota fiscal deste documento já existe no SAP: cancele a nota no SAP e o Siagro acompanha pela sincronização.";
+
+    public const string SiagroIssuedTaxDocumentMessage =
+        "Número, série e chave deste documento vêm do SAP: ele foi emitido pelo Siagro.";
+
     /// <summary>
     /// Confirmar e depois transmitir (spec 2026-10-06): com a regra da NF-e ativa, o documento Normal GRAVADO como
     /// Confirmado já baixou o contrato e é dele que a NF-e sai — até a transmissão, o que vai para o XML só muda
@@ -236,8 +242,25 @@ public static class SalesInvoiceNfeLock
         }
     }
 
+    /// <summary>
+    /// GAC-1226 parte B: documento emitido pelo Siagro (com esboço) cuja nota já foi criada no SAP. Estornar, cancelar
+    /// e excluir ficam bloqueados em QUALQUER NfeStatus, inclusive Rejeitada: o cancelamento é feito no SAP e chega
+    /// pela sincronização (<c>CancelAfterNfeAsync</c>, que não passa por aqui). O documento do vínculo manual antigo
+    /// tem <c>SapDocEntry</c> sem <c>SapDraftEntry</c> e segue com as travas de antes.
+    /// </summary>
+    public static void EnsureNoSapIssuedInvoice(SalesInvoice invoice)
+    {
+        if (invoice.SapDraftEntry is not null && invoice.SapDocEntry is not null)
+            throw new DefaultException(SapIssuedInvoiceMessage);
+    }
+
     public static void EnsureManualTaxDocument(SalesInvoice invoice)
     {
+        // Emitido pelo Siagro em SAPB1 (GAC-1226 parte B): número, série e chave vêm da nota do SAP, em qualquer
+        // situação. Antes do teste do vínculo, que também pegaria o documento depois de efetivado.
+        if (invoice.SapDraftEntry is not null)
+            throw new DefaultException(SiagroIssuedTaxDocumentMessage);
+
         // Inclui "Sem NF" e limpar a NF: o vínculo desfaz-se excluindo ou cancelando o documento.
         if (invoice.IsSapLinked)
             throw new DefaultException(SapLinkedTaxDocumentMessage);

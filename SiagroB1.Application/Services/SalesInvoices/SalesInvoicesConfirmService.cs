@@ -37,7 +37,8 @@ public class SalesInvoicesConfirmService(
     AccountingAssignmentGuard? dimensionGuard = null,
     SiagroB1.Application.Services.Accounting.Postings.IAccountingPostingService? accounting = null,
     SiagroB1.Infra.Context.SapErpDbContext? sapErp = null,
-    NfeIssuanceGate? issuanceGate = null)
+    NfeIssuanceGate? issuanceGate = null,
+    ISalesInvoiceErpDraft? erpDraft = null)
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
@@ -206,6 +207,11 @@ public class SalesInvoicesConfirmService(
         if (commitMode == CommitMode.Auto)
             await db.BeginTransactionAsync();
 
+        // Esboço da nota no SAP (GAC-1226 parte B), como no faturamento: só no documento de carga/romaneio (ramo
+        // abaixo), só com transação própria (em Deferred quem comita é outro) e nunca no vínculo manual antigo
+        // (SapDocEntry sem esboço espelha uma nota que já existe no SAP). Fora de escopo, o próprio serviço não faz nada.
+        var draftsInErp = false;
+
         try
         {
             var affectedReleaseKeys = new HashSet<Guid>();
@@ -236,6 +242,8 @@ public class SalesInvoicesConfirmService(
             // silêncio, e só por Estornar Confirmação -> Confirmar.
             else if (SalesInvoiceOriginResolver.ConsumesShipments(invoice))
             {
+                draftsInErp = erpDraft is not null && commitMode == CommitMode.Auto && invoice.SapDocEntry is null;
+
                 await ProcessNormalInvoiceAsync(
                     invoice,
                     userName);
@@ -342,11 +350,19 @@ public class SalesInvoicesConfirmService(
                 await db.SaveChangesAsync();
             }
 
+            // Por último, imediatamente antes do commit: recusa do SAP desfaz a confirmação. Usa a natureza/complemento
+            // que o documento já carrega; o que o esboço não suporta recusa a confirmação com a mensagem do builder.
+            if (draftsInErp) await erpDraft!.CreateAsync(invoice, userName);
+
             if (commitMode == CommitMode.Auto)
                 await db.CommitAsync();
         }
         catch
         {
+            // Antes do rollback: esboço criado nesta confirmação e transação que falhou depois dele (ex.: commit) —
+            // apaga-o no SAP. Melhor esforço, nunca lança; o que sobrar fica para a limpeza de órfãos.
+            if (draftsInErp) await erpDraft!.CompensateAsync(invoice, userName);
+
             // Em Deferred o rollback é do dono da transação: chamá-lo aqui derrubaria trabalho
             // dele que não tem nada a ver com esta nota.
             if (commitMode == CommitMode.Auto)

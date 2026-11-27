@@ -29,7 +29,8 @@ public class SalesInvoicesCancelService(
     FinancialDocumentsSalesNoContractService? salesNoContract = null,
     FiscalStockPeriodGuard? periodGuard = null,
     SiagroB1.Application.Services.Accounting.Postings.IAccountingPostingService? accounting = null,
-    ShipmentLoadRefusalReopenService? refusalReopen = null)
+    ShipmentLoadRefusalReopenService? refusalReopen = null,
+    ISalesInvoiceErpDraft? erpDraft = null)
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
@@ -52,6 +53,9 @@ public class SalesInvoicesCancelService(
     {
         var invoice = await db.Context.SalesInvoices.AsNoTracking().FirstOrDefaultAsync(x => x.Key == key)
                       ?? throw new NotFoundException("Documento de saída não encontrado.");
+
+        // GAC-1226 parte B: nota emitida pelo Siagro que já existe no SAP não se cancela pelo Siagro (nem a NF-e).
+        SalesInvoiceNfeLock.EnsureNoSapIssuedInvoice(invoice);
 
         await EnsureBusinessRulesAsync(invoice);
 
@@ -81,8 +85,16 @@ public class SalesInvoicesCancelService(
         }
         else
         {
+            // GAC-1226 parte B: com a nota já criada no SAP, só a sincronização (afterNfe) cancela o documento.
+            SalesInvoiceNfeLock.EnsureNoSapIssuedInvoice(existingInvoice);
             SalesInvoiceNfeLock.EnsureCancellable(existingInvoice);
         }
+
+        // Diferido (recusa de carga, desvincular NFs do SAP): a transação é de outro e este cancelamento não fala com
+        // o SAP. Documento com esboço sai pelo próprio cancelamento, que apaga o esboço antes do commit.
+        if (commitMode != CommitMode.Auto && existingInvoice.SapDraftEntry is not null)
+            throw new DefaultException(
+                $"O documento {existingInvoice.InvoiceNumber} tem esboço de nota no SAP: cancele-o sozinho, pelo próprio documento, antes.");
 
         await EnsureBusinessRulesAsync(existingInvoice);
 
@@ -244,6 +256,13 @@ public class SalesInvoicesCancelService(
                 await refusalComplete.TryCompleteAsync(refusalKey, userName);
                 await db.SaveChangesAsync();
             }
+
+            // Esboço da nota no SAP (GAC-1226 parte B), por último, imediatamente antes do commit: falha do SAP desfaz
+            // o cancelamento. Com a nota já criada no SAP (SapDocEntry, caminho da sincronização) o esboço virou a nota
+            // e não há o que apagar. Resíduo aceito: commit que falha depois da exclusão deixa o documento com um
+            // SapDraftEntry que não existe mais; não se recria o esboço — cancelar de novo resolve.
+            if (erpDraft is not null && commitMode == CommitMode.Auto && existingInvoice.SapDocEntry is null)
+                await erpDraft.DeleteAsync(existingInvoice, userName);
 
             if (commitMode == CommitMode.Auto)
                 await db.CommitAsync();
