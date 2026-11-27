@@ -156,4 +156,47 @@ public class SapSalesInvoiceDraftBuilderTests
         Assert.Equal(254, result.Length);
         Assert.StartsWith("SIAGRO A1B2C3D4E5F6 DOC 000012345 CARGA XXX", result);
     }
+
+    [Fact]
+    public void Blank_carrier_truck_and_state_become_null()
+    {
+        var invoice = NewInvoice();
+        invoice.TruckingCompanyCode = "";
+        invoice.TruckCode = "  ";
+        var d = SapSalesInvoiceDraftBuilder.Build(invoice, NewBranch(), "", "REF", null);
+        Assert.Null(d.TaxExtension.Carrier);
+        Assert.Null(d.TaxExtension.Vehicle);
+        Assert.Null(d.TaxExtension.VehicleState);
+    }
+
+    [Fact]
+    public void Build_refuses_zero_or_two_items_with_default_exception()
+    {
+        var none = NewInvoice();
+        none.Items.Clear();
+        var two = NewInvoice();
+        two.Items.Add(new SalesInvoiceItem { ItemCode = "MILHO", UnitOfMeasureCode = "KG", UsageCode = 70 });
+        foreach (var invoice in new[] { none, two })
+        {
+            var ex = Assert.Throws<DefaultException>(() =>
+                SapSalesInvoiceDraftBuilder.Build(invoice, NewBranch(), "PR", "REF", null));
+            Assert.Equal("Documento com mais de um item ainda não é enviado ao SAP.", ex.Message);
+        }
+    }
+
+    [Fact]
+    public void Missing_invoice_date_is_refused()
+    {
+        var invoice = NewInvoice();
+        invoice.InvoiceDate = null;
+        var ex = Assert.Throws<DefaultException>(() =>
+            SapSalesInvoiceDraftBuilder.Build(invoice, NewBranch(), "PR", "REF", null));
+        Assert.Equal("O documento está sem data.", ex.Message);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("  ")]
+    public void Comments_with_blank_reference_is_a_programming_error(string reference)
+        => Assert.Throws<ArgumentException>(() => SapSalesInvoiceDraftBuilder.Comments(reference, "1", null));
 }
