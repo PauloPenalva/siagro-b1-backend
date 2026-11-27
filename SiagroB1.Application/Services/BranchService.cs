@@ -70,7 +70,7 @@ public class BranchService(
     {
         ValidatePisCofinsRegime(entity);
         ValidateNfeIssuance(entity);
-        await ValidateSapIssuanceAsync(entity);
+        await ValidateSapIssuanceAsync(entity, isUpdate: true);
         await ValidateThirdPartyReturnUsageAsync(entity);
         await ValidateIssuerFieldsAsync(entity);
 
@@ -115,10 +115,27 @@ public class BranchService(
     /// (alimentam o esboço criado pela Service Layer) e a gravação no SAP precisa estar liberada.
     /// Serviço não registrado conta como não configurado: nunca pula a validação em silêncio.
     /// </summary>
-    private async Task ValidateSapIssuanceAsync(Branch entity)
+    private async Task ValidateSapIssuanceAsync(Branch entity, bool isUpdate = false)
     {
         if (!entity.IssuesNfe || !ErpMode.IsSapB1(configuration))
             return;
+
+        // Na alteração só valida quem mexe no estado de emissão pelo SAP (liga a chave ou troca sequência/
+        // depósito): filial antiga com a chave ligada e sem campos do SAP continua salvando o resto do cadastro,
+        // sem depender da Service Layer nem do banco do SAP. O estado salvo vem de consulta AsNoTracking por
+        // chave (estado do banco), pois a entidade recebida pode já estar rastreada com os valores novos.
+        if (isUpdate)
+        {
+            var stored = await context.Branchs.AsNoTracking()
+                .Where(b => b.Code == entity.Code)
+                .Select(b => new { b.IssuesNfe, b.SapNfSequenceCode, b.SapWarehouseCode })
+                .FirstOrDefaultAsync();
+
+            if (stored is { IssuesNfe: true }
+                && stored.SapNfSequenceCode == entity.SapNfSequenceCode
+                && string.Equals(stored.SapWarehouseCode, entity.SapWarehouseCode, StringComparison.Ordinal))
+                return;
+        }
 
         if (serviceLayer is null || lookups is null)
             throw new DefaultException("A integração com o SAP não está disponível para validar a emissão de NF-e pelo Siagro.");

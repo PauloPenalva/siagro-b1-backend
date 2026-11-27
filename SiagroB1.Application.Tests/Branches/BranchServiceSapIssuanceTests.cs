@@ -58,6 +58,9 @@ public class BranchServiceSapIssuanceTests
 
         ex = await Assert.ThrowsAsync<DefaultException>(() => service.CreateAsync(NewBranch(true, 44)));
         Assert.Equal(Required, ex.Message);
+
+        ex = await Assert.ThrowsAsync<DefaultException>(() => service.CreateAsync(NewBranch(true, null, "02")));
+        Assert.Equal(Required, ex.Message);
     }
 
     [Fact]
@@ -132,6 +135,65 @@ public class BranchServiceSapIssuanceTests
         var created = await Service(db, "SAPB1", NotConfigured(), null).CreateAsync(NewBranch(false));
 
         Assert.Null(created.SapNfSequenceCode);
+    }
+
+    private static async Task<Branch> StoredAsync(UnitOfWork db, bool issuesNfe, int? sequence, string? warehouse)
+    {
+        var branch = NewBranch(issuesNfe, sequence, warehouse);
+        db.Context.Branchs.Add(branch);
+        await db.Context.SaveChangesAsync();
+        return branch; // segue rastreada, como a entidade do PATCH
+    }
+
+    [Fact]
+    public async Task Sapb1_existing_branch_with_switch_on_and_empty_sap_fields_still_saves_unrelated_changes()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var branch = await StoredAsync(db, true, null, null);
+        branch.BranchName = "NOVO NOME";
+
+        // Sem serviços do SAP: qualquer validação ou consulta ao SAP estouraria.
+        var updated = await Service(db, "SAPB1", null, null).UpdateAsync("3", branch);
+
+        Assert.Equal("NOVO NOME", updated!.BranchName);
+    }
+
+    [Fact]
+    public async Task Sapb1_configured_branch_unrelated_update_does_not_need_the_service_layer()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var branch = await StoredAsync(db, true, 44, "02");
+        branch.BranchName = "NOVO NOME";
+
+        var updated = await Service(db, "SAPB1", NotConfigured(), await LookupsAsync()).UpdateAsync("3", branch);
+
+        Assert.Equal("NOVO NOME", updated!.BranchName);
+    }
+
+    [Fact]
+    public async Task Sapb1_clearing_the_sequence_of_a_configured_branch_with_switch_on_is_refused()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var branch = await StoredAsync(db, true, 44, "02");
+        branch.SapNfSequenceCode = null;
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            Service(db, "SAPB1", Writable(), LookupsAsync().Result).UpdateAsync("3", branch));
+
+        Assert.Equal(Required, ex.Message);
+    }
+
+    [Fact]
+    public async Task Sapb1_turning_the_switch_on_in_an_existing_branch_is_validated()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var branch = await StoredAsync(db, false, null, null);
+        branch.IssuesNfe = true;
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            Service(db, "SAPB1", Writable(), LookupsAsync().Result).UpdateAsync("3", branch));
+
+        Assert.Equal(Required, ex.Message);
     }
 
     [Fact]
