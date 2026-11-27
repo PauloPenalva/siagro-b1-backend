@@ -374,4 +374,65 @@ public class SapServiceLayerOptionsTests
         Assert.Equal("contains(Comments,'SIAGRO A1B2C3D4E5F6')",
             B1SLayerServiceLayerClient.ReferenceFilter("A1B2C3D4E5F6", cardCode));
     }
+
+    // ---- F2 (R19): situação do esboço pelo DocEntry ----
+
+    [Theory]
+    [InlineData("""{"DocEntry":131416,"DocumentStatus":"bost_Open"}""", SapDraftState.Open)]
+    [InlineData("""{"DocEntry":131416,"DocumentStatus":"bost_Close"}""", SapDraftState.Closed)]
+    [InlineData("""{"DocEntry":131416,"DocumentStatus":"bost_Paid"}""", SapDraftState.Closed)]
+    [InlineData("""{"error":{"code":-2028,"message":{"lang":"en-us","value":"No matching records found"}}}""", SapDraftState.NotFound)]
+    [InlineData("", SapDraftState.NotFound)]
+    public void Draft_state_is_read_from_the_document_status_or_the_404_body(string json, SapDraftState expected)
+    {
+        Assert.Equal(expected, B1SLayerServiceLayerClient.ParseDraftState(json));
+    }
+
+    [Theory]
+    [InlineData("<html>Bad gateway</html>")]
+    [InlineData("""{"DocEntry":131416}""")]
+    public void Unreadable_draft_state_decides_nothing_and_stops_the_round(string body)
+    {
+        var error = Assert.Throws<DefaultException>(() => B1SLayerServiceLayerClient.ParseDraftState(body));
+
+        Assert.True(SapServiceLayerError.StopsTheRound(error));
+    }
+
+    // ---- F9: login recusado para a rodada; marca sem depender do texto ----
+
+    [Theory]
+    [InlineData(401, "/b1s/v2/Invoices", "Invalid session")]
+    [InlineData(401, "/b1s/v2/Drafts", null)]
+    [InlineData(400, "/b1s/v2/Login", "Invalid login credential")]
+    public void Refused_login_is_a_definite_refusal_that_stops_the_round(int status, string path, string? sapText)
+    {
+        var error = B1SLayerServiceLayerClient.TranslateSlError(status, sapText, null, isWrite: true, new Exception(), path);
+
+        var refusal = Assert.IsType<DefaultException>(error);
+        Assert.StartsWith(SapServiceLayerError.LoginRefusedMessage, refusal.Message);
+        Assert.Equal(SapServiceLayerUnavailability.LoginRefused, SapServiceLayerError.UnavailabilityOf(refusal));
+        Assert.True(SapServiceLayerError.StopsTheRound(refusal));
+    }
+
+    [Fact]
+    public void Refusal_of_a_document_is_not_a_login_refusal_and_does_not_stop_the_round()
+    {
+        var error = B1SLayerServiceLayerClient.TranslateSlError(400, "Invalid BP code", null, isWrite: true, new Exception(),
+            "/b1s/v2/Drafts");
+
+        Assert.Equal("O SAP recusou: Invalid BP code", error.Message);
+        Assert.Null(SapServiceLayerError.UnavailabilityOf(error));
+        Assert.False(SapServiceLayerError.StopsTheRound(error));
+    }
+
+    [Theory]
+    [InlineData(null, SapServiceLayerUnavailability.NoResponse)]
+    [InlineData(503, SapServiceLayerUnavailability.ServiceFailed)]
+    public void Read_without_an_answer_carries_the_unavailability_mark(int? status, SapServiceLayerUnavailability reason)
+    {
+        var error = SapServiceLayerError.Translate(status, null, isWrite: false);
+
+        Assert.Equal(reason, SapServiceLayerError.UnavailabilityOf(error));
+        Assert.True(SapServiceLayerError.StopsTheRound(error));
+    }
 }

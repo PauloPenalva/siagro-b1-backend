@@ -48,14 +48,30 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
     /// <summary>Tentativas de criar esboço, inclusive as que falharam (prova que não houve repetição).</summary>
     public int CreateAttempts { get; private set; }
 
+    /// <summary>
+    /// Situação programada do esboço pelo DocEntry (<see cref="GetDraftStateAsync"/>). Sem entrada: fechado se foi
+    /// efetivado aqui, inexistente se foi apagado, aberto se foi criado aqui (ou é o <see cref="DraftByReference"/>),
+    /// inexistente nos demais.
+    /// </summary>
+    public Dictionary<int, SapDraftState> DraftStates { get; } = [];
+
+    public Exception? FailDraftStateWith { get; set; }
+
+    /// <summary>Leituras da situação do esboço, inclusive as que falharam.</summary>
+    public int DraftStateLookups { get; private set; }
+
+    private readonly HashSet<int> _createdEntries = [];
+
     public Task<SapDocumentResult> CreateDraftAsync(SapDraftRequest draft, CancellationToken ct = default)
     {
         CreateAttempts++;
         if (FailCreateWith is not null) throw FailCreateWith;
 
         CreatedDrafts.Add(draft);
-        return Task.FromResult(NextDraft
-            ?? throw new InvalidOperationException("Programe FakeSapServiceLayerClient.NextDraft antes de criar o esboço."));
+        var created = NextDraft
+            ?? throw new InvalidOperationException("Programe FakeSapServiceLayerClient.NextDraft antes de criar o esboço.");
+        _createdEntries.Add(created.DocEntry);
+        return Task.FromResult(created);
     }
 
     public Task DeleteDraftAsync(int draftEntry, CancellationToken ct = default)
@@ -87,5 +103,18 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
     {
         InvoiceLookups++;
         return FailFindInvoiceWith is not null ? throw FailFindInvoiceWith : Task.FromResult(InvoiceByReference);
+    }
+
+    public Task<SapDraftState> GetDraftStateAsync(int draftEntry, CancellationToken ct = default)
+    {
+        DraftStateLookups++;
+        if (FailDraftStateWith is not null) throw FailDraftStateWith;
+
+        if (DraftStates.TryGetValue(draftEntry, out var programmed)) return Task.FromResult(programmed);
+        if (ConvertedDrafts.Contains(draftEntry)) return Task.FromResult(SapDraftState.Closed);
+        if (DeletedDrafts.Contains(draftEntry)) return Task.FromResult(SapDraftState.NotFound);
+        return Task.FromResult(_createdEntries.Contains(draftEntry) || DraftByReference?.DocEntry == draftEntry
+            ? SapDraftState.Open
+            : SapDraftState.NotFound);
     }
 }

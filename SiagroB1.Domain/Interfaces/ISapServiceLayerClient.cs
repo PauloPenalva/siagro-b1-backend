@@ -31,4 +31,11 @@ public interface ISapServiceLayerClient
     /// <paramref name="cardCode"/> vazio procura só pela referência.
     /// </summary>
     Task<SapDocumentResult?> FindInvoiceByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default);
+
+    /// <summary>
+    /// <c>GET Drafts(n)</c> só com <c>DocEntry,DocumentStatus</c>: <c>bost_Open</c> → aberto; outro status → fechado; 404 →
+    /// não existe. É o elo esboço → nota que não depende do texto de <c>Comments</c> (alguém pode editá-lo no SAP). Sem
+    /// resposta: a mesma falha de conectividade das buscas.
+    /// </summary>
+    Task<SapDraftState> GetDraftStateAsync(int draftEntry, CancellationToken ct = default);
 }

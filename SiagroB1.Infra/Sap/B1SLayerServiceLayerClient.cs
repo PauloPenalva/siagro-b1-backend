@@ -98,7 +98,62 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
         return PickLatestInvoice(json, reference);
     }
 
+    /// <summary>
+    /// Situação do esboço pelo DocEntry (R19). 404 é aceito como resposta (o esboço não existe); a leitura sem resposta
+    /// cai na mesma tradução das buscas (falha de conectividade, que para a rodada).
+    /// </summary>
+    public async Task<SapDraftState> GetDraftStateAsync(int draftEntry, CancellationToken ct = default)
+    {
+        EnsureConfigured();
+        ct.ThrowIfCancellationRequested();
+
+        var json = await RunAsync(isWrite: false, ct, () => Request("Drafts", draftEntry)
+            .Select("DocEntry,DocumentStatus").AllowHttpStatus(HttpStatusCode.NotFound).GetStringAsync());
+        return ParseDraftState(json);
+    }
+
     // ---- Peças puras (testadas sem rede) ----
+
+    /// <summary>
+    /// Corpo do <c>GET Drafts(n)</c>: com <c>DocumentStatus</c>, <c>bost_Open</c> é aberto e qualquer outro é fechado;
+    /// corpo de erro do SAP (o 404 aceito) ou vazio é "não existe". Corpo ilegível não decide nada: falha de leitura da
+    /// Service Layer (a mesma classificação das buscas sem resposta).
+    /// </summary>
+    internal static SapDraftState ParseDraftState(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return SapDraftState.NotFound;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            var root = document.RootElement;
+            if (root.ValueKind == JsonValueKind.Object)
+            {
+                if (root.TryGetProperty("DocumentStatus", out var status) && status.ValueKind == JsonValueKind.String)
+                {
+                    return string.Equals(status.GetString(), "bost_Open", StringComparison.OrdinalIgnoreCase)
+                        ? SapDraftState.Open
+                        : SapDraftState.Closed;
+                }
+
+                if (root.TryGetProperty("error", out _))
+                {
+                    return SapDraftState.NotFound;
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // cai na falha abaixo
+        }
+
+        throw SapServiceLayerError.MarkUnavailable(
+            new DefaultException($"{SapServiceLayerError.ServiceFailedPrefix}: resposta ilegível ao ler o esboço."),
+            SapServiceLayerUnavailability.ServiceFailed);
+    }
 
     internal static string ReferenceFilter(string reference, string? cardCode) =>
         string.IsNullOrWhiteSpace(cardCode)
@@ -206,7 +261,8 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
     {
         if (!options.IsConfigured)
         {
-            throw new DefaultException(options.WriteBlockReason!);
+            throw SapServiceLayerError.MarkUnavailable(new DefaultException(options.WriteBlockReason!),
+                SapServiceLayerUnavailability.NotConfigured);
         }
     }
 
@@ -257,10 +313,12 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
                 var inner = sl.InnerException as FlurlHttpException;
                 var detailsText = sl.ErrorDetails?.Message?.Value;
                 var body = string.IsNullOrWhiteSpace(detailsText) ? await ReadBodyAsync(inner) : null;
-                return TranslateSlError(inner?.StatusCode, detailsText, body, isWrite, sl);
+                return TranslateSlError(inner?.StatusCode, detailsText, body, isWrite, sl, PathOf(inner));
             case FlurlHttpException http:
-                return SapServiceLayerError.Translate(
-                    http.StatusCode, SapServiceLayerError.Parse(await ReadBodyAsync(http)), isWrite, http);
+                var httpMessage = SapServiceLayerError.Parse(await ReadBodyAsync(http));
+                return SapServiceLayerError.IsLoginRefusal(http.StatusCode, PathOf(http))
+                    ? SapServiceLayerError.LoginRefused(httpMessage)
+                    : SapServiceLayerError.Translate(http.StatusCode, httpMessage, isWrite, http);
             default:
                 return SapServiceLayerError.Translate(null, null, isWrite, ex);
         }
@@ -271,13 +329,21 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
     /// <c>ErrorDetails.Message.Value</c>; vazio, cai no corpo cru; sem nenhum dos dois, a regra do status decide.
     /// </summary>
     internal static Exception TranslateSlError(
-        int? statusCode, string? errorDetailsText, string? responseBody, bool isWrite, Exception original)
+        int? statusCode, string? errorDetailsText, string? responseBody, bool isWrite, Exception original,
+        string? requestPath = null)
     {
         var sapMessage = string.IsNullOrWhiteSpace(errorDetailsText)
             ? SapServiceLayerError.Parse(responseBody)
             : errorDetailsText;
-        return SapServiceLayerError.Translate(statusCode, sapMessage, isWrite, original);
+
+        // Login recusado: nada foi enviado (recusa definitiva) e a rodada da sincronização para — repetir o login a cada
+        // documento pode bloquear o usuário do SAP.
+        return SapServiceLayerError.IsLoginRefusal(statusCode, requestPath)
+            ? SapServiceLayerError.LoginRefused(sapMessage)
+            : SapServiceLayerError.Translate(statusCode, sapMessage, isWrite, original);
     }
+
+    private static string? PathOf(FlurlHttpException? http) => http?.Call?.Request?.Url?.Path;
 
     private static async Task<string?> ReadBodyAsync(FlurlHttpException? http)
     {

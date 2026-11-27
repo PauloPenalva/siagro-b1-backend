@@ -79,17 +79,26 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
             .OrderBy(r => r.CreatedAt)
             .ToListAsync(ct);
 
-        foreach (var request in candidates)
+        for (var i = 0; i < candidates.Count; i++)
         {
             ct.ThrowIfCancellationRequested();
+            var request = candidates[i];
 
             try
             {
                 await CleanAsync(request, ct);
             }
+            catch (Exception e) when (!ct.IsCancellationRequested && SapServiceLayerError.StopsTheRound(e))
+            {
+                // Service Layer fora do ar ou login recusado: os demais ficam para a próxima rodada, com um log só —
+                // repetir o login a cada pedido pode bloquear o usuário do SAP.
+                logger.LogWarning(e, "Service Layer indisponível: {Count} esboço(s) órfão(s) ficam para a próxima rodada.",
+                    candidates.Count - i);
+                break;
+            }
             catch (Exception e) when (!ct.IsCancellationRequested)
             {
-                // SAP fora do ar num pedido não para os outros; ele continua candidato na próxima rodada.
+                // Erro ligado a este pedido: não para os outros; ele continua candidato na próxima rodada.
                 logger.LogError(e, "Falha ao conferir o esboço órfão do pedido {RequestKey} (referência {Reference}).",
                     request.Key, request.Reference);
             }

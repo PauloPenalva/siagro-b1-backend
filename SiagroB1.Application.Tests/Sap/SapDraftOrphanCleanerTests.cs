@@ -6,6 +6,7 @@ using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Dtos.Sap;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
+using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra.Companies;
 using SiagroB1.Infra.Context;
@@ -272,6 +273,7 @@ public class SapDraftOrphanCleanerTests
     [Fact]
     public async Task Failure_on_one_request_does_not_stop_the_others()
     {
+        // Erro ligado a um pedido (recusa do SAP para o filtro dele), não falta de conexão.
         await AddRequestAsync(ageMinutes: 30, reference: "BAD000000000");
         await AddRequestAsync(ageMinutes: 20, draftEntry: 131500, reference: "GOOD00000000");
         var sap = new ScriptedSap { Failing = { "BAD000000000" }, Drafts = { ["GOOD00000000"] = Draft(131500) } };
@@ -281,6 +283,32 @@ public class SapDraftOrphanCleanerTests
         Assert.Equal([131500], sap.DeletedDrafts);
         // O que falhou continua candidato para a próxima rodada.
         Assert.DoesNotContain(await RequestsAsync(), r => r.Reference == "BAD000000000" && r.Operation == SapRequestOperation.DeleteDraft);
+    }
+
+    public static TheoryData<Exception> RoundStoppingFailures() =>
+    [
+        new HttpRequestException("SAP fora do ar"),
+        SapServiceLayerError.Translate(null, null, isWrite: false),
+        SapServiceLayerError.LoginRefused("Invalid login credential"),
+    ];
+
+    [Theory]
+    [MemberData(nameof(RoundStoppingFailures))]
+    public async Task Connectivity_or_refused_login_stops_the_cleaner_for_this_round(Exception failure)
+    {
+        // F10/F9: com a Service Layer fora do ar (ou o login recusado) os demais pedidos ficam para a próxima rodada —
+        // repetir o login a cada pedido pode bloquear o usuário do SAP.
+        await AddRequestAsync(ageMinutes: 30, reference: "BAD000000000");
+        await AddRequestAsync(ageMinutes: 20, draftEntry: 131500, reference: "GOOD00000000");
+        var sap = new ScriptedSap
+        {
+            Failing = { "BAD000000000" }, Failure = failure, Drafts = { ["GOOD00000000"] = Draft(131500) },
+        };
+
+        await Cleaner(sap).ExecuteAsync(CancellationToken.None);
+
+        Assert.Empty(sap.DeletedDrafts);
+        Assert.Equal(["BAD000000000"], sap.Lookups);
     }
 
     [Fact]
@@ -302,6 +330,10 @@ public class SapDraftOrphanCleanerTests
         public HashSet<string> Failing { get; } = [];
         public Dictionary<string, SapDocumentResult> Drafts { get; } = [];
         public List<int> DeletedDrafts { get; } = [];
+        public List<string> Lookups { get; } = [];
+
+        /// <summary>Falha das referências em <see cref="Failing"/>; padrão: erro ligado ao pedido, não conectividade.</summary>
+        public Exception Failure { get; set; } = new DefaultException("O SAP recusou: filtro inválido");
 
         public Task<SapDocumentResult> CreateDraftAsync(SapDraftRequest draft, CancellationToken ct = default) =>
             throw new InvalidOperationException("a limpeza nunca cria esboço");
@@ -316,10 +348,16 @@ public class SapDraftOrphanCleanerTests
             throw new InvalidOperationException("a limpeza nunca efetiva esboço");
 
         public Task<SapDocumentResult?> FindDraftByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default) =>
-            Failing.Contains(reference) ? throw new HttpRequestException("SAP fora do ar")
+            Failing.Contains(reference) ? throw Failure
                 : Task.FromResult(Drafts.GetValueOrDefault(reference));
 
-        public Task<SapDocumentResult?> FindInvoiceByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default) =>
-            Failing.Contains(reference) ? throw new HttpRequestException("SAP fora do ar") : Task.FromResult<SapDocumentResult?>(null);
+        public Task<SapDocumentResult?> FindInvoiceByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default)
+        {
+            Lookups.Add(reference);
+            return Failing.Contains(reference) ? throw Failure : Task.FromResult<SapDocumentResult?>(null);
+        }
+
+        public Task<SapDraftState> GetDraftStateAsync(int draftEntry, CancellationToken ct = default) =>
+            throw new InvalidOperationException("a limpeza não lê a situação do esboço pelo DocEntry");
     }
 }

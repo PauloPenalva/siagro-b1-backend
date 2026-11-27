@@ -610,6 +610,9 @@ public class SapInvoiceSyncIssuedDocumentsTests
 
         public Task<SapDocumentResult?> FindInvoiceByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default) =>
             ++Lookups == 1 ? throw failure : inner.FindInvoiceByReferenceAsync(reference, cardCode, ct);
+
+        public Task<SapDraftState> GetDraftStateAsync(int draftEntry, CancellationToken ct = default) =>
+            inner.GetDraftStateAsync(draftEntry, ct);
     }
 
     [Fact]
