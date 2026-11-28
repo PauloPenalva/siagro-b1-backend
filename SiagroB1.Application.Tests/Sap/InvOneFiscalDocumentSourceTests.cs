@@ -483,18 +483,77 @@ public class InvOneFiscalDocumentSourceTests
     }
 
     [Fact]
-    public async Task Database_without_setting_company_rows_falls_back_to_branch_matching()
+    public async Task Known_database_missing_from_a_filled_setting_company_matches_nothing()
     {
+        // Falha fechada: pela regra da filial, a filial 7 da produção leria a empresa 7 do InvOne — que é da base de TESTE.
         using var db = CreateDb();
         SeedYokotobiCompanies(db);
-        db.Processes.AddRange(Row(1, company: 1, status: 4, batch: 1), Row(1, company: 8, status: 10, batch: 2));
+        db.Processes.AddRange(Row(1, company: 7, status: 4, batch: 1), Row(2, company: 1, status: 4, batch: 2));
         await db.SaveChangesAsync();
 
         var source = new InvOneFiscalDocumentSource(db, sapOptions: Options("SBO_OUTRA_EMPRESA"));
-        var result = await source.GetForInvoicesAsync(Refs([1], branch: 1));
+
+        Assert.Empty(await source.GetForInvoicesAsync([new SapInvoiceRef(1, 7), new SapInvoiceRef(2, 1)]));
+        Assert.Empty(await source.GetAllForInvoicesAsync([new SapInvoiceRef(1, 7)]));
+        Assert.Empty(await source.GetForCreditMemosAsync([new SapInvoiceRef(1, 7)]));
+        Assert.Empty(await source.GetInvoicePurposesAsync([new SapInvoiceRef(1, 7)]));
+    }
+
+    [Fact]
+    public async Task Empty_setting_company_falls_back_to_branch_matching()
+    {
+        using var db = CreateDb();
+        db.Processes.AddRange(Row(1, company: 1, status: 4, batch: 1), Row(1, company: 8, status: 10, batch: 2));
+        await db.SaveChangesAsync();
+
+        var result = await new InvOneFiscalDocumentSource(db, sapOptions: Options(ProductionDb))
+            .GetForInvoicesAsync(Refs([1], branch: 1));
 
         Assert.True(result[1].Authorized);
         Assert.False(result[1].Cancelled);
+        Assert.False(result[1].CompanyScoped);
+    }
+
+    [Fact]
+    public async Task Rows_chosen_by_the_company_rule_are_company_scoped()
+    {
+        using var db = CreateDb();
+        SeedYokotobiCompanies(db);
+        db.Processes.Add(Row(1, company: 8, status: 5, batch: 1, key: null));
+        await db.SaveChangesAsync();
+
+        var source = new InvOneFiscalDocumentSource(db, sapOptions: Options(ProductionDb));
+
+        Assert.True((await source.GetForInvoicesAsync([new SapInvoiceRef(1, 7)]))[1].CompanyScoped);
+        Assert.True(Assert.Single((await source.GetAllForInvoicesAsync([new SapInvoiceRef(1, 7)]))[1]).CompanyScoped);
+    }
+
+    [Fact]
+    public async Task Cancellation_authorized_status_is_cancelled()
+    {
+        using var db = CreateDb();
+        db.Processes.Add(Row(1, company: 1, status: 28, batch: 1));
+        await db.SaveChangesAsync();
+
+        var result = await new InvOneFiscalDocumentSource(db).GetForInvoicesAsync(Refs([1]));
+
+        Assert.True(result[1].Cancelled);
+        Assert.False(result[1].Authorized);
+    }
+
+    [Fact]
+    public async Task First_callers_cancellation_does_not_poison_the_company_cache()
+    {
+        using var db = CreateDb();
+        SeedYokotobiCompanies(db);
+        db.Processes.Add(Row(500, company: 8, status: 4, batch: 1));
+        await db.SaveChangesAsync();
+        var source = new InvOneFiscalDocumentSource(db, sapOptions: Options(ProductionDb));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            source.GetForInvoicesAsync([new SapInvoiceRef(500, 7)], new CancellationToken(canceled: true)));
+
+        Assert.True((await source.GetForInvoicesAsync([new SapInvoiceRef(500, 7)]))[500].Authorized);
     }
 
     [Fact]

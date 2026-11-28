@@ -154,7 +154,7 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
         if (draftKeyLookup is null)
             return null;
 
-        var found = await draftKeyLookup.FindInvoiceByDraftKeyAsync(draftEntry, invoice.BranchCode);
+        var found = await draftKeyLookup.FindInvoiceByDraftKeyAsync(draftEntry);
         if (found is not null)
             logger.LogWarning("Nota {DocEntry} do esboço {DraftEntry} (documento {Key}) achada pelo draftKey.",
                 found.DocEntry, draftEntry, invoice.Key);
@@ -311,7 +311,7 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
     {
         // Mesma gravação da adoção pela sincronização ("Atualizar situação"): um lugar só.
         await WarnRepeatedNumberAsync(db.Context, invoice, found, logger);
-        AdoptFoundInvoice(invoice, found, userName, logger);
+        AdoptFoundInvoice(invoice, found, userName, logger, await LiveInvoicesOfDraftAsync(invoice, draftEntry));
 
         try
         {
@@ -334,6 +334,38 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
     }
 
     /// <summary>
+    /// Todas as notas vivas do esboço pelo draftKey, para a conferência de duplicidade na adoção. A nota já existe e vai
+    /// ser gravada: falha desta leitura só vai para o log (sem a conferência), nunca impede a adoção.
+    /// </summary>
+    private async Task<IReadOnlyList<int>?> LiveInvoicesOfDraftAsync(SalesInvoice invoice, int draftEntry)
+    {
+        if (draftKeyLookup is null)
+            return null;
+
+        try
+        {
+            return (await draftKeyLookup.FindInvoicesByDraftKeyAsync(draftEntry))?.LiveDocEntries;
+        }
+        catch (Exception e)
+        {
+            logger.LogError(e, "Nota do documento {Key} adotada sem conferir notas duplicadas do esboço {DraftEntry}.",
+                invoice.Key, draftEntry);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Pendência de mais de uma nota viva no SAP para o mesmo esboço (o SAP efetiva de novo um esboço já efetivado,
+    /// conferido em 28/11/2026). Texto exato: nenhuma limpeza automática (esboço, InvOne, total) a tira.
+    /// </summary>
+    public static string DuplicateInvoicesMessage(int draftEntry, IEnumerable<int> docEntries) =>
+        $"Há mais de uma nota no SAP para o esboço {draftEntry} (notas {string.Join(", ", docEntries)}): confira e cancele a duplicada no SAP.";
+
+    /// <summary>Pendência de nota duplicada do esboço (prefixo do <see cref="DuplicateInvoicesMessage"/>).</summary>
+    public static bool IsDuplicateInvoicesPendency(string? reason) =>
+        reason is not null && reason.StartsWith("Há mais de uma nota no SAP para o esboço ", StringComparison.Ordinal);
+
+    /// <summary>
     /// Grava no documento a nota achada no SAP pela referência do esboço ou pelo <c>OINV.draftKey</c>: a do "Transmitir" e
     /// a da adoção pela sincronização (esboço efetivado pelo SAP sem o Siagro saber). Só altera a entidade; quem chama grava.
     /// </summary>
@@ -343,10 +375,15 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
     /// <para>
     /// Total da nota diferente do total do documento (as linhas precisam estar carregadas): grava assim mesmo — a nota
     /// existe — e marca a pendência para conferir no SAP. As limpezas automáticas de pendência comparam o próprio texto
-    /// delas e não a tiram.
+    /// delas e não a tiram. Total desconhecido (DocTotal nulo no SAP): a conferência é pulada, com aviso no log.
+    /// </para>
+    /// <para>
+    /// Mais de uma nota viva para o esboço (<paramref name="liveDocEntries"/>, pelo draftKey): grava a achada e marca a
+    /// pendência de duplicidade, que vence a do total divergente.
     /// </para>
     /// </remarks>
-    internal static void AdoptFoundInvoice(SalesInvoice invoice, SapDocumentResult found, string userName, ILogger logger)
+    internal static void AdoptFoundInvoice(SalesInvoice invoice, SapDocumentResult found, string userName, ILogger logger,
+        IReadOnlyList<int>? liveDocEntries = null)
     {
         // A pendência do esboço (sumiu / fechado fora do Siagro) é resolvida pela própria adoção — no Transmitir e na
         // sincronização. Sai ANTES da do total divergente, que, se houver, é gravada abaixo e fica.
@@ -357,7 +394,21 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
             invoice.SapCancelDetectedAt = null;
         }
 
-        if (Math.Abs(found.DocTotal - invoice.GrandTotal) > SapSalesInvoiceDraftService.TotalTolerance)
+        if (liveDocEntries is { Count: > 1 } && invoice.SapDraftEntry is { } draftEntry)
+        {
+            var duplicate = DuplicateInvoicesMessage(draftEntry, liveDocEntries);
+            logger.LogError("Nota {DocEntry} do SAP adotada no documento {Key}, mas há outras notas do mesmo esboço: {Reason}",
+                found.DocEntry, invoice.Key, duplicate);
+            invoice.SapCancelPending = true;
+            invoice.SapCancelPendingReason = duplicate;
+            invoice.SapCancelDetectedAt ??= DateTime.Now;
+        }
+        else if (found.TotalUnknown)
+        {
+            logger.LogWarning("Nota {DocEntry} do SAP adotada no documento {Key} sem total no SAP: total não conferido.",
+                found.DocEntry, invoice.Key);
+        }
+        else if (Math.Abs(found.DocTotal - invoice.GrandTotal) > SapSalesInvoiceDraftService.TotalTolerance)
         {
             var reason = TotalMismatchMessage(found.DocTotal, invoice.GrandTotal);
             logger.LogWarning("Nota {DocEntry} do SAP adotada no documento {Key} com total divergente: {Reason}",

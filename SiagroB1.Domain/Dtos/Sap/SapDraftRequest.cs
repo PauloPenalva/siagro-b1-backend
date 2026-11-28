@@ -29,13 +29,16 @@ public record SapDraftTaxExtension(
 public record SapDraftLine(string ItemCode, decimal Quantity, decimal UnitPrice, string WarehouseCode, int Usage);
 
 /// <summary>Documento (esboço ou nota) como a Service Layer devolve, só os campos que o SiagroB1 usa.</summary>
+/// <param name="TotalUnknown">O total não veio (OINV.DocTotal nulo, lido por SQL): <paramref name="DocTotal"/> é 0 e não
+/// serve para conferir nada.</param>
 public record SapDocumentResult(
     int DocEntry,
     int? DocNum,
     decimal DocTotal,
     int? SequenceSerial,
     string? SeriesString,
-    IReadOnlyList<SapDocumentLineResult> DocumentLines);
+    IReadOnlyList<SapDocumentLineResult> DocumentLines,
+    bool TotalUnknown = false);
 
 /// <summary>Imposto e CFOP que o SAP decidiu para a linha.</summary>
 public record SapDocumentLineResult(string? TaxCode, string? CFOPCode);

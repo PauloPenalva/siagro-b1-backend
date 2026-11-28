@@ -50,9 +50,10 @@ public class SapDraftOrphanCleanerTests
     private static readonly SapServiceLayerOptions Writable =
         new("https://sap:50000/b1s/v1/", "SBO_TEST", "manager", "secret", false, "SBO_TEST");
 
-    private SapDraftOrphanCleaner Cleaner(ISapServiceLayerClient? sap = null, SapServiceLayerOptions? options = null) =>
+    private SapDraftOrphanCleaner Cleaner(ISapServiceLayerClient? sap = null, SapServiceLayerOptions? options = null,
+        SapInvoiceDraftKeyLookup? draftKeyLookup = null) =>
         new(new AppDbContext(TestDb.Options(_dbName)), sap ?? _sap, _log, new LocalClock(),
-            NullLogger<SapDraftOrphanCleaner>.Instance, options ?? Writable);
+            NullLogger<SapDraftOrphanCleaner>.Instance, options ?? Writable, draftKeyLookup);
 
     private async Task<SapDocumentRequest> AddRequestAsync(int ageMinutes, SapRequestStatus status = SapRequestStatus.Succeeded,
         int? draftEntry = DraftEntry, Guid? documentKey = null, string reference = "A1B2C3D4E5F6",
@@ -359,5 +360,24 @@ public class SapDraftOrphanCleanerTests
 
         public Task<SapDraftState> GetDraftStateAsync(int draftEntry, CancellationToken ct = default) =>
             throw new InvalidOperationException("a limpeza não lê a situação do esboço pelo DocEntry");
+    }
+
+    [Fact]
+    public async Task Orphan_draft_whose_invoice_is_found_by_draft_key_is_never_deleted()
+    {
+        // Comments da nota editado no SAP: a referência não acha a nota, mas o draftKey liga a nota ao esboço.
+        var request = await AddRequestAsync(ageMinutes: 20);
+        _sap.DraftByReference = Draft();
+        using var sapDb = SapDraftKeyTestSupport.CreateSapDb();
+        await SapDraftKeyTestSupport.AddInvoiceAsync(sapDb, 310026, DraftEntry, 3, 100m);
+
+        await Cleaner(draftKeyLookup: new SapInvoiceDraftKeyLookup(sapDb)).ExecuteAsync(CancellationToken.None);
+        await Cleaner(draftKeyLookup: new SapInvoiceDraftKeyLookup(sapDb)).ExecuteAsync(CancellationToken.None);
+
+        Assert.Empty(_sap.DeletedDrafts);
+        var closed = Assert.Single(await RequestsAsync(), r => r.Key == request.Key);
+        Assert.Equal(310026, closed.SapDocEntry);
+        Assert.StartsWith(SapDraftOrphanCleaner.ResolvedPrefix, closed.LastError);
+        Assert.Contains("Precisa de conferência", closed.LastError);
     }
 }

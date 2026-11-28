@@ -506,4 +506,53 @@ public class SalesInvoiceSapConversionGuardTests : IDisposable
         Assert.Equal([DraftEntry], _s.Sap.DeletedDrafts);
         Assert.Null((await ReloadAsync(invoice.Key)).SapDraftEntry);
     }
+
+    [Fact]
+    public async Task Invoice_appearing_by_draft_key_after_the_delete_refuses_the_reversal_and_keeps_the_draft()
+    {
+        // Esboço aberto e nenhuma nota antes; a efetivação termina no SAP entre a conferência e o DELETE.
+        var invoice = await BilledWithConversionAsync(conversion: null);
+        var sap = SapDraftKeyTestSupport.CreateSapDb();
+        _s.DraftKeyLookup = new SapInvoiceDraftKeyLookup(sap);
+        _s.Sap.AfterDelete = () => SapDraftKeyTestSupport.AddInvoice(sap, 310026, DraftEntry, 1, SapDraftBillingScenario.Total);
+        var db = new Recorder(_s.Db);
+
+        var e = await Assert.ThrowsAnyAsync<Exception>(() => Reverse(db).ExecuteAsync(invoice.Key, "tester"));
+
+        Assert.Equal(InvoiceExists, e.Message);
+        Assert.Equal("Rollback", db.Log.Last());
+        Assert.DoesNotContain("Commit", db.Log);
+        Assert.Equal([DraftEntry], _s.Sap.DeletedDrafts);
+        Assert.Equal(DraftEntry, (await ReloadAsync(invoice.Key)).SapDraftEntry);
+        var deletion = Assert.Single(await _s.RequestsAsync(), r => r.Operation == SapRequestOperation.DeleteDraft);
+        Assert.Equal(SapRequestStatus.Failed, deletion.Status);
+        await sap.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Draft_key_lookup_failing_after_the_delete_refuses_the_reversal()
+    {
+        var invoice = await BilledWithConversionAsync(conversion: null);
+        var lookup = new FailAfterDeleteLookup(_s.Sap);
+        _s.DraftKeyLookup = lookup;
+        var db = new Recorder(_s.Db);
+
+        var e = await Assert.ThrowsAnyAsync<Exception>(() => Reverse(db).ExecuteAsync(invoice.Key, "tester"));
+
+        Assert.Equal(Unconfirmed, e.Message);
+        Assert.Equal("Rollback", db.Log.Last());
+        Assert.Equal(DraftEntry, (await ReloadAsync(invoice.Key)).SapDraftEntry);
+        Assert.Equal(SapRequestStatus.Unknown,
+            Assert.Single(await _s.RequestsAsync(), r => r.Operation == SapRequestOperation.DeleteDraft).Status);
+    }
+
+    /// <summary>Banco do SAP que responde antes do DELETE e cai depois dele.</summary>
+    private sealed class FailAfterDeleteLookup(FakeSapServiceLayerClient sap)
+        : SapInvoiceDraftKeyLookup(SapDraftKeyTestSupport.CreateSapDb())
+    {
+        public override Task<SapDraftKeyMatch?> FindInvoicesByDraftKeyAsync(int draftEntry, CancellationToken ct = default) =>
+            sap.DeletedDrafts.Count > 0
+                ? throw new InvalidOperationException("SQL fora do ar")
+                : Task.FromResult<SapDraftKeyMatch?>(null);
+    }
 }

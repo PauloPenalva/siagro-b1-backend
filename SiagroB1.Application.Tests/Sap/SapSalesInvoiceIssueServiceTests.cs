@@ -888,4 +888,37 @@ public class SapSalesInvoiceIssueServiceTests : IDisposable
         Assert.Equal(SapSalesInvoiceIssueService.TotalMismatchMessage(SapDraftBillingScenario.Total + 5m,
             SapDraftBillingScenario.Total), saved.SapCancelPendingReason);
     }
+
+    [Fact]
+    public async Task Transmit_adopting_with_two_live_invoices_of_the_draft_marks_the_duplicate_pendency()
+    {
+        var invoice = await ConfirmedAsync();
+        using var sap = await SapWithInvoiceByDraftKeyAsync();
+        await SapDraftKeyTestSupport.AddInvoiceAsync(sap, InvoiceEntry + 1, DraftEntry, 1, SapDraftBillingScenario.Total + 5m);
+
+        await Service().IssueAsync(invoice.Key, "tester", null);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(InvoiceEntry + 1, saved.SapDocEntry);
+        Assert.True(saved.SapCancelPending);
+        Assert.Equal(SapSalesInvoiceIssueService.DuplicateInvoicesMessage(DraftEntry, [InvoiceEntry, InvoiceEntry + 1]),
+            saved.SapCancelPendingReason);
+        Assert.Empty(_s.Sap.ConvertedDrafts);
+    }
+
+    [Fact]
+    public async Task Adopted_invoice_without_a_total_in_sap_skips_the_total_check()
+    {
+        var invoice = await ConfirmedAsync();
+        var sap = SapDraftKeyTestSupport.CreateSapDb();
+        await SapDraftKeyTestSupport.AddInvoiceAsync(sap, InvoiceEntry, DraftEntry, 1, total: null);
+        _s.DraftKeyLookup = new SapInvoiceDraftKeyLookup(sap);
+
+        await Service().IssueAsync(invoice.Key, "tester", null);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(InvoiceEntry, saved.SapDocEntry);
+        Assert.False(saved.SapCancelPending);
+        await sap.DisposeAsync();
+    }
 }

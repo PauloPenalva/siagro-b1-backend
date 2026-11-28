@@ -160,6 +160,11 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         if (ambiguous is { } conversion)
             await EnsureNotConvertedMeanwhileAsync(invoice, requestKey, draftEntry, conversion.Reference);
 
+        // Depois de TODA exclusão: a efetivação pode ter terminado no SAP entre a conferência e o DELETE (que apaga até
+        // esboço já efetivado, 204). Achou nota pelo draftKey → recusa; o rollback do chamador mantém o esboço no
+        // documento e a sincronização adota a nota pelo draftKey.
+        await EnsureNoInvoiceAfterDeleteAsync(invoice, requestKey, draftEntry);
+
         invoice.SapDraftEntry = null;
 
         // A pendência "o esboço não existe mais" (sincronização, B12) é resolvida justamente por este estorno/
@@ -209,7 +214,7 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         SapDocumentResult? converted;
         try
         {
-            converted = await draftKeyLookup.FindInvoiceByDraftKeyAsync(draftEntry, invoice.BranchCode);
+            converted = await draftKeyLookup.FindInvoiceByDraftKeyAsync(draftEntry);
         }
         catch (Exception e)
         {
@@ -223,6 +228,34 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
 
         logger.LogError("Esboço {DraftEntry} do documento {Key} já virou a nota {DocEntry} no SAP (draftKey); nada apagado.",
             draftEntry, invoice.Key, converted.DocEntry);
+        throw new DefaultException(ConvertedInvoiceExistsMessage);
+    }
+
+    private async Task EnsureNoInvoiceAfterDeleteAsync(SalesInvoice invoice, Guid deleteRequestKey, int draftEntry)
+    {
+        if (draftKeyLookup is null)
+            return;
+
+        SapDocumentResult? converted;
+        try
+        {
+            converted = await draftKeyLookup.FindInvoiceByDraftKeyAsync(draftEntry);
+        }
+        catch (Exception e)
+        {
+            logger.LogError(e, "Esboço {DraftEntry} apagado, mas a busca da nota pelo draftKey falhou.", draftEntry);
+            await CloseQuietlyAsync(deleteRequestKey, SapRequestStatus.Unknown, draftEntry,
+                $"{ConversionUnconfirmedMessage} (busca da nota pelo draftKey depois da exclusão falhou: {e.Message})");
+            throw new DefaultException(ConversionUnconfirmedMessage);
+        }
+
+        if (converted is null)
+            return;
+
+        logger.LogError("Esboço {DraftEntry} virou a nota {DocEntry} antes da exclusão (draftKey); estorno recusado.",
+            draftEntry, converted.DocEntry);
+        await CloseQuietlyAsync(deleteRequestKey, SapRequestStatus.Failed, draftEntry,
+            $"O esboço {draftEntry} já tinha virado a nota {converted.DocEntry} no SAP (draftKey).");
         throw new DefaultException(ConvertedInvoiceExistsMessage);
     }
 

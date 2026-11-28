@@ -21,7 +21,8 @@ namespace SiagroB1.Application.Services.SAP;
 /// <list type="bullet">
 /// <item>o esboço de um faturamento em andamento: só pedidos com mais de <see cref="MinimumAge"/>;</item>
 /// <item>o esboço atual de qualquer documento (<c>SalesInvoice.SapDraftEntry</c>);</item>
-/// <item>um esboço que virou nota (achada pela referência): fica para uma pessoa olhar.</item>
+/// <item>um esboço que virou nota (achada pela referência ou pelo <c>OINV.draftKey</c>, R24): fica para uma pessoa
+/// olhar.</item>
 /// </list>
 /// <para>
 /// Candidatos: pedidos <c>CreateDraft</c> <c>Succeeded</c> com esboço e, também, <c>Pending</c>/<c>Unknown</c> (o esboço
@@ -43,7 +44,8 @@ namespace SiagroB1.Application.Services.SAP;
 /// </para>
 /// </remarks>
 public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient serviceLayer, SapDocumentRequestLog requests,
-    TimeProvider clock, ILogger<SapDraftOrphanCleaner> logger, SapServiceLayerOptions options)
+    TimeProvider clock, ILogger<SapDraftOrphanCleaner> logger, SapServiceLayerOptions options,
+    SapInvoiceDraftKeyLookup? draftKeyLookup = null)
 {
     /// <summary>Idade mínima do pedido: protege o faturamento em andamento (chamada ao SAP + commit).</summary>
     public static readonly TimeSpan MinimumAge = TimeSpan.FromMinutes(15);
@@ -137,6 +139,19 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
         if (await context.SalesInvoices.AsNoTracking().AnyAsync(s => s.SapDraftEntry == draft.DocEntry, ct))
         {
             await requests.CloseAsync(request.Key, SapRequestStatus.Succeeded, draftEntry: draft.DocEntry);
+            return;
+        }
+
+        // O texto do Comments da nota pode ter sido editado no SAP: o draftKey ainda liga a nota ao esboço. Nota achada
+        // → nunca apaga (o SAP apagaria até o esboço efetivado); fica para conferência.
+        if (draftKeyLookup is not null
+            && await draftKeyLookup.FindInvoiceByDraftKeyAsync(draft.DocEntry, ct) is { } converted)
+        {
+            logger.LogError(
+                "Esboço órfão {DraftEntry} do pedido {RequestKey} (referência {Reference}) já virou a nota {DocEntry}/{DocNum} no SAP (draftKey): precisa de conferência.",
+                draft.DocEntry, request.Key, request.Reference, converted.DocEntry, converted.DocNum);
+            await requests.CloseAsync(request.Key, SapRequestStatus.Succeeded, docEntry: converted.DocEntry, error:
+                $"{ResolvedPrefix} o esboço {draft.DocEntry} virou a nota {converted.DocNum} (DocEntry {converted.DocEntry}) no SAP (draftKey); nada apagado. Precisa de conferência.");
             return;
         }
 

@@ -57,11 +57,11 @@ public class SapInvoice
     public int? DraftKey { get; set; }
 
     /// <summary>
-    /// Total do documento (OINV.DocTotal, numeric(19,6) do esquema padrão do SAP B1 — a mesma coluna que a Service Layer
-    /// devolve como DocTotal). A adoção da nota compara este total com o do documento do Siagro.
+    /// Total do documento (OINV.DocTotal, numeric(19,6), anulável no esquema — conferido no banco real em 28/11/2026; a
+    /// mesma coluna que a Service Layer devolve como DocTotal). A adoção da nota compara este total com o do documento.
     /// </summary>
     [Column("DocTotal", TypeName = "NUMERIC(19,6)")]
-    public decimal DocTotal { get; set; }
+    public decimal? DocTotal { get; set; }
 
     public ICollection<SapInvoiceLine> Lines { get; set; } = new List<SapInvoiceLine>();
 

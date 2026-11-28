@@ -27,8 +27,10 @@ namespace SiagroB1.Application.Services.SAP;
 /// Empresa (R23, conferido no banco real em 28/11/2026): <c>Process.CompanyId</c> NÃO é o <c>OINV.BPLId</c> (na produção
 /// da Yokotobi a filial 7 é a empresa 8 do InvOne e a 8 é a 9; na base de teste a filial 3 é a 93). As linhas são
 /// escolhidas por DocEntry (único no banco da empresa) e CompanyId entre as empresas do InvOne cujo
-/// <c>SettingCompany.CompanyDb</c> é o banco do <c>ConnectionStrings:SapDB</c>. Sem esse nome, ou sem linha em
-/// <c>SettingCompany</c> para ele, vale a regra antiga (CompanyId = BPLId), com um aviso no log.
+/// <c>SettingCompany.CompanyDb</c> é o banco do <c>ConnectionStrings:SapDB</c>. Com o nome conhecido e a tabela preenchida mas SEM linha para ele, nada
+/// casa (falha fechada, erro no log): a regra antiga leria a outra empresa — na Yokotobi a filial 7 da produção seria a
+/// empresa 7 do InvOne, que é da base de TESTE. A regra antiga (CompanyId = BPLId, com aviso) fica só para nome do banco
+/// desconhecido ou <c>SettingCompany</c> vazia (contextos antigos/de teste).
 /// </para>
 /// </remarks>
 public class InvOneFiscalDocumentSource(InvOneDbContext db, ILogger<InvOneFiscalDocumentSource>? logger = null,
@@ -43,6 +45,9 @@ public class InvOneFiscalDocumentSource(InvOneDbContext db, ILogger<InvOneFiscal
     private const int AuthorizedStatus = 4;
     private const int CancelledStatus = 10;
 
+    /// <summary>Cancelamento Autorizado (catálogo ProcessStatus conferido em 28/11/2026): também é cancelada.</summary>
+    private const int CancellationAuthorizedStatus = 28;
+
     /// <summary>Rejeitado (5), Erro Interno (12) e Uso Denegado (25): catálogo ProcessStatus conferido em 28/11/2026.</summary>
     private static readonly int?[] RejectedStatuses = [5, 12, 25];
 
@@ -51,7 +56,10 @@ public class InvOneFiscalDocumentSource(InvOneDbContext db, ILogger<InvOneFiscal
 
     private const int BatchSize = 1000;
 
-    /// <summary>Empresas do InvOne do banco do SapDB, lidas uma vez por instância; nulo = regra antiga.</summary>
+    /// <summary>
+    /// Empresas do InvOne do banco do SapDB, lidas uma vez por instância; nulo = regra antiga, vazio = nada casa. Leitura
+    /// que falhou ou foi cancelada não fica guardada.
+    /// </summary>
     private Task<HashSet<int>?>? _companies;
 
     public bool IsAvailable => true;
@@ -86,7 +94,7 @@ public class InvOneFiscalDocumentSource(InvOneDbContext db, ILogger<InvOneFiscal
             var reasons = await RejectionReasonsAsync(rows, ct);
 
             foreach (var group in rows.GroupBy(p => p.DocEntry!.Value))
-                result[group.Key] = group.Select(p => ToInfo(group.Key, p, reasons)).ToList();
+                result[group.Key] = group.Select(p => ToInfo(group.Key, p, reasons, selection.CompanyScoped)).ToList();
         }
 
         return result;
@@ -198,7 +206,7 @@ public class InvOneFiscalDocumentSource(InvOneDbContext db, ILogger<InvOneFiscal
             // Motivo só das linhas escolhidas que são rejeição: uma consulta por lote.
             var reasons = await RejectionReasonsAsync(chosen, ct);
             foreach (var row in chosen)
-                result[row.DocEntry!.Value] = ToInfo(row.DocEntry.Value, row, reasons);
+                result[row.DocEntry!.Value] = ToInfo(row.DocEntry.Value, row, reasons, selection.CompanyScoped);
         }
 
         return result;
@@ -209,7 +217,8 @@ public class InvOneFiscalDocumentSource(InvOneDbContext db, ILogger<InvOneFiscal
     /// Denegado, com o motivo da última linha do histórico do lote; data de autorização = <c>DataDeAutorizacao</c> da
     /// linha autorizada.
     /// </summary>
-    private static SapFiscalDocumentInfo ToInfo(int docEntry, InvOneStatusRow p, IReadOnlyDictionary<long, string> reasons)
+    private static SapFiscalDocumentInfo ToInfo(int docEntry, InvOneStatusRow p, IReadOnlyDictionary<long, string> reasons,
+        bool companyScoped)
     {
         var rejected = IsRejected(p);
         return new SapFiscalDocumentInfo(
@@ -220,7 +229,8 @@ public class InvOneFiscalDocumentSource(InvOneDbContext db, ILogger<InvOneFiscal
             p.ProtocolNumber,
             Rejected: rejected,
             StatusReason: rejected && p.BatchId is { } batch ? reasons.GetValueOrDefault(batch) : null,
-            AuthorizedAt: IsAuthorized(p) ? p.DataDeAutorizacao : null);
+            AuthorizedAt: IsAuthorized(p) ? p.DataDeAutorizacao : null,
+            CompanyScoped: companyScoped);
     }
 
     /// <summary>
@@ -255,16 +265,24 @@ public class InvOneFiscalDocumentSource(InvOneDbContext db, ILogger<InvOneFiscal
 
     internal sealed record InvOneHistoryRow(int? Id, long? BatchId, string? Hist);
 
-    /// <summary>DocEntry pedidos, o filtro de CompanyId da consulta e a conferência de cada linha lida.</summary>
-    private sealed record Selection(IReadOnlyList<int> DocEntries, IReadOnlyList<int> Companies, Func<int, int, bool> Matches);
+    /// <summary>
+    /// DocEntry pedidos, o filtro de CompanyId da consulta, a conferência de cada linha lida e se a escolha foi pela
+    /// empresa do InvOne (<see cref="SapFiscalDocumentInfo.CompanyScoped"/>).
+    /// </summary>
+    private sealed record Selection(IReadOnlyList<int> DocEntries, IReadOnlyList<int> Companies, Func<int, int, bool> Matches,
+        bool CompanyScoped);
 
     private async Task<Selection> SelectAsync(IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct)
     {
         if (await CompanyIdsAsync(ct) is { } companies)
         {
+            // Tabela preenchida sem linha para o nosso banco: falha fechada, nenhuma consulta.
+            if (companies.Count == 0)
+                return new Selection([], [], (_, _) => false, CompanyScoped: true);
+
             // DocEntry é único no banco da empresa: basta a linha ser de uma das empresas do InvOne desse banco.
             return new Selection(invoices.Select(i => i.DocEntry).Distinct().ToList(), companies.ToList(),
-                (_, company) => companies.Contains(company));
+                (_, company) => companies.Contains(company), CompanyScoped: true);
         }
 
         // Regra antiga (CompanyId = OINV.BPLId). Sem filial não há como saber de qual base é a linha: não casa com nada.
@@ -275,14 +293,32 @@ public class InvOneFiscalDocumentSource(InvOneDbContext db, ILogger<InvOneFiscal
         var pairs = wanted.ToHashSet();
         return new Selection(wanted.Select(w => w.DocEntry).Distinct().ToList(),
             wanted.Select(w => w.Branch).Distinct().ToList(),
-            (docEntry, company) => pairs.Contains((docEntry, company)));
+            (docEntry, company) => pairs.Contains((docEntry, company)), CompanyScoped: false);
     }
 
-    private Task<HashSet<int>?> CompanyIdsAsync(CancellationToken ct) => _companies ??= LoadCompanyIdsAsync(ct);
+    /// <summary>
+    /// A leitura guardada roda sem o token do primeiro chamador (cada um espera com o seu); falhou ou foi cancelada, sai
+    /// do cache e a próxima chamada tenta de novo.
+    /// </summary>
+    private async Task<HashSet<int>?> CompanyIdsAsync(CancellationToken ct)
+    {
+        var load = _companies ??= LoadCompanyIdsAsync(CancellationToken.None);
+        try
+        {
+            return await load.WaitAsync(ct);
+        }
+        catch when (load.IsFaulted || load.IsCanceled)
+        {
+            if (ReferenceEquals(_companies, load))
+                _companies = null;
+            throw;
+        }
+    }
 
     /// <summary>
     /// Empresas do InvOne cujo <c>CompanyDb</c> é o banco do SapDB. A tabela tem poucas linhas: lidas todas e comparadas
-    /// aqui, sem diferenciar maiúsculas (igual no SQL Server e no provider em memória). Nulo = regra antiga, com um aviso
+    /// aqui, sem diferenciar maiúsculas (igual no SQL Server e no provider em memória). Nulo = regra antiga (nome do banco
+    /// desconhecido ou tabela vazia), com aviso; vazio = tabela preenchida sem o nosso banco, nada casa, com erro. Um log
     /// por instância (uma por rodada/requisição: a fonte é registrada por escopo).
     /// </summary>
     private async Task<HashSet<int>?> LoadCompanyIdsAsync(CancellationToken ct)
@@ -299,19 +335,25 @@ public class InvOneFiscalDocumentSource(InvOneDbContext db, ILogger<InvOneFiscal
             .Select(c => new { c.CompanyId, c.CompanyDb })
             .ToListAsync(ct);
 
+        if (rows.Count == 0)
+        {
+            logger?.LogWarning(
+                "InvOne: SettingCompany vazia; linhas do add-on casadas pela filial (CompanyId = BPLId).");
+            return null;
+        }
+
         var companies = rows
             .Where(c => c.CompanyId.HasValue
                         && string.Equals(c.CompanyDb?.Trim(), database, StringComparison.OrdinalIgnoreCase))
             .Select(c => c.CompanyId!.Value)
             .ToHashSet();
 
-        if (companies.Count > 0)
-            return companies;
+        if (companies.Count == 0)
+            logger?.LogError(
+                "InvOne: nenhuma empresa em SettingCompany para o banco {Database}; nenhuma linha do add-on é lida (a regra da filial leria outra empresa).",
+                database);
 
-        logger?.LogWarning(
-            "InvOne: nenhuma empresa em SettingCompany para o banco {Database}; linhas do add-on casadas pela filial (CompanyId = BPLId).",
-            database);
-        return null;
+        return companies;
     }
 
     /// <summary>
@@ -350,7 +392,8 @@ public class InvOneFiscalDocumentSource(InvOneDbContext db, ILogger<InvOneFiscal
 
     private static bool IsAuthorized(InvOneStatusRow p) => p.StatusId == AuthorizedStatus;
 
-    private static bool IsCancelled(InvOneStatusRow p) => p.StatusId == CancelledStatus || p.IsCanceled == true;
+    private static bool IsCancelled(InvOneStatusRow p) =>
+        p.StatusId is CancelledStatus or CancellationAuthorizedStatus || p.IsCanceled == true;
 
     private static bool IsRejected(InvOneStatusRow p) => RejectedStatuses.Contains(p.StatusId);
 

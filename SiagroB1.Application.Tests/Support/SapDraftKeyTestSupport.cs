@@ -1,6 +1,5 @@
 using Microsoft.EntityFrameworkCore;
 using SiagroB1.Application.Services.SAP;
-using SiagroB1.Domain.Dtos.Sap;
 using SiagroB1.Domain.Entities.SAP;
 using SiagroB1.Infra.Context;
 
@@ -15,7 +14,15 @@ public static class SapDraftKeyTestSupport
         new(new DbContextOptionsBuilder<SapErpDbContext>().UseInMemoryDatabase($"sap-draftkey-{Guid.NewGuid()}").Options);
 
     /// <summary>Nota (OINV) nascida do esboço <paramref name="draftKey"/>.</summary>
-    public static async Task AddInvoiceAsync(SapErpDbContext sap, int docEntry, int? draftKey, int branchId, decimal total,
+    public static async Task AddInvoiceAsync(SapErpDbContext sap, int docEntry, int? draftKey, int branchId, decimal? total,
+        int? serial = 198233, string? seriesStr = "1", string canceled = "N")
+    {
+        AddInvoice(sap, docEntry, draftKey, branchId, total, serial, seriesStr, canceled);
+        await sap.SaveChangesAsync();
+    }
+
+    /// <summary>Versão síncrona, para gancho do falso da Service Layer (nota que aparece durante uma chamada).</summary>
+    public static void AddInvoice(SapErpDbContext sap, int docEntry, int? draftKey, int branchId, decimal? total,
         int? serial = 198233, string? seriesStr = "1", string canceled = "N")
     {
         sap.SapInvoices.Add(new SapInvoice
@@ -23,7 +30,7 @@ public static class SapDraftKeyTestSupport
             DocEntry = docEntry, DocNum = docEntry, DraftKey = draftKey, BPLId = branchId, DocTotal = total,
             Serial = serial, SeriesStr = seriesStr, Canceled = canceled,
         });
-        await sap.SaveChangesAsync();
+        sap.SaveChanges();
     }
 
     /// <summary>Banco do SAP fora do ar na busca pelo draftKey.</summary>
@@ -31,8 +38,7 @@ public static class SapDraftKeyTestSupport
     {
         public int Calls { get; private set; }
 
-        public override Task<SapDocumentResult?> FindInvoiceByDraftKeyAsync(int draftEntry, string? branchCode,
-            CancellationToken ct = default)
+        public override Task<SapDraftKeyMatch?> FindInvoicesByDraftKeyAsync(int draftEntry, CancellationToken ct = default)
         {
             Calls++;
             throw error;

@@ -39,6 +39,9 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
     /// </summary>
     public SapDocumentResult? InvoiceAfterDelete { get; set; }
 
+    /// <summary>Gancho depois de uma exclusão de esboço bem-sucedida (ex.: a nota aparece no banco do SAP).</summary>
+    public Action? AfterDelete { get; set; }
+
     /// <summary>Falha que as buscas de nota passam a ter depois de uma exclusão de esboço.</summary>
     public Exception? FailFindInvoiceAfterDeleteWith { get; set; }
 
@@ -85,6 +88,7 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
         if (FailDeleteWith is not null) throw FailDeleteWith;
 
         DeletedDrafts.Add(draftEntry);
+        AfterDelete?.Invoke();
         if (InvoiceAfterDelete is not null) InvoiceByReference = InvoiceAfterDelete;
         if (FailFindInvoiceAfterDeleteWith is not null) FailFindInvoiceWith = FailFindInvoiceAfterDeleteWith;
         return Task.CompletedTask;

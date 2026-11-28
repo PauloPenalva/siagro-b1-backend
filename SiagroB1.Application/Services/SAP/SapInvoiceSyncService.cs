@@ -574,6 +574,7 @@ public class SapInvoiceSyncService(
                     }
 
                     await SyncOneAsync(item, read, ct);
+                    await CheckDuplicateInvoicesAsync(document.Key, draftEntry, ct);
                 }
                 else if (document.InvoiceStatus == InvoiceStatus.Confirmed)
                 {
@@ -595,6 +596,36 @@ public class SapInvoiceSyncService(
 
         var current = await context.SalesInvoices.AsNoTracking().FirstAsync(x => x.Key == invoiceKey, ct);
         return NfeIssueOutcomeDto.From(current);
+    }
+
+    /// <summary>
+    /// "Atualizar situação" do documento com a nota já adotada: mais de uma nota viva no SAP para o esboço (pelo draftKey)
+    /// marca a pendência de duplicidade, que vence qualquer outra. Só aqui e na adoção — não na rodada periódica (uma
+    /// consulta por documento emitido a cada rodada). Banco do SAP fora do ar: mensagem de negócio.
+    /// </summary>
+    private async Task CheckDuplicateInvoicesAsync(Guid key, int draftEntry, CancellationToken ct)
+    {
+        if (draftKeyLookup is null)
+            return;
+
+        SapDraftKeyMatch? match;
+        try
+        {
+            match = await draftKeyLookup.FindInvoicesByDraftKeyAsync(draftEntry, ct);
+        }
+        catch (Exception e) when (!ct.IsCancellationRequested)
+        {
+            logger.LogWarning(e, "Atualizar situação do documento {Key}: notas do esboço {DraftEntry} não conferidas.", key,
+                draftEntry);
+            throw new DefaultException(SapUnavailableMessage);
+        }
+
+        if (match is not { HasDuplicates: true })
+            return;
+
+        var reason = SapSalesInvoiceIssueService.DuplicateInvoicesMessage(draftEntry, match.LiveDocEntries);
+        logger.LogError("Documento {Key}: {Reason}", key, reason);
+        await MarkCancelPendingAsync(key, reason, ct);
     }
 
     /// <summary>
@@ -625,7 +656,11 @@ public class SapInvoiceSyncService(
                 item.TaxDocumentSeries ?? row.SeriesStr, item.Key);
 
         var authorized = mine.FirstOrDefault(i => i.Authorized);
-        var rejected = mine.FirstOrDefault(i => i.Rejected && !i.Authorized);
+        // Rejeição sem chave (ex.: "Erro Interno" antes de gerar a chave) só vale quando a fonte escolheu a linha pela
+        // empresa do InvOne deste banco do SAP (CompanyScoped): aí o par (empresa, DocEntry) já identifica a nota.
+        // Autorizada e cancelada continuam exigindo a chave da nota.
+        var rejected = mine.FirstOrDefault(i => i.Rejected && !i.Authorized)
+                       ?? infos.FirstOrDefault(i => i.Rejected && !i.Authorized && i.CompanyScoped && i.AccessKey is null);
 
         // Rejeitada pode ser corrigida e reenviada pelo Fiscal no SAP: a autorização posterior também é acompanhada.
         if (authorized is not null && item.NfeStatus is NfeStatus.Processing or NfeStatus.Rejected)
@@ -822,6 +857,7 @@ public class SapInvoiceSyncService(
                 return;
 
             SapDocumentResult? found = null;
+            SapDraftKeyMatch? match = null;
             SapDocumentResult? openDraft = null;
             SapDraftState? state = null;
             var foundBy = "referência";
@@ -830,11 +866,16 @@ public class SapInvoiceSyncService(
                 if (reference is not null)
                     found = await serviceLayer!.FindInvoiceByReferenceAsync(reference, invoice.CardCode, ct);
 
-                // Segunda fonte (R24): o draftKey que o SAP grava na nota, mesmo com o Comments editado no SAP.
-                if (found is null && draftKeyLookup is not null)
+                // Segunda fonte (R24): o draftKey que o SAP grava na nota, mesmo com o Comments editado no SAP. Também
+                // com a nota achada pela referência: a adoção confere se há mais de uma nota viva do esboço.
+                if (draftKeyLookup is not null)
                 {
-                    found = await draftKeyLookup.FindInvoiceByDraftKeyAsync(item.DraftEntry, invoice.BranchCode, ct);
-                    foundBy = "draftKey";
+                    match = await draftKeyLookup.FindInvoicesByDraftKeyAsync(item.DraftEntry, ct);
+                    if (found is null && match is not null)
+                    {
+                        found = match.Invoice;
+                        foundBy = "draftKey";
+                    }
                 }
 
                 if (found is null && reference is null)
@@ -879,7 +920,7 @@ public class SapInvoiceSyncService(
             {
                 await SapSalesInvoiceIssueService.WarnRepeatedNumberAsync(db, invoice, found, logger);
                 // A pendência do esboço sai dentro da adoção, ANTES da do total divergente (que, se houver, fica).
-                SapSalesInvoiceIssueService.AdoptFoundInvoice(invoice, found, SyncUser, logger);
+                SapSalesInvoiceIssueService.AdoptFoundInvoice(invoice, found, SyncUser, logger, match?.LiveDocEntries);
                 await db.SaveChangesAsync(ct);
 
                 logger.LogWarning("Nota {DocEntry} do documento {Key} adotada pela sincronização ({FoundBy}; referência {Reference}).",

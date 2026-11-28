@@ -1198,4 +1198,120 @@ public class SapInvoiceSyncIssuedDocumentsTests
         Assert.Contains("[DocTotal]", sql);
         Assert.Contains("[OINV]", sql);
     }
+
+    // ---------- fix round: duplicidade pelo draftKey, rejeição sem chave pela empresa do InvOne ----------
+
+    private const string DuplicateReason =
+        "Há mais de uma nota no SAP para o esboço 131416 (notas 310026, 310027): confira e cancele a duplicada no SAP.";
+
+    private async Task AddSecondInvoiceOfTheDraftAsync(decimal total = 100m)
+    {
+        _sap.SapInvoices.Add(new SapInvoice
+        {
+            DocEntry = InvoiceEntry + 1, DocNum = InvoiceEntry + 1, BPLId = 3, Canceled = "N", Serial = 198234,
+            SeriesStr = "1", DraftKey = DraftEntry, DocTotal = total,
+        });
+        await _sap.SaveChangesAsync();
+    }
+
+    [Fact]
+    public async Task Adoption_with_two_live_invoices_of_the_draft_marks_the_duplicate_pendency()
+    {
+        // Base de teste real: notas 310026 e 310027 com o mesmo draftKey 131416.
+        var invoice = await SeedDraftOnlyAsync(withItem: true);
+        _serviceLayer.InvoiceByReference = SapInvoiceResult();
+        await AddInvoiceByDraftKeyAsync();
+        await AddSecondInvoiceOfTheDraftAsync();
+
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None, force: true);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(InvoiceEntry, saved.SapDocEntry);
+        Assert.True(saved.SapCancelPending);
+        Assert.Equal(DuplicateReason, saved.SapCancelPendingReason);
+
+        // A rodada seguinte (ramo do emitido, limpezas por texto exato) não tira a pendência.
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None, force: true);
+        Assert.Equal(DuplicateReason, (await ReloadAsync(invoice.Key)).SapCancelPendingReason);
+    }
+
+    [Fact]
+    public async Task Duplicate_pendency_wins_over_the_total_mismatch()
+    {
+        var invoice = await SeedDraftOnlyAsync(withItem: true);
+        await AddInvoiceByDraftKeyAsync();
+        await AddSecondInvoiceOfTheDraftAsync(total: 999m);
+
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(InvoiceEntry + 1, saved.SapDocEntry);
+        Assert.Equal(DuplicateReason, saved.SapCancelPendingReason);
+    }
+
+    [Fact]
+    public async Task Refresh_of_an_adopted_document_marks_the_duplicate_pendency()
+    {
+        var invoice = await SeedIssuedAsync();
+        await AddInvoiceByDraftKeyAsync();
+        await AddSecondInvoiceOfTheDraftAsync();
+
+        await ServiceWithDraftKey().RefreshOneAsync(invoice.Key);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.True(saved.SapCancelPending);
+        Assert.Equal(DuplicateReason, saved.SapCancelPendingReason);
+    }
+
+    [Fact]
+    public async Task Periodic_round_does_not_look_for_duplicates_of_an_adopted_document()
+    {
+        var invoice = await SeedIssuedAsync();
+        await AddInvoiceByDraftKeyAsync();
+        await AddSecondInvoiceOfTheDraftAsync();
+
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None);
+
+        Assert.False((await ReloadAsync(invoice.Key)).SapCancelPending);
+    }
+
+    [Fact]
+    public async Task Keyless_rejection_chosen_by_the_invone_company_reaches_the_document()
+    {
+        var invoice = await SeedIssuedAsync();
+        await AddSapInvoiceAsync();
+        using var invOne = InvOneWithSharedCompanies();
+        invOne.Processes.Add(new InvOneProcess
+        {
+            BatchId = 7, CompanyId = 93, DocType = 13, DocEntry = InvoiceEntry, KeyNfe = null, StatusId = 12,
+        });
+        invOne.ProcessHists.Add(new InvOneProcessHist { Id = 70, BatchId = 7, StatusId = 12, Hist = "[O Certificado está vencido!]" });
+        await invOne.SaveChangesAsync();
+
+        await Service(RealInvOne(invOne)).ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(NfeStatus.Rejected, saved.NfeStatus);
+        Assert.Equal("[O Certificado está vencido!]", saved.NfeStatusReason);
+    }
+
+    [Fact]
+    public async Task Keyless_rejection_under_the_branch_fallback_is_ignored()
+    {
+        var invoice = await SeedIssuedAsync();
+        await AddSapInvoiceAsync();
+        // SettingCompany vazia: regra antiga da filial (CompanyId = BPLId 3); a linha sem chave não prova nada.
+        using var invOne = new InvOneDbContext(new DbContextOptionsBuilder<InvOneDbContext>()
+            .UseInMemoryDatabase($"invone-{Guid.NewGuid()}").Options);
+        invOne.Processes.Add(new InvOneProcess
+        {
+            BatchId = 8, CompanyId = 3, DocType = 13, DocEntry = InvoiceEntry, KeyNfe = null, StatusId = 5,
+        });
+        invOne.ProcessHists.Add(new InvOneProcessHist { Id = 80, BatchId = 8, StatusId = 5, Hist = "Rejeição 539" });
+        await invOne.SaveChangesAsync();
+
+        await Service(RealInvOne(invOne)).ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal(NfeStatus.Processing, (await ReloadAsync(invoice.Key)).NfeStatus);
+    }
 }

@@ -16,15 +16,28 @@ public class SapInvoiceDraftKeyLookupTests
         using var sap = SapDraftKeyTestSupport.CreateSapDb();
         await SapDraftKeyTestSupport.AddInvoiceAsync(sap, 310026, DraftEntry, 3, 3_600_000m, serial: 198233, seriesStr: "1");
 
-        var found = await new SapInvoiceDraftKeyLookup(sap).FindInvoiceByDraftKeyAsync(DraftEntry, "3");
+        var found = await new SapInvoiceDraftKeyLookup(sap).FindInvoiceByDraftKeyAsync(DraftEntry);
 
         Assert.NotNull(found);
         Assert.Equal(310026, found.DocEntry);
         Assert.Equal(310026, found.DocNum);
         Assert.Equal(3_600_000m, found.DocTotal);
+        Assert.False(found.TotalUnknown);
         Assert.Equal(198233, found.SequenceSerial);
         Assert.Equal("1", found.SeriesString);
         Assert.Empty(found.DocumentLines);
+    }
+
+    [Fact]
+    public async Task Null_total_is_read_as_unknown_instead_of_failing()
+    {
+        using var sap = SapDraftKeyTestSupport.CreateSapDb();
+        await SapDraftKeyTestSupport.AddInvoiceAsync(sap, 310026, DraftEntry, 3, total: null);
+
+        var found = await new SapInvoiceDraftKeyLookup(sap).FindInvoiceByDraftKeyAsync(DraftEntry);
+
+        Assert.True(found!.TotalUnknown);
+        Assert.Equal(0m, found.DocTotal);
     }
 
     [Fact]
@@ -37,9 +50,12 @@ public class SapInvoiceDraftKeyLookupTests
         await SapDraftKeyTestSupport.AddInvoiceAsync(sap, 310027, DraftEntry, 3, 100m);
         await SapDraftKeyTestSupport.AddInvoiceAsync(sap, 310028, DraftEntry, 3, 100m);
 
-        var found = await new SapInvoiceDraftKeyLookup(sap).FindInvoiceByDraftKeyAsync(DraftEntry, "3");
+        var match = await new SapInvoiceDraftKeyLookup(sap).FindInvoicesByDraftKeyAsync(DraftEntry);
 
-        Assert.Equal(310028, found!.DocEntry);
+        Assert.Equal(310028, match!.Invoice.DocEntry);
+        // Vivas: sem a original cancelada nem o documento de cancelamento.
+        Assert.Equal([310027, 310028], match.LiveDocEntries);
+        Assert.True(match.HasDuplicates);
     }
 
     [Fact]
@@ -49,23 +65,21 @@ public class SapInvoiceDraftKeyLookupTests
         await SapDraftKeyTestSupport.AddInvoiceAsync(sap, 310026, DraftEntry, 3, 100m, canceled: "Y");
         await SapDraftKeyTestSupport.AddInvoiceAsync(sap, 310030, DraftEntry, 3, 100m, canceled: "C");
 
-        var found = await new SapInvoiceDraftKeyLookup(sap).FindInvoiceByDraftKeyAsync(DraftEntry, "3");
+        var match = await new SapInvoiceDraftKeyLookup(sap).FindInvoicesByDraftKeyAsync(DraftEntry);
 
-        Assert.Equal(310026, found!.DocEntry);
+        Assert.Equal(310026, match!.Invoice.DocEntry);
+        Assert.Empty(match.LiveDocEntries);
+        Assert.False(match.HasDuplicates);
     }
 
-    [Theory]
-    [InlineData("01", 1)]
-    [InlineData("3", 3)]
-    public async Task Numeric_branch_code_filters_by_bplid(string branchCode, int bplId)
+    [Fact]
+    public async Task Branch_is_not_filtered()
     {
+        // DocEntry do esboço e draftKey são únicos no banco da empresa: filtrar pela filial só daria falso negativo.
         using var sap = SapDraftKeyTestSupport.CreateSapDb();
         await SapDraftKeyTestSupport.AddInvoiceAsync(sap, 400, DraftEntry, 99, 100m);
 
-        Assert.Null(await new SapInvoiceDraftKeyLookup(sap).FindInvoiceByDraftKeyAsync(DraftEntry, branchCode));
-
-        await SapDraftKeyTestSupport.AddInvoiceAsync(sap, 401, DraftEntry, bplId, 100m);
-        Assert.Equal(401, (await new SapInvoiceDraftKeyLookup(sap).FindInvoiceByDraftKeyAsync(DraftEntry, branchCode))!.DocEntry);
+        Assert.Equal(400, (await new SapInvoiceDraftKeyLookup(sap).FindInvoiceByDraftKeyAsync(DraftEntry))!.DocEntry);
     }
 
     [Fact]
@@ -75,6 +89,6 @@ public class SapInvoiceDraftKeyLookupTests
         await SapDraftKeyTestSupport.AddInvoiceAsync(sap, 1, null, 3, 100m);
         await SapDraftKeyTestSupport.AddInvoiceAsync(sap, 2, DraftEntry + 1, 3, 100m);
 
-        Assert.Null(await new SapInvoiceDraftKeyLookup(sap).FindInvoiceByDraftKeyAsync(DraftEntry, "3"));
+        Assert.Null(await new SapInvoiceDraftKeyLookup(sap).FindInvoicesByDraftKeyAsync(DraftEntry));
     }
 }
