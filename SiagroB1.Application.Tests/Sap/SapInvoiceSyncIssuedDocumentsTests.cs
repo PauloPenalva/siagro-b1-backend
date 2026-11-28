@@ -933,4 +933,120 @@ public class SapInvoiceSyncIssuedDocumentsTests
 
         Assert.Equal([131999], _serviceLayer.DeletedDrafts);
     }
+
+    // ---------- R23: fonte REAL do InvOne (em memória), fatos conferidos no banco real em 28/11/2026 ----------
+
+    /// <summary>
+    /// DBInvOne compartilhado: a base de teste (SBO_TEST, a do <see cref="WritableServiceLayer"/>) é a empresa 93 do
+    /// InvOne para a filial 3; a produção (SBO_PROD) tem a empresa 3 — mesmo número da filial — com o MESMO DocEntry e a
+    /// mesma chave, já autorizada.
+    /// </summary>
+    private static InvOneDbContext InvOneWithSharedCompanies()
+    {
+        var db = new InvOneDbContext(new DbContextOptionsBuilder<InvOneDbContext>()
+            .UseInMemoryDatabase($"invone-{Guid.NewGuid()}").Options);
+        db.SettingCompanies.AddRange(
+            new InvOneSettingCompany { Id = 1, CompanyId = 3, CompanyDb = "SBO_PROD" },
+            new InvOneSettingCompany { Id = 2, CompanyId = 93, CompanyDb = "SBO_TEST" });
+        db.Processes.Add(new InvOneProcess
+        {
+            BatchId = 900, CompanyId = 3, DocType = 13, DocEntry = InvoiceEntry, KeyNfe = AccessKey(), StatusId = 4,
+            ProtocolNumber = "135999999999999", DataDeAutorizacao = new DateTime(2026, 11, 20, 10, 0, 0),
+        });
+        return db;
+    }
+
+    private static void AddInvOneRow(InvOneDbContext db, long batch, int status, DateTime? authorizedAt = null,
+        string? protocol = null, string? hist = null)
+    {
+        db.Processes.Add(new InvOneProcess
+        {
+            BatchId = batch, CompanyId = 93, DocType = 13, DocEntry = InvoiceEntry, KeyNfe = AccessKey(), StatusId = status,
+            ProtocolNumber = protocol, DataDeAutorizacao = authorizedAt,
+        });
+        if (hist is not null)
+            db.ProcessHists.AddRange(
+                new InvOneProcessHist { Id = (int)batch * 10, BatchId = batch, StatusId = 1, Hist = "Em processamento" },
+                new InvOneProcessHist { Id = (int)batch * 10 + 1, BatchId = batch, StatusId = status, Hist = hist });
+    }
+
+    private InvOneFiscalDocumentSource RealInvOne(InvOneDbContext db) =>
+        new(db, NullLogger<InvOneFiscalDocumentSource>.Instance, WritableServiceLayer);
+
+    [Fact]
+    public async Task Real_invone_rejection_marks_the_document_rejected_with_the_history_text()
+    {
+        var invoice = await SeedIssuedAsync();
+        await AddSapInvoiceAsync();
+        using var invOne = InvOneWithSharedCompanies();
+        AddInvOneRow(invOne, batch: 1, status: 5, hist: "Rejeição 539: Duplicidade de NF-e");
+        await invOne.SaveChangesAsync();
+
+        await Service(RealInvOne(invOne)).ExecuteAsync(CancellationToken.None);
+
+        // A linha autorizada da produção (empresa 3, mesmo DocEntry e chave) não é desta empresa: não autoriza nada.
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(NfeStatus.Rejected, saved.NfeStatus);
+        Assert.Equal("Rejeição 539: Duplicidade de NF-e", saved.NfeStatusReason);
+        Assert.Null(saved.ChaveNFe);
+    }
+
+    [Fact]
+    public async Task Real_invone_internal_error_with_expired_certificate_is_a_rejection()
+    {
+        var invoice = await SeedIssuedAsync();
+        await AddSapInvoiceAsync();
+        using var invOne = InvOneWithSharedCompanies();
+        AddInvOneRow(invOne, batch: 2, status: 12, hist: "[O Certificado está vencido!]");
+        await invOne.SaveChangesAsync();
+
+        await Service(RealInvOne(invOne)).ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(NfeStatus.Rejected, saved.NfeStatus);
+        Assert.Equal("[O Certificado está vencido!]", saved.NfeStatusReason);
+    }
+
+    [Fact]
+    public async Task Real_invone_authorization_stores_the_addon_authorization_date()
+    {
+        var invoice = await SeedIssuedAsync();
+        await AddSapInvoiceAsync();
+        var authorizedAt = new DateTime(2026, 11, 28, 9, 14, 51);
+        using var invOne = InvOneWithSharedCompanies();
+        AddInvOneRow(invOne, batch: 3, status: 4, authorizedAt: authorizedAt, protocol: Protocol);
+        await invOne.SaveChangesAsync();
+
+        await Service(RealInvOne(invOne)).ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(NfeStatus.Authorized, saved.NfeStatus);
+        Assert.Equal(authorizedAt, saved.NfeAuthorizedAt);
+        Assert.NotEqual(_clock.GetLocalNow().DateTime, saved.NfeAuthorizedAt);
+        Assert.Equal(Protocol, saved.NfeProtocol);
+    }
+
+    [Fact]
+    public async Task Real_invone_rejected_document_later_authorized_becomes_authorized()
+    {
+        var invoice = await SeedIssuedAsync();
+        await AddSapInvoiceAsync();
+        using var invOne = InvOneWithSharedCompanies();
+        AddInvOneRow(invOne, batch: 4, status: 5, hist: "Rejeição 225: Falha no Schema XML");
+        await invOne.SaveChangesAsync();
+
+        await Service(RealInvOne(invOne)).ExecuteAsync(CancellationToken.None, force: true);
+        Assert.Equal(NfeStatus.Rejected, (await ReloadAsync(invoice.Key)).NfeStatus);
+
+        // O Fiscal corrige no SAP e o add-on reenvia: nova linha, autorizada.
+        var authorizedAt = new DateTime(2026, 11, 28, 11, 0, 0);
+        AddInvOneRow(invOne, batch: 5, status: 4, authorizedAt: authorizedAt, protocol: Protocol);
+        await invOne.SaveChangesAsync();
+
+        await Service(RealInvOne(invOne)).ExecuteAsync(CancellationToken.None, force: true);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(NfeStatus.Authorized, saved.NfeStatus);
+        Assert.Equal(authorizedAt, saved.NfeAuthorizedAt);
+    }
 }

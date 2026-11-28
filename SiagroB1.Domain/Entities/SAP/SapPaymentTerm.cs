@@ -4,8 +4,8 @@ using System.ComponentModel.DataAnnotations.Schema;
 namespace SiagroB1.Domain.Entities.SAP;
 
 /// <summary>
-/// Condição de pagamento do SAP (OCTG), somente leitura. NÃO CONFERIDO no banco real: nomes e tipos
-/// tirados do esquema padrão do SAP B1. O código pode ser negativo (-1 = "À Vista").
+/// Condição de pagamento do SAP (OCTG), somente leitura. Conferido no banco real em 28/11/2026: nomes e tipos
+/// (GroupNum smallint, PymntGroup nvarchar(100)). O código pode ser negativo (-1 = "À Vista"; -2 também existe).
 /// </summary>
 [Table("OCTG")]
 public class SapPaymentTerm

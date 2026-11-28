@@ -707,7 +707,7 @@ public class SapInvoiceSyncService(
         invoice.NfeStatus = NfeStatus.Authorized;
         invoice.ChaveNFe = accessKey;
         invoice.NfeProtocol = Cut(info.Protocol?.Trim(), ProtocolMaxLength);
-        // O InvOne de hoje não informa a data da autorização (coluna ainda não conferida no banco real): vale a hora
+        // Data do add-on (InvOne: Process.DataDeAutorizacao, conferida no banco real em 28/11/2026); sem ela, vale a hora
         // da sincronização que viu a nota autorizada.
         invoice.NfeAuthorizedAt = info.AuthorizedAt ?? clock.GetLocalNow().DateTime;
         invoice.NfeStatusReason = Cut(info.StatusReason ?? AuthorizedReason, ReasonMaxLength);
