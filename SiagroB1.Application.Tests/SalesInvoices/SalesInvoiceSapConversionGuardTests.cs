@@ -402,4 +402,108 @@ public class SalesInvoiceSapConversionGuardTests : IDisposable
         public override Task<IAsyncDisposable> AcquireEmissionLockAsync(Guid invoiceKey) =>
             throw new InvalidOperationException("A network-related error occurred while establishing a connection.");
     }
+
+    // ─── R24: nota pelo OINV.draftKey antes de apagar o esboço, em todo caso ───
+
+    private const string ClosedOutside =
+        "O esboço deste documento foi fechado no SAP fora do Siagro: confira no SAP se a nota foi lançada antes de " +
+        "estornar, cancelar ou excluir.";
+
+    /// <summary>Banco do SAP com a nota 310026 nascida do esboço 131416 (filial "01" = BPLId 1).</summary>
+    private async Task<SiagroB1.Infra.Context.SapErpDbContext> SapWithInvoiceByDraftKeyAsync()
+    {
+        var sap = SapDraftKeyTestSupport.CreateSapDb();
+        await SapDraftKeyTestSupport.AddInvoiceAsync(sap, 310026, DraftEntry, 1, SapDraftBillingScenario.Total);
+        _s.DraftKeyLookup = new SapInvoiceDraftKeyLookup(sap);
+        return sap;
+    }
+
+    [Theory]
+    [InlineData(SapDraftState.NotFound)]
+    [InlineData(SapDraftState.Open)]
+    [InlineData(SapDraftState.Closed)]
+    public async Task Reversal_is_refused_when_an_invoice_exists_by_draft_key_whatever_the_draft_state(SapDraftState state)
+    {
+        // Sem efetivação incerta e sem nota pela referência (Comments editado no SAP): só o draftKey sabe da nota.
+        var invoice = await BilledWithConversionAsync(conversion: null);
+        using var sap = await SapWithInvoiceByDraftKeyAsync();
+        _s.Sap.DraftStates[DraftEntry] = state;
+        var db = new Recorder(_s.Db);
+
+        var e = await Assert.ThrowsAnyAsync<Exception>(() => Reverse(db).ExecuteAsync(invoice.Key, "tester"));
+
+        Assert.Equal(InvoiceExists, e.Message);
+        await AssertUntouchedAsync(invoice, db);
+    }
+
+    [Fact]
+    public async Task Cancellation_is_refused_when_an_invoice_exists_by_draft_key()
+    {
+        var invoice = await BilledWithConversionAsync(conversion: null);
+        using var sap = await SapWithInvoiceByDraftKeyAsync();
+        var db = new Recorder(_s.Db);
+
+        var e = await Assert.ThrowsAnyAsync<Exception>(() => Cancel(db).ExecuteAsync(invoice.Key, "tester"));
+
+        Assert.Equal(InvoiceExists, e.Message);
+        Assert.Empty(_s.Sap.DeletedDrafts);
+    }
+
+    [Fact]
+    public async Task Closed_draft_without_invoice_by_draft_key_nor_reference_is_still_refused_as_closed_outside()
+    {
+        var invoice = await BilledWithConversionAsync(conversion: null);
+        _s.DraftKeyLookup = new SapInvoiceDraftKeyLookup(SapDraftKeyTestSupport.CreateSapDb());
+        _s.Sap.DraftStates[DraftEntry] = SapDraftState.Closed;
+        var db = new Recorder(_s.Db);
+
+        var e = await Assert.ThrowsAnyAsync<Exception>(() => Reverse(db).ExecuteAsync(invoice.Key, "tester"));
+
+        Assert.Equal(ClosedOutside, e.Message);
+        await AssertUntouchedAsync(invoice, db);
+    }
+
+    [Fact]
+    public async Task Draft_key_lookup_failure_refuses_the_reversal()
+    {
+        var invoice = await BilledWithConversionAsync(conversion: null);
+        _s.DraftKeyLookup = new SapDraftKeyTestSupport.FailingDraftKeyLookup(new InvalidOperationException("SQL fora do ar"));
+        var db = new Recorder(_s.Db);
+
+        var e = await Assert.ThrowsAnyAsync<Exception>(() => Reverse(db).ExecuteAsync(invoice.Key, "tester"));
+
+        Assert.Equal(Unconfirmed, e.Message);
+        await AssertUntouchedAsync(invoice, db);
+    }
+
+    [Fact]
+    public async Task Without_an_invoice_by_draft_key_the_reversal_of_an_open_draft_proceeds()
+    {
+        var invoice = await BilledWithConversionAsync(conversion: null);
+        // Nota de OUTRO esboço e o documento de cancelamento deste não contam.
+        var sap = SapDraftKeyTestSupport.CreateSapDb();
+        await SapDraftKeyTestSupport.AddInvoiceAsync(sap, 310020, DraftEntry + 1, 1, SapDraftBillingScenario.Total);
+        await SapDraftKeyTestSupport.AddInvoiceAsync(sap, 310021, DraftEntry, 1, SapDraftBillingScenario.Total, canceled: "C");
+        _s.DraftKeyLookup = new SapInvoiceDraftKeyLookup(sap);
+        var db = new Recorder(_s.Db);
+
+        await Reverse(db).ExecuteAsync(invoice.Key, "tester");
+
+        Assert.Equal(["Begin", "Commit"], db.Log);
+        Assert.Equal([DraftEntry], _s.Sap.DeletedDrafts);
+        await sap.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Without_the_draft_key_lookup_the_reversal_behaves_as_before()
+    {
+        // Dependência ausente (STANDALONE, montagem antiga): nada é procurado pelo draftKey.
+        var invoice = await BilledWithConversionAsync(conversion: null);
+        var db = new Recorder(_s.Db);
+
+        await Reverse(db).ExecuteAsync(invoice.Key, "tester");
+
+        Assert.Equal([DraftEntry], _s.Sap.DeletedDrafts);
+        Assert.Null((await ReloadAsync(invoice.Key)).SapDraftEntry);
+    }
 }

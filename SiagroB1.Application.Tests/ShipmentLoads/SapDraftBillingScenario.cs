@@ -128,9 +128,13 @@ public sealed class SapDraftBillingScenario : IDisposable
         return invoice;
     }
 
+    /// <summary>Busca da nota pelo OINV.draftKey (R24) entregue aos serviços; nula = como antes (sem a segunda fonte).</summary>
+    public SapInvoiceDraftKeyLookup? DraftKeyLookup { get; set; }
+
     public SapSalesInvoiceDraftService DraftService(IUnitOfWork db, string erp = "SAPB1",
         Application.Services.Nfe.NfeNumberReservationService? emissionLock = null) =>
-        new(db, TaxTestServices.IssuanceGate(Db, erp), Sap, Log, NullLogger<SapSalesInvoiceDraftService>.Instance, emissionLock);
+        new(db, TaxTestServices.IssuanceGate(Db, erp), Sap, Log, NullLogger<SapSalesInvoiceDraftService>.Instance, emissionLock,
+            draftKeyLookup: DraftKeyLookup);
 
     public ShipmentBillingCreateSalesInvoiceService Billing(bool failCommit = false, string erp = "SAPB1", bool withDraft = true)
     {

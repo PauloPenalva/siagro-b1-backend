@@ -56,10 +56,11 @@ public class SapInvoiceStatus
 /// diferente do banco lido por SQL) também não: a Service Layer responderia pela outra empresa.
 /// </para>
 /// <para>
-/// Esboço não efetivado que não é achado pela referência (nem nota nem esboço aberto) é lido pelo DocEntry (R19):
-/// fechado = efetivado/fechado fora do Siagro (pendência própria); inexistente = sumiu (pendência de estornar); aberto =
-/// o texto do <c>Comments</c> mudou, nada a fazer. Que o SAP devolve <c>bost_Close</c> para o esboço efetivado foi visto
-/// num experimento só (27/11): reconfirmar no teste real (B17).
+/// Esboço não efetivado cuja nota não é achada pela referência é procurado também pelo <c>OINV.draftKey</c> (R24,
+/// <see cref="SapInvoiceDraftKeyLookup"/>, opcional): achou, adota igual. Sem nota por nenhuma das duas fontes (nem esboço
+/// aberto pela referência), o esboço é lido pelo DocEntry (R19): fechado = fechado fora do Siagro sem nota (pendência
+/// própria); inexistente = sumiu (pendência de estornar); aberto = o texto do <c>Comments</c> mudou, nada a fazer.
+/// Conferido no SAP real em 28/11/2026: o esboço efetivado fica <c>bost_Close</c> e a nota guarda o draftKey.
 /// </para>
 /// </remarks>
 public class SapInvoiceSyncService(
@@ -73,7 +74,8 @@ public class SapInvoiceSyncService(
     ISapInvoiceSyncLock syncLock,
     ISapServiceLayerClient? serviceLayer = null,
     SapDocumentRequestLog? requests = null,
-    SapServiceLayerOptions? serviceLayerOptions = null)
+    SapServiceLayerOptions? serviceLayerOptions = null,
+    SapInvoiceDraftKeyLookup? draftKeyLookup = null)
 {
     /// <summary>Resposta do "Sincronizar agora" quando outra execução da mesma empresa está em andamento.</summary>
     public const string BusyMessage = "Já existe uma sincronização em andamento. Tente novamente em instantes.";
@@ -772,8 +774,9 @@ public class SapInvoiceSyncService(
 
     /// <summary>
     /// Documento com esboço ainda não efetivado (nunca transmitido, ou transmitido com resultado incerto). Pergunta à
-    /// Service Layer pela referência do pedido que criou o esboço: virou nota → adota como o "Transmitir" faria; esboço
-    /// aberto → nada; nenhum dos dois → pendência. Service Layer fora do ar: pula o documento nesta rodada.
+    /// Service Layer pela referência do pedido que criou o esboço e, sem nota por ela, ao SAP pelo <c>OINV.draftKey</c>:
+    /// virou nota → adota como o "Transmitir" faria; esboço aberto → nada; nenhum dos dois → pendência. Service Layer (ou
+    /// o banco do SAP) fora do ar: pula o documento nesta rodada.
     /// </summary>
     /// <param name="interactive">"Atualizar situação": a falha vira mensagem para o usuário em vez de só log.</param>
     /// <returns>A falha da Service Layer (fora do ar) na rodada; nulo quando o documento foi conferido ou pulado.</returns>
@@ -782,7 +785,7 @@ public class SapInvoiceSyncService(
         Exception? unreachable = null;
 
         var reference = await requests!.FindDraftReferenceAsync(item.Key, item.DraftEntry);
-        if (reference is null)
+        if (reference is null && draftKeyLookup is null)
         {
             logger.LogWarning("Esboço {DraftEntry} do documento de saída {Key} sem pedido de criação registrado; não conferido.",
                 item.DraftEntry, item.Key);
@@ -818,18 +821,37 @@ public class SapInvoiceSyncService(
                 || invoice.SapDraftEntry != item.DraftEntry)
                 return;
 
-            SapDocumentResult? found;
+            SapDocumentResult? found = null;
             SapDocumentResult? openDraft = null;
             SapDraftState? state = null;
+            var foundBy = "referência";
             try
             {
-                found = await serviceLayer!.FindInvoiceByReferenceAsync(reference, invoice.CardCode, ct);
+                if (reference is not null)
+                    found = await serviceLayer!.FindInvoiceByReferenceAsync(reference, invoice.CardCode, ct);
+
+                // Segunda fonte (R24): o draftKey que o SAP grava na nota, mesmo com o Comments editado no SAP.
+                if (found is null && draftKeyLookup is not null)
+                {
+                    found = await draftKeyLookup.FindInvoiceByDraftKeyAsync(item.DraftEntry, invoice.BranchCode, ct);
+                    foundBy = "draftKey";
+                }
+
+                if (found is null && reference is null)
+                {
+                    // Sem o pedido de criação não há referência para perguntar pelo esboço: nada mais a conferir.
+                    logger.LogWarning(
+                        "Esboço {DraftEntry} do documento de saída {Key} sem pedido de criação registrado e sem nota pelo draftKey; não conferido.",
+                        item.DraftEntry, item.Key);
+                    return;
+                }
+
                 if (found is null)
-                    openDraft = await serviceLayer.FindDraftByReferenceAsync(reference, invoice.CardCode, ct);
+                    openDraft = await serviceLayer!.FindDraftByReferenceAsync(reference!, invoice.CardCode, ct);
 
                 // Nem nota nem esboço aberto pela referência: o DocEntry decide (R19) — o texto pode ter sido editado.
                 if (found is null && openDraft?.DocEntry != item.DraftEntry)
-                    state = await serviceLayer.GetDraftStateAsync(item.DraftEntry, ct);
+                    state = await serviceLayer!.GetDraftStateAsync(item.DraftEntry, ct);
             }
             catch (Exception e) when (!ct.IsCancellationRequested)
             {
@@ -856,13 +878,12 @@ public class SapInvoiceSyncService(
             if (found is not null)
             {
                 await SapSalesInvoiceIssueService.WarnRepeatedNumberAsync(db, invoice, found, logger);
-                // A pendência do esboço sai ANTES da adoção: a do total divergente, se houver, é gravada por ela e fica.
-                ClearVanishedDraftPendency(invoice);
+                // A pendência do esboço sai dentro da adoção, ANTES da do total divergente (que, se houver, fica).
                 SapSalesInvoiceIssueService.AdoptFoundInvoice(invoice, found, SyncUser, logger);
                 await db.SaveChangesAsync(ct);
 
-                logger.LogWarning("Nota {DocEntry} do documento {Key} adotada pela sincronização (referência {Reference}).",
-                    found.DocEntry, item.Key, reference);
+                logger.LogWarning("Nota {DocEntry} do documento {Key} adotada pela sincronização ({FoundBy}; referência {Reference}).",
+                    found.DocEntry, item.Key, foundBy, reference);
                 await CloseOpenConversionAsync(item, found.DocEntry);
                 return;
             }

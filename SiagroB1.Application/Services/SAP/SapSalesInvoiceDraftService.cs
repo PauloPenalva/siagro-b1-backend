@@ -30,15 +30,17 @@ namespace SiagroB1.Application.Services.SAP;
 /// ligada, ou estornado e com "Informar Nota Fiscal" no Pendente) fica fora do envio ao SAP (R18): não ganha esboço.
 /// </para>
 /// <para>
-/// Antes de apagar o esboço (estorno, cancelamento, exclusão) a situação dele é lida pelo DocEntry (R19): fechado no SAP
-/// sem nota achada pela referência é esboço efetivado/fechado fora do Siagro (alguém pode ter editado o <c>Comments</c>),
-/// e a exclusão é recusada. Que o SAP devolve <c>bost_Close</c> para o esboço efetivado foi visto num experimento só
-/// (27/11): reconfirmar no teste real (B17).
+/// Antes de apagar o esboço (estorno, cancelamento, exclusão), SEMPRE, a nota é procurada pelo <c>OINV.draftKey</c> (R24,
+/// leitura opcional): existindo, recusa — a nota já existe no SAP. Depois a situação do esboço é lida pelo DocEntry (R19):
+/// fechado no SAP sem nota achada é esboço fechado fora do Siagro, e a exclusão é recusada. Conferido no SAP real em
+/// 28/11/2026: o esboço efetivado fica <c>bost_Close</c>, a nota guarda o draftKey, e o <c>DELETE</c> de um esboço
+/// fechado responde 204 e o apaga — o SAP não protege a nota; quem protege é esta conferência.
 /// </para>
 /// </remarks>
 public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, ISapServiceLayerClient sap,
     SapDocumentRequestLog log, ILogger<SapSalesInvoiceDraftService> logger,
-    NfeNumberReservationService? emissionLock = null, TimeProvider? clock = null) : ISalesInvoiceErpDraft
+    NfeNumberReservationService? emissionLock = null, TimeProvider? clock = null,
+    SapInvoiceDraftKeyLookup? draftKeyLookup = null) : ISalesInvoiceErpDraft
 {
     /// <summary>Diferença aceita entre o total do SAP e o do documento (arredondamento de linha).</summary>
     public const decimal TotalTolerance = 0.01m;
@@ -126,6 +128,9 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         if (storedDocEntry is not null)
             throw new DefaultException(SalesInvoiceNfeLock.SapIssuedInvoiceMessage);
 
+        // Em todo caso (esboço aberto, fechado ou inexistente): nota nascida deste esboço = nada se apaga.
+        await EnsureNoInvoiceByDraftKeyAsync(invoice, draftEntry);
+
         var draftReference = await log.FindDraftReferenceAsync(invoice.Key, draftEntry);
         var ambiguous = await EnsureNoAmbiguousConversionAsync(invoice, draftEntry, draftReference);
         await EnsureDraftNotClosedOutsideAsync(invoice, draftEntry, draftReference);
@@ -192,15 +197,44 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
 
     public const string DeleteUnknownMessage = "O SAP não respondeu ao apagar o esboço. Use Atualizar situação e tente de novo.";
 
+    /// <summary>
+    /// R24: a nota nascida do esboço, pelo <c>OINV.draftKey</c> (banco da própria empresa, sem Service Layer). Achou →
+    /// "já existe no SAP"; a leitura falhou → nada se apaga. Sem a leitura (STANDALONE, testes antigos), não confere.
+    /// </summary>
+    private async Task EnsureNoInvoiceByDraftKeyAsync(SalesInvoice invoice, int draftEntry)
+    {
+        if (draftKeyLookup is null)
+            return;
+
+        SapDocumentResult? converted;
+        try
+        {
+            converted = await draftKeyLookup.FindInvoiceByDraftKeyAsync(draftEntry, invoice.BranchCode);
+        }
+        catch (Exception e)
+        {
+            logger.LogError(e, "Falha ao procurar pelo draftKey a nota do esboço {DraftEntry} do documento {Key}.",
+                draftEntry, invoice.Key);
+            throw new DefaultException(ConversionUnconfirmedMessage);
+        }
+
+        if (converted is null)
+            return;
+
+        logger.LogError("Esboço {DraftEntry} do documento {Key} já virou a nota {DocEntry} no SAP (draftKey); nada apagado.",
+            draftEntry, invoice.Key, converted.DocEntry);
+        throw new DefaultException(ConvertedInvoiceExistsMessage);
+    }
+
     /// <summary>Nota fiscal informada à mão (número ou chave) — R18: fora do envio ao SAP pelo Siagro.</summary>
     public static bool HasManualTaxDocument(SalesInvoice invoice) =>
         !string.IsNullOrWhiteSpace(invoice.TaxDocumentNumber) || !string.IsNullOrWhiteSpace(invoice.ChaveNFe);
 
     /// <summary>
-    /// R19: o elo esboço → nota pelo DocEntry, sem depender do texto do <c>Comments</c>. Esboço FECHADO no SAP: se a nota
-    /// é achada pela referência, "já existe no SAP"; se não, foi efetivado/fechado fora do Siagro — apagar devolveria o
-    /// documento a Pendente com a nota viva no SAP. Inexistente (404) ou aberto: a exclusão segue como sempre. Sem
-    /// resposta do SAP, nada se apaga.
+    /// R19: a situação do esboço pelo DocEntry, sem depender do texto do <c>Comments</c>. Esboço FECHADO no SAP: se a nota
+    /// é achada pela referência, "já existe no SAP"; se não (nem pelo draftKey, conferido antes), foi fechado fora do
+    /// Siagro — apagar devolveria o documento a Pendente sem saber o que houve no SAP. Inexistente (404) ou aberto: a
+    /// exclusão segue como sempre. Sem resposta do SAP, nada se apaga.
     /// </summary>
     private async Task EnsureDraftNotClosedOutsideAsync(SalesInvoice invoice, int draftEntry, string? draftReference)
     {
@@ -279,8 +313,9 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
 
     /// <summary>
     /// Última efetivação do documento pendente ou incerta (timeout, busca sem resultado, queda antes de gravar): a nota
-    /// pode existir no SAP com o documento ainda sem <c>SapDocEntry</c>. Apagar o esboço "já consumido" responde 404 =
-    /// sucesso, o documento voltaria a Pendente e a reconfirmação criaria OUTRO esboço — duas notas. Efetivação recusada
+    /// pode existir no SAP com o documento ainda sem <c>SapDocEntry</c>. O SAP apaga o esboço já efetivado sem reclamar (204,
+    /// conferido em 28/11/2026; 404 também conta como sucesso), o documento voltaria a Pendente e a reconfirmação criaria
+    /// OUTRO esboço — duas notas. Efetivação recusada
     /// (Failed) é recusa definitiva do SAP e não trava.
     /// <list type="bullet">
     /// <item>Pedido de um esboço ANTERIOR (outra referência): se existir nota para aquela referência, recusa (alguém

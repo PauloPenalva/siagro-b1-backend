@@ -1049,4 +1049,153 @@ public class SapInvoiceSyncIssuedDocumentsTests
         Assert.Equal(NfeStatus.Authorized, saved.NfeStatus);
         Assert.Equal(authorizedAt, saved.NfeAuthorizedAt);
     }
+
+    // ---------- R24: nota do esboço pelo OINV.draftKey (conferido no banco real em 28/11/2026) ----------
+
+    private async Task AddInvoiceByDraftKeyAsync(decimal total = 100m)
+    {
+        _sap.SapInvoices.Add(new SapInvoice
+        {
+            DocEntry = InvoiceEntry, DocNum = InvoiceEntry, BPLId = 3, Canceled = "N", Serial = 198233, SeriesStr = "1",
+            DraftKey = DraftEntry, DocTotal = total,
+        });
+        await _sap.SaveChangesAsync();
+    }
+
+    private SapInvoiceSyncService ServiceWithDraftKey(SapInvoiceDraftKeyLookup? lookup = null) =>
+        new(new AppDbContext(TestDb.Options(_dbName)), _sap, new FakeFiscal(),
+            _provider.GetRequiredService<IServiceScopeFactory>(), _clock, NullLogger<SapInvoiceSyncService>.Instance,
+            new FakeCompanyContext(), _lock, _serviceLayer, _requests, null, lookup ?? new SapInvoiceDraftKeyLookup(_sap));
+
+    [Fact]
+    public async Task Draft_whose_invoice_comments_were_edited_is_adopted_by_draft_key()
+    {
+        // Comments editado no SAP: a referência não acha a nota e o esboço lê fechado — antes virava pendência.
+        var invoice = await SeedDraftOnlyAsync(withItem: true);
+        var conversion = await _requests.OpenAsync(invoice.Key, SapRequestOperation.ConvertDraft, Reference, "tester");
+        await _requests.CloseAsync(conversion, SapRequestStatus.Unknown, DraftEntry, error: "timeout");
+        _serviceLayer.DraftStates[DraftEntry] = SapDraftState.Closed;
+        await AddInvoiceByDraftKeyAsync();
+
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(InvoiceEntry, saved.SapDocEntry);
+        Assert.Equal("000198233", saved.TaxDocumentNumber);
+        Assert.Equal("001", saved.TaxDocumentSeries);
+        Assert.Equal(NfeStatus.Processing, saved.NfeStatus);
+        Assert.False(saved.SapCancelPending);
+        Assert.Empty(_serviceLayer.ConvertedDrafts);
+        Assert.Equal(0, _serviceLayer.DraftStateLookups);
+        Assert.Equal(SapRequestStatus.Succeeded, (await RequestsAsync()).Single(r => r.Key == conversion).Status);
+    }
+
+    [Fact]
+    public async Task Adoption_by_draft_key_clears_the_closed_outside_pendency()
+    {
+        var invoice = await SeedDraftOnlyAsync(withItem: true);
+        var tracked = await _context.SalesInvoices.SingleAsync(x => x.Key == invoice.Key);
+        tracked.SapCancelPending = true;
+        tracked.SapCancelPendingReason = SapInvoiceSyncService.DraftClosedOutsideMessage;
+        await _context.SaveChangesAsync();
+        await AddInvoiceByDraftKeyAsync();
+
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(InvoiceEntry, saved.SapDocEntry);
+        Assert.False(saved.SapCancelPending);
+        Assert.Null(saved.SapCancelPendingReason);
+    }
+
+    [Fact]
+    public async Task Closed_draft_without_invoice_by_reference_nor_draft_key_keeps_the_closed_outside_pendency()
+    {
+        var invoice = await SeedDraftOnlyAsync();
+        _serviceLayer.DraftStates[DraftEntry] = SapDraftState.Closed;
+
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.True(saved.SapCancelPending);
+        Assert.Equal(SapInvoiceSyncService.DraftClosedOutsideMessage, saved.SapCancelPendingReason);
+        Assert.Null(saved.SapDocEntry);
+    }
+
+    [Fact]
+    public async Task Draft_without_its_creation_request_is_adopted_by_draft_key()
+    {
+        var invoice = new SalesInvoice
+        {
+            Key = Guid.NewGuid(), CardCode = "C0001", BranchCode = "3", InvoiceNumber = "DS000003",
+            InvoiceStatus = InvoiceStatus.Confirmed, SapDraftEntry = DraftEntry,
+        };
+        invoice.AddItem(new SalesInvoiceItem
+        {
+            Key = Guid.NewGuid(), ItemCode = "SOJA", UnitOfMeasureCode = "KG", Quantity = 10m, UnitPrice = 10m,
+        });
+        _context.SalesInvoices.Add(invoice);
+        await _context.SaveChangesAsync();
+        await AddInvoiceByDraftKeyAsync();
+
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal(InvoiceEntry, (await ReloadAsync(invoice.Key)).SapDocEntry);
+        Assert.Equal(0, _serviceLayer.InvoiceLookups);
+    }
+
+    [Fact]
+    public async Task Without_the_draft_key_lookup_the_closed_draft_still_becomes_a_pendency()
+    {
+        // Dependência ausente: comportamento de antes, mesmo com a nota no banco do SAP.
+        var invoice = await SeedDraftOnlyAsync();
+        _serviceLayer.DraftStates[DraftEntry] = SapDraftState.Closed;
+        await AddInvoiceByDraftKeyAsync();
+
+        await Service().ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Null(saved.SapDocEntry);
+        Assert.Equal(SapInvoiceSyncService.DraftClosedOutsideMessage, saved.SapCancelPendingReason);
+    }
+
+    [Fact]
+    public async Task Draft_key_lookup_failure_skips_the_draft_without_pendency()
+    {
+        var invoice = await SeedDraftOnlyAsync();
+        _serviceLayer.DraftStates[DraftEntry] = SapDraftState.Closed;
+        var failing = new SapDraftKeyTestSupport.FailingDraftKeyLookup(new InvalidOperationException("SQL fora do ar"));
+
+        await ServiceWithDraftKey(failing).ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.False(saved.SapCancelPending);
+        Assert.Null(saved.SapDocEntry);
+        Assert.Equal(1, failing.Calls);
+    }
+
+    [Fact]
+    public async Task Draft_key_lookup_failure_on_refresh_says_the_sap_is_unavailable()
+    {
+        var invoice = await SeedDraftOnlyAsync();
+        var failing = new SapDraftKeyTestSupport.FailingDraftKeyLookup(new InvalidOperationException("SQL fora do ar"));
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => ServiceWithDraftKey(failing).RefreshOneAsync(invoice.Key));
+
+        Assert.Equal(SapInvoiceSyncService.SapUnavailableMessage, e.Message);
+    }
+
+    [Fact]
+    public void Draft_key_lookup_translates_to_sql_reading_only_the_adoption_columns()
+    {
+        using var sap = new SapErpDbContext(new DbContextOptionsBuilder<SapErpDbContext>()
+            .UseSqlServer("Server=localhost;Database=SBO_TEST;User Id=x;Password=x;TrustServerCertificate=True;").Options);
+
+        var sql = sap.SapInvoices.Where(i => i.DraftKey == DraftEntry && (i.Canceled == null || i.Canceled != "C"))
+            .Select(i => new { i.DocEntry, i.DocNum, i.DocTotal, i.Serial, i.SeriesStr }).ToQueryString();
+
+        Assert.Contains("[draftKey]", sql);
+        Assert.Contains("[DocTotal]", sql);
+        Assert.Contains("[OINV]", sql);
+    }
 }

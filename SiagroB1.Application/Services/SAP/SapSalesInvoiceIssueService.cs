@@ -26,13 +26,18 @@ namespace SiagroB1.Application.Services.SAP;
 /// <item>a efetivação responde 204 sem corpo: a nota é achada pela referência que o SAP copiou do <c>Comments</c> do
 /// esboço — a mesma do pedido que criou o esboço;</item>
 /// <item>se o último pedido de efetivação do documento não terminou em <c>Succeeded</c> (pendente de uma queda,
-/// incerto ou recusado), a nota é procurada ANTES de efetivar de novo e, achada, é adotada sem nova efetivação; não
-/// achada depois de um pedido pendente/incerto, só efetiva de novo se o esboço continua ABERTO no SAP; se a própria
-/// busca falhar, nada é efetivado;</item>
+/// incerto ou recusado), a nota é procurada (pela referência e pelo draftKey) ANTES de efetivar de novo e, achada, é
+/// adotada sem nova efetivação; não achada depois de um pedido pendente/incerto, espera o tempo mínimo e só efetiva de
+/// novo se o esboço continua ABERTO no SAP; se a própria busca falhar, nada é efetivado;</item>
 /// <item>o documento é lido do banco só DEPOIS da trava (a requisição tem escopo próprio, nada rastreado antes): o
 /// estorno/cancelamento/exclusão, que tomam a mesma trava para apagar o esboço, nunca correm junto;</item>
 /// <item>a nota deixada por uma tentativa anterior é adotada ANTES da conferência da data (no dia seguinte a tela não
-/// pode mandar estornar com a nota viva no SAP); a data só vale para uma efetivação NOVA.</item>
+/// pode mandar estornar com a nota viva no SAP); a data só vale para uma efetivação NOVA;</item>
+/// <item><b>o SAP NÃO recusa efetivar esboço já efetivado</b> (conferido na base de teste em 28/11/2026: o
+/// <c>SaveDraftToDocument</c> sobre esboço <c>bost_Close</c> responde 204 e cria uma SEGUNDA nota, com o mesmo draftKey).
+/// Por isso, imediatamente antes de TODA efetivação: a nota é procurada pelo <c>OINV.draftKey</c> (achou, adota) e o
+/// esboço é lido pelo DocEntry — só efetiva se estiver ABERTO; fechado sem nota achada recusa ("fechado no SAP fora do
+/// Siagro"), inexistente recusa ("não tem esboço"), sem resposta recusa ("não confirmou").</item>
 /// </list>
 /// <para>
 /// Sem transação de negócio: a gravação no Siagro é a atualização de uma linha só, num <c>SaveChanges</c> só, depois
@@ -44,7 +49,7 @@ namespace SiagroB1.Application.Services.SAP;
 /// </remarks>
 public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, ISapServiceLayerClient sap,
     SapDocumentRequestLog log, TimeProvider clock, ILogger<SapSalesInvoiceIssueService> logger,
-    NfeNumberReservationService emissionLock) : ISalesInvoiceNfeIssuer
+    NfeNumberReservationService emissionLock, SapInvoiceDraftKeyLookup? draftKeyLookup = null) : ISalesInvoiceNfeIssuer
 {
     public const string NoDraftMessage = "Este documento não tem esboço no SAP: estorne a confirmação e confirme de novo.";
     public const string AlreadyIssuedMessage = "A nota fiscal deste documento já existe no SAP.";
@@ -79,7 +84,17 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
         // Antes da data: a nota de uma tentativa anterior existe no SAP, qualquer que seja o dia de hoje.
         var (requestKey, found) = await AdoptPreviousAsync(invoice, reference);
 
-        if (found is null)
+        // Antes de efetivar (P5): o SAP efetiva de novo um esboço já efetivado e cria a segunda nota. A nota pelo
+        // draftKey e a situação do esboço decidem; também antes da data (adotar não depende do dia).
+        found ??= await FindBeforeConvertingAsync(invoice, draftEntry, reference);
+
+        if (found is not null)
+        {
+            // Nota achada sem pedido de efetivação incerto (esboço efetivado no SAP fora do Siagro): o pedido registra a
+            // adoção e é fechado com a nota em StoreAsync.
+            requestKey ??= await log.OpenAsync(invoice.Key, SapRequestOperation.ConvertDraft, reference, userName);
+        }
+        else
         {
             await EnsureNewConversionAllowedAsync(invoice);
             requestKey = await log.OpenAsync(invoice.Key, SapRequestOperation.ConvertDraft, reference, userName);
@@ -87,6 +102,63 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
         }
 
         return await StoreAsync(invoice, requestKey!.Value, draftEntry, found, userName);
+    }
+
+    /// <summary>
+    /// Imediatamente antes de efetivar: nota pelo <c>OINV.draftKey</c> (quando a leitura existe) → adota; senão o esboço
+    /// pelo DocEntry: aberto → devolve nulo e a efetivação segue; fechado → nota pela referência (achou, adota; não achou,
+    /// recusa como "fechado fora do Siagro"); inexistente → recusa "não tem esboço". Falha de leitura → nada é efetivado.
+    /// </summary>
+    private async Task<SapDocumentResult?> FindBeforeConvertingAsync(SalesInvoice invoice, int draftEntry, string reference)
+    {
+        SapDocumentResult? found = null;
+        SapDraftState state;
+        try
+        {
+            var byDraftKey = await FindByDraftKeyAsync(invoice, draftEntry);
+            if (byDraftKey is not null)
+                return byDraftKey;
+
+            state = await sap.GetDraftStateAsync(draftEntry);
+            if (state == SapDraftState.Closed)
+                found = await sap.FindInvoiceByReferenceAsync(reference, invoice.CardCode!);
+        }
+        catch (Exception e)
+        {
+            logger.LogError(e, "Falha ao conferir o esboço {DraftEntry} do documento {Key} antes de efetivar.", draftEntry,
+                invoice.Key);
+            throw new DefaultException(UnconfirmedMessage);
+        }
+
+        switch (state)
+        {
+            case SapDraftState.Open:
+                return null;
+            case SapDraftState.Closed when found is not null:
+                logger.LogWarning(
+                    "Esboço {DraftEntry} do documento {Key} já efetivado na nota {DocEntry}: adotada, sem nova efetivação.",
+                    draftEntry, invoice.Key, found.DocEntry);
+                return found;
+            case SapDraftState.Closed:
+                logger.LogError("Esboço {DraftEntry} do documento {Key} fechado no SAP sem nota achada; não efetivado.",
+                    draftEntry, invoice.Key);
+                throw new DefaultException(SapInvoiceSyncService.DraftClosedOutsideMessage);
+            default:
+                throw new DefaultException(NoDraftMessage);
+        }
+    }
+
+    /// <summary>Nota pelo <c>OINV.draftKey</c>; sem a leitura (STANDALONE, testes antigos), nada.</summary>
+    private async Task<SapDocumentResult?> FindByDraftKeyAsync(SalesInvoice invoice, int draftEntry)
+    {
+        if (draftKeyLookup is null)
+            return null;
+
+        var found = await draftKeyLookup.FindInvoiceByDraftKeyAsync(draftEntry, invoice.BranchCode);
+        if (found is not null)
+            logger.LogWarning("Nota {DocEntry} do esboço {DraftEntry} (documento {Key}) achada pelo draftKey.",
+                found.DocEntry, draftEntry, invoice.Key);
+        return found;
     }
 
     private async Task EnsurePreconditionsAsync(SalesInvoice invoice)
@@ -155,15 +227,11 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
             return (null, null);
 
         SapDocumentResult? found;
-        SapDocumentResult? openDraft = null;
         try
         {
-            found = await sap.FindInvoiceByReferenceAsync(reference, invoice.CardCode!);
-
-            // Pendente/incerto sem nota achada não basta: o SAP pode estar atrasado ou ainda efetivando. Só efetiva de
-            // novo se o esboço comprovadamente continua ABERTO. Recusa (Failed) é definitiva: nada foi efetivado.
-            if (found is null && previous.Status != SapRequestStatus.Failed)
-                openDraft = await sap.FindDraftByReferenceAsync(reference, invoice.CardCode!);
+            // Pela referência e, sem nota por ela, pelo draftKey (o Comments pode ter sido editado no SAP).
+            found = await sap.FindInvoiceByReferenceAsync(reference, invoice.CardCode!)
+                    ?? await FindByDraftKeyAsync(invoice, invoice.SapDraftEntry!.Value);
         }
         catch (Exception e)
         {
@@ -175,23 +243,19 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
 
         if (found is null)
         {
-            if (previous.Status != SapRequestStatus.Failed)
-            {
-                // Esboço aberto só prova que a efetivação não terminou AINDA: com o pedido recente, a Service Layer pode
-                // estar rodando o SaveDraftToDocument. Mesmo tempo mínimo do estorno.
-                if (!SapSalesInvoiceDraftService.HasSettled(previous, clock))
-                    throw new DefaultException(UnconfirmedMessage);
+            // Pendente/incerto sem nota achada não basta: o SAP pode estar atrasado ou ainda efetivando (esboço aberto só
+            // prova que a efetivação não terminou AINDA). Mesmo tempo mínimo do estorno. Recusa (Failed) é definitiva.
+            if (previous.Status != SapRequestStatus.Failed && !SapSalesInvoiceDraftService.HasSettled(previous, clock))
+                throw new DefaultException(UnconfirmedMessage);
 
-                // Passado o tempo mínimo e sem nota, a efetivação não aconteceu; sem o esboço aberto não há o que
-                // efetivar — o estorno agora segue nesse caso e a reconfirmação cria outro esboço.
-                if (openDraft?.DocEntry != invoice.SapDraftEntry)
-                    throw new DefaultException(NoDraftMessage);
-            }
-
+            // Passado o tempo mínimo e sem nota por nenhuma das fontes, a efetivação não aconteceu. Se pode efetivar de
+            // novo quem decide é a situação do esboço pelo DocEntry, lida logo antes da efetivação
+            // (FindBeforeConvertingAsync): aberto efetiva; fechado recusa como fechado fora do Siagro; inexistente manda
+            // estornar (o estorno segue nesse caso e a reconfirmação cria outro esboço).
             return (null, null);
         }
 
-        logger.LogWarning("Nota {DocEntry} do documento {Key} adotada pela referência {Reference}, sem nova efetivação.",
+        logger.LogWarning("Nota {DocEntry} do documento {Key} adotada (referência {Reference}), sem nova efetivação.",
             found.DocEntry, invoice.Key, reference);
         return (previous.Key, found);
     }
@@ -222,7 +286,8 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
         SapDocumentResult? found;
         try
         {
-            found = await sap.FindInvoiceByReferenceAsync(reference, invoice.CardCode!);
+            found = await sap.FindInvoiceByReferenceAsync(reference, invoice.CardCode!)
+                    ?? await FindByDraftKeyAsync(invoice, draftEntry);
         }
         catch (Exception e)
         {
@@ -269,8 +334,8 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
     }
 
     /// <summary>
-    /// Grava no documento a nota achada no SAP pela referência do esboço: a do "Transmitir" e a da adoção pela
-    /// sincronização (esboço efetivado pelo SAP sem o Siagro saber). Só altera a entidade; quem chama grava.
+    /// Grava no documento a nota achada no SAP pela referência do esboço ou pelo <c>OINV.draftKey</c>: a do "Transmitir" e
+    /// a da adoção pela sincronização (esboço efetivado pelo SAP sem o Siagro saber). Só altera a entidade; quem chama grava.
     /// </summary>
     /// <remarks>
     /// A nota achada pode ser uma original já cancelada no SAP (a busca a devolve se for a única). Grava assim mesmo:
@@ -283,6 +348,15 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
     /// </remarks>
     internal static void AdoptFoundInvoice(SalesInvoice invoice, SapDocumentResult found, string userName, ILogger logger)
     {
+        // A pendência do esboço (sumiu / fechado fora do Siagro) é resolvida pela própria adoção — no Transmitir e na
+        // sincronização. Sai ANTES da do total divergente, que, se houver, é gravada abaixo e fica.
+        if (invoice.SapCancelPending && SapInvoiceSyncService.IsDraftPendency(invoice.SapCancelPendingReason))
+        {
+            invoice.SapCancelPending = false;
+            invoice.SapCancelPendingReason = null;
+            invoice.SapCancelDetectedAt = null;
+        }
+
         if (Math.Abs(found.DocTotal - invoice.GrandTotal) > SapSalesInvoiceDraftService.TotalTolerance)
         {
             var reason = TotalMismatchMessage(found.DocTotal, invoice.GrandTotal);

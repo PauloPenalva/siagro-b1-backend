@@ -62,6 +62,12 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
 
     private readonly HashSet<int> _createdEntries = [];
 
+    /// <summary>
+    /// Esboço que já existe ABERTO no SAP sem ter sido criado por este falso (documento semeado com <c>SapDraftEntry</c>):
+    /// lido como aberto até ser efetivado ou apagado. O "Transmitir" só efetiva esboço lido como aberto.
+    /// </summary>
+    public void SeedOpenDraft(int draftEntry) => _createdEntries.Add(draftEntry);
+
     public Task<SapDocumentResult> CreateDraftAsync(SapDraftRequest draft, CancellationToken ct = default)
     {
         CreateAttempts++;
