@@ -116,8 +116,8 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
 
     /// <summary>
     /// Corpo do <c>GET Drafts(n)</c>: com <c>DocumentStatus</c>, <c>bost_Open</c> é aberto e qualquer outro é fechado;
-    /// corpo de erro do SAP (só o 404 é aceito pela chamada; conferido em 28/11/2026: <c>{"error":{"code":"-2028",...}}</c>)
-    /// é "não existe". Corpo vazio ou ilegível não decide nada: falha de leitura da Service Layer (a mesma classificação
+    /// corpo de erro do SAP com o código -2028 (só o 404 é aceito pela chamada; conferido em 28/11/2026:
+    /// <c>{"error":{"code":"-2028",...}}</c>) é "não existe"; outro corpo de erro não decide nada. Corpo vazio ou ilegível não decide nada: falha de leitura da Service Layer (a mesma classificação
     /// das buscas sem resposta) — tratar vazio como "não existe" deixaria estornar um esboço que pode ter virado nota.
     /// </summary>
     internal static SapDraftState ParseDraftState(string? json)
@@ -142,7 +142,10 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
                         : SapDraftState.Closed;
                 }
 
-                if (root.TryGetProperty("error", out _))
+                // Só o erro -2028 do SAP ("Entity with the specified value does not exist") é "não existe"; outro corpo de
+                // erro num 404 (proxy, rota errada) não prova nada.
+                if (root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object
+                    && error.TryGetProperty("code", out var code) && IsEntityNotFoundCode(code))
                 {
                     return SapDraftState.NotFound;
                 }
@@ -157,6 +160,14 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
             new DefaultException($"{SapServiceLayerError.ServiceFailedPrefix}: resposta ilegível ao ler o esboço."),
             SapServiceLayerUnavailability.ServiceFailed);
     }
+
+    /// <summary>Código -2028 do SAP, que vem como número ou como texto.</summary>
+    private static bool IsEntityNotFoundCode(JsonElement code) => code.ValueKind switch
+    {
+        JsonValueKind.Number => code.TryGetInt32(out var number) && number == -2028,
+        JsonValueKind.String => code.GetString()?.Trim() == "-2028",
+        _ => false,
+    };
 
     internal static string ReferenceFilter(string reference, string? cardCode) =>
         string.IsNullOrWhiteSpace(cardCode)

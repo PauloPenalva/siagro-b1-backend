@@ -395,6 +395,9 @@ public class SapServiceLayerOptionsTests
     [InlineData("""{"DocEntry":131416}""")]
     [InlineData("")]
     [InlineData("   ")]
+    // 404 com corpo de erro que não é o -2028 do SAP (proxy, rota errada): não prova que o esboço não existe.
+    [InlineData("""{"error":{"code":"-1","message":"Not Found"}}""")]
+    [InlineData("""{"error":"Not Found"}""")]
     public void Unreadable_draft_state_decides_nothing_and_stops_the_round(string body)
     {
         var error = Assert.Throws<DefaultException>(() => B1SLayerServiceLayerClient.ParseDraftState(body));
