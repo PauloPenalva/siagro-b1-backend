@@ -382,7 +382,9 @@ public class SapServiceLayerOptionsTests
     [InlineData("""{"DocEntry":131416,"DocumentStatus":"bost_Close"}""", SapDraftState.Closed)]
     [InlineData("""{"DocEntry":131416,"DocumentStatus":"bost_Paid"}""", SapDraftState.Closed)]
     [InlineData("""{"error":{"code":-2028,"message":{"lang":"en-us","value":"No matching records found"}}}""", SapDraftState.NotFound)]
-    [InlineData("", SapDraftState.NotFound)]
+    // Respostas reais da Service Layer da base de teste (28/11/2026): esboço efetivado e esboço apagado (404).
+    [InlineData("""{"odata.metadata":"$metadata#Drafts/@Element","DocEntry":131416,"DocumentStatus":"bost_Close","DocObjectCode":"oInvoices"}""", SapDraftState.Closed)]
+    [InlineData("""{"error":{"code":"-2028","details":[{"code":"","message":""}],"message":"Entity with the specified value does not exist or the navigation property has no content."}}""", SapDraftState.NotFound)]
     public void Draft_state_is_read_from_the_document_status_or_the_404_body(string json, SapDraftState expected)
     {
         Assert.Equal(expected, B1SLayerServiceLayerClient.ParseDraftState(json));
@@ -391,6 +393,8 @@ public class SapServiceLayerOptionsTests
     [Theory]
     [InlineData("<html>Bad gateway</html>")]
     [InlineData("""{"DocEntry":131416}""")]
+    [InlineData("")]
+    [InlineData("   ")]
     public void Unreadable_draft_state_decides_nothing_and_stops_the_round(string body)
     {
         var error = Assert.Throws<DefaultException>(() => B1SLayerServiceLayerClient.ParseDraftState(body));

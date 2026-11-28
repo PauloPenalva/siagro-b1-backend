@@ -116,14 +116,17 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
 
     /// <summary>
     /// Corpo do <c>GET Drafts(n)</c>: com <c>DocumentStatus</c>, <c>bost_Open</c> é aberto e qualquer outro é fechado;
-    /// corpo de erro do SAP (o 404 aceito) ou vazio é "não existe". Corpo ilegível não decide nada: falha de leitura da
-    /// Service Layer (a mesma classificação das buscas sem resposta).
+    /// corpo de erro do SAP (só o 404 é aceito pela chamada; conferido em 28/11/2026: <c>{"error":{"code":"-2028",...}}</c>)
+    /// é "não existe". Corpo vazio ou ilegível não decide nada: falha de leitura da Service Layer (a mesma classificação
+    /// das buscas sem resposta) — tratar vazio como "não existe" deixaria estornar um esboço que pode ter virado nota.
     /// </summary>
     internal static SapDraftState ParseDraftState(string? json)
     {
         if (string.IsNullOrWhiteSpace(json))
         {
-            return SapDraftState.NotFound;
+            throw SapServiceLayerError.MarkUnavailable(
+                new DefaultException($"{SapServiceLayerError.ServiceFailedPrefix}: resposta vazia ao ler o esboço."),
+                SapServiceLayerUnavailability.ServiceFailed);
         }
 
         try
