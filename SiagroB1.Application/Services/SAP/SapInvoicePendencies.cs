@@ -42,6 +42,10 @@ public static class SapInvoicePendencies
     public static bool IsDuplicateInvoices(string? reason) =>
         reason is not null && reason.StartsWith(DuplicateInvoicesPrefix, StringComparison.Ordinal);
 
+    /// <summary>Pendência da família da duplicidade: nota duplicada do esboço ou adotada cancelada com outra viva.</summary>
+    public static bool IsDuplicateFamily(string? reason) =>
+        IsDuplicateInvoices(reason) || (reason is not null && reason.StartsWith(AdoptedCancelledPrefix, StringComparison.Ordinal));
+
     /// <summary>
     /// Texto da duplicidade para a nota adotada <paramref name="adoptedDocEntry"/>, ou nulo quando ela não é uma de duas
     /// ou mais notas vivas do esboço (adotada cancelada é outro caso: <see cref="AdoptedCancelledWithSiblingMessage"/>).
@@ -63,7 +67,7 @@ public static class SapInvoicePendencies
     public static int Rank(string? reason) => reason switch
     {
         null => 0,
-        _ when IsDuplicateInvoices(reason) || reason.StartsWith(AdoptedCancelledPrefix, StringComparison.Ordinal) => 4,
+        _ when IsDuplicateFamily(reason) => 4,
         SapInvoiceSyncService.InvOneOnlyCancelledMessage => 1,
         _ when reason.StartsWith(TotalMismatchPrefix, StringComparison.Ordinal) => 2,
         // Recusa de cancelamento por regra de negócio e os demais textos (inclusive os do esboço).

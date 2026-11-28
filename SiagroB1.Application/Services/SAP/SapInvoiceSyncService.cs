@@ -648,9 +648,15 @@ public class SapInvoiceSyncService(
             int? adoptedSerial = int.TryParse(invoice.TaxDocumentNumber?.Trim(), out var number) ? number : null;
             if (SapInvoicePendencies.DuplicateReason(draftEntry, adopted, adoptedSerial, match) is { } duplicate)
             {
+                // Erro só quando a pendência nasce ou muda de texto; enquanto o estado persiste, cada rodada só registra.
+                if (invoice.SapCancelPending && invoice.SapCancelPendingReason == duplicate)
+                {
+                    logger.LogDebug("Documento {Key}: pendência mantida — {Reason}", key, duplicate);
+                    return;
+                }
+
                 logger.LogError("Documento {Key}: {Reason}", key, duplicate);
-                if ((!invoice.SapCancelPending || invoice.SapCancelPendingReason != duplicate)
-                    && SapInvoicePendencies.TrySet(invoice, duplicate, logger, ReasonMaxLength))
+                if (SapInvoicePendencies.TrySet(invoice, duplicate, logger, ReasonMaxLength))
                     await db.SaveChangesAsync(ct);
                 return;
             }
@@ -677,12 +683,12 @@ public class SapInvoiceSyncService(
     /// <summary>
     /// Nota adotada cancelada no SAP: antes de cancelar o documento, outra nota viva do mesmo esboço (draftKey) impede —
     /// cancelar devolveria os saldos com uma nota viva no SAP. Vira pendência. Busca falhou: o documento fica para a
-    /// próxima rodada, sem cancelar. Devolve true quando o cancelamento NÃO deve seguir.
+    /// próxima rodada, sem cancelar.
     /// </summary>
-    private async Task<bool> HoldCancellationForLiveSiblingAsync(LinkedInvoice item, SapInvoiceStatus row, CancellationToken ct)
+    private async Task<SiblingCheck> CheckLiveSiblingAsync(LinkedInvoice item, SapInvoiceStatus row, CancellationToken ct)
     {
         if (draftKeyLookup is null || item.DraftEntry is not { } draftEntry)
-            return false;
+            return SiblingCheck.NotChecked;
 
         SapDraftKeyMatch? match;
         try
@@ -693,20 +699,36 @@ public class SapInvoiceSyncService(
         {
             logger.LogError(e, "Nota {DocEntry} do documento {Key} cancelada no SAP; notas do esboço não conferidas: documento não cancelado nesta rodada.",
                 item.DocEntry, item.Key);
-            return true;
+            return SiblingCheck.Hold;
         }
 
         var others = match?.LiveInvoices.Where(i => i.DocEntry != item.DocEntry).ToList() ?? [];
         if (others.Count == 0)
-            return false;
+            return SiblingCheck.NoLiveSibling;
 
         var reason = SapInvoicePendencies.AdoptedCancelledWithSiblingMessage(
             SapInvoicePendencies.InvoiceLabel(item.DocEntry, row.Serial),
             others.Select(o => SapInvoicePendencies.InvoiceLabel(o.DocEntry, o.Serial)));
-        logger.LogError("Documento {Key}: {Reason}", item.Key, reason);
+        // Erro só quando a pendência nasce ou muda de texto; enquanto o estado persiste, cada rodada só registra.
         if (item.PendingReason != reason)
+        {
+            logger.LogError("Documento {Key}: {Reason}", item.Key, reason);
             await MarkCancelPendingAsync(item.Key, reason, ct);
-        return true;
+        }
+        else
+            logger.LogDebug("Documento {Key}: pendência mantida — {Reason}", item.Key, reason);
+        return SiblingCheck.Hold;
+    }
+
+    /// <summary>Resultado da conferência das outras notas do esboço quando a adotada foi cancelada no SAP.</summary>
+    private enum SiblingCheck
+    {
+        /// <summary>Sem busca por draftKey (fonte indisponível neste modo, ou documento sem esboço): nada se confirma.</summary>
+        NotChecked,
+        /// <summary>Busca feita: nenhuma outra nota viva do esboço.</summary>
+        NoLiveSibling,
+        /// <summary>Outra nota viva, ou busca falhou: o documento não é cancelado nesta rodada.</summary>
+        Hold,
     }
 
     /// <summary>
@@ -724,8 +746,16 @@ public class SapInvoiceSyncService(
         // Cancelada no SAP: em qualquer NfeStatus. OINV é da base certa (filial conferida em SyncOneAsync).
         if (row.Canceled == "Y")
         {
-            if (!await HoldCancellationForLiveSiblingAsync(item, row, ct))
-                await FollowIssuedCancellationAsync(item, ct);
+            var sibling = await CheckLiveSiblingAsync(item, row, ct);
+            if (sibling == SiblingCheck.Hold)
+                return;
+
+            // Sem nota viva confirmada: a pendência da família da duplicidade ficou velha. Sai ANTES de cancelar, senão
+            // ela venceria a recusa (prioridade 4 > 3) e o usuário leria "outra nota viva" sobre nota já cancelada.
+            if (sibling == SiblingCheck.NoLiveSibling && SapInvoicePendencies.IsDuplicateFamily(item.PendingReason))
+                await RunInCompanyScopeAsync(sp => ClearDuplicateFamilyPendencyAsync(sp, item.Key, ct));
+
+            await FollowIssuedCancellationAsync(item, ct);
             return;
         }
 
@@ -765,6 +795,20 @@ public class SapInvoiceSyncService(
             // A condição sumiu (o InvOne deixou de indicar cancelada): a pendência some junto.
             await RunInCompanyScopeAsync(sp => ClearPendencyAsync(sp, item.Key, InvOneOnlyCancelledMessage, ct));
         }
+    }
+
+    /// <summary>Limpa a pendência só se ainda for da família da duplicidade (outra pendência fica).</summary>
+    private async Task ClearDuplicateFamilyPendencyAsync(IServiceProvider sp, Guid key, CancellationToken ct)
+    {
+        var db = sp.GetRequiredService<AppDbContext>();
+        var invoice = await db.SalesInvoices.FirstOrDefaultAsync(x => x.Key == key, ct);
+        if (invoice is null || !invoice.SapCancelPending || !SapInvoicePendencies.IsDuplicateFamily(invoice.SapCancelPendingReason))
+            return;
+
+        logger.LogInformation("Documento {Key}: nenhuma outra nota viva do esboço; pendência \"{Reason}\" resolvida.", key,
+            invoice.SapCancelPendingReason);
+        SapInvoicePendencies.Clear(invoice);
+        await db.SaveChangesAsync(ct);
     }
 
     /// <summary>Limpa a pendência só se ainda for a do <paramref name="reason"/> (outra pendência fica).</summary>

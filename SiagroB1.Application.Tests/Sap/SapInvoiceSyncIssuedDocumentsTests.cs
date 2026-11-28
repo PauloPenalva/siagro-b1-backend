@@ -1377,6 +1377,61 @@ public class SapInvoiceSyncIssuedDocumentsTests
     }
 
     [Fact]
+    public async Task Guarded_document_is_cancelled_once_the_sibling_is_cancelled_too()
+    {
+        var invoice = await SeedIssuedAsync(NfeStatus.Authorized, chave: AccessKey());
+        await AddInvoiceByDraftKeyAsync(canceled: "Y");
+        await AddSecondInvoiceOfTheDraftAsync();
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None, force: true);
+        Assert.True((await ReloadAsync(invoice.Key)).SapCancelPending);
+
+        await CancelSecondInvoiceOfTheDraftAsync();
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None, force: true);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(InvoiceStatus.Cancelled, saved.InvoiceStatus);
+        Assert.False(saved.SapCancelPending);
+        Assert.Null(saved.SapCancelPendingReason);
+    }
+
+    [Fact]
+    public async Task Guarded_document_shows_the_real_refusal_once_the_sibling_is_cancelled_and_rounds_do_not_flip()
+    {
+        // A pendência "existe outra nota viva" ficou velha: a recusa de regra de negócio é que precisa aparecer.
+        var invoice = await SeedIssuedAsync(NfeStatus.Authorized, chave: AccessKey());
+        await AddBlockingReturnAsync(invoice.Key);
+        await AddInvoiceByDraftKeyAsync(canceled: "Y");
+        await AddSecondInvoiceOfTheDraftAsync();
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None, force: true);
+        Assert.StartsWith("A nota adotada (", (await ReloadAsync(invoice.Key)).SapCancelPendingReason);
+
+        await CancelSecondInvoiceOfTheDraftAsync();
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None, force: true);
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
+        Assert.True(saved.SapCancelPending);
+        Assert.Equal("Documento de saída possui retorno.", saved.SapCancelPendingReason);
+
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None, force: true);
+        Assert.Equal("Documento de saída possui retorno.", (await ReloadAsync(invoice.Key)).SapCancelPendingReason);
+    }
+
+    [Fact]
+    public async Task Stale_duplicate_pendency_gives_way_to_the_refusal_when_the_adopted_invoice_is_cancelled()
+    {
+        var invoice = await SeedIssuedAsync(NfeStatus.Authorized, chave: AccessKey());
+        await AddBlockingReturnAsync(invoice.Key);
+        await AddInvoiceByDraftKeyAsync(canceled: "Y");
+        await AddSecondInvoiceOfTheDraftAsync();
+        await CancelSecondInvoiceOfTheDraftAsync();
+        await SetPendencyAsync(invoice.Key, DuplicateReason);
+
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None, force: true);
+
+        Assert.Equal("Documento de saída possui retorno.", (await ReloadAsync(invoice.Key)).SapCancelPendingReason);
+    }
+
+    [Fact]
     public async Task Adopted_invoice_cancelled_in_sap_without_a_live_sibling_cancels_the_document()
     {
         var invoice = await SeedIssuedAsync(NfeStatus.Authorized, chave: AccessKey());

@@ -60,4 +60,16 @@ public class SapInvoicePendenciesTests
         Assert.True(SapInvoicePendencies.CanReplace(true, refusal, duplicate));
         Assert.True(SapInvoicePendencies.CanReplace(false, duplicate, invOne));
     }
+
+    [Fact]
+    public void Duplicate_family_is_the_duplicate_and_the_adopted_cancelled_texts_only()
+    {
+        Assert.True(SapInvoicePendencies.IsDuplicateFamily(
+            SapInvoicePendencies.DuplicateInvoicesMessage(1, "NF 000000001", ["NF 000000002"])));
+        Assert.True(SapInvoicePendencies.IsDuplicateFamily(
+            SapInvoicePendencies.AdoptedCancelledWithSiblingMessage("NF 000000001", ["NF 000000002"])));
+        Assert.False(SapInvoicePendencies.IsDuplicateFamily("Documento de saída possui retorno."));
+        Assert.False(SapInvoicePendencies.IsDuplicateFamily(SapSalesInvoiceIssueService.TotalMismatchMessage(112m, 100m)));
+        Assert.False(SapInvoicePendencies.IsDuplicateFamily(null));
+    }
 }
