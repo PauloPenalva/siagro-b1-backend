@@ -208,4 +208,23 @@ public class BranchServiceSapIssuanceTests
 
         Assert.True(created.IssuesNfe);
     }
+
+    [Fact]
+    public async Task Sapb1_sequence_of_another_branch_is_refused_and_company_wide_is_accepted()
+    {
+        var sap = SapLookupTestContext.Create(
+        [
+            new SapNfSequence { SeqCode = 50, SeqName = "NFe-AR", BPLId = 7 },
+            new SapNfSequence { SeqCode = 1, SeqName = "Geral", BPLId = null },
+        ]);
+        sap.StockWarehouses.Add(new SapStockWarehouse { WhsCode = "02", WhsName = "DEPOSITO", BPLId = 3, Inactive = "N" });
+        await sap.SaveChangesAsync();
+        var service = Service(TestDb.CreateUnitOfWork(), "SAPB1", Writable(), new SapIssuanceLookupService(sap));
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => service.CreateAsync(NewBranch(true, 50, "02")));
+        Assert.Equal("A sequência de nota fiscal 50 não existe no SAP para a filial 3.", ex.Message);
+
+        var created = await service.CreateAsync(NewBranch(true, 1, "02"));
+        Assert.Equal(1, created.SapNfSequenceCode);
+    }
 }

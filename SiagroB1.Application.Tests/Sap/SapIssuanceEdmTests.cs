@@ -85,4 +85,16 @@ public class SapIssuanceEdmTests
         Assert.Equal("Edm.String", function.ReturnType.FullName());
         Assert.False(function.IsBound);
     }
+
+    [Fact]
+    public void SapNfSequencesOfBranch_is_a_function_taking_the_branch_and_returning_a_collection_of_options()
+    {
+        // A função sem parâmetro continua (a tela implantada a chama); a da filial é uma função a mais.
+        var functions = Model().SchemaElements.OfType<IEdmFunction>().ToList();
+        Assert.Single(functions, f => f.Name == "SapNfSequences");
+        var function = functions.Single(f => f.Name == "SapNfSequencesOfBranch");
+
+        Assert.Equal("Edm.String", function.Parameters.Single(p => p.Name == "BranchCode").Type.FullName());
+        Assert.True(function.ReturnType.IsCollection());
+    }
 }

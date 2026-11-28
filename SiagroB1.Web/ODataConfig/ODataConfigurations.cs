@@ -2149,6 +2149,9 @@ public static class ODataConfigurations
         // Condições de pagamento para o complemento fiscal, nos dois modos (local ou OCTG do SAP).
         modelBuilder.Function("PaymentConditionOptions").ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
         modelBuilder.Function("SapNfSequences").ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
+        var sapNfSequencesOfBranch = modelBuilder.Function("SapNfSequencesOfBranch");
+        sapNfSequencesOfBranch.Parameter<string>("BranchCode");
+        sapNfSequencesOfBranch.ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
         var sapWarehouses = modelBuilder.Function("SapWarehouses");
         sapWarehouses.Parameter<string>("BranchCode");
         sapWarehouses.ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();

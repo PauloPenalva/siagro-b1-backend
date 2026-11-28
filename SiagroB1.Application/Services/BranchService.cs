@@ -148,8 +148,9 @@ public class BranchService(
                 "Para emitir NF-e pelo Siagro com o SAP, informe a sequência de nota fiscal e o depósito do SAP.");
 
         var sequenceCode = entity.SapNfSequenceCode.Value.ToString();
-        if (!(await lookups.NfSequencesAsync()).Any(s => s.Code == sequenceCode))
-            throw new DefaultException($"A sequência de nota fiscal {sequenceCode} não existe no SAP.");
+        // Código numérico (BPLId): só as sequências da filial ou da empresa toda.
+        if (!(await lookups.NfSequencesAsync(entity.Code)).Any(s => s.Code == sequenceCode))
+            throw new DefaultException($"A sequência de nota fiscal {sequenceCode} não existe no SAP para a filial {entity.Code}.");
 
         var warehouseCode = entity.SapWarehouseCode.Trim();
         if (!(await lookups.WarehousesAsync(entity.Code)).Any(w => string.Equals(w.Code, warehouseCode, StringComparison.OrdinalIgnoreCase)))

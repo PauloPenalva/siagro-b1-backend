@@ -10,10 +10,18 @@ namespace SiagroB1.Application.Services.SAP;
 /// </summary>
 public class SapIssuanceLookupService(SapErpDbContext sap)
 {
-    public async Task<IReadOnlyList<SapOptionDto>> NfSequencesAsync()
+    /// <summary>
+    /// Sequências de NF. Com <paramref name="branchCode"/> numérico (o BPLId do SAP em texto), só as da filial e as da
+    /// empresa toda (<c>BPLId</c> nulo); sem ele (ou não numérico), todas — o comportamento de antes.
+    /// </summary>
+    public async Task<IReadOnlyList<SapOptionDto>> NfSequencesAsync(string? branchCode = null)
     {
+        var query = sap.NfSequences.AsNoTracking();
+        if (int.TryParse(branchCode?.Trim(), out var bplId))
+            query = query.Where(s => s.BPLId == bplId || s.BPLId == null);
+
         // DISTINCT: a NFN1 repete a sequência por tipo de documento. A conversão para texto fica em memória.
-        var rows = await sap.NfSequences.AsNoTracking()
+        var rows = await query
             .Select(s => new { s.SeqCode, s.SeqName })
             .Distinct()
             .OrderBy(s => s.SeqCode)

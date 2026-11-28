@@ -48,4 +48,32 @@ public class SapIssuanceLookupServiceTests
         Assert.Equal(["7", "44"], result.Select(s => s.Code));
         Assert.Equal("NF-e Saida", result[1].Name);
     }
+
+    // Teste real (B17): a lista trazia as sequências de TODAS as filiais (24 linhas). NFN1.BPLId conferido no banco.
+    private static SapLookupTestContext SequencesOfSeveralBranches() => SapLookupTestContext.Create(
+    [
+        new SapNfSequence { SeqCode = 44, SeqName = "NFe-P2", BPLId = 3 },
+        new SapNfSequence { SeqCode = 44, SeqName = "NFe-P2", BPLId = 3 },
+        new SapNfSequence { SeqCode = 50, SeqName = "NFe-AR", BPLId = 7 },
+        new SapNfSequence { SeqCode = 1, SeqName = "Geral", BPLId = null },
+    ]);
+
+    [Fact]
+    public async Task Nf_sequences_of_a_numeric_branch_are_its_own_and_the_company_wide_ones()
+    {
+        var result = await new SapIssuanceLookupService(SequencesOfSeveralBranches()).NfSequencesAsync("3");
+
+        Assert.Equal(["1", "44"], result.Select(s => s.Code));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("MTZ")]
+    public async Task Nf_sequences_without_a_numeric_branch_are_all_of_them(string? branchCode)
+    {
+        var result = await new SapIssuanceLookupService(SequencesOfSeveralBranches()).NfSequencesAsync(branchCode);
+
+        Assert.Equal(["1", "44", "50"], result.Select(s => s.Code));
+    }
 }

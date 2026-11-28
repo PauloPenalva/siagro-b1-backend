@@ -21,6 +21,17 @@ public class SapIssuanceLookupsController(IServiceProvider services) : ODataCont
         return Ok(await lookups.NfSequencesAsync());
     }
 
+    /// <summary>Sequências da filial e as da empresa toda (a função sem filial continua para a tela já implantada).</summary>
+    [HttpGet("odata/SapNfSequencesOfBranch(BranchCode={branchCode})")]
+    public async Task<IActionResult> NfSequencesOfBranchAsync([FromRoute] string branchCode)
+    {
+        var lookups = services.GetService<SapIssuanceLookupService>();
+        if (lookups is null) return BadRequest(SapOnly);
+
+        // Rotas por atributo entregam o segmento COM as aspas simples do OData.
+        return Ok(await lookups.NfSequencesAsync(branchCode?.Trim('\'') ?? string.Empty));
+    }
+
     [HttpGet("odata/SapWarehouses(BranchCode={branchCode})")]
     public async Task<IActionResult> WarehousesAsync([FromRoute] string branchCode)
     {
