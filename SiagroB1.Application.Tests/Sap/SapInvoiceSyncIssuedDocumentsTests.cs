@@ -934,7 +934,7 @@ public class SapInvoiceSyncIssuedDocumentsTests
         Assert.Equal([131999], _serviceLayer.DeletedDrafts);
     }
 
-    // ---------- R23: fonte REAL do InvOne (em memória), fatos conferidos no banco real em 28/11/2026 ----------
+    // ---------- R23: fonte REAL do InvOne (em memória), fatos conferidos no banco real em 27/11/2026 ----------
 
     /// <summary>
     /// DBInvOne compartilhado: a base de teste (SBO_TEST, a do <see cref="WritableServiceLayer"/>) é a empresa 93 do
@@ -1050,13 +1050,13 @@ public class SapInvoiceSyncIssuedDocumentsTests
         Assert.Equal(authorizedAt, saved.NfeAuthorizedAt);
     }
 
-    // ---------- R24: nota do esboço pelo OINV.draftKey (conferido no banco real em 28/11/2026) ----------
+    // ---------- R24: nota do esboço pelo OINV.draftKey (conferido no banco real em 27/11/2026) ----------
 
-    private async Task AddInvoiceByDraftKeyAsync(decimal total = 100m)
+    private async Task AddInvoiceByDraftKeyAsync(decimal total = 100m, string canceled = "N")
     {
         _sap.SapInvoices.Add(new SapInvoice
         {
-            DocEntry = InvoiceEntry, DocNum = InvoiceEntry, BPLId = 3, Canceled = "N", Serial = 198233, SeriesStr = "1",
+            DocEntry = InvoiceEntry, DocNum = InvoiceEntry, BPLId = 3, Canceled = canceled, Serial = 198233, SeriesStr = "1",
             DraftKey = DraftEntry, DocTotal = total,
         });
         await _sap.SaveChangesAsync();
@@ -1202,7 +1202,10 @@ public class SapInvoiceSyncIssuedDocumentsTests
     // ---------- fix round: duplicidade pelo draftKey, rejeição sem chave pela empresa do InvOne ----------
 
     private const string DuplicateReason =
-        "Há mais de uma nota no SAP para o esboço 131416 (notas 310026, 310027): confira e cancele a duplicada no SAP.";
+        "Há mais de uma nota no SAP para o esboço 131416: o Siagro ficou com a NF 000198233; cancele no SAP a(s) outra(s): NF 000198234.";
+
+    private const string DuplicateReasonKeepingTheNewest =
+        "Há mais de uma nota no SAP para o esboço 131416: o Siagro ficou com a NF 000198234; cancele no SAP a(s) outra(s): NF 000198233.";
 
     private async Task AddSecondInvoiceOfTheDraftAsync(decimal total = 100m)
     {
@@ -1246,7 +1249,7 @@ public class SapInvoiceSyncIssuedDocumentsTests
 
         var saved = await ReloadAsync(invoice.Key);
         Assert.Equal(InvoiceEntry + 1, saved.SapDocEntry);
-        Assert.Equal(DuplicateReason, saved.SapCancelPendingReason);
+        Assert.Equal(DuplicateReasonKeepingTheNewest, saved.SapCancelPendingReason);
     }
 
     [Fact]
@@ -1313,5 +1316,182 @@ public class SapInvoiceSyncIssuedDocumentsTests
         await Service(RealInvOne(invOne)).ExecuteAsync(CancellationToken.None);
 
         Assert.Equal(NfeStatus.Processing, (await ReloadAsync(invoice.Key)).NfeStatus);
+    }
+
+    // ---------- rodada final: qual NF ficou, cancelamento da adotada com outra viva, limpeza e prioridade ----------
+
+    private async Task CancelSecondInvoiceOfTheDraftAsync()
+    {
+        var second = await _sap.SapInvoices.SingleAsync(i => i.DocEntry == InvoiceEntry + 1);
+        second.Canceled = "Y";
+        await _sap.SaveChangesAsync();
+    }
+
+    private async Task SetPendencyAsync(Guid key, string reason)
+    {
+        var tracked = await _context.SalesInvoices.SingleAsync(x => x.Key == key);
+        tracked.SapCancelPending = true;
+        tracked.SapCancelPendingReason = reason;
+        await _context.SaveChangesAsync();
+        _context.ChangeTracker.Clear();
+    }
+
+    /// <summary>Documento adotado (nota 310026, NF 198233) com uma linha de total 100,00.</summary>
+    private async Task<SalesInvoice> SeedIssuedWithItemAsync()
+    {
+        var invoice = new SalesInvoice
+        {
+            Key = Guid.NewGuid(), CardCode = "C0001", BranchCode = "3", InvoiceNumber = "DS000004",
+            InvoiceStatus = InvoiceStatus.Confirmed, SapDraftEntry = DraftEntry, SapDocEntry = InvoiceEntry,
+            SapDocNum = InvoiceEntry, TaxDocumentNumber = "000198233", TaxDocumentSeries = "001",
+            NfeStatus = NfeStatus.Processing, NfeStatusReason = SapSalesInvoiceIssueService.SentReason,
+        };
+        invoice.AddItem(new SalesInvoiceItem
+        {
+            Key = Guid.NewGuid(), ItemCode = "SOJA", UnitOfMeasureCode = "KG", Quantity = 10m, UnitPrice = 10m,
+        });
+        _context.SalesInvoices.Add(invoice);
+        await _context.SaveChangesAsync();
+        _context.ChangeTracker.Clear();
+        return invoice;
+    }
+
+    [Fact]
+    public async Task Adopted_invoice_cancelled_in_sap_with_another_live_invoice_does_not_cancel_the_document()
+    {
+        // O usuário cancelou a adotada (a mais nova) achando que era a duplicada: a outra segue viva no SAP.
+        var invoice = await SeedIssuedAsync(NfeStatus.Authorized, chave: AccessKey());
+        await AddInvoiceByDraftKeyAsync(canceled: "Y");
+        await AddSecondInvoiceOfTheDraftAsync();
+
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None, force: true);
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None, force: true);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
+        Assert.Equal(NfeStatus.Authorized, saved.NfeStatus);
+        Assert.True(saved.SapCancelPending);
+        Assert.Equal(
+            "A nota adotada (NF 000198233) foi cancelada no SAP, mas existe outra nota viva do mesmo esboço (NF 000198234): confira no SAP qual vale antes de cancelar o documento.",
+            saved.SapCancelPendingReason);
+    }
+
+    [Fact]
+    public async Task Adopted_invoice_cancelled_in_sap_without_a_live_sibling_cancels_the_document()
+    {
+        var invoice = await SeedIssuedAsync(NfeStatus.Authorized, chave: AccessKey());
+        await AddInvoiceByDraftKeyAsync(canceled: "Y");
+
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal(InvoiceStatus.Cancelled, (await ReloadAsync(invoice.Key)).InvoiceStatus);
+    }
+
+    [Fact]
+    public async Task Sibling_lookup_failure_keeps_the_cancelled_adopted_document_for_the_next_round()
+    {
+        var invoice = await SeedIssuedAsync(NfeStatus.Authorized, chave: AccessKey());
+        await AddInvoiceByDraftKeyAsync(canceled: "Y");
+        var failing = new SapDraftKeyTestSupport.FailingDraftKeyLookup(new InvalidOperationException("SQL fora do ar"));
+
+        await ServiceWithDraftKey(failing).ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
+        Assert.False(saved.SapCancelPending);
+    }
+
+    [Fact]
+    public async Task Periodic_round_clears_the_resolved_duplicate_and_runs_the_skipped_total_check()
+    {
+        var invoice = await SeedIssuedWithItemAsync();
+        await AddInvoiceByDraftKeyAsync(total: 112m);
+        await AddSecondInvoiceOfTheDraftAsync();
+        await SetPendencyAsync(invoice.Key, DuplicateReason);
+        await CancelSecondInvoiceOfTheDraftAsync();
+
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.True(saved.SapCancelPending);
+        Assert.Equal($"O total da nota no SAP ({112m:C2}) difere do total do documento ({100m:C2}): confira a nota no SAP.",
+            saved.SapCancelPendingReason);
+    }
+
+    [Fact]
+    public async Task Refresh_clears_the_resolved_duplicate_when_the_totals_match()
+    {
+        var invoice = await SeedIssuedWithItemAsync();
+        await AddInvoiceByDraftKeyAsync();
+        await AddSecondInvoiceOfTheDraftAsync();
+        await SetPendencyAsync(invoice.Key, DuplicateReason);
+        await CancelSecondInvoiceOfTheDraftAsync();
+
+        await ServiceWithDraftKey().RefreshOneAsync(invoice.Key);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.False(saved.SapCancelPending);
+        Assert.Null(saved.SapCancelPendingReason);
+    }
+
+    [Fact]
+    public async Task Duplicate_still_present_keeps_its_pendency_in_the_periodic_round()
+    {
+        var invoice = await SeedIssuedWithItemAsync();
+        await AddInvoiceByDraftKeyAsync();
+        await AddSecondInvoiceOfTheDraftAsync();
+        await SetPendencyAsync(invoice.Key, DuplicateReason);
+
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None, force: true);
+
+        Assert.Equal(DuplicateReason, (await ReloadAsync(invoice.Key)).SapCancelPendingReason);
+    }
+
+    [Fact]
+    public async Task Refresh_replaces_a_cancellation_refusal_with_the_duplicate_and_rounds_do_not_flip()
+    {
+        var invoice = await SeedIssuedAsync();
+        await AddInvoiceByDraftKeyAsync();
+        await AddSecondInvoiceOfTheDraftAsync();
+        await SetPendencyAsync(invoice.Key, "Existe devolução pendente para este documento.");
+
+        await ServiceWithDraftKey().RefreshOneAsync(invoice.Key);
+        Assert.Equal(DuplicateReason, (await ReloadAsync(invoice.Key)).SapCancelPendingReason);
+
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None, force: true);
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None, force: true);
+        Assert.Equal(DuplicateReason, (await ReloadAsync(invoice.Key)).SapCancelPendingReason);
+    }
+
+    [Fact]
+    public async Task Invone_only_cancellation_does_not_replace_the_duplicate_across_rounds()
+    {
+        var invoice = await SeedIssuedAsync();
+        await AddInvoiceByDraftKeyAsync();
+        await AddSecondInvoiceOfTheDraftAsync();
+        await SetPendencyAsync(invoice.Key, DuplicateReason);
+        var fiscal = new FakeFiscal(new SapFiscalDocumentInfo(InvoiceEntry, AccessKey(), false, true, null));
+        SapInvoiceSyncService WithFiscal() => new(new AppDbContext(TestDb.Options(_dbName)), _sap, fiscal,
+            _provider.GetRequiredService<IServiceScopeFactory>(), _clock, NullLogger<SapInvoiceSyncService>.Instance,
+            new FakeCompanyContext(), _lock, _serviceLayer, _requests, null, new SapInvoiceDraftKeyLookup(_sap));
+
+        await WithFiscal().ExecuteAsync(CancellationToken.None, force: true);
+        await WithFiscal().ExecuteAsync(CancellationToken.None, force: true);
+
+        Assert.Equal(DuplicateReason, (await ReloadAsync(invoice.Key)).SapCancelPendingReason);
+    }
+
+    [Fact]
+    public async Task Reference_found_invoice_is_adopted_even_when_the_draft_key_lookup_fails()
+    {
+        var invoice = await SeedDraftOnlyAsync(withItem: true);
+        _serviceLayer.InvoiceByReference = SapInvoiceResult();
+        var failing = new SapDraftKeyTestSupport.FailingDraftKeyLookup(new InvalidOperationException("SQL fora do ar"));
+
+        await ServiceWithDraftKey(failing).ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(InvoiceEntry, saved.SapDocEntry);
+        Assert.False(saved.SapCancelPending);
     }
 }

@@ -24,7 +24,7 @@ namespace SiagroB1.Application.Services.SAP;
 /// a pendência "confira e cancele a nota no SAP"; o cancelamento automático é só com <c>OINV.CANCELED = 'Y'</c>.
 /// </para>
 /// <para>
-/// Empresa (R23, conferido no banco real em 28/11/2026): <c>Process.CompanyId</c> NÃO é o <c>OINV.BPLId</c> (na produção
+/// Empresa (R23, conferido no banco real em 27/11/2026): <c>Process.CompanyId</c> NÃO é o <c>OINV.BPLId</c> (na produção
 /// da Yokotobi a filial 7 é a empresa 8 do InvOne e a 8 é a 9; na base de teste a filial 3 é a 93). As linhas são
 /// escolhidas por DocEntry (único no banco da empresa) e CompanyId entre as empresas do InvOne cujo
 /// <c>SettingCompany.CompanyDb</c> é o banco do <c>ConnectionStrings:SapDB</c>. Com o nome conhecido e a tabela preenchida mas SEM linha para ele, nada
@@ -45,10 +45,10 @@ public class InvOneFiscalDocumentSource(InvOneDbContext db, ILogger<InvOneFiscal
     private const int AuthorizedStatus = 4;
     private const int CancelledStatus = 10;
 
-    /// <summary>Cancelamento Autorizado (catálogo ProcessStatus conferido em 28/11/2026): também é cancelada.</summary>
+    /// <summary>Cancelamento Autorizado (catálogo ProcessStatus conferido em 27/11/2026): também é cancelada.</summary>
     private const int CancellationAuthorizedStatus = 28;
 
-    /// <summary>Rejeitado (5), Erro Interno (12) e Uso Denegado (25): catálogo ProcessStatus conferido em 28/11/2026.</summary>
+    /// <summary>Rejeitado (5), Erro Interno (12) e Uso Denegado (25): catálogo ProcessStatus conferido em 27/11/2026.</summary>
     private static readonly int?[] RejectedStatuses = [5, 12, 25];
 
     /// <summary>Tamanho de <c>SALES_INVOICES.NfeStatusReason</c> (VARCHAR(500)).</summary>
@@ -213,7 +213,7 @@ public class InvOneFiscalDocumentSource(InvOneDbContext db, ILogger<InvOneFiscal
     }
 
     /// <summary>
-    /// Situação de uma linha (R23, catálogo conferido em 28/11/2026): rejeitada = Rejeitado, Erro Interno ou Uso
+    /// Situação de uma linha (R23, catálogo conferido em 27/11/2026): rejeitada = Rejeitado, Erro Interno ou Uso
     /// Denegado, com o motivo da última linha do histórico do lote; data de autorização = <c>DataDeAutorizacao</c> da
     /// linha autorizada.
     /// </summary>

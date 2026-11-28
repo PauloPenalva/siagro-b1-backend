@@ -60,7 +60,7 @@ public class SapInvoiceStatus
 /// <see cref="SapInvoiceDraftKeyLookup"/>, opcional): achou, adota igual. Sem nota por nenhuma das duas fontes (nem esboço
 /// aberto pela referência), o esboço é lido pelo DocEntry (R19): fechado = fechado fora do Siagro sem nota (pendência
 /// própria); inexistente = sumiu (pendência de estornar); aberto = o texto do <c>Comments</c> mudou, nada a fazer.
-/// Conferido no SAP real em 28/11/2026: o esboço efetivado fica <c>bost_Close</c> e a nota guarda o draftKey.
+/// Conferido no SAP real em 27/11/2026: o esboço efetivado fica <c>bost_Close</c> e a nota guarda o draftKey.
 /// </para>
 /// </remarks>
 public class SapInvoiceSyncService(
@@ -454,6 +454,14 @@ public class SapInvoiceSyncService(
         if (invoice is null || invoice.InvoiceStatus is not (InvoiceStatus.Pending or InvoiceStatus.Confirmed))
             return;
 
+        // Prioridade num lugar só (SapInvoicePendencies): a pendência mais importante fica, e a rodada não alterna textos.
+        if (!SapInvoicePendencies.CanReplace(invoice.SapCancelPending, invoice.SapCancelPendingReason, reason))
+        {
+            logger.LogInformation("Pendência SAP do documento {Key} mantida (\"{Current}\" vence \"{Reason}\").", key,
+                invoice.SapCancelPendingReason, reason);
+            return;
+        }
+
         // Nunca troca uma pendência por outra em silêncio (ex.: a do total divergente da nota adotada).
         if (invoice.SapCancelPending && invoice.SapCancelPendingReason is { } previous && previous != reason)
             logger.LogWarning("Pendência SAP do documento {Key} substituída: \"{Previous}\" → \"{Reason}\".", key, previous,
@@ -574,7 +582,7 @@ public class SapInvoiceSyncService(
                     }
 
                     await SyncOneAsync(item, read, ct);
-                    await CheckDuplicateInvoicesAsync(document.Key, draftEntry, ct);
+                    await ReconcileDuplicateInvoicesAsync(document.Key, draftEntry, interactive: true, ct);
                 }
                 else if (document.InvoiceStatus == InvoiceStatus.Confirmed)
                 {
@@ -599,11 +607,18 @@ public class SapInvoiceSyncService(
     }
 
     /// <summary>
-    /// "Atualizar situação" do documento com a nota já adotada: mais de uma nota viva no SAP para o esboço (pelo draftKey)
-    /// marca a pendência de duplicidade, que vence qualquer outra. Só aqui e na adoção — não na rodada periódica (uma
-    /// consulta por documento emitido a cada rodada). Banco do SAP fora do ar: mensagem de negócio.
+    /// Nota duplicada do esboço (pelo draftKey) do documento com a nota já adotada. Roda no "Atualizar situação" e, na
+    /// rodada periódica, só para o documento que já carrega a pendência de duplicidade (uma consulta por documento emitido
+    /// a cada rodada seria cara).
+    /// <list type="bullet">
+    /// <item>A adotada e outras vivas → pendência de duplicidade (qual NF ficou e quais cancelar), pela prioridade de
+    /// <see cref="SapInvoicePendencies"/>.</item>
+    /// <item>Só a adotada viva, com a pendência de duplicidade → a pendência sai e a conferência do total, pulada na
+    /// adoção por causa da duplicidade, roda agora.</item>
+    /// </list>
+    /// Banco do SAP fora do ar: mensagem de negócio no "Atualizar situação"; na rodada, só log.
     /// </summary>
-    private async Task CheckDuplicateInvoicesAsync(Guid key, int draftEntry, CancellationToken ct)
+    private async Task ReconcileDuplicateInvoicesAsync(Guid key, int draftEntry, bool interactive, CancellationToken ct)
     {
         if (draftKeyLookup is null)
             return;
@@ -615,17 +630,83 @@ public class SapInvoiceSyncService(
         }
         catch (Exception e) when (!ct.IsCancellationRequested)
         {
-            logger.LogWarning(e, "Atualizar situação do documento {Key}: notas do esboço {DraftEntry} não conferidas.", key,
-                draftEntry);
-            throw new DefaultException(SapUnavailableMessage);
+            logger.LogWarning(e, "Documento {Key}: notas do esboço {DraftEntry} não conferidas pelo draftKey.", key, draftEntry);
+            if (interactive)
+                throw new DefaultException(SapUnavailableMessage);
+            return;
         }
 
-        if (match is not { HasDuplicates: true })
-            return;
+        await RunInCompanyScopeAsync(async sp =>
+        {
+            var db = sp.GetRequiredService<AppDbContext>();
+            // Com as linhas: a conferência do total depende delas.
+            var invoice = await db.SalesInvoices.Include(x => x.Items).FirstOrDefaultAsync(x => x.Key == key, ct);
+            if (invoice is null || invoice.InvoiceStatus is not (InvoiceStatus.Pending or InvoiceStatus.Confirmed)
+                                || invoice.SapDocEntry is not { } adopted || invoice.SapDraftEntry != draftEntry)
+                return;
 
-        var reason = SapSalesInvoiceIssueService.DuplicateInvoicesMessage(draftEntry, match.LiveDocEntries);
-        logger.LogError("Documento {Key}: {Reason}", key, reason);
-        await MarkCancelPendingAsync(key, reason, ct);
+            int? adoptedSerial = int.TryParse(invoice.TaxDocumentNumber?.Trim(), out var number) ? number : null;
+            if (SapInvoicePendencies.DuplicateReason(draftEntry, adopted, adoptedSerial, match) is { } duplicate)
+            {
+                logger.LogError("Documento {Key}: {Reason}", key, duplicate);
+                if ((!invoice.SapCancelPending || invoice.SapCancelPendingReason != duplicate)
+                    && SapInvoicePendencies.TrySet(invoice, duplicate, logger, ReasonMaxLength))
+                    await db.SaveChangesAsync(ct);
+                return;
+            }
+
+            var live = match?.LiveInvoices ?? [];
+            if (!invoice.SapCancelPending || !SapInvoicePendencies.IsDuplicateInvoices(invoice.SapCancelPendingReason)
+                || live.Count != 1 || live[0].DocEntry != adopted)
+                return;
+
+            logger.LogWarning("Documento {Key}: só a nota {DocEntry} do esboço {DraftEntry} segue viva; pendência de duplicidade resolvida.",
+                key, adopted, draftEntry);
+            SapInvoicePendencies.Clear(invoice);
+
+            // A conferência do total que a duplicidade pulou na adoção.
+            if (match!.Invoice is { TotalUnknown: false } kept && kept.DocEntry == adopted
+                && Math.Abs(kept.DocTotal - invoice.GrandTotal) > SapSalesInvoiceDraftService.TotalTolerance)
+                SapInvoicePendencies.TrySet(invoice,
+                    SapSalesInvoiceIssueService.TotalMismatchMessage(kept.DocTotal, invoice.GrandTotal), logger, ReasonMaxLength);
+
+            await db.SaveChangesAsync(ct);
+        });
+    }
+
+    /// <summary>
+    /// Nota adotada cancelada no SAP: antes de cancelar o documento, outra nota viva do mesmo esboço (draftKey) impede —
+    /// cancelar devolveria os saldos com uma nota viva no SAP. Vira pendência. Busca falhou: o documento fica para a
+    /// próxima rodada, sem cancelar. Devolve true quando o cancelamento NÃO deve seguir.
+    /// </summary>
+    private async Task<bool> HoldCancellationForLiveSiblingAsync(LinkedInvoice item, SapInvoiceStatus row, CancellationToken ct)
+    {
+        if (draftKeyLookup is null || item.DraftEntry is not { } draftEntry)
+            return false;
+
+        SapDraftKeyMatch? match;
+        try
+        {
+            match = await draftKeyLookup.FindInvoicesByDraftKeyAsync(draftEntry, ct);
+        }
+        catch (Exception e) when (!ct.IsCancellationRequested)
+        {
+            logger.LogError(e, "Nota {DocEntry} do documento {Key} cancelada no SAP; notas do esboço não conferidas: documento não cancelado nesta rodada.",
+                item.DocEntry, item.Key);
+            return true;
+        }
+
+        var others = match?.LiveInvoices.Where(i => i.DocEntry != item.DocEntry).ToList() ?? [];
+        if (others.Count == 0)
+            return false;
+
+        var reason = SapInvoicePendencies.AdoptedCancelledWithSiblingMessage(
+            SapInvoicePendencies.InvoiceLabel(item.DocEntry, row.Serial),
+            others.Select(o => SapInvoicePendencies.InvoiceLabel(o.DocEntry, o.Serial)));
+        logger.LogError("Documento {Key}: {Reason}", item.Key, reason);
+        if (item.PendingReason != reason)
+            await MarkCancelPendingAsync(item.Key, reason, ct);
+        return true;
     }
 
     /// <summary>
@@ -643,9 +724,15 @@ public class SapInvoiceSyncService(
         // Cancelada no SAP: em qualquer NfeStatus. OINV é da base certa (filial conferida em SyncOneAsync).
         if (row.Canceled == "Y")
         {
-            await FollowIssuedCancellationAsync(item, ct);
+            if (!await HoldCancellationForLiveSiblingAsync(item, row, ct))
+                await FollowIssuedCancellationAsync(item, ct);
             return;
         }
+
+        // Rodada periódica: a duplicidade só é conferida de novo para quem já tem a pendência (pode ter sido resolvida).
+        // O "Atualizar situação" confere sempre, depois daqui.
+        if (SapInvoicePendencies.IsDuplicateInvoices(item.PendingReason))
+            await ReconcileDuplicateInvoicesAsync(item.Key, item.DraftEntry!.Value, interactive: false, ct);
 
         var mine = infos.Where(i => BelongsToDocument(i, item, row)).ToList();
 
@@ -744,7 +831,7 @@ public class SapInvoiceSyncService(
         invoice.NfeStatus = NfeStatus.Authorized;
         invoice.ChaveNFe = accessKey;
         invoice.NfeProtocol = Cut(info.Protocol?.Trim(), ProtocolMaxLength);
-        // Data do add-on (InvOne: Process.DataDeAutorizacao, conferida no banco real em 28/11/2026); sem ela, vale a hora
+        // Data do add-on (InvOne: Process.DataDeAutorizacao, conferida no banco real em 27/11/2026); sem ela, vale a hora
         // da sincronização que viu a nota autorizada.
         invoice.NfeAuthorizedAt = info.AuthorizedAt ?? clock.GetLocalNow().DateTime;
         invoice.NfeStatusReason = Cut(info.StatusReason ?? AuthorizedReason, ReasonMaxLength);
@@ -868,10 +955,23 @@ public class SapInvoiceSyncService(
 
                 // Segunda fonte (R24): o draftKey que o SAP grava na nota, mesmo com o Comments editado no SAP. Também
                 // com a nota achada pela referência: a adoção confere se há mais de uma nota viva do esboço.
-                if (draftKeyLookup is not null)
+                if (draftKeyLookup is not null && found is not null)
+                {
+                    // Nota já achada pela referência: a busca só confere duplicidade; falha dela não impede a adoção.
+                    try
+                    {
+                        match = await draftKeyLookup.FindInvoicesByDraftKeyAsync(item.DraftEntry, ct);
+                    }
+                    catch (Exception e) when (!ct.IsCancellationRequested)
+                    {
+                        logger.LogError(e, "Nota do documento {Key} adotada sem conferir notas duplicadas do esboço {DraftEntry}.",
+                            item.Key, item.DraftEntry);
+                    }
+                }
+                else if (draftKeyLookup is not null)
                 {
                     match = await draftKeyLookup.FindInvoicesByDraftKeyAsync(item.DraftEntry, ct);
-                    if (found is null && match is not null)
+                    if (match is not null)
                     {
                         found = match.Invoice;
                         foundBy = "draftKey";
@@ -920,7 +1020,7 @@ public class SapInvoiceSyncService(
             {
                 await SapSalesInvoiceIssueService.WarnRepeatedNumberAsync(db, invoice, found, logger);
                 // A pendência do esboço sai dentro da adoção, ANTES da do total divergente (que, se houver, fica).
-                SapSalesInvoiceIssueService.AdoptFoundInvoice(invoice, found, SyncUser, logger, match?.LiveDocEntries);
+                SapSalesInvoiceIssueService.AdoptFoundInvoice(invoice, found, SyncUser, logger, match);
                 await db.SaveChangesAsync(ct);
 
                 logger.LogWarning("Nota {DocEntry} do documento {Key} adotada pela sincronização ({FoundBy}; referência {Reference}).",

@@ -46,7 +46,7 @@ public class InvOneFiscalDocumentSourceTests
     [Fact]
     public async Task Transient_and_authorized_rows_are_not_rejections_and_carry_no_reason()
     {
-        // R23 (catálogo ProcessStatus conferido em 28/11/2026): só 5, 12 e 25 são rejeição; 7 (transitório) e 4 não.
+        // R23 (catálogo ProcessStatus conferido em 27/11/2026): só 5, 12 e 25 são rejeição; 7 (transitório) e 4 não.
         using var db = CreateDb();
         db.Processes.AddRange(P(1), P(3, status: 7));
         await db.SaveChangesAsync();
@@ -414,7 +414,7 @@ public class InvOneFiscalDocumentSourceTests
         Assert.Equal("1", only.Value);
     }
 
-    // ---- R23 (conferido no banco real em 28/11/2026): empresa pelo SettingCompany, rejeição, motivo e data ----
+    // ---- R23 (conferido no banco real em 27/11/2026): empresa pelo SettingCompany, rejeição, motivo e data ----
 
     private const string ProductionDb = "SBO_YOKOTOBI_PRD";
     private const string TestCompanyDb = "SBO_YOKOTOBI_YJ_TST";

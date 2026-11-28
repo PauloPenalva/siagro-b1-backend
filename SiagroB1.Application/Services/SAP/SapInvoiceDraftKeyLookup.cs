@@ -4,18 +4,24 @@ using SiagroB1.Infra.Context;
 
 namespace SiagroB1.Application.Services.SAP;
 
+/// <summary>Nota viva (não cancelada) de um esboço: DocEntry e número da NF (OINV.Serial).</summary>
+public sealed record SapDraftKeyInvoice(int DocEntry, int? Serial);
+
 /// <summary>Notas nascidas de um esboço: a escolhida para adotar e todas as vivas (não canceladas) do esboço.</summary>
 /// <param name="Invoice">A nota a adotar (não cancelada primeiro, depois a de maior DocEntry).</param>
-/// <param name="LiveDocEntries">DocEntry de TODAS as notas não canceladas do esboço, em ordem; mais de uma = duplicada.</param>
-public sealed record SapDraftKeyMatch(SapDocumentResult Invoice, IReadOnlyList<int> LiveDocEntries)
+/// <param name="LiveInvoices">TODAS as notas não canceladas do esboço, por DocEntry; mais de uma = duplicada.</param>
+public sealed record SapDraftKeyMatch(SapDocumentResult Invoice, IReadOnlyList<SapDraftKeyInvoice> LiveInvoices)
 {
+    /// <summary>DocEntry das notas vivas, em ordem.</summary>
+    public IReadOnlyList<int> LiveDocEntries => LiveInvoices.Select(i => i.DocEntry).ToList();
+
     /// <summary>Mais de uma nota viva para o mesmo esboço (o SAP efetiva de novo um esboço já efetivado).</summary>
-    public bool HasDuplicates => LiveDocEntries.Count > 1;
+    public bool HasDuplicates => LiveInvoices.Count > 1;
 }
 
 /// <summary>
 /// Nota fiscal (OINV) nascida de um esboço, pelo <c>OINV.draftKey</c> (R24, coluna conferida no banco real em
-/// 28/11/2026). Segunda fonte, ao lado da busca pela referência em <c>Comments</c> (que alguém pode editar no SAP):
+/// 27/11/2026). Segunda fonte, ao lado da busca pela referência em <c>Comments</c> (que alguém pode editar no SAP):
 /// sincronização, "Transmitir", estorno/cancelamento/exclusão e a limpeza de órfãos a usam.
 /// </summary>
 /// <remarks>
@@ -26,7 +32,7 @@ public sealed record SapDraftKeyMatch(SapDocumentResult Invoice, IReadOnlyList<i
 /// Sem filtro de filial: DocEntry do esboço e draftKey são únicos no banco da empresa; filtrar só daria falso negativo.
 /// </para>
 /// <para>
-/// Conferido na base de teste em 28/11/2026: o SAP efetiva de novo um esboço já efetivado e cria outra nota com o mesmo
+/// Conferido na base de teste em 27/11/2026: o SAP efetiva de novo um esboço já efetivado e cria outra nota com o mesmo
 /// draftKey (notas 310026 e 310027 do esboço 131416). Por isso o resultado traz todas as notas vivas do esboço.
 /// </para>
 /// </remarks>
@@ -55,7 +61,8 @@ public class SapInvoiceDraftKeyLookup(SapErpDbContext sap)
             .OrderBy(i => i.Canceled == "Y" ? 1 : 0)
             .ThenByDescending(i => i.DocEntry)
             .First();
-        var live = rows.Where(i => i.Canceled != "Y").Select(i => i.DocEntry).Order().ToList();
+        var live = rows.Where(i => i.Canceled != "Y").OrderBy(i => i.DocEntry)
+            .Select(i => new SapDraftKeyInvoice(i.DocEntry, i.Serial)).ToList();
 
         return new SapDraftKeyMatch(
             new SapDocumentResult(chosen.DocEntry, chosen.DocNum, chosen.DocTotal ?? 0m, chosen.Serial, chosen.SeriesStr, [],

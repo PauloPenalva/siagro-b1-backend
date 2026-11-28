@@ -33,7 +33,7 @@ namespace SiagroB1.Application.Services.SAP;
 /// Antes de apagar o esboço (estorno, cancelamento, exclusão), SEMPRE, a nota é procurada pelo <c>OINV.draftKey</c> (R24,
 /// leitura opcional): existindo, recusa — a nota já existe no SAP. Depois a situação do esboço é lida pelo DocEntry (R19):
 /// fechado no SAP sem nota achada é esboço fechado fora do Siagro, e a exclusão é recusada. Conferido no SAP real em
-/// 28/11/2026: o esboço efetivado fica <c>bost_Close</c>, a nota guarda o draftKey, e o <c>DELETE</c> de um esboço
+/// 27/11/2026: o esboço efetivado fica <c>bost_Close</c>, a nota guarda o draftKey, e o <c>DELETE</c> de um esboço
 /// fechado responde 204 e o apaga — o SAP não protege a nota; quem protege é esta conferência.
 /// </para>
 /// </remarks>
@@ -347,7 +347,7 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
     /// <summary>
     /// Última efetivação do documento pendente ou incerta (timeout, busca sem resultado, queda antes de gravar): a nota
     /// pode existir no SAP com o documento ainda sem <c>SapDocEntry</c>. O SAP apaga o esboço já efetivado sem reclamar (204,
-    /// conferido em 28/11/2026; 404 também conta como sucesso), o documento voltaria a Pendente e a reconfirmação criaria
+    /// conferido em 27/11/2026; 404 também conta como sucesso), o documento voltaria a Pendente e a reconfirmação criaria
     /// OUTRO esboço — duas notas. Efetivação recusada
     /// (Failed) é recusa definitiva do SAP e não trava.
     /// <list type="bullet">

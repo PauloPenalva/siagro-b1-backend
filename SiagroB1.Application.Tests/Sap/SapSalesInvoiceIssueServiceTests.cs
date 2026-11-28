@@ -688,7 +688,7 @@ public class SapSalesInvoiceIssueServiceTests : IDisposable
     }
 
     // ---------- P5 / R24: nunca efetivar esboço que não esteja comprovadamente aberto; nota pelo draftKey ----------
-    // Conferido na base de teste em 28/11/2026: o SaveDraftToDocument sobre esboço já efetivado responde 204 e cria a
+    // Conferido na base de teste em 27/11/2026: o SaveDraftToDocument sobre esboço já efetivado responde 204 e cria a
     // SEGUNDA nota (mesmo draftKey). O SAP não recusa.
 
     private const string ClosedOutside = "O esboço deste documento foi fechado no SAP fora do Siagro: localize a nota no SAP.";
@@ -894,14 +894,17 @@ public class SapSalesInvoiceIssueServiceTests : IDisposable
     {
         var invoice = await ConfirmedAsync();
         using var sap = await SapWithInvoiceByDraftKeyAsync();
-        await SapDraftKeyTestSupport.AddInvoiceAsync(sap, InvoiceEntry + 1, DraftEntry, 1, SapDraftBillingScenario.Total + 5m);
+        await SapDraftKeyTestSupport.AddInvoiceAsync(sap, InvoiceEntry + 1, DraftEntry, 1, SapDraftBillingScenario.Total + 5m,
+            serial: 198234);
 
         await Service().IssueAsync(invoice.Key, "tester", null);
 
         var saved = await ReloadAsync(invoice.Key);
         Assert.Equal(InvoiceEntry + 1, saved.SapDocEntry);
         Assert.True(saved.SapCancelPending);
-        Assert.Equal(SapSalesInvoiceIssueService.DuplicateInvoicesMessage(DraftEntry, [InvoiceEntry, InvoiceEntry + 1]),
+        // Diz qual NF o Siagro adotou (a mais nova) e qual cancelar: cancelar a adotada cancelaria o documento.
+        Assert.Equal(
+            "Há mais de uma nota no SAP para o esboço 131416: o Siagro ficou com a NF 000198234; cancele no SAP a(s) outra(s): NF 000198233.",
             saved.SapCancelPendingReason);
         Assert.Empty(_s.Sap.ConvertedDrafts);
     }

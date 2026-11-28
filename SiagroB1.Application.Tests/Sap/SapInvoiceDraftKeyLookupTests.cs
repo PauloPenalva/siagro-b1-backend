@@ -4,7 +4,7 @@ using SiagroB1.Application.Tests.Support;
 namespace SiagroB1.Application.Tests.Sap;
 
 /// <summary>
-/// R24: nota do esboço pelo OINV.draftKey (coluna conferida no banco real em 28/11/2026: nota 310026 → draftKey 131416).
+/// R24: nota do esboço pelo OINV.draftKey (coluna conferida no banco real em 27/11/2026: nota 310026 → draftKey 131416).
 /// </summary>
 public class SapInvoiceDraftKeyLookupTests
 {
@@ -43,7 +43,7 @@ public class SapInvoiceDraftKeyLookupTests
     [Fact]
     public async Task Prefers_the_invoice_not_cancelled_then_the_newest_and_never_the_cancellation_document()
     {
-        // O SAP efetiva de novo um esboço já efetivado (conferido em 28/11/2026): duas notas com o mesmo draftKey.
+        // O SAP efetiva de novo um esboço já efetivado (conferido em 27/11/2026): duas notas com o mesmo draftKey.
         using var sap = SapDraftKeyTestSupport.CreateSapDb();
         await SapDraftKeyTestSupport.AddInvoiceAsync(sap, 310026, DraftEntry, 3, 100m, canceled: "Y");
         await SapDraftKeyTestSupport.AddInvoiceAsync(sap, 310030, DraftEntry, 3, 100m, canceled: "C");

@@ -116,7 +116,7 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
 
     /// <summary>
     /// Corpo do <c>GET Drafts(n)</c>: com <c>DocumentStatus</c>, <c>bost_Open</c> é aberto e qualquer outro é fechado;
-    /// corpo de erro do SAP com o código -2028 (só o 404 é aceito pela chamada; conferido em 28/11/2026:
+    /// corpo de erro do SAP com o código -2028 (só o 404 é aceito pela chamada; conferido em 27/11/2026:
     /// <c>{"error":{"code":"-2028",...}}</c>) é "não existe"; outro corpo de erro não decide nada. Corpo vazio ou ilegível não decide nada: falha de leitura da Service Layer (a mesma classificação
     /// das buscas sem resposta) — tratar vazio como "não existe" deixaria estornar um esboço que pode ter virado nota.
     /// </summary>
