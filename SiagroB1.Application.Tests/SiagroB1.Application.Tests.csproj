@@ -50,6 +50,12 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Respostas reais capturadas da API do TaxPlus (GAC-1226). -->
+    <None Include="Sap\Fixtures\TaxPlus\*.json"
+          CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Using Include="Xunit" />
   </ItemGroup>
 
