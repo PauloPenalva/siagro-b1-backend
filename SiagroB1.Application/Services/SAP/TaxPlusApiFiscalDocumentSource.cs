@@ -17,6 +17,9 @@ public class TaxPlusApiFiscalDocumentSource(ITaxPlusApiClient api, TaxPlusBatchR
     private static readonly int[] CancelledStatuses = [10, 28];
     private static readonly int[] RejectedStatuses = [5, 12, 25];
 
+    /// <summary>Falhas transitórias seguidas numa mesma consulta que param as perguntas do restante (API pendurada).</summary>
+    public const int ConsecutiveTransientFailureLimit = 3;
+
     public bool IsAvailable => true;
 
     public bool QueriesPerDocument => true;
@@ -84,22 +87,38 @@ public class TaxPlusApiFiscalDocumentSource(ITaxPlusApiClient api, TaxPlusBatchR
             CompanyScoped: true, CancellationRequested: status == CancellationRequestedStatus);
     }
 
-    /// <summary>Uma nota por vez; falha da API é registrada (sem token) e a nota fica de fora.</summary>
+    /// <summary>
+    /// Uma nota por vez; falha da API é registrada (sem token) e a nota fica de fora. Disjuntor: depois de
+    /// <see cref="ConsecutiveTransientFailureLimit"/> falhas transitórias seguidas, as notas restantes nem são perguntadas
+    /// (ficam sem informação), com um log só: cada pergunta à API pendurada esperaria o timeout inteiro. Resposta (mesmo
+    /// nota não encontrada) zera a contagem; falha não transitória (recusa) não conta.
+    /// </summary>
     private async IAsyncEnumerable<(int DocEntry, (string BatchId, TaxPlusDocument Document) Resolved)> ResolveAllAsync(
         IReadOnlyCollection<SapInvoiceRef> invoices, [EnumeratorCancellation] CancellationToken ct)
     {
-        var built = await probes.BuildAsync(invoices, ct);
-        foreach (var probe in built.Values)
+        var built = (await probes.BuildAsync(invoices, ct)).Values.ToList();
+        var transientInARow = 0;
+        for (var i = 0; i < built.Count; i++)
         {
+            var probe = built[i];
             (string BatchId, TaxPlusDocument Document)? resolved;
             try
             {
                 resolved = await resolver.ResolveAsync(api, probe, ct);
+                transientInARow = 0;
             }
             catch (TaxPlusApiException ex)
             {
                 logger.LogWarning(ex, "TaxPlus: consulta da nota {DocEntry} falhou (transitória: {Transient}).",
                     probe.DocEntry, ex.Transient);
+                if (ex.Transient && ++transientInARow >= ConsecutiveTransientFailureLimit)
+                {
+                    logger.LogWarning(
+                        "TaxPlus: {Failures} falhas transitórias seguidas; as {Remaining} nota(s) restante(s) ficam sem informação nesta consulta.",
+                        transientInARow, built.Count - i - 1);
+                    break;
+                }
+
                 continue;
             }
 

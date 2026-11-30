@@ -253,6 +253,52 @@ public class SapInvoiceSyncPerDocumentSourceTests
     }
 
     [Fact]
+    public async Task I4_queried_without_an_answer_keeps_the_pendency()
+    {
+        // Perguntada não é respondida: 503/timeout/entidade não resolvida deixa a nota fora da resposta, e a falta de
+        // resposta não é "o add-on deixou de indicar cancelada".
+        var invoice = await SeedIssuedAsync(1020, NfeStatus.Authorized, LocalNow.AddDays(-1),
+            pendingReason: SapInvoiceSyncService.InvOneOnlyCancelledMessage);
+        var fiscal = new CountingFiscal(perDocument: true);
+
+        await Service(fiscal).ExecuteAsync(CancellationToken.None, force: true);
+
+        Assert.Equal([1020], fiscal.Asked);
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.True(saved.SapCancelPending);
+        Assert.Equal(SapInvoiceSyncService.InvOneOnlyCancelledMessage, saved.SapCancelPendingReason);
+    }
+
+    [Fact]
+    public async Task I4_answered_and_not_cancelled_clears_the_pendency()
+    {
+        var invoice = await SeedIssuedAsync(1021, NfeStatus.Authorized, LocalNow.AddDays(-1),
+            pendingReason: SapInvoiceSyncService.InvOneOnlyCancelledMessage);
+        var fiscal = new CountingFiscal(perDocument: true,
+            new SapFiscalDocumentInfo(1021, AccessKey(1021), true, false, "135260000000001"));
+
+        await Service(fiscal).ExecuteAsync(CancellationToken.None, force: true);
+
+        Assert.False((await ReloadAsync(invoice.Key)).SapCancelPending);
+    }
+
+    [Fact]
+    public async Task M7_pendency_with_the_old_invone_text_is_still_cleared()
+    {
+        // Documentos antigos guardam o texto anterior ("O InvOne indica..."): a limpeza continua reconhecendo-o.
+        var invoice = await SeedIssuedAsync(1022, NfeStatus.Authorized, LocalNow.AddDays(-1),
+            pendingReason: "O InvOne indica a NF-e cancelada, mas a nota não está cancelada no SAP: confira e cancele a nota no SAP.");
+        var fiscal = new CountingFiscal(perDocument: true,
+            new SapFiscalDocumentInfo(1022, AccessKey(1022), true, false, "135260000000001"));
+
+        await Service(fiscal).ExecuteAsync(CancellationToken.None, force: true);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.False(saved.SapCancelPending);
+        Assert.Null(saved.SapCancelPendingReason);
+    }
+
+    [Fact]
     public async Task Batch_source_still_receives_every_invoice()
     {
         await SeedIssuedAsync(1008, NfeStatus.Authorized, LocalNow.AddDays(-8));

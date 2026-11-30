@@ -42,12 +42,14 @@ public class TaxPlusApiFiscalDocumentSourceTests
         public Dictionary<string, TaxPlusDocument> Documents { get; } = [];
         public Dictionary<string, Exception> Failures { get; } = [];
         public Dictionary<string, byte[]> Xml { get; } = [];
+        public List<string> Queried { get; } = [];
 
         public Task<IReadOnlyList<TaxPlusIssuer>> GetIssuersAsync(CancellationToken ct = default) =>
             Task.FromResult<IReadOnlyList<TaxPlusIssuer>>([new TaxPlusIssuer("93", TaxId, "Filial")]);
 
         public Task<TaxPlusDocument?> GetDocumentAsync(string batchId, CancellationToken ct = default)
         {
+            Queried.Add(batchId);
             if (Failures.TryGetValue(batchId, out var ex)) throw ex;
             return Task.FromResult(Documents.GetValueOrDefault(batchId));
         }
@@ -57,11 +59,16 @@ public class TaxPlusApiFiscalDocumentSourceTests
         public Task RequestCancellationAsync(string batchId, string reason, CancellationToken ct = default) => throw new NotSupportedException();
     }
 
-    private static TaxPlusApiFiscalDocumentSource NewSource(ITaxPlusApiClient api, SapErpDbContext sap, AppDbContext app) =>
+    private static TaxPlusApiFiscalDocumentSource NewSource(ITaxPlusApiClient api, SapErpDbContext sap, AppDbContext app,
+        Microsoft.Extensions.Logging.ILogger<TaxPlusApiFiscalDocumentSource>? logger = null) =>
         new(api, new TaxPlusBatchResolver(), new TaxPlusInvoiceProbeBuilder(sap, app),
-            NullLogger<TaxPlusApiFiscalDocumentSource>.Instance);
+            logger ?? NullLogger<TaxPlusApiFiscalDocumentSource>.Instance);
 
-    private static async Task<TaxPlusApiFiscalDocumentSource> CreateSource(FakeApi api, params (int DocEntry, int Serial)[] invoices)
+    private static Task<TaxPlusApiFiscalDocumentSource> CreateSource(FakeApi api, params (int DocEntry, int Serial)[] invoices) =>
+        CreateSource(api, null, invoices);
+
+    private static async Task<TaxPlusApiFiscalDocumentSource> CreateSource(FakeApi api,
+        Microsoft.Extensions.Logging.ILogger<TaxPlusApiFiscalDocumentSource>? logger, params (int DocEntry, int Serial)[] invoices)
     {
         var sap = SapLookupTestContext.Create();
         foreach (var (docEntry, serial) in invoices)
@@ -70,7 +77,7 @@ public class TaxPlusApiFiscalDocumentSourceTests
         var app = new AppDbContext(TestDb.Options($"src-{Guid.NewGuid()}"));
         app.Branchs.Add(new Branch { Code = "7", BranchName = "Pilar", TaxId = TaxId });
         await app.SaveChangesAsync();
-        return NewSource(api, sap, app);
+        return NewSource(api, sap, app, logger);
     }
 
     [Fact]
@@ -174,5 +181,61 @@ public class TaxPlusApiFiscalDocumentSourceTests
         var result = await source.GetInvoicePurposesAsync([new SapInvoiceRef(310027, 7)]);
 
         Assert.Equal("4", result[310027]);
+    }
+
+    // ---------- I5 (revisão final): disjuntor para a API pendurada ----------
+
+    private static (int DocEntry, int Serial)[] FiveInvoices() =>
+        [(310031, 198241), (310032, 198242), (310033, 198243), (310034, 198244), (310035, 198245)];
+
+    private static SapInvoiceRef[] FiveRefs() => FiveInvoices().Select(i => new SapInvoiceRef(i.DocEntry, 7)).ToArray();
+
+    [Fact]
+    public async Task I5_three_transient_failures_in_a_row_stop_asking_the_rest_with_a_single_warning()
+    {
+        var api = new FakeApi();
+        foreach (var (docEntry, _) in FiveInvoices())
+            api.Failures[$"9313{docEntry}"] = new TaxPlusApiException("TaxPlus indisponível, tente novamente.", transient: true);
+        var logger = new TestLogger<TaxPlusApiFiscalDocumentSource>();
+        var source = await CreateSource(api, logger, FiveInvoices());
+
+        var all = await source.GetAllForInvoicesAsync(FiveRefs());
+
+        Assert.Empty(all);
+        Assert.Equal(["9313310031", "9313310032", "9313310033"], api.Queried);
+        Assert.Equal(3, TaxPlusApiFiscalDocumentSource.ConsecutiveTransientFailureLimit);
+        Assert.Single(logger.Entries, e => e.Message.Contains("restante"));
+    }
+
+    [Fact]
+    public async Task I5_non_transient_failures_do_not_trip_the_breaker()
+    {
+        var api = new FakeApi();
+        foreach (var (docEntry, _) in FiveInvoices())
+            api.Failures[$"9313{docEntry}"] = new TaxPlusApiException("O TaxPlus recusou a requisição (HTTP 400).", transient: false);
+        var source = await CreateSource(api, FiveInvoices());
+
+        await source.GetAllForInvoicesAsync(FiveRefs());
+
+        Assert.Equal(5, api.Queried.Count);
+    }
+
+    [Fact]
+    public async Task I5_an_answer_between_transient_failures_resets_the_count()
+    {
+        var api = new FakeApi();
+        var authorized = await RealDocument("consultar-authorized.json");
+        var transient = new TaxPlusApiException("TaxPlus indisponível, tente novamente.", transient: true);
+        api.Failures["9313310031"] = transient;
+        api.Failures["9313310032"] = transient;
+        api.Documents["9313310033"] = authorized with { BatchId = "9313310033", DocEntry = 310033, Number = "198243" };
+        api.Failures["9313310034"] = transient;
+        api.Failures["9313310035"] = transient;
+        var source = await CreateSource(api, FiveInvoices());
+
+        var all = await source.GetAllForInvoicesAsync(FiveRefs());
+
+        Assert.Equal(5, api.Queried.Count);
+        Assert.Equal([310033], all.Keys);
     }
 }

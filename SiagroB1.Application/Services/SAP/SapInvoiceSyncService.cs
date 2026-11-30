@@ -112,12 +112,24 @@ public class SapInvoiceSyncService(
     public const string RejectedWithoutReasonMessage = "NF-e rejeitada na SEFAZ. Veja o motivo no add-on fiscal do SAP.";
 
     /// <summary>
-    /// Pendência quando só o InvOne diz cancelada (R15): o DBInvOne é compartilhado com a empresa de teste, cópia da de
-    /// produção (mesmo CNPJ, série, DocEntry e numeração), e a linha cancelada da outra empresa passa pela conferência da
-    /// chave. Cancelar o documento automaticamente só com OINV.CANCELED = 'Y' da base da própria empresa.
+    /// Pendência quando só o add-on fiscal diz cancelada (R15): o DBInvOne é compartilhado com a empresa de teste, cópia da
+    /// de produção (mesmo CNPJ, série, DocEntry e numeração), e a linha cancelada da outra empresa passa pela conferência
+    /// da chave. Cancelar o documento automaticamente só com OINV.CANCELED = 'Y' da base da própria empresa. Texto neutro
+    /// (vale para InvOne e TaxPlus); o nome da constante ficou o de antes.
     /// </summary>
     public const string InvOneOnlyCancelledMessage =
+        "O add-on fiscal indica a NF-e cancelada, mas a nota não está cancelada no SAP: confira e cancele a nota no SAP.";
+
+    /// <summary>
+    /// Texto anterior de <see cref="InvOneOnlyCancelledMessage"/>, ainda gravado em documentos antigos: continua
+    /// reconhecido pela limpeza e pela prioridade (<see cref="SapInvoicePendencies"/>).
+    /// </summary>
+    public const string LegacyInvOneOnlyCancelledMessage =
         "O InvOne indica a NF-e cancelada, mas a nota não está cancelada no SAP: confira e cancele a nota no SAP.";
+
+    /// <summary>Pendência "cancelada só no add-on", no texto atual ou no anterior (comparação pelo texto exato).</summary>
+    public static bool IsAddonOnlyCancelledPendency(string? reason) =>
+        reason is InvOneOnlyCancelledMessage or LegacyInvOneOnlyCancelledMessage;
 
     /// <summary>Motivo do cancelamento da NF-e gravado quando a sincronização acompanha a nota cancelada no SAP.</summary>
     public const string CancelledInSapReason = "Cancelada no SAP";
@@ -150,14 +162,14 @@ public class SapInvoiceSyncService(
 
     /// <summary>
     /// Leitura do SAP e do add-on: <paramref name="Infos"/> (linha única, a de sempre) para o vínculo antigo e
-    /// <paramref name="AllInfos"/> (todas as linhas) para o documento emitido pelo Siagro. <paramref name="Queried"/>: as
-    /// invoices perguntadas ao add-on (com a fonte por nota, nem todas); a ausente dele não tem situação lida.
+    /// <paramref name="AllInfos"/> (todas as linhas) para o documento emitido pelo Siagro. Só a invoice presente nelas teve
+    /// resposta do add-on: a não perguntada (fonte por nota, fora da janela) e a perguntada sem resposta (503, timeout,
+    /// entidade não resolvida) ficam de fora.
     /// </summary>
     private sealed record SapRead(
         Dictionary<int, SapInvoiceStatus> Rows,
         Dictionary<int, SapFiscalDocumentInfo> Infos,
-        Dictionary<int, IReadOnlyList<SapFiscalDocumentInfo>> AllInfos,
-        HashSet<int> Queried);
+        Dictionary<int, IReadOnlyList<SapFiscalDocumentInfo>> AllInfos);
 
     /// <summary>Documento emitido pelo Siagro com esboço ainda não efetivado em nota.</summary>
     private sealed record DraftOnlyInvoice(Guid Key, int DraftEntry);
@@ -397,7 +409,7 @@ public class SapInvoiceSyncService(
             }
         }
 
-        return new SapRead(sapRows, infos, allInfos, queried);
+        return new SapRead(sapRows, infos, allInfos);
     }
 
     /// <summary>
@@ -499,7 +511,7 @@ public class SapInvoiceSyncService(
         if (item.DraftEntry is not null)
         {
             await SyncIssuedAsync(item, row, read.AllInfos.GetValueOrDefault(item.DocEntry) ?? [],
-                read.Queried.Contains(item.DocEntry), ct);
+                read.AllInfos.ContainsKey(item.DocEntry), ct);
             return;
         }
 
@@ -844,10 +856,11 @@ public class SapInvoiceSyncService(
     /// Cancelamento automático só com OINV.CANCELED = 'Y' (base da própria empresa). Cancelada só no InvOne vira
     /// pendência para conferir no SAP (R15): a empresa de teste é cópia da de produção, mesma chave inclusive.
     /// </remarks>
-    /// <param name="queried">O add-on foi perguntado por esta invoice. A não perguntada (fonte por nota, fora da janela)
-    /// não é "o add-on deixou de indicar cancelada": a pendência do InvOne fica.</param>
+    /// <param name="answered">O add-on RESPONDEU por esta invoice. A não perguntada (fonte por nota, fora da janela) e a
+    /// perguntada sem resposta (503, timeout, entidade não resolvida) não são "o add-on deixou de indicar cancelada": a
+    /// pendência fica.</param>
     private async Task SyncIssuedAsync(LinkedInvoice item, SapInvoiceStatus row, IReadOnlyList<SapFiscalDocumentInfo> infos,
-        bool queried, CancellationToken ct)
+        bool answered, CancellationToken ct)
     {
         // Cancelada no SAP: em qualquer NfeStatus. OINV é da base certa (filial conferida em SyncOneAsync).
         if (row.Canceled == "Y")
@@ -896,10 +909,10 @@ public class SapInvoiceSyncService(
             if (item.PendingReason is null)
                 await MarkCancelPendingAsync(item.Key, InvOneOnlyCancelledMessage, ct);
         }
-        else if (queried && item.PendingReason == InvOneOnlyCancelledMessage)
+        else if (answered && IsAddonOnlyCancelledPendency(item.PendingReason))
         {
-            // A condição sumiu (o InvOne deixou de indicar cancelada): a pendência some junto.
-            await RunInCompanyScopeAsync(sp => ClearPendencyAsync(sp, item.Key, InvOneOnlyCancelledMessage, ct));
+            // A condição sumiu (o add-on deixou de indicar cancelada): a pendência some junto.
+            await RunInCompanyScopeAsync(sp => ClearPendencyAsync(sp, item.Key, item.PendingReason!, ct));
         }
     }
 
