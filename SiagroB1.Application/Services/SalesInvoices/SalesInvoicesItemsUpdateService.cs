@@ -134,14 +134,16 @@ public class SalesInvoicesItemsUpdateService(
 
             var stored = await db.Context.SalesInvoices.AsNoTracking()
                 .Where(i => i.Key == existingEntity.SalesInvoiceKey)
-                .Select(i => new { i.NfeStatus, i.InvoiceStatus, i.InvoiceType, i.BranchCode, i.SapDocEntry, i.ShipmentLoadKey, i.TaxDocumentKind, i.IsNfeReturn })
+                .Select(i => new { i.NfeStatus, i.InvoiceStatus, i.InvoiceType, i.BranchCode, i.SapDocEntry, i.ShipmentLoadKey, i.TaxDocumentKind, i.IsNfeReturn, i.NfeStatusReason })
                 .FirstOrDefaultAsync();
             var confirmedFrozen = stored is not null && SalesInvoiceNfeLock.IsConfirmedFrozen(
                 stored.InvoiceStatus, stored.InvoiceType, await taxApply.IsNfeFlowActiveAsync(
                     stored.BranchCode, stored.ShipmentLoadKey, stored.InvoiceType, stored.TaxDocumentKind, stored.IsNfeReturn));
             SalesInvoiceNfeLock.EnsureItemEditable(
                 stored?.NfeStatus ?? NfeStatus.None, db.Context.Entry(existingEntity), confirmedFrozen,
-                sapLinked: stored?.SapDocEntry is not null);
+                sapLinked: stored?.SapDocEntry is not null,
+                siagroCancellationRequested: stored is not null
+                                             && SalesInvoiceNfeLock.IsSiagroCancellationRequested(stored.SapDocEntry, stored.NfeStatusReason));
 
             await ApplyTaxLockAsync(existingEntity);
 
