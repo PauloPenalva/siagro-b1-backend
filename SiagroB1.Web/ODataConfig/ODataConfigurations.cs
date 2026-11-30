@@ -715,8 +715,15 @@ public static class ODataConfigurations
 
         var salesInvoicesIssueNfe = modelBuilder.Action("SalesInvoicesIssueNfe");
         salesInvoicesIssueNfe.Parameter<Guid>("Key");
-        salesInvoicesIssueNfe.Parameter<int>("Series");
+        // Opcional desde GAC-1226 parte B: em SAPB1 a série vem da sequência do SAP; o controller a exige em STANDALONE.
+        salesInvoicesIssueNfe.Parameter<int>("Series").Optional();
         salesInvoicesIssueNfe.Returns<NfeIssueOutcomeDto>();
+
+        // "Atualizar situação" (GAC-1226 parte B, SAPB1): a sincronização com o SAP só deste documento; mesmo desfecho
+        // do "Transmitir NF-e".
+        var salesInvoicesRefreshSapStatus = modelBuilder.Action("SalesInvoicesRefreshSapStatus");
+        salesInvoicesRefreshSapStatus.Parameter<Guid>("Key");
+        salesInvoicesRefreshSapStatus.Returns<NfeIssueOutcomeDto>();
 
         var salesInvoicesConsultNfe = modelBuilder.Action("SalesInvoicesConsultNfe");
         salesInvoicesConsultNfe.Parameter<Guid>("Key");
@@ -1620,6 +1627,8 @@ public static class ODataConfigurations
         // devolve 400 sem nomear o campo.
         shipmentLoadsCreate.Parameter<double>("FreightPrice").Optional();
         shipmentLoadsCreate.Parameter<string>("Comments").Optional();
+        // GAC-1226 parte B: placas das carretas, texto livre (até 60). Ausente no update mantém o gravado.
+        shipmentLoadsCreate.Parameter<string>("TrailerPlates").Optional();
         shipmentLoadsCreate.Returns<IActionResult>();
 
         var shipmentLoadsUpdate = modelBuilder.Action("ShipmentLoadsUpdate");
@@ -1641,6 +1650,8 @@ public static class ODataConfigurations
         shipmentLoadsUpdate.Parameter<bool>("HasExcess").Optional();
         shipmentLoadsUpdate.Parameter<double>("FreightPrice").Optional();
         shipmentLoadsUpdate.Parameter<string>("Comments").Optional();
+        // GAC-1226 parte B: placas das carretas, texto livre (até 60). Ausente no update mantém o gravado.
+        shipmentLoadsUpdate.Parameter<string>("TrailerPlates").Optional();
         shipmentLoadsUpdate.Returns<IActionResult>();
 
         var shipmentLoadsAttach = modelBuilder.Action("ShipmentLoadsAttachTransactions");
@@ -2127,6 +2138,28 @@ public static class ODataConfigurations
         var taxCalculationIsActive = modelBuilder.Function("TaxCalculationIsActive");
         taxCalculationIsActive.Parameter<string>("BranchCode");
         taxCalculationIsActive.Returns<bool>();
+
+        // Emissão de NF-e pelo fluxo do Siagro (vale também em SAPB1; difere do portão de tributos).
+        var nfeIssuanceIsActive = modelBuilder.Function("NfeIssuanceIsActive");
+        nfeIssuanceIsActive.Parameter<string>("BranchCode");
+        nfeIssuanceIsActive.Returns<bool>();
+
+        // Listas do SAP para a filial (sequência de NF e depósito); só SAPB1.
+        modelBuilder.ComplexType<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
+        // Condições de pagamento para o complemento fiscal, nos dois modos (local ou OCTG do SAP).
+        modelBuilder.Function("PaymentConditionOptions").ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
+        modelBuilder.Function("SapNfSequences").ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
+        var sapNfSequencesOfBranch = modelBuilder.Function("SapNfSequencesOfBranch");
+        sapNfSequencesOfBranch.Parameter<string>("BranchCode");
+        sapNfSequencesOfBranch.ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
+        var sapWarehouses = modelBuilder.Function("SapWarehouses");
+        sapWarehouses.Parameter<string>("BranchCode");
+        sapWarehouses.ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
+
+        // Último erro do SAP no documento de saída (faixa da tela; vazio em STANDALONE). GAC-1226 parte B.
+        var salesInvoicesSapLastError = modelBuilder.Function("SalesInvoicesSapLastError");
+        salesInvoicesSapLastError.Parameter<Guid>("Key");
+        salesInvoicesSapLastError.Returns<string>();
 
         // Prévia do CFOP para a tela; a gravação continua sendo do serviço de criação.
         var salesInvoicesResolveCfop = modelBuilder.Function("SalesInvoicesResolveCfop");

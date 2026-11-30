@@ -26,7 +26,8 @@ public class SalesInvoicesTaxApplyService(
     TaxCalculationGate gate,
     IUsage usageService,
     IBusinessPartnerService businessPartnerService,
-    IbsCbsRatesService ibsCbsRatesService)
+    IbsCbsRatesService ibsCbsRatesService,
+    NfeIssuanceGate? issuanceGate = null)
 {
     private readonly TaxLineCalculator _lines = new(db, ibsCbsRatesService);
 
@@ -36,6 +37,16 @@ public class SalesInvoicesTaxApplyService(
 
     /// <summary>Só a regra da filial, sem olhar o tipo do documento — para quem decide pelo valor GRAVADO.</summary>
     public Task<bool> IsBranchActiveAsync(string? branchCode) => gate.IsActiveAsync(branchCode);
+
+    /// <summary>
+    /// "Este documento segue o fluxo de NF-e do Siagro?" — pelos valores GRAVADOS, para quem trava o confirmado. Pelo
+    /// portão de emissão (em SAPB1 só o documento de carga); sem ele, cai no de imposto, como sempre foi.
+    /// </summary>
+    public Task<bool> IsNfeFlowActiveAsync(
+        string? branchCode, Guid? shipmentLoadKey, SalesInvoiceType type, TaxDocumentKind kind, bool isNfeReturn) =>
+        issuanceGate is null
+            ? gate.IsActiveAsync(branchCode)
+            : issuanceGate.IsActiveForDocumentAsync(branchCode, shipmentLoadKey, type, kind, isNfeReturn);
 
     /// <summary>Devolução criada pelo "Devolver" da venda: sai com NF-e própria de entrada (spec §7).</summary>
     public static bool IsOwnNfeReturn(SalesInvoice invoice) =>

@@ -16,6 +16,7 @@ public class SecretMaskerTests
 
     [Theory]
     [InlineData("Email:Password")]
+    [InlineData("SAPB1:Password")]
     [InlineData("Nfe:CertificateKey")]
     [InlineData("Notifications:WhatsApp:Token")]
     [InlineData("Signature:D4Sign:WebhookSecret")]

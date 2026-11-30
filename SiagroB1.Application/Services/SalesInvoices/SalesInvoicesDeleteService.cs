@@ -14,12 +14,17 @@ namespace SiagroB1.Application.Services.SalesInvoices;
 public class SalesInvoicesDeleteService(
     IUnitOfWork db,
     ShipmentLoadsBalanceHookService loadHook,
-    ILogger<SalesInvoicesDeleteService> logger)
+    ILogger<SalesInvoicesDeleteService> logger,
+    ISalesInvoiceErpDraft? erpDraft = null)
 {
     public async Task<bool> ExecuteAsync(Guid key, string userName)
     {
         return await DeleteAsyncWithTransaction(key, userName, async entity =>
         {
+            // GAC-1226 parte B: nota emitida pelo Siagro que já existe no SAP. Antes do teste de Pendente, para a
+            // mensagem apontar o SAP.
+            SalesInvoiceNfeLock.EnsureNoSapIssuedInvoice(entity);
+
             if (entity.InvoiceStatus != InvoiceStatus.Pending)
                 throw new ApplicationException($"Entity {nameof(entity)} with ID {entity.Key} is not pending.");
 
@@ -113,6 +118,14 @@ public class SalesInvoicesDeleteService(
                 excludedInvoiceKeys: [entity.Key]);
 
             await db.SaveChangesAsync();
+
+            // Esboço da nota no SAP (GAC-1226 parte B): o documento Pendente normalmente já não tem (o estorno apagou);
+            // defensivo, por último e antes do commit — falha do SAP desfaz a exclusão. A entidade já saiu do
+            // contexto: limpar o SapDraftEntry nela não grava nada. Os pedidos em SAP_DOCUMENT_REQUESTS ficam como
+            // histórico (sem FK de propósito).
+            if (erpDraft is not null)
+                await erpDraft.DeleteAsync(entity, userName);
+
             await db.CommitAsync();
             return true;
         }

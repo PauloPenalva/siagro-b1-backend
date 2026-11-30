@@ -125,4 +125,33 @@ public class SalesInvoiceSapLinkLockTests
 
         Assert.Equal("novo comentário", invoice.Comments);
     }
+
+    [Fact]
+    public void Creation_never_starts_with_a_sap_draft()
+    {
+        var invoice = new SalesInvoice { CardCode = "C1", SapDraftEntry = 131416 };
+
+        SalesInvoiceNfeLock.ResetIssuanceFields(invoice);
+
+        Assert.Null(invoice.SapDraftEntry);
+    }
+
+    [Fact]
+    public async Task Patch_cannot_write_the_sap_draft_entry()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var invoice = new SalesInvoice
+        {
+            Key = Guid.NewGuid(), CardCode = "C1", BranchCode = "01", InvoiceStatus = InvoiceStatus.Pending,
+            SapDraftEntry = 131416,
+        };
+        db.Context.SalesInvoices.Add(invoice);
+        await db.SaveChangesAsync();
+
+        invoice.SapDraftEntry = 999;
+        var entry = db.Context.Entry(invoice);
+        SalesInvoiceNfeLock.RestoreIssuanceFields(entry);
+
+        Assert.Equal(131416, entry.Property(nameof(SalesInvoice.SapDraftEntry)).CurrentValue);
+    }
 }

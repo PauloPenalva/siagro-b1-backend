@@ -469,4 +469,96 @@ public class SalesInvoiceNfeLockTests
         Assert.Equal(TaxDocumentKind.Other,
             (await db.Context.SalesInvoices.AsNoTracking().SingleAsync(i => i.Key == invoice.Key)).TaxDocumentKind);
     }
+
+    // --- GAC-1226 Parte B: em SAPB1 o confirmado só trava no documento de carga de filial vinculada ao SAP ---
+
+    private static async Task<(UnitOfWork Db, SalesInvoice Invoice)> SeedSapb1ConfirmedAsync(bool onLoad)
+    {
+        var (db, invoice) = await SeedAsync(NfeStatus.None, InvoiceStatus.Confirmed);
+        db.Context.Branchs.Add(new Branch
+        {
+            Code = "01", BranchName = "MATRIZ", StateCode = "SP", TaxRegime = TaxRegime.Normal, IssuesNfe = true,
+            SapNfSequenceCode = 44, SapWarehouseCode = "02",
+        });
+        invoice.ShipmentLoadKey = onLoad ? Guid.NewGuid() : null;
+        await db.SaveChangesAsync();
+        return (db, invoice);
+    }
+
+    private static SalesInvoicesUpdateService Sapb1HeaderUpdate(UnitOfWork db) =>
+        new(db, new FakeBusinessPartnerService(names: new() { ["C1"] = "CLIENTE" }),
+            TaxTestServices.Apply(db, new FakeBusinessPartnerService(), "SAPB1", withIssuanceGate: true),
+            TaxTestServices.InactiveFiscalComplement(db), NullLogger<SalesInvoicesUpdateService>.Instance);
+
+    [Fact]
+    public async Task Sapb1_confirmed_load_document_in_a_linked_branch_is_frozen()
+    {
+        var (db, invoice) = await SeedSapb1ConfirmedAsync(onLoad: true);
+        var changed = new SalesInvoice
+        {
+            Key = invoice.Key, CardCode = "C1", BranchCode = "01", InvoiceStatus = InvoiceStatus.Confirmed,
+            ShipmentLoadKey = invoice.ShipmentLoadKey, InvoiceDate = invoice.InvoiceDate, TaxPayerComments = "novo texto",
+        };
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Sapb1HeaderUpdate(db).ExecuteAsync(invoice.Key, changed, "tester"));
+
+        Assert.Equal(SalesInvoiceNfeLock.ConfirmedMessage, e.Message);
+    }
+
+    [Fact]
+    public async Task Sapb1_confirmed_loose_document_stays_editable()
+    {
+        var (db, invoice) = await SeedSapb1ConfirmedAsync(onLoad: false);
+        var changed = new SalesInvoice
+        {
+            Key = invoice.Key, CardCode = "C1", BranchCode = "01", InvoiceStatus = InvoiceStatus.Confirmed,
+            InvoiceDate = invoice.InvoiceDate, TaxPayerComments = "novo texto",
+        };
+
+        await Sapb1HeaderUpdate(db).ExecuteAsync(invoice.Key, changed, "tester");
+
+        Assert.Equal("novo texto", (await db.Context.SalesInvoices.AsNoTracking().SingleAsync()).TaxPayerComments);
+    }
+
+    // Em produção o portão de emissão é injetado: os testes acima de SAPB1/STANDALONE com o portão nulo só cobrem o fallback.
+
+    [Fact]
+    public async Task Standalone_confirmed_document_is_frozen_with_the_real_gate_injected()
+    {
+        var (db, invoice) = await SeedAsync(NfeStatus.None, InvoiceStatus.Confirmed);
+        db.Context.Branchs.Add(new Branch
+        {
+            Code = "01", BranchName = "MATRIZ", StateCode = "SP", TaxRegime = TaxRegime.Normal, IssuesNfe = true,
+        });
+        await db.SaveChangesAsync();
+        var changed = new SalesInvoice
+        {
+            Key = invoice.Key, CardCode = "C1", BranchCode = "01", InvoiceStatus = InvoiceStatus.Confirmed,
+            InvoiceDate = invoice.InvoiceDate, TaxPayerComments = "novo texto",
+        };
+        var service = new SalesInvoicesUpdateService(db, new FakeBusinessPartnerService(names: new() { ["C1"] = "CLIENTE" }),
+            TaxTestServices.Apply(db, new FakeBusinessPartnerService(), "STANDALONE", withIssuanceGate: true),
+            TaxTestServices.InactiveFiscalComplement(db), NullLogger<SalesInvoicesUpdateService>.Instance);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => service.ExecuteAsync(invoice.Key, changed, "tester"));
+
+        Assert.Equal(SalesInvoiceNfeLock.ConfirmedMessage, e.Message);
+    }
+
+    [Fact]
+    public async Task Sapb1_confirmed_load_document_refuses_a_new_line()
+    {
+        var (db, invoice) = await SeedSapb1ConfirmedAsync(onLoad: true);
+        var service = new SalesInvoicesItemsCreateService(db, new FakeItemService(new Dictionary<string, string> { ["SOJA"] = "SOJA" }),
+            TaxTestServices.Apply(db, new FakeBusinessPartnerService(), "SAPB1", withIssuanceGate: true),
+            TaxTestServices.InactiveFiscalComplement(db), NullLogger<SalesInvoicesItemsCreateService>.Instance);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => service.ExecuteAsync(
+            new SalesInvoiceItem
+            {
+                Key = Guid.NewGuid(), SalesInvoiceKey = invoice.Key, ItemCode = "SOJA", UnitOfMeasureCode = "KG", Quantity = 1m, UnitPrice = 1m,
+            }, "tester"));
+
+        Assert.Equal(SalesInvoiceNfeLock.ConfirmedMessage, e.Message);
+    }
 }

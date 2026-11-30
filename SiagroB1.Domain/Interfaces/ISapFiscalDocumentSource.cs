@@ -1,7 +1,14 @@
 namespace SiagroB1.Domain.Interfaces;
 
 /// <summary>Situação fiscal de uma A/R Invoice do SAP, vinda do add-on fiscal do cliente.</summary>
-public record SapFiscalDocumentInfo(int DocEntry, string? AccessKey, bool Authorized, bool Cancelled, string? Protocol);
+/// <param name="Rejected">Rejeitada, denegada ou com erro na SEFAZ (GAC-1226 parte B). Só a fonte que conhece o código
+/// de rejeição do add-on preenche; padrão: não rejeitada.</param>
+/// <param name="StatusReason">Motivo/mensagem do add-on para a situação, quando a fonte o conhece.</param>
+/// <param name="AuthorizedAt">Data/hora da autorização, quando a fonte a conhece.</param>
+/// <param name="CompanyScoped">A linha foi escolhida pela empresa do add-on ligada ao banco do SAP do Siagro (InvOne:
+/// SettingCompany), não pela regra antiga da filial: o par (empresa, DocEntry) identifica a nota mesmo sem chave.</param>
+public record SapFiscalDocumentInfo(int DocEntry, string? AccessKey, bool Authorized, bool Cancelled, string? Protocol,
+    bool Rejected = false, string? StatusReason = null, DateTime? AuthorizedAt = null, bool CompanyScoped = false);
 
 /// <summary>Invoice a consultar: DocEntry mais a filial (OINV.BPLId) que a identifica no add-on.</summary>
 public record SapInvoiceRef(int DocEntry, int? BranchId);
@@ -16,6 +23,15 @@ public interface ISapFiscalDocumentSource
     bool IsAvailable { get; }
 
     Task<IReadOnlyDictionary<int, SapFiscalDocumentInfo>> GetForInvoicesAsync(
+        IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default);
+
+    /// <summary>
+    /// TODAS as linhas do add-on de cada invoice (DocEntry + filial), sem escolher uma (GAC-1226 parte B): o banco do
+    /// add-on pode ser compartilhado entre empresas do SAP com o mesmo DocEntry, e quem chama escolhe a linha cuja chave
+    /// é a da sua nota. Sem implementação padrão de propósito: cair na linha única escolhida pela fonte esconderia a
+    /// linha desta nota atrás da autorizada de outra empresa.
+    /// </summary>
+    Task<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>> GetAllForInvoicesAsync(
         IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default);
 
     /// <summary>

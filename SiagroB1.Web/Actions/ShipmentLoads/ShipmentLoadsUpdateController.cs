@@ -51,11 +51,13 @@ public class ShipmentLoadsUpdateController(
                 HasExcess = ShipmentLoadsCreateController.Flag(parameters, "HasExcess"),
                 FreightPrice = ShipmentLoadsCreateController.Money(parameters, "FreightPrice"),
                 Comments = ShipmentLoadsCreateController.Text(parameters, "Comments"),
+                TrailerPlates = ShipmentLoadsCreateController.Text(parameters, "TrailerPlates"),
             };
 
             var userName = User.Identity?.Name ?? "Unknown";
 
-            var load = await updateService.ExecuteAsync(input, userName);
+            var load = await updateService.ExecuteAsync(
+                input, userName, trailerPlatesProvided: parameters.ContainsKey("TrailerPlates"));
 
             return Ok(new { load.Key, load.Code });
         }

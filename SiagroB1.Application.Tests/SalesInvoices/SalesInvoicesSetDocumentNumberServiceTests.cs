@@ -2,6 +2,7 @@ using SiagroB1.Application.Services.SalesInvoices;
 using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
+using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
 
 namespace SiagroB1.Application.Tests.SalesInvoices;
@@ -304,5 +305,24 @@ public class SalesInvoicesSetDocumentNumberServiceTests
         await Service().ExecuteAsync(invoice.Key, "123456", "1", Chave, "joao");
 
         Assert.Empty(LogsOf(invoice.Key));
+    }
+
+    /// <summary>
+    /// GAC-1226 parte B: documento emitido pelo Siagro em SAPB1 (com esboço no SAP) recebe número, série e chave
+    /// do SAP, em qualquer situação. "Informar Nota Fiscal" não sobrescreve.
+    /// </summary>
+    [Fact]
+    public async Task Set_document_number_refuses_a_document_issued_by_siagro()
+    {
+        var invoice = await SeedInvoiceAsync();
+        invoice.SapDraftEntry = 131416;
+        await _db.Context.SaveChangesAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            Service().ExecuteAsync(invoice.Key, "123456", "1", Chave, "joao"));
+
+        Assert.Equal("Número, série e chave deste documento vêm do SAP: ele foi emitido pelo Siagro.", e.Message);
+        var saved = _db.Context.SalesInvoices.Single(i => i.Key == invoice.Key);
+        Assert.Null(saved.TaxDocumentNumber);
     }
 }

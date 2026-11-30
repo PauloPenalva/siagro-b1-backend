@@ -59,6 +59,7 @@ public class ShipmentLoadsCreateController(
                 HasExcess = Flag(parameters, "HasExcess"),
                 FreightPrice = Money(parameters, "FreightPrice"),
                 Comments = Text(parameters, "Comments"),
+                TrailerPlates = Text(parameters, "TrailerPlates"),
                 LoadType = LoadTypeOf(parameters),
             };
 

@@ -75,6 +75,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ICostCenterService, Application.Services.SAP.CostCenterService>();
         services.AddScoped<ILedgerAccountService, Application.Services.SAP.LedgerAccountService>();
         services.AddScoped<IUsage, Application.Services.SAP.UsageService>();
+        services.AddScoped<IPaymentConditionLookup, Application.Services.SAP.SapPaymentConditionLookup>();
 
         return services;
     }
@@ -91,6 +92,11 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ICostCenterService, Application.Services.CostCenterService>();
         services.AddScoped<ILedgerAccountService, Application.Services.LedgerAccountService>();
         services.AddScoped<IUsage, Application.Services.UsageService>();
+        services.AddScoped<IPaymentConditionLookup, Application.Services.PaymentConditions.LocalPaymentConditionLookup>();
+        // Sem ERP: o documento de saída não tem esboço de nota em lugar nenhum (GAC-1226 parte B).
+        services.AddScoped<Application.Services.SalesInvoices.ISalesInvoiceErpDraft, Application.Services.SalesInvoices.NullSalesInvoiceErpDraft>();
+        // "Transmitir NF-e": o Siagro assina e envia à SEFAZ (GAC-1226 parte B; em SAPB1, efetiva o esboço no SAP).
+        services.AddScoped<Application.Services.Nfe.ISalesInvoiceNfeIssuer, Application.Services.Nfe.SefazSalesInvoiceNfeIssuer>();
 
         return services;
     }
@@ -582,6 +588,7 @@ public static class ServiceCollectionExtensions
         // Sem estado: uma instância serve a todos (a configuração da Zeus é criada por chamada).
         services.AddSingleton<INfeSefazClient, ZeusNfeSefazClient>();
         services.AddScoped<TaxCalculationGate>();
+        services.AddScoped<NfeIssuanceGate>();
         services.AddScoped<SalesInvoicesTaxApplyService>();
         services.AddScoped<SalesInvoicesFiscalComplementApplier>();
         services.AddScoped<PurchaseInvoicesTaxApplyService>();
@@ -634,6 +641,7 @@ public static class ServiceCollectionExtensions
 
         // shipment billing
         services.AddScoped<ShipmentBillingCreateSalesInvoiceService>();
+        services.AddScoped<SalesInvoiceLoadRemarksService>();
         services.AddScoped<ShipmentBillingTransactionGuardService>();
         services.AddScoped<ShippingTransactionsReverseService>();
         services.AddScoped<ShippingTransactionsChangeReleaseService>();

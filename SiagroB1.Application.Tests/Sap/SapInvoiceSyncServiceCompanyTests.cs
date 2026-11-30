@@ -72,6 +72,11 @@ public class SapInvoiceSyncServiceCompanyTests : IDisposable
         public Task<IReadOnlyDictionary<int, SapFiscalDocumentInfo>> GetForInvoicesAsync(
             IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default) =>
             Task.FromResult<IReadOnlyDictionary<int, SapFiscalDocumentInfo>>(new Dictionary<int, SapFiscalDocumentInfo>());
+
+        public Task<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>> GetAllForInvoicesAsync(
+            IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>>(
+                new Dictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>());
     }
 
     private static AppDbContext Open(string db) => new(TestDb.Options(db));

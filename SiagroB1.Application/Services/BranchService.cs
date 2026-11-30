@@ -1,6 +1,8 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using SiagroB1.Infra;
+using SiagroB1.Infra.Sap;
+using SiagroB1.Application.Services.SAP;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
@@ -9,7 +11,11 @@ using SiagroB1.Infra.Context;
 
 namespace SiagroB1.Application.Services;
 
-public class BranchService(AppDbContext context, IConfiguration configuration) : IBranchService
+public class BranchService(
+    AppDbContext context,
+    IConfiguration configuration,
+    SapServiceLayerOptions? serviceLayer = null,
+    SapIssuanceLookupService? lookups = null) : IBranchService
 {
     public async Task<Branch> CreateAsync(Branch entity)
     {
@@ -23,6 +29,7 @@ public class BranchService(AppDbContext context, IConfiguration configuration) :
 
         ValidatePisCofinsRegime(entity);
         ValidateNfeIssuance(entity);
+        await ValidateSapIssuanceAsync(entity);
         await ValidateThirdPartyReturnUsageAsync(entity);
         await ValidateIssuerFieldsAsync(entity);
 
@@ -63,6 +70,7 @@ public class BranchService(AppDbContext context, IConfiguration configuration) :
     {
         ValidatePisCofinsRegime(entity);
         ValidateNfeIssuance(entity);
+        await ValidateSapIssuanceAsync(entity, isUpdate: true);
         await ValidateThirdPartyReturnUsageAsync(entity);
         await ValidateIssuerFieldsAsync(entity);
 
@@ -100,6 +108,53 @@ public class BranchService(AppDbContext context, IConfiguration configuration) :
         if (entity.TaxRegime is null || string.IsNullOrWhiteSpace(entity.StateCode))
             throw new DefaultException(
                 "Para emitir NF-e pelo Siagro, informe o regime tributário e a UF da filial.");
+    }
+
+    /// <summary>
+    /// Em SAPB1, com a chave ligada, a filial precisa de sequência de NF e depósito que existam no SAP
+    /// (alimentam o esboço criado pela Service Layer) e a gravação no SAP precisa estar liberada.
+    /// Serviço não registrado conta como não configurado: nunca pula a validação em silêncio.
+    /// </summary>
+    private async Task ValidateSapIssuanceAsync(Branch entity, bool isUpdate = false)
+    {
+        if (!entity.IssuesNfe || !ErpMode.IsSapB1(configuration))
+            return;
+
+        // Na alteração só valida quem mexe no estado de emissão pelo SAP (liga a chave ou troca sequência/
+        // depósito): filial antiga com a chave ligada e sem campos do SAP continua salvando o resto do cadastro,
+        // sem depender da Service Layer nem do banco do SAP. O estado salvo vem de consulta AsNoTracking por
+        // chave (estado do banco), pois a entidade recebida pode já estar rastreada com os valores novos.
+        if (isUpdate)
+        {
+            var stored = await context.Branchs.AsNoTracking()
+                .Where(b => b.Code == entity.Code)
+                .Select(b => new { b.IssuesNfe, b.SapNfSequenceCode, b.SapWarehouseCode })
+                .FirstOrDefaultAsync();
+
+            if (stored is { IssuesNfe: true }
+                && stored.SapNfSequenceCode == entity.SapNfSequenceCode
+                && string.Equals(stored.SapWarehouseCode, entity.SapWarehouseCode, StringComparison.Ordinal))
+                return;
+        }
+
+        if (serviceLayer is null || lookups is null)
+            throw new DefaultException("A integração com o SAP não está disponível para validar a emissão de NF-e pelo Siagro.");
+
+        if (serviceLayer.WriteBlockReason is { } reason)
+            throw new DefaultException(reason);
+
+        if (entity.SapNfSequenceCode is null || string.IsNullOrWhiteSpace(entity.SapWarehouseCode))
+            throw new DefaultException(
+                "Para emitir NF-e pelo Siagro com o SAP, informe a sequência de nota fiscal e o depósito do SAP.");
+
+        var sequenceCode = entity.SapNfSequenceCode.Value.ToString();
+        // Código numérico (BPLId): só as sequências da filial ou da empresa toda.
+        if (!(await lookups.NfSequencesAsync(entity.Code)).Any(s => s.Code == sequenceCode))
+            throw new DefaultException($"A sequência de nota fiscal {sequenceCode} não existe no SAP para a filial {entity.Code}.");
+
+        var warehouseCode = entity.SapWarehouseCode.Trim();
+        if (!(await lookups.WarehousesAsync(entity.Code)).Any(w => string.Equals(w.Code, warehouseCode, StringComparison.OrdinalIgnoreCase)))
+            throw new DefaultException($"O depósito {warehouseCode} não existe no SAP, está inativo ou não pertence à filial {entity.Code}.");
     }
 
     /// <summary>Regime de PIS/COFINS da filial precisa ser um valor conhecido do enum.</summary>

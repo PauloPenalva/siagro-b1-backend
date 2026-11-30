@@ -42,6 +42,11 @@ public class SapLinkableInvoicesServiceTests
         /// <summary>Finalidade por DocEntry; nulo = toda invoice pedida tem finalidade "1".</summary>
         public Dictionary<int, string>? Purposes { get; init; }
 
+        public Task<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>> GetAllForInvoicesAsync(
+            IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>>(
+                new Dictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>());
+
         public Task<IReadOnlyDictionary<int, SapFiscalDocumentInfo>> GetForInvoicesAsync(
             IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default)
         {
@@ -445,6 +450,10 @@ public class SapLinkableInvoicesServiceTests
         public Task<IReadOnlyDictionary<int, SapFiscalDocumentInfo>> GetForInvoicesAsync(
             IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default) =>
             throw failure;
+
+        public Task<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>> GetAllForInvoicesAsync(
+            IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default) =>
+            throw failure;
     }
 
     /// <summary>Add-on que lê a situação mas cai na hora de ler a finalidade.</summary>
@@ -456,6 +465,11 @@ public class SapLinkableInvoicesServiceTests
             IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default) =>
             Task.FromResult<IReadOnlyDictionary<int, SapFiscalDocumentInfo>>(
                 invoices.ToDictionary(i => i.DocEntry, i => new SapFiscalDocumentInfo(i.DocEntry, "K", true, false, "135")));
+
+        public Task<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>> GetAllForInvoicesAsync(
+            IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>>(
+                new Dictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>());
 
         public Task<IReadOnlyDictionary<int, string>> GetInvoicePurposesAsync(
             IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default) =>

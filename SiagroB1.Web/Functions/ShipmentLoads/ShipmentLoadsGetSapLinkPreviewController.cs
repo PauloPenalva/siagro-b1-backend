@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.OData.Routing.Controllers;
+using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Services.ShipmentLoads;
 using SiagroB1.Domain.Dtos;
 using SiagroB1.Domain.Exceptions;
@@ -15,12 +16,16 @@ public class ShipmentLoadsGetSapLinkPreviewController(IServiceProvider services)
     /// <summary>
     /// Rota declarada à mão, como todas as funções deste projeto: a forma não declarada toma 404.
     /// </summary>
+    #pragma warning disable CS0162 // código inalcançável: vínculo desligado, corpo mantido
     [HttpGet("odata/ShipmentLoadsGetSapLinkPreview(Key={key},SalesShipmentReleaseKey={salesShipmentReleaseKey},SapDocEntries={sapDocEntries})")]
     public async Task<ActionResult<SapLinkPreviewDto>> Get(
         [FromRoute] Guid key,
         [FromRoute] Guid salesShipmentReleaseKey,
         [FromRoute] string? sapDocEntries)
     {
+        if (!SapInvoiceLinkFeature.Enabled)
+            return BadRequest(SapInvoiceLinkFeature.DisabledMessage);
+
         // Resolvido sob demanda: só existe no ramo SAPB1 do Program.
         var service = services.GetService<ShipmentLoadsLinkSapInvoiceService>();
         if (service == null)
@@ -56,6 +61,7 @@ public class ShipmentLoadsGetSapLinkPreviewController(IServiceProvider services)
             return StatusCode(500, e.Message);
         }
     }
+    #pragma warning restore CS0162
 
     /// <summary>
     /// <c>SapDocEntries</c> chega como string OData (anulável e com as aspas): inteiros positivos separados por

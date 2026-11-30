@@ -11,9 +11,10 @@ namespace SiagroB1.Application.Services.SalesInvoices;
 /// <summary>
 /// Aplica o complemento fiscal do contrato ao documento de saída (spec 2026-10-07 §4.2). Só na filial que emite NF-e
 /// pelo Siagro, em documento Normal (não devolução), e só nas linhas com contrato. Natureza e condição do complemento
-/// SOBRESCREVEM o corpo: quem fatura não decide o fiscal (D6).
+/// SOBRESCREVEM o corpo: quem fatura não decide o fiscal (D6). Em SAPB1 o código da condição é o do SAP (pode ser
+/// negativo, como -1 "À Vista"): nada aqui o procura na tabela local.
 /// </summary>
-public class SalesInvoicesFiscalComplementApplier(IUnitOfWork db, TaxCalculationGate gate)
+public class SalesInvoicesFiscalComplementApplier(IUnitOfWork db, NfeIssuanceGate gate)
 {
     private const string Separator = " | ";
     private const int TaxPayerCommentsMaxLength = 5000;
@@ -143,7 +144,9 @@ public class SalesInvoicesFiscalComplementApplier(IUnitOfWork db, TaxCalculation
     private async Task<Resolved?> ResolveAsync(SalesInvoice invoice, List<Guid> keys)
     {
         if (!Applies(invoice)) return null;
-        if (keys.Count == 0 || !await gate.IsActiveAsync(invoice.BranchCode)) return null;
+        // Pelo portão de EMISSÃO: em SAPB1 só o documento de carga, Normal, NF-e, em filial vinculada ao SAP; o solto
+        // não recebe o complemento. Em STANDALONE o resultado é o do portão de imposto.
+        if (keys.Count == 0 || !await gate.IsActiveForDocumentAsync(invoice)) return null;
 
         var complements = await db.Context.SalesContractFiscalComplements.AsNoTracking()
             .Where(c => keys.Contains(c.SalesContractKey)).ToDictionaryAsync(c => c.SalesContractKey);

@@ -46,6 +46,72 @@ public class ServiceSettingsMapperTests
         Assert.Equal("http://192.168.1.144:55000", Str(edits, "Notifications:AppBaseUrl"));
     }
 
+    private static InstallSettings Sapb1WithServiceLayerLogin()
+    {
+        var s = Sapb1();
+        s.SapCompanyDb = "SBO_YOKOTOBI_PRD";
+        s.SapUserName = "manager";
+        s.SapPassword = "senha-sap";
+        s.SapAllowUntrustedCertificate = true;
+        return s;
+    }
+
+    [Fact]
+    public void ToEdits_Web_Sapb1_ServiceLayerLogin()
+    {
+        var edits = ServiceSettingsMapper.ToEdits(ServiceKind.Web, Sapb1WithServiceLayerLogin());
+
+        Assert.Equal("SBO_YOKOTOBI_PRD", Str(edits, "SAPB1:CompanyDB"));
+        Assert.Equal("manager", Str(edits, "SAPB1:UserName"));
+        Assert.Equal("senha-sap", Str(edits, "SAPB1:Password"));
+        Assert.True(edits["SAPB1:AllowUntrustedCertificate"]!.GetValue<bool>());
+    }
+
+    [Fact]
+    public void ToEdits_Web_Sapb1_ServiceLayerLoginOnlyOnTheWebService()
+    {
+        var gateway = ServiceSettingsMapper.ToEdits(ServiceKind.Gateway, Sapb1WithServiceLayerLogin());
+        var reports = ServiceSettingsMapper.ToEdits(ServiceKind.Reports, Sapb1WithServiceLayerLogin());
+
+        Assert.DoesNotContain(gateway.Keys, k => k.StartsWith("SAPB1:"));
+        Assert.DoesNotContain(reports.Keys, k => k.StartsWith("SAPB1:"));
+    }
+
+    [Fact]
+    public void ToEdits_Web_Sapb1_BlankServiceLayerLoginIsNotWritten()
+    {
+        // Sem login preenchido, a chave fica de fora e o assistente a oferece em "Configurações novas".
+        var edits = ServiceSettingsMapper.ToEdits(ServiceKind.Web, Sapb1());
+
+        Assert.DoesNotContain("SAPB1:CompanyDB", edits.Keys);
+        Assert.DoesNotContain("SAPB1:UserName", edits.Keys);
+        Assert.DoesNotContain("SAPB1:Password", edits.Keys);
+        Assert.DoesNotContain("SAPB1:AllowUntrustedCertificate", edits.Keys);
+    }
+
+    [Fact]
+    public void FromClientFiles_ReadsBackTheServiceLayerLogin()
+    {
+        var web = new JsonObject();
+        foreach (var (path, value) in ServiceSettingsMapper.ToEdits(ServiceKind.Web, Sapb1WithServiceLayerLogin()))
+        {
+            var parts = path.Split(':');
+            var node = web;
+            foreach (var part in parts[..^1])
+            {
+                node = (node[part] as JsonObject) ?? (JsonObject)(node[part] = new JsonObject());
+            }
+            node[parts[^1]] = value?.DeepClone();
+        }
+
+        var s = ServiceSettingsMapper.FromClientFiles(web, null, null);
+
+        Assert.Equal("SBO_YOKOTOBI_PRD", s.SapCompanyDb);
+        Assert.Equal("manager", s.SapUserName);
+        Assert.Equal("senha-sap", s.SapPassword);
+        Assert.True(s.SapAllowUntrustedCertificate);
+    }
+
     [Fact]
     public void ToEdits_Web_Standalone_OmitsSapKeys()
     {

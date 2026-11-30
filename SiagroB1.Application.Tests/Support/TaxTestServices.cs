@@ -20,10 +20,14 @@ public static class TaxTestServices
 
     public static TaxCalculationGate Gate(IUnitOfWork db, string? erp) => new(db, Config(erp));
 
+    /// <summary>Portão de emissão de NF-e (empresa padrão = a do contexto, para o SAPB1 valer).</summary>
+    public static NfeIssuanceGate IssuanceGate(IUnitOfWork db, string? erp) =>
+        new(db, Config(erp), new FakeCompanyContext("0001"), new FakeCompanyCatalog { DefaultCompanyCode = "0001" });
+
     public static SalesInvoicesTaxApplyService Apply(
-        UnitOfWork db, IBusinessPartnerService partners, string? erp = "STANDALONE") =>
+        UnitOfWork db, IBusinessPartnerService partners, string? erp = "STANDALONE", bool withIssuanceGate = false) =>
         new(db, Gate(db, erp), new UsageService(db, NullLogger<UsageService>.Instance), partners,
-            new IbsCbsRatesService(db));
+            new IbsCbsRatesService(db), withIssuanceGate ? IssuanceGate(db, erp) : null);
 
     /// <summary>Regra sempre inativa (modo SAPB1) — para os testes antigos, que não exercitam a tributação.</summary>
     public static SalesInvoicesTaxApplyService InactiveApply(UnitOfWork db) =>
@@ -31,7 +35,7 @@ public static class TaxTestServices
 
     /// <summary>Complemento fiscal do contrato aplicado no faturamento (spec 2026-10-07 §4.2).</summary>
     public static SalesInvoicesFiscalComplementApplier FiscalComplement(UnitOfWork db, string? erp = "STANDALONE") =>
-        new(db, Gate(db, erp));
+        new(db, IssuanceGate(db, erp));
 
     /// <summary>Complemento fiscal sempre inativo (modo SAPB1) — para os testes que não exercitam o complemento.</summary>
     public static SalesInvoicesFiscalComplementApplier InactiveFiscalComplement(UnitOfWork db) =>

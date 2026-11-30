@@ -8,8 +8,9 @@ namespace SiagroB1.Application.Services.SalesInvoices;
 
 /// <summary>
 /// Travas do documento de saída com NF-e STANDALONE (spec §9.4 + decisão P11). Todas agem pelo
-/// <see cref="SalesInvoice.NfeStatus"/>, que fica <c>None</c> para sempre na Yokotobi (SAPB1) e na
-/// MH Agro (chave desligada) — por isso nenhuma delas muda o comportamento dessas bases.
+/// <see cref="SalesInvoice.NfeStatus"/>, que fica <c>None</c> para sempre na MH Agro (chave desligada) e, em SAPB1, nos
+/// documentos que não são emitidos pelo Siagro no SAP — esses seguem como antes. Em SAPB1, o documento de filial ligada
+/// ao envio ao SAP (GAC-1226 parte B) ganha NfeStatus pela nota do SAP e passa pelas travas.
 /// </summary>
 public static class SalesInvoiceNfeLock
 {
@@ -54,7 +55,7 @@ public static class SalesInvoiceNfeLock
     [
         nameof(SalesInvoice.SapDocEntry), nameof(SalesInvoice.SapDocNum), nameof(SalesInvoice.SapCancelPending),
         nameof(SalesInvoice.SapCancelPendingReason), nameof(SalesInvoice.SapCancelDetectedAt),
-        nameof(SalesInvoice.SapLinkType),
+        nameof(SalesInvoice.SapLinkType), nameof(SalesInvoice.SapDraftEntry),
     ];
 
     /// <summary>Gravado com vínculo a uma invoice de venda do SAP.</summary>
@@ -86,12 +87,18 @@ public static class SalesInvoiceNfeLock
 
     public const string ConfirmedMessage = "Documento confirmado: estorne a confirmação para alterar.";
 
+    public const string SapIssuedInvoiceMessage =
+        "A nota fiscal deste documento já existe no SAP: cancele a nota no SAP e o Siagro acompanha pela sincronização.";
+
+    public const string SiagroIssuedTaxDocumentMessage =
+        "Número, série e chave deste documento vêm do SAP: ele foi emitido pelo Siagro.";
+
     /// <summary>
     /// Confirmar e depois transmitir (spec 2026-10-06): com a regra da NF-e ativa, o documento Normal GRAVADO como
     /// Confirmado já baixou o contrato e é dele que a NF-e sai — até a transmissão, o que vai para o XML só muda
     /// estornando a confirmação. A devolução própria fica Pendente até autorizar, então nunca cai aqui.
-    /// <paramref name="gateActive"/> é a regra da filial gravada: false na Yokotobi (SAPB1) e na MH Agro, que seguem
-    /// editando o confirmado como antes.
+    /// <paramref name="gateActive"/> é a regra da filial gravada: false na MH Agro e, em SAPB1, nas filiais desligadas do
+    /// envio da nota ao SAP (GAC-1226 parte B), que seguem editando o confirmado como antes; true nas filiais ligadas.
     /// </summary>
     public static bool IsConfirmedFrozen(InvoiceStatus? storedStatus, SalesInvoiceType storedType, bool gateActive) =>
         gateActive && storedStatus == InvoiceStatus.Confirmed && storedType == SalesInvoiceType.Normal;
@@ -171,6 +178,7 @@ public static class SalesInvoiceNfeLock
         invoice.RefusalStorageTransactionKey = null;
         invoice.SapDocEntry = null;
         invoice.SapDocNum = null;
+        invoice.SapDraftEntry = null;
         invoice.SapLinkType = null;
         invoice.SapCancelPending = false;
         invoice.SapCancelPendingReason = null;
@@ -235,8 +243,45 @@ public static class SalesInvoiceNfeLock
         }
     }
 
+    /// <summary>
+    /// GAC-1226 parte B: documento emitido pelo Siagro (com esboço) cuja nota já foi criada no SAP. Estornar, cancelar
+    /// e excluir ficam bloqueados em QUALQUER NfeStatus, inclusive Rejeitada: o cancelamento é feito no SAP e chega
+    /// pela sincronização (<c>CancelAfterNfeAsync</c>, que não passa por aqui). O documento do vínculo manual antigo
+    /// tem <c>SapDocEntry</c> sem <c>SapDraftEntry</c> e segue com as travas de antes.
+    /// </summary>
+    public static void EnsureNoSapIssuedInvoice(SalesInvoice invoice)
+    {
+        if (invoice.SapDraftEntry is not null && invoice.SapDocEntry is not null)
+            throw new DefaultException(SapIssuedInvoiceMessage);
+    }
+
+    /// <summary>
+    /// GAC-1226 parte B: documento com esboço no SAP que ainda não virou nota não tem nota fiscal nenhuma. Recusar a
+    /// carga dele o marcaria devolvido com o esboço vivo no SAP, que ainda poderia ser efetivado. O operador estorna a
+    /// confirmação (apaga o esboço) ou transmite primeiro.
+    /// </summary>
+    public static void EnsureNoUntransmittedSapDraft(SalesInvoice invoice)
+    {
+        if (invoice.SapDraftEntry is not null && invoice.SapDocEntry is null)
+            throw new DefaultException(
+                $"O documento {invoice.InvoiceNumber} tem esboço no SAP e ainda não foi transmitido: " +
+                "estorne a confirmação ou transmita a NF-e antes de recusar a carga.");
+
+        // R20: nota do Siagro no SAP aguardando a SEFAZ. A recusa total devolveria o documento, que sai da
+        // sincronização (só Pendente/Confirmado é acompanhado) e não receberia mais a autorização nem a rejeição.
+        if (invoice.SapDraftEntry is not null && invoice.SapDocEntry is not null && invoice.NfeStatus == NfeStatus.Processing)
+            throw new DefaultException(
+                $"O documento {invoice.InvoiceNumber} está aguardando a autorização da NF-e no SAP: " +
+                "use Atualizar situação e tente de novo depois de autorizada.");
+    }
+
     public static void EnsureManualTaxDocument(SalesInvoice invoice)
     {
+        // Emitido pelo Siagro em SAPB1 (GAC-1226 parte B): número, série e chave vêm da nota do SAP, em qualquer
+        // situação. Antes do teste do vínculo, que também pegaria o documento depois de efetivado.
+        if (invoice.SapDraftEntry is not null)
+            throw new DefaultException(SiagroIssuedTaxDocumentMessage);
+
         // Inclui "Sem NF" e limpar a NF: o vínculo desfaz-se excluindo ou cancelando o documento.
         if (invoice.IsSapLinked)
             throw new DefaultException(SapLinkedTaxDocumentMessage);

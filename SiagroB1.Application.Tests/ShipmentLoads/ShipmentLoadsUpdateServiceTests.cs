@@ -87,6 +87,54 @@ public class ShipmentLoadsUpdateServiceTests
     }
 
     [Fact]
+    public async Task Trailer_plates_are_normalized_on_update()
+    {
+        var load = Load();
+        await _db.Context.SaveChangesAsync();
+        var input = Input(load.Key);
+        input.TrailerPlates = " aaa1b23 ";
+
+        await Service().ExecuteAsync(input, "tester");
+
+        Assert.Equal("AAA1B23", (await _db.Context.ShipmentLoads.AsNoTracking().SingleAsync()).TrailerPlates);
+    }
+
+    [Fact]
+    public async Task Omitted_trailer_plates_keep_the_stored_value()
+    {
+        var load = Load();
+        load.TrailerPlates = "AAA1B23";
+        await _db.Context.SaveChangesAsync();
+
+        await Service().ExecuteAsync(Input(load.Key), "tester", trailerPlatesProvided: false);
+
+        Assert.Equal("AAA1B23", (await _db.Context.ShipmentLoads.AsNoTracking().SingleAsync()).TrailerPlates);
+    }
+
+    [Fact]
+    public async Task Explicit_empty_trailer_plates_clear_the_stored_value()
+    {
+        var load = Load();
+        load.TrailerPlates = "AAA1B23";
+        await _db.Context.SaveChangesAsync();
+
+        await Service().ExecuteAsync(Input(load.Key), "tester", trailerPlatesProvided: true);
+
+        Assert.Null((await _db.Context.ShipmentLoads.AsNoTracking().SingleAsync()).TrailerPlates);
+    }
+
+    [Fact]
+    public async Task Trailer_plates_over_60_characters_are_refused_on_update()
+    {
+        var load = Load();
+        await _db.Context.SaveChangesAsync();
+        var input = Input(load.Key);
+        input.TrailerPlates = new string('A', 61);
+
+        await Assert.ThrowsAsync<SiagroB1.Domain.Exceptions.DefaultException>(() => Service().ExecuteAsync(input, "tester"));
+    }
+
+    [Fact]
     public async Task Everything_is_editable_while_planned()
     {
         var load = Load(ShipmentLoadStatus.Planned);

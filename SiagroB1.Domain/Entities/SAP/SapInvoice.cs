@@ -49,6 +49,20 @@ public class SapInvoice
     [Column("DocCur", TypeName = "NVARCHAR(3)")]
     public string? DocCur { get; set; }
 
+    /// <summary>
+    /// DocEntry do esboço (ODRF) de que a nota nasceu, preenchido pelo SAP (OINV.draftKey, int). Conferido no banco real
+    /// em 27/11/2026: a nota 310026 tem draftKey 131416. É o elo esboço → nota que não depende do texto de Comments.
+    /// </summary>
+    [Column("draftKey")]
+    public int? DraftKey { get; set; }
+
+    /// <summary>
+    /// Total do documento (OINV.DocTotal, numeric(19,6), anulável no esquema — conferido no banco real em 27/11/2026; a
+    /// mesma coluna que a Service Layer devolve como DocTotal). A adoção da nota compara este total com o do documento.
+    /// </summary>
+    [Column("DocTotal", TypeName = "NUMERIC(19,6)")]
+    public decimal? DocTotal { get; set; }
+
     public ICollection<SapInvoiceLine> Lines { get; set; } = new List<SapInvoiceLine>();
 
     public SapInvoiceTransport? Transport { get; set; }

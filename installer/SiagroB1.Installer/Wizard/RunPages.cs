@@ -72,6 +72,7 @@ public sealed class SummaryPageViewModel(WizardState state, WizardServices servi
         Lines.Add($"Banco Common: {s.CommonDatabase}  ·  Banco da empresa: {s.CompanyDatabase}");
         Lines.Add(s.IsSapB1
             ? $"Modo SAPB1: banco {s.SapDatabase}, {s.SapCommonDatabase}, Service Layer {s.SapServiceLayerUrl}"
+              + (string.IsNullOrWhiteSpace(s.SapUserName) ? "" : $" (usuário {s.SapUserName}, banco {s.SapCompanyDb})")
             : "Modo STANDALONE");
         Lines.Add($"Empresa: {s.CompanyName}  ·  Acesso: {s.PublicBaseUrl}");
 

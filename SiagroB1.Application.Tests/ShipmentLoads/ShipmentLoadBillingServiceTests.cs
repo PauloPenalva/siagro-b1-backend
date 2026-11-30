@@ -10,6 +10,7 @@ using SiagroB1.Application.Services.ShipmentLoads;
 using SiagroB1.Application.Tests.SalesContracts;
 using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Domain.Models;
@@ -35,7 +36,7 @@ public class ShipmentLoadBillingServiceTests
 
     private ShipmentBillingCreateSalesInvoiceService Service(string complementErp = "SAPB1",
         FinancialDocumentsSalesFirmSyncService? salesFirmSync = null, string? accountingErp = null,
-        string? erpMode = null)
+        string? erpMode = null, string? remarksErp = null)
     {
         var usages = new UsageService(_db, NullLogger<UsageService>.Instance);
         var partners = Partners();
@@ -63,7 +64,160 @@ public class ShipmentLoadBillingServiceTests
             new ShipmentLoadsMovementLogService(_db.Context),
             NullLogger<ShipmentBillingCreateSalesInvoiceService>.Instance,
             salesFirmSync,
-            configuration: erpMode is null ? null : Accounting.AccountingTestData.Config(erpMode));
+            configuration: erpMode is null ? null : Accounting.AccountingTestData.Config(erpMode),
+            loadRemarks: remarksErp is null ? null : new SalesInvoiceLoadRemarksService(
+                _db, TaxTestServices.IssuanceGate(_db, remarksErp), RemarksPartners(),
+                new FakeWarehouseService(new Dictionary<string, string> { ["ARM01"] = "ARMAZEM CENTRAL" })));
+    }
+
+    private static IBusinessPartnerService RemarksPartners() => new FakeBusinessPartnerService(
+        names: new Dictionary<string, string> { [CardCode] = "CLIENTE TESTE", ["D0001"] = "TERMINAL XYZ" },
+        states: new Dictionary<string, string> { [CardCode] = "RS" },
+        addresses: new Dictionary<string, List<AddressModel>>
+        {
+            ["D0001"] =
+            [
+                new AddressModel
+                {
+                    CardCode = "D0001", AddressName = "A", AdresType = "S", Street = "ROD BR 277", StreetNumber = "KM 10",
+                    City = "PARANAGUA", State = "PR",
+                },
+            ],
+        },
+        taxIds: new Dictionary<string, string> { ["D0001"] = "12345678000190" });
+
+    /// <summary>
+    /// Filial que emite NF-e (nos dois modos), contrato com complemento fiscal e a carga com motorista, reboque e
+    /// armazém — o que o bloco de observações precisa para sair completo.
+    /// </summary>
+    private async Task SeedRemarksScenarioAsync(
+        ShipmentLoad load, SalesContract contract, bool sapb1 = false, string? contractText = "BASE LEGAL X")
+    {
+        var branch = await _db.Context.Branchs.SingleAsync();
+        branch.IssuesNfe = true;
+        if (sapb1)
+        {
+            branch.SapNfSequenceCode = 44;
+            branch.SapWarehouseCode = "02";
+        }
+
+        var usage = await new UsageService(_db, NullLogger<UsageService>.Instance).CreateAsync(new UsageModel
+        {
+            Name = "Venda", Direction = UsageDirection.Outgoing, CfopOutgoingInState = "5102", CfopOutgoingOutState = "6102",
+        });
+        _db.Context.SalesContractFiscalComplements.Add(new SalesContractFiscalComplement
+        {
+            SalesContractKey = contract.Key, UsageCode = usage.Code, PaymentConditionCode = 1, AdditionalInfo = contractText,
+        });
+        _db.Context.TruckDrivers.Add(new TruckDriver
+        {
+            Code = "M001", Name = "JOAO DA SILVA", Document = "12345678901", Phone = "1", LicenseNumber = "9876543210",
+        });
+
+        load.TruckDriverCode = "M001";
+        load.TrailerPlates = "AAA1B23/CCC4D56";
+        load.WarehouseCode = "ARM01";
+        await _db.SaveChangesAsync();
+    }
+
+    private const string ExpectedBlock =
+        "LOCAL DE ENTREGA: TERMINAL XYZ, CNPJ 12345678000190, ROD BR 277, KM 10, PARANAGUA/PR | " +
+        "MOTORISTA: JOAO DA SILVA, CPF 12345678901, CNH 9876543210 | PLACA REBOQUE: AAA1B23/CCC4D56 | " +
+        "LOCAL DE CARREGAMENTO: ARMAZEM CENTRAL";
+
+    private static SalesInvoice WithDelivery(SalesInvoice invoice, string? operatorText)
+    {
+        invoice.DeliveryCardCode = "D0001";
+        invoice.TaxPayerComments = operatorText;
+        return invoice;
+    }
+
+    [Fact]
+    public async Task Billing_in_an_issuing_standalone_branch_appends_the_load_block()
+    {
+        var (load, contract, release, _) = await SeedAsync();
+        await SeedRemarksScenarioAsync(load, contract);
+        var invoice = WithDelivery(InvoiceFor(load, contract, release, 40_000m), "texto do operador");
+
+        await Service("STANDALONE", remarksErp: "STANDALONE").ExecuteAsync(invoice, "tester");
+
+        var saved = await _db.Context.SalesInvoices.AsNoTracking().SingleAsync();
+        Assert.Equal("BASE LEGAL X | texto do operador | " + ExpectedBlock, saved.TaxPayerComments);
+    }
+
+    [Fact]
+    public async Task Sapb1_linked_branch_appends_the_load_block()
+    {
+        var (load, contract, release, _) = await SeedAsync();
+        await SeedRemarksScenarioAsync(load, contract, sapb1: true);
+        var invoice = WithDelivery(InvoiceFor(load, contract, release, 40_000m), "texto do operador");
+
+        await Service("SAPB1", erpMode: "SAPB1", remarksErp: "SAPB1").ExecuteAsync(invoice, "tester");
+
+        var saved = await _db.Context.SalesInvoices.AsNoTracking().SingleAsync();
+        Assert.Equal("BASE LEGAL X | texto do operador | " + ExpectedBlock, saved.TaxPayerComments);
+    }
+
+    [Fact]
+    public async Task Billing_without_delivery_partner_omits_the_delivery_part_and_falls_back_to_the_driver_snapshot()
+    {
+        var (load, contract, release, _) = await SeedAsync();
+        await SeedRemarksScenarioAsync(load, contract, contractText: null);
+        _db.Context.TruckDrivers.RemoveRange(_db.Context.TruckDrivers);
+        load.TruckDriverName = "MARIA";
+        load.TrailerPlates = null;
+        await _db.SaveChangesAsync();
+
+        await Service("STANDALONE", remarksErp: "STANDALONE").ExecuteAsync(InvoiceFor(load, contract, release, 40_000m), "tester");
+
+        var saved = await _db.Context.SalesInvoices.AsNoTracking().SingleAsync();
+        Assert.Equal("MOTORISTA: MARIA | LOCAL DE CARREGAMENTO: ARMAZEM CENTRAL", saved.TaxPayerComments);
+    }
+
+    [Fact]
+    public async Task Billing_over_5000_characters_is_refused_without_writing_anything()
+    {
+        var (load, contract, release, _) = await SeedAsync();
+        await SeedRemarksScenarioAsync(load, contract);
+        var invoice = WithDelivery(InvoiceFor(load, contract, release, 40_000m), new string('A', 4_950));
+
+        var e = await Assert.ThrowsAsync<DefaultException>(
+            () => Service("STANDALONE", remarksErp: "STANDALONE").ExecuteAsync(invoice, "tester"));
+
+        Assert.Contains("5000 caracteres", e.Message);
+        Assert.Equal(0, await _db.Context.SalesInvoices.CountAsync());
+        Assert.Equal(0, await _db.Context.ShipmentLoadMovements.CountAsync());
+        Assert.Equal(0m, (await _db.Context.ShipmentLoads.AsNoTracking().SingleAsync()).InvoicedQuantity);
+    }
+
+    [Fact]
+    public async Task Other_kind_document_keeps_the_text()
+    {
+        var (load, contract, release, _) = await SeedAsync();
+        await SeedRemarksScenarioAsync(load, contract);
+        var invoice = WithDelivery(InvoiceFor(load, contract, release, 40_000m), "texto do operador");
+        invoice.TaxDocumentKind = TaxDocumentKind.Other;
+
+        await Service("STANDALONE", remarksErp: "STANDALONE").ExecuteAsync(invoice, "tester");
+
+        var saved = await _db.Context.SalesInvoices.AsNoTracking().SingleAsync();
+        Assert.DoesNotContain("MOTORISTA", saved.TaxPayerComments);
+        Assert.DoesNotContain("LOCAL DE ENTREGA", saved.TaxPayerComments);
+    }
+
+    [Fact]
+    public async Task Branch_that_does_not_issue_keeps_the_text()
+    {
+        var (load, contract, release, _) = await SeedAsync();
+        await SeedRemarksScenarioAsync(load, contract);
+        (await _db.Context.Branchs.SingleAsync()).IssuesNfe = false;
+        await _db.SaveChangesAsync();
+        var invoice = WithDelivery(InvoiceFor(load, contract, release, 40_000m), "texto do operador");
+
+        await Service("STANDALONE", remarksErp: "STANDALONE").ExecuteAsync(invoice, "tester");
+
+        var saved = await _db.Context.SalesInvoices.AsNoTracking().SingleAsync();
+        Assert.Equal("texto do operador", saved.TaxPayerComments);
     }
 
     private async Task<(ShipmentLoad Load, SalesContract Contract, SalesShipmentRelease Release,
@@ -403,24 +557,52 @@ public class ShipmentLoadBillingServiceTests
             AccessKey: "35261112345678000199550010000012341000012349", Cfop: cfop);
 
     [Fact]
-    public async Task Sapb1_manual_billing_without_link_is_stored_as_without_tax_document()
+    public async Task Sapb1_manual_billing_without_link_keeps_the_nfe_document_without_number()
     {
         var (load, contract, release, _) = await SeedAsync();
         var invoice = InvoiceFor(load, contract, release, 40_000m);
         invoice.TaxDocumentKind = TaxDocumentKind.Nfe;
-        invoice.TaxDocumentNumber = "99";
-        invoice.TaxDocumentSeries = "1";
-        invoice.ChaveNFe = "X";
+        invoice.WithoutTaxDocument = false;
+
+        await Service(erpMode: "SAPB1").ExecuteAsync(invoice, "tester");
+
+        var saved = await _db.Context.SalesInvoices.AsNoTracking().SingleAsync();
+        Assert.Equal(TaxDocumentKind.Nfe, saved.TaxDocumentKind);
+        Assert.False(saved.WithoutTaxDocument);
+        Assert.Null(saved.TaxDocumentNumber);
+        Assert.Null(saved.TaxDocumentSeries);
+        Assert.Null(saved.ChaveNFe);
+        Assert.Null(saved.SapDocEntry);
+    }
+
+    [Fact]
+    public async Task Sapb1_billing_with_kind_other_marks_without_tax_document_even_if_flag_not_sent()
+    {
+        var (load, contract, release, _) = await SeedAsync();
+        var invoice = InvoiceFor(load, contract, release, 40_000m);
+        invoice.TaxDocumentKind = TaxDocumentKind.Other;
 
         await Service(erpMode: "SAPB1").ExecuteAsync(invoice, "tester");
 
         var saved = await _db.Context.SalesInvoices.AsNoTracking().SingleAsync();
         Assert.Equal(TaxDocumentKind.Other, saved.TaxDocumentKind);
         Assert.True(saved.WithoutTaxDocument);
-        Assert.Null(saved.TaxDocumentNumber);
-        Assert.Null(saved.TaxDocumentSeries);
-        Assert.Null(saved.ChaveNFe);
-        Assert.Null(saved.SapDocEntry);
+    }
+
+    [Fact]
+    public async Task Billing_in_sapb1_keeps_document_kind_sent_by_the_client()
+    {
+        // Tela antiga em cache ainda manda "Sem NF": o serviço não corrige mais.
+        var (load, contract, release, _) = await SeedAsync();
+        var invoice = InvoiceFor(load, contract, release, 40_000m);
+        invoice.TaxDocumentKind = TaxDocumentKind.Other;
+        invoice.WithoutTaxDocument = true;
+
+        await Service(erpMode: "SAPB1").ExecuteAsync(invoice, "tester");
+
+        var saved = await _db.Context.SalesInvoices.AsNoTracking().SingleAsync();
+        Assert.Equal(TaxDocumentKind.Other, saved.TaxDocumentKind);
+        Assert.True(saved.WithoutTaxDocument);
     }
 
     [Theory]

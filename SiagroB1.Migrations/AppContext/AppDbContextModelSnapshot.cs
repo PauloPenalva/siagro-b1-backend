@@ -222,6 +222,12 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<int>("PisCofinsRegime")
                         .HasColumnType("int");
 
+                    b.Property<int?>("SapNfSequenceCode")
+                        .HasColumnType("int");
+
+                    b.Property<string>("SapWarehouseCode")
+                        .HasColumnType("VARCHAR(8)");
+
                     b.Property<string>("ShortName")
                         .HasColumnType("VARCHAR(50) NOT NULL");
 
@@ -7707,6 +7713,9 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<int?>("SapDocNum")
                         .HasColumnType("int");
 
+                    b.Property<int?>("SapDraftEntry")
+                        .HasColumnType("int");
+
                     b.Property<int?>("SapLinkType")
                         .HasColumnType("int");
 
@@ -8289,6 +8298,55 @@ namespace SiagroB1.Migrations.AppContext
                     b.ToTable("SALES_SHIPMENT_RELEASES");
                 });
 
+            modelBuilder.Entity("SiagroB1.Domain.Entities.SapDocumentRequest", b =>
+                {
+                    b.Property<Guid>("Key")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("CreatedBy")
+                        .HasColumnType("VARCHAR(100)");
+
+                    b.Property<Guid>("DocumentKey")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("DocumentType")
+                        .HasColumnType("int");
+
+                    b.Property<string>("LastError")
+                        .HasColumnType("VARCHAR(1000)");
+
+                    b.Property<int>("Operation")
+                        .HasColumnType("int");
+
+                    b.Property<string>("Reference")
+                        .IsRequired()
+                        .HasColumnType("VARCHAR(12)");
+
+                    b.Property<int?>("SapDocEntry")
+                        .HasColumnType("int");
+
+                    b.Property<int?>("SapDraftEntry")
+                        .HasColumnType("int");
+
+                    b.Property<int>("Status")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime?>("UpdatedAt")
+                        .HasColumnType("datetime2");
+
+                    b.HasKey("Key");
+
+                    b.HasIndex("Reference");
+
+                    b.HasIndex("DocumentType", "DocumentKey");
+
+                    b.ToTable("SAP_DOCUMENT_REQUESTS");
+                });
+
             modelBuilder.Entity("SiagroB1.Domain.Entities.SapIntegrationSettings", b =>
                 {
                     b.Property<int>("Key")
@@ -8409,6 +8467,9 @@ namespace SiagroB1.Migrations.AppContext
 
                     b.Property<decimal>("TotalQuantity")
                         .HasColumnType("DECIMAL(18,3) DEFAULT 0");
+
+                    b.Property<string>("TrailerPlates")
+                        .HasColumnType("VARCHAR(60)");
 
                     b.Property<decimal>("TransitLossQuantity")
                         .HasColumnType("DECIMAL(18,3) DEFAULT 0");

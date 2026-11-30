@@ -51,7 +51,9 @@ public class ShipmentBillingCreateSalesInvoiceService(
     ILogger<ShipmentBillingCreateSalesInvoiceService> logger,
     FinancialDocumentsSalesFirmSyncService? salesFirmSync = null,
     FiscalStockPeriodGuard? periodGuard = null,
-    IConfiguration? configuration = null)
+    IConfiguration? configuration = null,
+    SalesInvoiceLoadRemarksService? loadRemarks = null,
+    ISalesInvoiceErpDraft? erpDraft = null)
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
@@ -80,19 +82,18 @@ public class ShipmentBillingCreateSalesInvoiceService(
         if (sapLink is not null && !isSapB1)
             throw new DefaultException("Vínculo com nota fiscal do SAP disponível somente com integração SAP Business One.");
 
-        if (isSapB1)
+        if (isSapB1 && sapLink is not null)
         {
-            // Em SAPB1 a NF-e é emitida no SAP: o faturamento manual nasce "Sem NF" (coagido, não recusado —
-            // telas em cache ainda mandam Nfe). Com vínculo, o documento espelha a NF-e do SAP e o vínculo vence.
-            salesInvoice.TaxDocumentKind = sapLink is null ? TaxDocumentKind.Other : TaxDocumentKind.Nfe;
-            salesInvoice.WithoutTaxDocument = sapLink is null;
-
-            if (sapLink is null)
-            {
-                salesInvoice.TaxDocumentNumber = null;
-                salesInvoice.TaxDocumentSeries = null;
-                salesInvoice.ChaveNFe = null;
-            }
+            // Com vínculo, o documento espelha a NF-e do SAP e o vínculo vence. Sem vínculo, o faturamento
+            // manual segue o payload: em SAPB1 o documento nasce sem número e recebe a NF pelo "Informar
+            // Nota Fiscal" (GAC-1226 fatia 0).
+            salesInvoice.TaxDocumentKind = TaxDocumentKind.Nfe;
+            salesInvoice.WithoutTaxDocument = false;
+        }
+        else if (isSapB1 && salesInvoice.TaxDocumentKind == TaxDocumentKind.Other)
+        {
+            // A tela só manda o tipo ("Outros / Sem NF"); a flag acompanha. Nfe segue como recebido.
+            salesInvoice.WithoutTaxDocument = true;
         }
 
         var releaseKey = salesInvoice.Items
@@ -121,6 +122,14 @@ public class ShipmentBillingCreateSalesInvoiceService(
 
         // Bloqueia faturar contra liberação finalizada/cancelada/pausada.
         await movementGuard.EnsureCanBillAsync(releaseKey);
+
+        // Dados da carga nas observações da nota (GAC-1226 parte B). ANTES da transação: o limite de 5000
+        // caracteres recusa sem ter gravado nada, e o texto do contrato entra na frente na criação
+        // (contrato | operador | bloco). O vínculo de NF do SAP não passa por aqui: a nota já existe lá.
+        if (loadRemarks is not null && sapLink is null)
+            await loadRemarks.ApplyAsync(salesInvoice);
+
+        var draftsInErp = erpDraft is not null && sapLink is null && commitMode == CommitMode.Auto;
 
         try
         {
@@ -183,10 +192,19 @@ public class ShipmentBillingCreateSalesInvoiceService(
                 await db.SaveChangesAsync();
             }
 
+            // Esboço da nota no SAP (GAC-1226 parte B): por último, imediatamente antes do commit, para que uma
+            // recusa do SAP desfaça tudo e para que entre a resposta do SAP e o commit só haja a gravação do
+            // esboço no documento e o fechamento do pedido. Só no faturamento manual: com Deferred quem decide o commit é outro, e o
+            // vínculo de NF do SAP espelha uma nota que já existe lá.
+            if (draftsInErp) await erpDraft!.CreateAsync(salesInvoice, username);
+
             if (commitMode == CommitMode.Auto) await db.CommitAsync();
         }
         catch (Exception e)
         {
+            // Antes do rollback: se o esboço já foi criado e a transação falhou (ex.: no commit), apaga-o no SAP.
+            // Melhor esforço, nunca lança; o que sobrar fica para a limpeza de órfãos.
+            if (draftsInErp) await erpDraft!.CompensateAsync(salesInvoice, username);
             if (commitMode == CommitMode.Auto) await db.RollbackAsync();
             logger.LogError(e, e.Message);
             throw new ApplicationException(e.Message, e);

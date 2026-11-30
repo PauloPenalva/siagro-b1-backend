@@ -136,8 +136,31 @@ switch (erp.ToUpper().Trim())
 
         // Sincronização do cancelamento das invoices vinculadas (GAC-1226): também lê o SAP.
         builder.Services.AddScoped<SiagroB1.Application.Services.SAP.SapInvoiceSyncService>();
+        builder.Services.AddScoped<SiagroB1.Application.Services.SAP.SapIssuanceLookupService>();
+        // Nota do esboço pelo OINV.draftKey (R24): segunda fonte da sincronização, do Transmitir e do estorno.
+        builder.Services.AddScoped<SiagroB1.Application.Services.SAP.SapInvoiceDraftKeyLookup>();
         builder.Services.AddScoped<SiagroB1.Application.Services.SAP.ISapInvoiceSyncLock, SiagroB1.Application.Services.SAP.SqlServerSapInvoiceSyncLock>();
         builder.Services.AddScoped<SiagroB1.Application.Jobs.SapInvoiceSyncJob>();
+
+        // Gravação no SAP pela Service Layer (GAC-1226 parte B). Singleton: o B1SLayer exige uma
+        // única conexão por empresa/usuário. A guarda de ambiente (CompanyDB = banco do SapDB) é
+        // conferida a cada gravação, não na subida: sem senha o app sobe e só a gravação recusa.
+        builder.Services.AddSingleton(SiagroB1.Infra.Sap.SapServiceLayerOptions.From(builder.Configuration));
+        builder.Services.AddSingleton<SiagroB1.Domain.Interfaces.ISapServiceLayerClient, SiagroB1.Infra.Sap.B1SLayerServiceLayerClient>();
+
+        // Esboço da nota de saída no SAP ao faturar (GAC-1226 parte B). O registro de pedidos grava por escopo
+        // próprio (sobrevive ao rollback do faturamento), repetindo a empresa do escopo corrente.
+        builder.Services.AddScoped<SiagroB1.Application.Services.SAP.SapDocumentRequestLog>();
+
+        // Limpeza dos esboços órfãos no SAP: a sincronização a chama no fim de cada rodada (a sincronização recebe a
+        // Service Layer e o registro de pedidos pelos parâmetros opcionais do construtor, registrados aqui).
+        builder.Services.AddScoped<SiagroB1.Application.Services.SAP.SapDraftOrphanCleaner>();
+        builder.Services.AddScoped<SiagroB1.Application.Services.SalesInvoices.ISalesInvoiceErpDraft,
+            SiagroB1.Application.Services.SAP.SapSalesInvoiceDraftService>();
+
+        // "Transmitir NF-e" em SAPB1: efetiva o esboço em nota no SAP; o add-on fiscal do SAP transmite à SEFAZ.
+        builder.Services.AddScoped<SiagroB1.Application.Services.Nfe.ISalesInvoiceNfeIssuer,
+            SiagroB1.Application.Services.SAP.SapSalesInvoiceIssueService>();
 
         // Add-on fiscal do cliente (chave de acesso e status da NF-e das invoices do SAP).
         if (string.Equals(builder.Configuration["SAPB1:FiscalAddon"]?.Trim(), "InvOne", StringComparison.OrdinalIgnoreCase)

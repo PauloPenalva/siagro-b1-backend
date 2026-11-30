@@ -97,5 +97,12 @@ namespace SiagroB1.Domain.Entities
 
         [Column(TypeName = "VARCHAR(14)")]
         public string? Phone { get; set; }
+
+        /// <summary>Código da sequência de numeração de NF no SAP usada ao criar a nota de venda (GAC-1226 parte B).</summary>
+        public int? SapNfSequenceCode { get; set; }
+
+        /// <summary>Depósito do SAP usado nas linhas da nota de venda desta filial (GAC-1226 parte B).</summary>
+        [Column(TypeName = "VARCHAR(8)")]
+        public string? SapWarehouseCode { get; set; }
     }
 }
