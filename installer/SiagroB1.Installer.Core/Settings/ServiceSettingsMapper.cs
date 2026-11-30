@@ -6,6 +6,8 @@ namespace SiagroB1.Installer.Core.Settings;
 /// <summary>Traduz as respostas do assistente para as chaves de cada serviço, e o caminho inverso.</summary>
 public static class ServiceSettingsMapper
 {
+    public const string DefaultFiscalAddon = "TaxPlusApi";
+
     private const string BackendAddress = "ReverseProxy:Clusters:backend:Destinations:odata-destination:Address";
     private const string ReportsAddress = "ReverseProxy:Clusters:reports:Destinations:reports-destination:Address";
 
@@ -118,7 +120,11 @@ public static class ServiceSettingsMapper
         s.SapUserName = First("SAPB1:UserName") ?? "";
         s.SapPassword = First("SAPB1:Password") ?? "";
         s.SapAllowUntrustedCertificate = bool.TryParse(First("SAPB1:AllowUntrustedCertificate"), out var untrusted) && untrusted;
-        s.SapFiscalAddon = First("SAPB1:FiscalAddon") ?? "";
+        // Padrão do assistente: a API do TaxPlus. Valor gravado (InvOne ou TaxPlusApi) é respeitado; só
+        // ausente/vazio (instalação nova ou antiga sem add-on) cai no padrão. No STANDALONE o valor é
+        // inerte: ToEdits e a validação da página só olham o add-on com IsSapB1.
+        var storedAddon = First("SAPB1:FiscalAddon");
+        s.SapFiscalAddon = string.IsNullOrWhiteSpace(storedAddon) ? DefaultFiscalAddon : storedAddon;
         s.TaxPlusApiUrl = First("SAPB1:TaxPlusApi:Url") ?? "";
         s.TaxPlusApiToken = First("SAPB1:TaxPlusApi:Token") ?? "";
         s.CompanyName = First("CompanyName") ?? "";

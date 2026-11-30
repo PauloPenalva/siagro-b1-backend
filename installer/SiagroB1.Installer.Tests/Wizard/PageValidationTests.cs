@@ -127,6 +127,37 @@ public class PageValidationTests : IDisposable
     }
 
     [Fact]
+    public void Erp_NewSapb1Install_OpensWithTaxPlusApiSelectedAndRequiresUrlAndToken()
+    {
+        var state = State();
+        state.Settings = ServiceSettingsMapper.FromClientFiles(null, null, null);
+        var vm = new ErpPageViewModel(state, Services())
+        {
+            IsSapB1 = true,
+            SapDatabase = "SBO_X",
+            SapCommonDatabase = "SBO-COMMON",
+            SapServiceLayerUrl = "https://sap:50000/b1s/v2/"
+        };
+
+        Assert.Equal("TaxPlusApi", vm.SapFiscalAddon);
+        Assert.True(vm.IsTaxPlusApi);
+        Assert.Contains("Informe o token da API do TaxPlus.", vm.Validate());
+
+        vm.SapFiscalAddon = "";
+        Assert.Empty(vm.Validate());
+    }
+
+    [Fact]
+    public void Erp_StandaloneWithDefaultFiscalAddon_DoesNotValidateTaxPlus()
+    {
+        var state = State();
+        state.Settings = ServiceSettingsMapper.FromClientFiles(null, null, null);
+        var vm = new ErpPageViewModel(state, Services());
+
+        Assert.Empty(vm.Validate());
+    }
+
+    [Fact]
     public void Erp_Sapb1_ServiceLayerLoginMustUseTheSapDatabase()
     {
         var state = State();

@@ -79,9 +79,9 @@
                     <CheckBox Content="Aceitar certificado autoassinado da Service Layer" IsChecked="{Binding SapAllowUntrustedCertificate}" Margin="0,8,0,0" />
                     <TextBlock Style="{StaticResource Label}" Text="Add-on fiscal" />
                     <ComboBox SelectedValuePath="Tag" SelectedValue="{Binding SapFiscalAddon}">
-                        <ComboBoxItem Tag="" Content="Nenhum" />
+                        <ComboBoxItem Tag="TaxPlusApi" Content="API do TaxPlus (padrão)" />
                         <ComboBoxItem Tag="InvOne" Content="InvOne" />
-                        <ComboBoxItem Tag="TaxPlusApi" Content="API do TaxPlus" />
+                        <ComboBoxItem Tag="" Content="Nenhum" />
                     </ComboBox>
                     <StackPanel Visibility="{Binding IsTaxPlusApi, Converter={StaticResource Visible}}">
                         <TextBlock Style="{StaticResource Label}" Text="Endereço da API do TaxPlus (ex.: http://servidor:5000)" />
