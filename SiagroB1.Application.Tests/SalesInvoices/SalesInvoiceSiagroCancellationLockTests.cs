@@ -99,4 +99,21 @@ public class SalesInvoiceSiagroCancellationLockTests
 
         Assert.False(SalesInvoiceNfeLock.IsSiagroCancellationRequested(invoice));
     }
+
+    [Fact]
+    public async Task F3_header_stays_frozen_while_only_the_sap_invoice_cancel_is_owed()
+    {
+        Assert.Equal("NF-e cancelada na SEFAZ. Aguardando o cancelamento da nota no SAP.",
+            SapSalesInvoiceCancelService.SapPendingReason);
+        var db = TestDb.CreateUnitOfWork();
+        var invoice = Issued(SapSalesInvoiceCancelService.SapPendingReason);
+        db.Context.SalesInvoices.Add(invoice);
+        await db.SaveChangesAsync();
+
+        invoice.Comments = "comentário novo";
+
+        var ex = Assert.Throws<DefaultException>(() => SalesInvoiceNfeLock.EnsureHeaderEditable(db.Context.Entry(invoice)));
+        Assert.Equal(SalesInvoiceNfeLock.SiagroCancellationRequestedMessage, ex.Message);
+        Assert.True(SalesInvoiceNfeLock.IsSiagroCancellationRequested(invoice));
+    }
 }

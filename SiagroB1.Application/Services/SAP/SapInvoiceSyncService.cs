@@ -251,7 +251,18 @@ public class SapInvoiceSyncService(
         // Cancelamento pedido pelo Siagro ao TaxPlus: continua primeiro (consulta própria, sem a janela da fonte por
         // nota) e o documento fica fora do tratamento normal nesta rodada — que marcaria "cancelada só no add-on" ou
         // cancelaria por outro caminho enquanto o pedido do Siagro está em aberto.
-        var siagroCancellations = await ContinueSiagroCancellationsAsync(ct);
+        HashSet<Guid> siagroCancellations;
+        try
+        {
+            siagroCancellations = await ContinueSiagroCancellationsAsync(ct);
+        }
+        catch (Exception e) when (e is DbException or TimeoutException)
+        {
+            // Como a leitura do SAP: sem carimbar a última execução, o próximo minuto tenta de novo.
+            logger.LogWarning(e, "Sincronização das invoices do SAP adiada: pedidos de cancelamento do Siagro indisponíveis.");
+            return;
+        }
+
         var linked = (await LoadLinkedInvoicesAsync(ct)).Where(x => !siagroCancellations.Contains(x.Key)).ToList();
 
         SapRead read;
@@ -315,6 +326,13 @@ public class SapInvoiceSyncService(
             try
             {
                 await RunInCompanyScopeAsync(sp => sp.GetRequiredService<SapSalesInvoiceCancelService>().ContinueAsync(key, ct));
+            }
+            catch (DefaultException e) when (e.Message == SapSalesInvoiceCancelService.BusyMessage)
+            {
+                // Cancelar/Transmitir/Atualizar em andamento: normal, fica para a próxima rodada.
+                logger.LogInformation(
+                    "Cancelamento pedido pelo Siagro do documento de saída {Key}: documento em uso por outra operação; fica para a próxima rodada.",
+                    key);
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
@@ -643,7 +661,7 @@ public class SapInvoiceSyncService(
 
             // Cancelamento pedido pelo Siagro em aberto: só ele continua (como na rodada).
             var continued = false;
-            if (siagroCancel is not null)
+            if (siagroCancel is not null && await siagroCancel.HasOpenRequestAsync(document.Key, ct))
                 await RunInCompanyScopeAsync(async sp =>
                     continued = await sp.GetRequiredService<SapSalesInvoiceCancelService>().ContinueAsync(document.Key, ct));
 
@@ -1007,6 +1025,27 @@ public class SapInvoiceSyncService(
         {
             await RunInCompanyScopeAsync(async sp =>
             {
+                // A trava do documento (a do Transmitir e do cancelamento pelo Siagro): cancelar por dois caminhos ao
+                // mesmo tempo devolveria o saldo duas vezes. Ocupada: fica para a próxima rodada.
+                var emission = sp.GetService<NfeNumberReservationService>();
+                IAsyncDisposable? emissionLock = null;
+                if (emission is not null)
+                {
+                    try
+                    {
+                        emissionLock = await emission.AcquireEmissionLockAsync(item.Key);
+                    }
+                    catch (DefaultException)
+                    {
+                        logger.LogInformation(
+                            "Nota do documento de saída {Key} cancelada no SAP, mas o documento está em uso por outra operação; fica para a próxima rodada.",
+                            item.Key);
+                        return;
+                    }
+                }
+
+                await using var _ = emissionLock;
+
                 var db = sp.GetRequiredService<AppDbContext>();
                 var invoice = await db.SalesInvoices.FirstOrDefaultAsync(x => x.Key == item.Key, ct);
                 if (invoice is null || invoice.InvoiceStatus is not (InvoiceStatus.Pending or InvoiceStatus.Confirmed))

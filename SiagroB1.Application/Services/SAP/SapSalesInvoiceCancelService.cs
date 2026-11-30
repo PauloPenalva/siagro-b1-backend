@@ -26,7 +26,9 @@ namespace SiagroB1.Application.Services.SAP;
 /// tempo. Quem chega depois é recusado.</item>
 /// <item>Durante a espera o documento continua Autorizado, com <c>NfeStatusReason = RequestedReason</c> (é por ele
 /// que <see cref="SalesInvoiceNfeLock"/> trava edição e recusa de carga) e a justificativa em
-/// <c>NfeCancellationReason</c>. Recusa do SAP deixa a pendência <c>SapCancelPending</c> e o mesmo estado.</item>
+/// <c>NfeCancellationReason</c>. Com a NF-e cancelada e a nota do SAP ainda devida (recusa do SAP, resultado incerto ou
+/// documento recusado), o retorno passa a <c>SapPendingReason</c>, que também trava, com a pendência
+/// <c>SapCancelPending</c>.</item>
 /// <item>Os pedidos (<see cref="SapDocumentRequestLog"/>) gravam em escopo próprio: sobrevivem a qualquer falha daqui.</item>
 /// </list>
 /// </remarks>
@@ -44,6 +46,11 @@ public class SapSalesInvoiceCancelService(
     Func<TimeSpan, CancellationToken, Task>? delay = null) : ISalesInvoiceNfeCanceller
 {
     public const string RequestedReason = SalesInvoiceNfeLock.SiagroCancellationRequestedReason;
+    public const string SapPendingReason = SalesInvoiceNfeLock.SiagroCancellationSapPendingReason;
+    public const string NotReceivedMessage = "O pedido de cancelamento não chegou ao TaxPlus. Tente novamente.";
+
+    /// <summary>Trava do documento tomada por outra operação (Transmitir, Cancelar, Atualizar situação, rotina).</summary>
+    public const string BusyMessage = "Já existe uma operação em andamento para este documento. Tente novamente em instantes.";
     public const string SapRefusedPrefix = "A NF-e foi cancelada na SEFAZ, mas o SAP recusou cancelar a nota: ";
     public const int JustificationMinLength = 15, JustificationMaxLength = 255;
 
@@ -84,7 +91,7 @@ public class SapSalesInvoiceCancelService(
 
     private readonly Func<TimeSpan, CancellationToken, Task> _delay = delay ?? Task.Delay;
 
-    private enum Step { Waiting, Rejected, SapRefused, SapUnknown, DocumentRefused, Cancelled }
+    private enum Step { Waiting, Rejected, NotReceived, SapRefused, SapUnknown, DocumentRefused, Cancelled }
 
     private sealed record Progress(Step Step, string? Message = null);
 
@@ -99,12 +106,8 @@ public class SapSalesInvoiceCancelService(
 
     public async Task<NfeIssueOutcomeDto> CancelAsync(Guid key, string? justification, string userName)
     {
-        var reason = (justification ?? string.Empty).Trim();
-        if (reason.Length is < JustificationMinLength or > JustificationMaxLength)
-            throw new DefaultException(JustificationLengthMessage);
-
         // Antes de ler o documento: o segundo clique leria o pedido ainda não aberto.
-        await using var _ = await emissionLock.AcquireEmissionLockAsync(key);
+        await using var _ = await AcquireDocumentLockAsync(key);
 
         var invoice = await db.Context.SalesInvoices.FirstOrDefaultAsync(x => x.Key == key)
                       ?? throw new NotFoundException("Documento de saída não encontrado.");
@@ -120,6 +123,11 @@ public class SapSalesInvoiceCancelService(
         var requestedNow = false;
         if (!IsRequestOpen(last?.Status, invoice.InvoiceStatus))
         {
+            // Só o pedido novo usa a justificativa: continuar um pedido em aberto não a exige.
+            var reason = (justification ?? string.Empty).Trim();
+            if (reason.Length is < JustificationMinLength or > JustificationMaxLength)
+                throw new DefaultException(JustificationLengthMessage);
+
             await RequestAsync(invoice, reason, userName);
             requestedNow = true;
         }
@@ -131,7 +139,7 @@ public class SapSalesInvoiceCancelService(
             if (attempt > 0 || requestedNow)
                 await _delay(QueryInterval, CancellationToken.None);
 
-            progress = await ContinueCoreAsync(key, userName, CancellationToken.None);
+            progress = await ContinueCoreAsync(key, userName, interactive: true, CancellationToken.None);
             if (progress?.Step != Step.Waiting)
                 break;
         }
@@ -141,16 +149,31 @@ public class SapSalesInvoiceCancelService(
 
     /// <summary>
     /// Continua o cancelamento pedido pelo Siagro (rotina e "Atualizar situação"). true = havia pedido em aberto.
-    /// Recusa (<see cref="DefaultException"/>) com a trava do documento tomada por outra requisição.
+    /// Recusa (<see cref="DefaultException"/> com <see cref="BusyMessage"/>) com a trava do documento tomada por outra operação.
     /// </summary>
     public async Task<bool> ContinueAsync(Guid key, CancellationToken ct = default)
     {
-        await using var _ = await emissionLock.AcquireEmissionLockAsync(key);
-        return await ContinueCoreAsync(key, SapInvoiceSyncService.SyncUser, ct) is not null;
+        await using var _ = await AcquireDocumentLockAsync(key);
+        return await ContinueCoreAsync(key, SapInvoiceSyncService.SyncUser, interactive: false, ct) is not null;
+    }
+
+    /// <summary>
+    /// Há pedido em aberto para o documento? Leitura sem a trava: o "Atualizar situação" só a toma quando há o que
+    /// continuar (sem pedido, segue como antes, mesmo com o Transmitir em andamento).
+    /// </summary>
+    public async Task<bool> HasOpenRequestAsync(Guid key, CancellationToken ct = default)
+    {
+        var status = await db.Context.SalesInvoices.AsNoTracking().Where(x => x.Key == key && x.SapDocEntry != null)
+            .Select(x => x.InvoiceStatus).FirstOrDefaultAsync(ct);
+        if (status is not (InvoiceStatus.Pending or InvoiceStatus.Confirmed))
+            return false;
+
+        var last = await log.LastAsync(key, SapRequestOperation.CancelNfe);
+        return IsRequestOpen(last?.Status, status);
     }
 
     /// <summary>Documentos vivos com pedido em aberto (<see cref="IsRequestOpen"/>), para a rotina.</summary>
-    public async Task<IReadOnlyList<Guid>> FindOpenRequestsAsync(CancellationToken ct = default)
+    public virtual async Task<IReadOnlyList<Guid>> FindOpenRequestsAsync(CancellationToken ct = default)
     {
         var rows = await (
                 from request in db.Context.SapDocumentRequests.AsNoTracking()
@@ -243,8 +266,12 @@ public class SapSalesInvoiceCancelService(
     }
 
     /// <summary>Um passo com a consulta mais recente; nulo = sem pedido em aberto.</summary>
-    private async Task<Progress?> ContinueCoreAsync(Guid key, string userName, CancellationToken ct)
+    /// <param name="interactive">Ação do usuário ("Cancelar"): pode abrir linha nova de <c>CancelInvoice</c>.</param>
+    private async Task<Progress?> ContinueCoreAsync(Guid key, string userName, bool interactive, CancellationToken ct)
     {
+        // Sempre do banco: a instância rastreada de uma volta anterior da espera não enxerga o que outro caminho gravou
+        // (ex.: o documento já cancelado) — nesse caso, nada a fazer.
+        db.Context.ChangeTracker.Clear();
         var invoice = await db.Context.SalesInvoices.FirstOrDefaultAsync(x => x.Key == key, ct);
         if (invoice?.SapDocEntry is not { } docEntry
             || invoice.InvoiceStatus is not (InvoiceStatus.Pending or InvoiceStatus.Confirmed))
@@ -276,7 +303,9 @@ public class SapSalesInvoiceCancelService(
             }
 
             if (document.StatusId == AuthorizedStatus)
-                return await RejectAsync(invoice, last.Key, document, userName, ct);
+                return IsNewerThan(document, last.CreatedAt)
+                    ? await RejectAsync(invoice, last.Key, document, userName, ct)
+                    : await NotReceivedAsync(invoice, last.Key, document, userName);
 
             if (!CancelledStatuses.Contains(document.StatusId))
             {
@@ -293,14 +322,40 @@ public class SapSalesInvoiceCancelService(
                 var protocol = cancellation.Protocol!.Trim();
                 invoice.NfeCancellationProtocol = protocol.Length <= ProtocolMaxLength ? protocol : protocol[..ProtocolMaxLength];
                 invoice.NfeCancelledAt = cancellation.ReturnedAt ?? cancellation.AddedAt;
-                Touch(invoice, userName);
-                await db.SaveChangesAsync();
             }
+
+            // NF-e cancelada: o retorno passa a dizer que falta a nota do SAP (e continua travando o documento).
+            invoice.NfeStatusReason = SapPendingReason;
+            Touch(invoice, userName);
+            await db.SaveChangesAsync();
 
             await log.CloseAsync(last.Key, SapRequestStatus.Succeeded);
         }
 
-        return await CancelSapInvoiceAsync(invoice, docEntry, userName, ct);
+        return await CancelSapInvoiceAsync(invoice, docEntry, last.CreatedAt, userName, interactive, ct);
+    }
+
+    /// <summary>
+    /// Situação 4 depois do pedido só é rejeição do evento se o histórico tem linha (fora as de arquivo salvo) mais nova
+    /// que o pedido; sem ela, o pedido não chegou ao TaxPlus (ex.: falha transitória no envio).
+    /// </summary>
+    private static bool IsNewerThan(TaxPlusDocument document, DateTime requestedAt) =>
+        document.History.FirstOrDefault(h => h.StatusId != FileSavedHistoryStatus)?.AddedAt > requestedAt;
+
+    /// <summary>
+    /// O pedido não chegou ao TaxPlus: fecha como recusado e devolve ao documento o retorno da autorização (o do TaxPlus;
+    /// sem ele, o texto padrão da autorização). Nada é cancelado no SAP.
+    /// </summary>
+    private async Task<Progress> NotReceivedAsync(SalesInvoice invoice, Guid requestKey, TaxPlusDocument document,
+        string userName)
+    {
+        await log.CloseAsync(requestKey, SapRequestStatus.Failed, error: NotReceivedMessage);
+        invoice.NfeStatusReason = NfeStatusText.Truncate(
+            TaxPlusApiFiscalDocumentSource.Map(document).StatusReason ?? SapInvoiceSyncService.AuthorizedReason);
+        invoice.NfeCancellationReason = null;
+        Touch(invoice, userName);
+        await db.SaveChangesAsync();
+        return new Progress(Step.NotReceived);
     }
 
     /// <summary>Evento de cancelamento rejeitado (documento de volta à situação 4): nada é cancelado no SAP.</summary>
@@ -320,11 +375,30 @@ public class SapSalesInvoiceCancelService(
     /// NF-e cancelada na SEFAZ: cancela a nota no SAP. O cliente da Service Layer devolve normalmente também para a nota
     /// já cancelada (o add-on de produção pode tê-la cancelado sozinho).
     /// </summary>
-    private async Task<Progress> CancelSapInvoiceAsync(SalesInvoice invoice, int docEntry, string userName,
-        CancellationToken ct)
+    /// <param name="cycleStartedAt">Criação do <c>CancelNfe</c> em aberto: só as linhas de <c>CancelInvoice</c> deste
+    /// pedido contam.</param>
+    private async Task<Progress> CancelSapInvoiceAsync(SalesInvoice invoice, int docEntry, DateTime cycleStartedAt,
+        string userName, bool interactive, CancellationToken ct)
     {
-        var requestKey = await log.OpenAsync(invoice.Key, SapRequestOperation.CancelInvoice,
-            SapDocumentRequestLog.NewReference(), userName);
+        var previous = await log.LastAsync(invoice.Key, SapRequestOperation.CancelInvoice);
+        if (previous is not null && previous.CreatedAt < cycleStartedAt)
+            previous = null;
+
+        // Nota já cancelada no SAP por este pedido (o documento é que foi recusado): não chama o SAP de novo.
+        if (previous?.Status == SapRequestStatus.Succeeded)
+            return await CancelDocumentAsync(invoice, userName, ct);
+
+        // A rotina reaproveita a linha recusada (uma linha por pedido, não uma por rodada); o usuário abre linha nova.
+        Guid requestKey;
+        if (previous?.Status == SapRequestStatus.Failed && !interactive)
+        {
+            requestKey = previous.Key;
+            await log.CloseAsync(requestKey, SapRequestStatus.Pending);
+        }
+        else
+            requestKey = await log.OpenAsync(invoice.Key, SapRequestOperation.CancelInvoice,
+                SapDocumentRequestLog.NewReference(), userName);
+
         try
         {
             await sap.CancelInvoiceAsync(docEntry, ct);
@@ -393,6 +467,8 @@ public class SapSalesInvoiceCancelService(
         {
             case Step.Rejected:
                 throw new DefaultException(RejectedPrefix + progress.Message);
+            case Step.NotReceived:
+                throw new DefaultException(NotReceivedMessage);
             case Step.SapRefused:
                 throw new DefaultException(SapRefusedPrefix + progress.Message);
             case Step.SapUnknown:
@@ -411,6 +487,19 @@ public class SapSalesInvoiceCancelService(
         }
 
         return outcome;
+    }
+
+    /// <summary>Trava de emissão do documento, sem espera; ocupada → <see cref="DefaultException"/> com <see cref="BusyMessage"/>.</summary>
+    private async Task<IAsyncDisposable> AcquireDocumentLockAsync(Guid key)
+    {
+        try
+        {
+            return await emissionLock.AcquireEmissionLockAsync(key);
+        }
+        catch (DefaultException)
+        {
+            throw new DefaultException(BusyMessage);
+        }
     }
 
     private async Task<(string BatchId, TaxPlusDocument Document)?> ResolveAsync(SalesInvoice invoice, CancellationToken ct)
