@@ -47,6 +47,7 @@ public static class ServiceSettingsMapper
                 {
                     edits["SAPB1:ServiceLayerUrl"] = s.SapServiceLayerUrl;
                     AddServiceLayerLogin(edits, s);
+                    AddFiscalAddon(edits, s);
                 }
                 edits["Reports:InternalBaseUrl"] = $"http://localhost:{s.ReportsPort}";
                 edits["Reports:InternalApiKey"] = s.ReportsInternalApiKey;
@@ -117,6 +118,9 @@ public static class ServiceSettingsMapper
         s.SapUserName = First("SAPB1:UserName") ?? "";
         s.SapPassword = First("SAPB1:Password") ?? "";
         s.SapAllowUntrustedCertificate = bool.TryParse(First("SAPB1:AllowUntrustedCertificate"), out var untrusted) && untrusted;
+        s.SapFiscalAddon = First("SAPB1:FiscalAddon") ?? "";
+        s.TaxPlusApiUrl = First("SAPB1:TaxPlusApi:Url") ?? "";
+        s.TaxPlusApiToken = First("SAPB1:TaxPlusApi:Token") ?? "";
         s.CompanyName = First("CompanyName") ?? "";
         s.PublicBaseUrl = (gateway is null ? null : Read(gateway, "Security:AppBaseUrl"))
                           ?? First("Notifications:AppBaseUrl") ?? "";
@@ -155,6 +159,27 @@ public static class ServiceSettingsMapper
         if (any || s.SapAllowUntrustedCertificate)
         {
             edits["SAPB1:AllowUntrustedCertificate"] = s.SapAllowUntrustedCertificate;
+        }
+    }
+
+    /// <summary>
+    /// Add-on fiscal e API do TaxPlus: só o que foi preenchido. Em branco, a chave não é tocada: numa
+    /// reinstalação o valor do arquivo do cliente (inclusive o token e o InvOne) permanece, e numa
+    /// instalação nova vale o padrão do pacote. A connection string do InvOne não passa pelo assistente.
+    /// </summary>
+    private static void AddFiscalAddon(Dictionary<string, JsonNode?> edits, InstallSettings s)
+    {
+        foreach (var (path, value) in new[]
+                 {
+                     ("SAPB1:FiscalAddon", s.SapFiscalAddon),
+                     ("SAPB1:TaxPlusApi:Url", s.TaxPlusApiUrl),
+                     ("SAPB1:TaxPlusApi:Token", s.TaxPlusApiToken)
+                 })
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                edits[path] = value.Trim();
+            }
         }
     }
 
