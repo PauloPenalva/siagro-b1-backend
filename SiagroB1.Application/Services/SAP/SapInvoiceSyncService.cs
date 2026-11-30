@@ -121,6 +121,13 @@ public class SapInvoiceSyncService(
     /// <summary>Motivo do cancelamento da NF-e gravado quando a sincronização acompanha a nota cancelada no SAP.</summary>
     public const string CancelledInSapReason = "Cancelada no SAP";
 
+    /// <summary>
+    /// Fonte fiscal por nota (<see cref="ISapFiscalDocumentSource.QueriesPerDocument"/>): a rodada só pergunta pelas
+    /// autorizadas há no máximo estes dias, contados de <c>NfeAuthorizedAt</c> (vínculo manual antigo: da data do
+    /// documento). O cancelamento no SAP (OINV) continua lido para todas.
+    /// </summary>
+    public const int PerDocumentAuthorizedWindowDays = 7;
+
     /// <summary>Tamanho do lote de DocEntry nas consultas (limite de parâmetros).</summary>
     private const int ChunkSize = 1_000;
 
@@ -133,18 +140,23 @@ public class SapInvoiceSyncService(
 
     /// <param name="DraftEntry">Preenchido = documento emitido pelo Siagro (ramos novos); nulo = vínculo manual antigo.</param>
     /// <param name="PendingReason">Motivo da pendência <c>SapCancelPending</c>, quando marcada.</param>
+    /// <param name="NfeAuthorizedAt">Autorização da NF-e (janela da fonte por nota, documento emitido).</param>
+    /// <param name="InvoiceDate">Data do documento (janela da fonte por nota, vínculo manual antigo).</param>
     private sealed record LinkedInvoice(Guid Key, int DocEntry, InvoiceStatus Status, string? AccessKey, string? BranchCode,
         int? DraftEntry = null, NfeStatus NfeStatus = NfeStatus.None, string? TaxDocumentNumber = null,
-        string? TaxDocumentSeries = null, string? PendingReason = null);
+        string? TaxDocumentSeries = null, string? PendingReason = null, DateTime? NfeAuthorizedAt = null,
+        DateTime? InvoiceDate = null);
 
     /// <summary>
     /// Leitura do SAP e do add-on: <paramref name="Infos"/> (linha única, a de sempre) para o vínculo antigo e
-    /// <paramref name="AllInfos"/> (todas as linhas) para o documento emitido pelo Siagro.
+    /// <paramref name="AllInfos"/> (todas as linhas) para o documento emitido pelo Siagro. <paramref name="Queried"/>: as
+    /// invoices perguntadas ao add-on (com a fonte por nota, nem todas); a ausente dele não tem situação lida.
     /// </summary>
     private sealed record SapRead(
         Dictionary<int, SapInvoiceStatus> Rows,
         Dictionary<int, SapFiscalDocumentInfo> Infos,
-        Dictionary<int, IReadOnlyList<SapFiscalDocumentInfo>> AllInfos);
+        Dictionary<int, IReadOnlyList<SapFiscalDocumentInfo>> AllInfos,
+        HashSet<int> Queried);
 
     /// <summary>Documento emitido pelo Siagro com esboço ainda não efetivado em nota.</summary>
     private sealed record DraftOnlyInvoice(Guid Key, int DraftEntry);
@@ -283,22 +295,38 @@ public class SapInvoiceSyncService(
     /// Situação no SAP (OINV) e no add-on fiscal das invoices, em lotes. Lança <see cref="DbException"/> ou
     /// <see cref="TimeoutException"/> com o SAP/add-on fora do ar.
     /// </summary>
-    private async Task<SapRead> ReadSapAsync(IReadOnlyCollection<LinkedInvoice> linked, CancellationToken ct)
+    /// <param name="applyWindow">Rodada periódica: com a fonte por nota, o add-on só é perguntado pelas invoices de
+    /// <see cref="NeedsFiscalQuery"/>. O "Atualizar situação" pergunta sempre. O OINV é lido para todas.</param>
+    private async Task<SapRead> ReadSapAsync(IReadOnlyCollection<LinkedInvoice> linked, CancellationToken ct,
+        bool applyWindow = true)
     {
         var sapRows = new Dictionary<int, SapInvoiceStatus>();
         var infos = new Dictionary<int, SapFiscalDocumentInfo>();
         var allInfos = new Dictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>();
+        var queried = new HashSet<int>();
 
         foreach (var chunk in linked.Select(x => x.DocEntry).Distinct().Chunk(ChunkSize))
             foreach (var row in await ReadSapChunkAsync(chunk, ct))
                 sapRows[row.DocEntry] = row;
+
+        // Fonte por nota (uma chamada HTTP por invoice): só as que ainda podem mudar no add-on. Fora dela, todas, como
+        // sempre (inclusive com o add-on indisponível: o comportamento de antes fica igual).
+        if (applyWindow && fiscal.QueriesPerDocument)
+        {
+            var windowStart = clock.GetLocalNow().DateTime.AddDays(-PerDocumentAuthorizedWindowDays);
+            queried.UnionWith(linked.Where(x => NeedsFiscalQuery(x, windowStart)).Select(x => x.DocEntry));
+            queried.IntersectWith(sapRows.Keys);
+        }
+        else
+            queried.UnionWith(sapRows.Keys);
 
         if (fiscal.IsAvailable)
         {
             var issued = linked.Where(x => x.DraftEntry is not null).Select(x => x.DocEntry).ToHashSet();
 
             // Vínculo antigo: a linha única de sempre.
-            foreach (var chunk in sapRows.Values.Where(r => !issued.Contains(r.DocEntry)).Chunk(ChunkSize))
+            foreach (var chunk in sapRows.Values.Where(r => queried.Contains(r.DocEntry) && !issued.Contains(r.DocEntry))
+                         .Chunk(ChunkSize))
             {
                 var found = await fiscal.GetForInvoicesAsync(
                     chunk.Select(r => new SapInvoiceRef(r.DocEntry, r.BranchId)).ToList(), ct);
@@ -307,7 +335,8 @@ public class SapInvoiceSyncService(
             }
 
             // Emitido pelo Siagro: todas as linhas; a escolha é pela chave da nota (R16).
-            foreach (var chunk in sapRows.Values.Where(r => issued.Contains(r.DocEntry)).Chunk(ChunkSize))
+            foreach (var chunk in sapRows.Values.Where(r => queried.Contains(r.DocEntry) && issued.Contains(r.DocEntry))
+                         .Chunk(ChunkSize))
             {
                 var found = await fiscal.GetAllForInvoicesAsync(
                     chunk.Select(r => new SapInvoiceRef(r.DocEntry, r.BranchId)).ToList(), ct);
@@ -316,7 +345,22 @@ public class SapInvoiceSyncService(
             }
         }
 
-        return new SapRead(sapRows, infos, allInfos);
+        return new SapRead(sapRows, infos, allInfos, queried);
+    }
+
+    /// <summary>
+    /// Com a fonte por nota, a rodada pergunta ao add-on só por: documento emitido pelo Siagro ainda não autorizado
+    /// (aguardando retorno, rejeitado...); autorizado a partir de <paramref name="windowStart"/> (sem data de
+    /// autorização = fora da janela); vínculo manual antigo sem a chave (a rodada a preenche) ou com a data do
+    /// documento na janela.
+    /// </summary>
+    private static bool NeedsFiscalQuery(LinkedInvoice item, DateTime windowStart)
+    {
+        if (item.DraftEntry is not null)
+            return item.NfeStatus != NfeStatus.Authorized || item.NfeAuthorizedAt >= windowStart;
+
+        // A data do documento não tem hora: a janela conta em dias inteiros.
+        return item.AccessKey is null || item.InvoiceDate?.Date >= windowStart.Date;
     }
 
     /// <summary>Lê a situação das invoices no SAP. Costura de teste: permite simular o SAP fora do ar.</summary>
@@ -352,12 +396,13 @@ public class SapInvoiceSyncService(
             {
                 x.Key, DocEntry = x.SapDocEntry!.Value, x.InvoiceStatus, x.ChaveNFe, x.BranchCode, x.SapDraftEntry,
                 x.NfeStatus, x.TaxDocumentNumber, x.TaxDocumentSeries, x.SapCancelPending, x.SapCancelPendingReason,
+                x.NfeAuthorizedAt, x.InvoiceDate,
             })
             .ToListAsync(ct);
 
         return rows.Select(x => new LinkedInvoice(x.Key, x.DocEntry, x.InvoiceStatus!.Value, x.ChaveNFe, x.BranchCode,
             x.SapDraftEntry, x.NfeStatus, x.TaxDocumentNumber, x.TaxDocumentSeries,
-            x.SapCancelPending ? x.SapCancelPendingReason : null)).ToList();
+            x.SapCancelPending ? x.SapCancelPendingReason : null, x.NfeAuthorizedAt, x.InvoiceDate)).ToList();
     }
 
     /// <summary>Documentos emitidos pelo Siagro ainda sem nota no SAP: Confirmados, com esboço e sem SapDocEntry.</summary>
@@ -401,7 +446,8 @@ public class SapInvoiceSyncService(
         // GAC-1226 parte B: documento emitido pelo Siagro segue os ramos próprios.
         if (item.DraftEntry is not null)
         {
-            await SyncIssuedAsync(item, row, read.AllInfos.GetValueOrDefault(item.DocEntry) ?? [], ct);
+            await SyncIssuedAsync(item, row, read.AllInfos.GetValueOrDefault(item.DocEntry) ?? [],
+                read.Queried.Contains(item.DocEntry), ct);
             return;
         }
 
@@ -573,7 +619,7 @@ public class SapInvoiceSyncService(
                     SapRead read;
                     try
                     {
-                        read = await ReadSapAsync([item], ct);
+                        read = await ReadSapAsync([item], ct, applyWindow: false);
                     }
                     catch (Exception e) when (e is DbException or TimeoutException)
                     {
@@ -740,8 +786,10 @@ public class SapInvoiceSyncService(
     /// Cancelamento automático só com OINV.CANCELED = 'Y' (base da própria empresa). Cancelada só no InvOne vira
     /// pendência para conferir no SAP (R15): a empresa de teste é cópia da de produção, mesma chave inclusive.
     /// </remarks>
+    /// <param name="queried">O add-on foi perguntado por esta invoice. A não perguntada (fonte por nota, fora da janela)
+    /// não é "o add-on deixou de indicar cancelada": a pendência do InvOne fica.</param>
     private async Task SyncIssuedAsync(LinkedInvoice item, SapInvoiceStatus row, IReadOnlyList<SapFiscalDocumentInfo> infos,
-        CancellationToken ct)
+        bool queried, CancellationToken ct)
     {
         // Cancelada no SAP: em qualquer NfeStatus. OINV é da base certa (filial conferida em SyncOneAsync).
         if (row.Canceled == "Y")
@@ -790,7 +838,7 @@ public class SapInvoiceSyncService(
             if (item.PendingReason is null)
                 await MarkCancelPendingAsync(item.Key, InvOneOnlyCancelledMessage, ct);
         }
-        else if (item.PendingReason == InvOneOnlyCancelledMessage)
+        else if (queried && item.PendingReason == InvOneOnlyCancelledMessage)
         {
             // A condição sumiu (o InvOne deixou de indicar cancelada): a pendência some junto.
             await RunInCompanyScopeAsync(sp => ClearPendencyAsync(sp, item.Key, InvOneOnlyCancelledMessage, ct));
