@@ -1,0 +1,109 @@
+using System.Runtime.CompilerServices;
+using Microsoft.Extensions.Logging;
+using SiagroB1.Domain.Interfaces;
+
+namespace SiagroB1.Application.Services.SAP;
+
+/// <summary>
+/// Situação da NF-e lida pela API do TaxPlus (GAC-1226), uma chamada por nota e em sequência: a API só consulta por
+/// lote. A situação vem do <c>statusId</c> do documento, nunca da linha mais recente do histórico. Falha da API em
+/// uma nota deixa só ela de fora do resultado (nota sem informação = não autorizada, tenta-se na rodada seguinte).
+/// </summary>
+public class TaxPlusApiFiscalDocumentSource(ITaxPlusApiClient api, TaxPlusBatchResolver resolver,
+    TaxPlusInvoiceProbeBuilder probes, ILogger<TaxPlusApiFiscalDocumentSource> logger) : ISapFiscalDocumentSource
+{
+    private const int AuthorizedStatus = 4;
+    private const int CancellationRequestedStatus = 8;
+    private static readonly int[] CancelledStatuses = [10, 28];
+    private static readonly int[] RejectedStatuses = [5, 12, 25];
+
+    public bool IsAvailable => true;
+
+    public bool QueriesPerDocument => true;
+
+    public async Task<IReadOnlyDictionary<int, SapFiscalDocumentInfo>> GetForInvoicesAsync(
+        IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default)
+    {
+        var result = new Dictionary<int, SapFiscalDocumentInfo>();
+        await foreach (var (docEntry, resolved) in ResolveAllAsync(invoices, ct))
+            result[docEntry] = Map(resolved.Document);
+        return result;
+    }
+
+    public async Task<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>> GetAllForInvoicesAsync(
+        IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default)
+    {
+        var result = new Dictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>();
+        await foreach (var (docEntry, resolved) in ResolveAllAsync(invoices, ct))
+            result[docEntry] = [Map(resolved.Document)];
+        return result;
+    }
+
+    public async Task<IReadOnlyDictionary<int, string>> GetInvoicePurposesAsync(
+        IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default)
+    {
+        var result = new Dictionary<int, string>();
+        await foreach (var (docEntry, resolved) in ResolveAllAsync(invoices, ct))
+        {
+            if (resolved.Document.StatusId != AuthorizedStatus) continue;
+            try
+            {
+                var purpose = InvOneFiscalDocumentSource.ReadPurposeFromXml(await api.GetXmlAsync(resolved.BatchId, ct));
+                if (purpose != null) result[docEntry] = purpose;
+            }
+            catch (TaxPlusApiException ex)
+            {
+                logger.LogWarning(ex, "TaxPlus: XML da nota {DocEntry} indisponível; finalidade não lida.", docEntry);
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>Documento do TaxPlus no formato da fonte fiscal (também usado pelo cancelamento).</summary>
+    public static SapFiscalDocumentInfo Map(TaxPlusDocument document)
+    {
+        var status = document.StatusId;
+        var authorization = document.History
+            .Where(h => h.StatusId == AuthorizedStatus && !string.IsNullOrWhiteSpace(h.Protocol))
+            .OrderByDescending(h => h.ReturnedAt ?? h.AddedAt ?? DateTime.MinValue)
+            .FirstOrDefault();
+        var rejected = RejectedStatuses.Contains(status);
+
+        string? reason = null;
+        if (rejected)
+            reason = document.History.Where(h => h.StatusId == status)
+                .OrderByDescending(h => h.AddedAt ?? DateTime.MinValue)
+                .Select(h => h.Text?.Trim()).FirstOrDefault(t => !string.IsNullOrEmpty(t));
+        else if (status == AuthorizedStatus)
+            reason = authorization?.Text?.Split('\n')[0].Trim();
+
+        return new SapFiscalDocumentInfo(document.DocEntry, document.AccessKey, status == AuthorizedStatus,
+            CancelledStatuses.Contains(status), authorization?.Protocol, rejected, reason,
+            authorization == null ? null : authorization.ReturnedAt ?? authorization.AddedAt,
+            CompanyScoped: true, CancellationRequested: status == CancellationRequestedStatus);
+    }
+
+    /// <summary>Uma nota por vez; falha da API é registrada (sem token) e a nota fica de fora.</summary>
+    private async IAsyncEnumerable<(int DocEntry, (string BatchId, TaxPlusDocument Document) Resolved)> ResolveAllAsync(
+        IReadOnlyCollection<SapInvoiceRef> invoices, [EnumeratorCancellation] CancellationToken ct)
+    {
+        var built = await probes.BuildAsync(invoices, ct);
+        foreach (var probe in built.Values)
+        {
+            (string BatchId, TaxPlusDocument Document)? resolved;
+            try
+            {
+                resolved = await resolver.ResolveAsync(api, probe, ct);
+            }
+            catch (TaxPlusApiException ex)
+            {
+                logger.LogWarning(ex, "TaxPlus: consulta da nota {DocEntry} falhou (transitória: {Transient}).",
+                    probe.DocEntry, ex.Transient);
+                continue;
+            }
+
+            if (resolved is { } value) yield return (probe.DocEntry, value);
+        }
+    }
+}

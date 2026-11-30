@@ -157,10 +157,23 @@ public class InvOneFiscalDocumentSource(InvOneDbContext db, ILogger<InvOneFiscal
             using var deflate = new DeflateStream(input, CompressionMode.Decompress);
             using var output = new MemoryStream();
             deflate.CopyTo(output);
-            var bytes = output.ToArray();
-            if (bytes.Length == 0) return null;
+            return ReadPurposeFromXml(output.ToArray());
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
-            // BOM primeiro (FF FE = UTF-16LE, EF BB BF = UTF-8); sem BOM vale a heurística do segundo byte.
+    /// <summary>
+    /// finNFe do XML já descomprimido (também o nfeProc que a API do TaxPlus devolve). BOM primeiro (FF FE = UTF-16LE,
+    /// EF BB BF = UTF-8); sem BOM vale a heurística do segundo byte. Falha devolve null.
+    /// </summary>
+    internal static string? ReadPurposeFromXml(byte[]? bytes)
+    {
+        if (bytes is not { Length: > 0 }) return null;
+        try
+        {
             var text = bytes is [0xFF, 0xFE, ..] ? Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2)
                 : bytes is [0xEF, 0xBB, 0xBF, ..] ? Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3)
                 : bytes.Length > 1 && bytes[1] == 0 ? Encoding.Unicode.GetString(bytes)
