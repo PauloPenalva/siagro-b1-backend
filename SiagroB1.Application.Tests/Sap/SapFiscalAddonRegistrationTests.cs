@@ -1,9 +1,18 @@
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.SalesContracts;
+using SiagroB1.Application.Services.SalesInvoices;
+using SiagroB1.Application.Services.SalesShipmentReleases;
 using SiagroB1.Application.Services.SAP;
+using SiagroB1.Application.Services.ShipmentLoads;
+using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Interfaces;
+using SiagroB1.Infra;
+using SiagroB1.Infra.Companies;
 using SiagroB1.Infra.Context;
+using SiagroB1.Infra.Sap;
 using SiagroB1.Web.Extensions;
 
 namespace SiagroB1.Application.Tests.Sap;
@@ -121,5 +130,64 @@ public class SapFiscalAddonRegistrationTests
         services.AddSapFiscalAddon(Config("InvOne", sapFiscalAddonDb: "Server=x;Database=y", sapDb: null));
 
         Assert.Equal(typeof(InvOneFiscalDocumentSource), SourceImplementation(services));
+    }
+
+    // ---------- revisão da leva final: o grafo de DI do add-on monta de verdade ----------
+
+    /// <summary>
+    /// Provider com validação de escopo: AddSapFiscalAddon mais, de mentira ou em memória, só o que ele não registra (os
+    /// DbContexts, logging, relógio, empresa, a Service Layer e as opções dela, o registro de pedidos, a trava de emissão
+    /// e o cancelamento do documento com as dependências dele). Nada fala com rede ou banco: só a montagem é exercitada.
+    /// </summary>
+    private static ServiceProvider BuildProvider(IConfiguration configuration)
+    {
+        var dbName = $"addon-di-{Guid.NewGuid()}";
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(TimeProvider.System);
+        services.AddScoped<ICompanyContext>(_ => new FakeCompanyContext());
+        services.AddScoped(_ => new AppDbContext(TestDb.Options(dbName)));
+        services.AddScoped<SapErpDbContext>(_ => SapLookupTestContext.Create());
+        services.AddScoped<UnitOfWork>(sp => new UnitOfWork(sp.GetRequiredService<AppDbContext>()));
+        services.AddScoped<IUnitOfWork>(sp => sp.GetRequiredService<UnitOfWork>());
+        services.AddSingleton<ISapServiceLayerClient>(new FakeSapServiceLayerClient());
+        services.AddSingleton(new SapServiceLayerOptions("http://sl.local:50000/b1s/v2/", "SBO_X", "manager", "senha", false,
+            "SBO_X"));
+        services.AddScoped<SapDocumentRequestLog>();
+        services.AddSingleton<NfeNumberReservationService>(new FakeNfeNumberReservationService());
+        services.AddScoped<ShipmentLoadsMovementLogService>();
+        services.AddScoped<ShipmentLoadsBalanceHookService>();
+        services.AddScoped<SalesShipmentReleasesRecalculateShippedService>();
+        services.AddScoped<SalesContractsAllocationDeleteForInvoiceService>();
+        services.AddScoped<SalesInvoiceTaxDocumentDuplicateGuard>();
+        services.AddScoped<SalesInvoicesCancelService>();
+        services.AddScoped<SalesInvoicesChangeLogService>();
+
+        services.AddSapFiscalAddon(configuration);
+        return services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+    }
+
+    [Fact]
+    public void TaxPlusApi_services_resolve_from_the_container()
+    {
+        using var provider = BuildProvider(Config("TaxPlusApi"));
+        using var scope = provider.CreateScope();
+
+        Assert.NotNull(scope.ServiceProvider.GetRequiredService<SapSalesInvoiceCancelService>());
+        Assert.NotNull(scope.ServiceProvider.GetRequiredService<SapSalesInvoiceFiscalFilesService>());
+        Assert.IsType<TaxPlusApiFiscalDocumentSource>(scope.ServiceProvider.GetRequiredService<ISapFiscalDocumentSource>());
+        Assert.IsType<SapSalesInvoiceCancelService>(scope.ServiceProvider.GetRequiredService<ISalesInvoiceNfeCanceller>());
+    }
+
+    [Theory]
+    [InlineData("InvOne", "Server=x;Database=y", typeof(InvOneFiscalDocumentSource))]
+    [InlineData(null, null, typeof(NullSapFiscalDocumentSource))]
+    public void Other_addons_resolve_the_source_and_the_refusing_canceller(string? addon, string? addonDb, Type source)
+    {
+        using var provider = BuildProvider(Config(addon, sapFiscalAddonDb: addonDb));
+        using var scope = provider.CreateScope();
+
+        Assert.IsType(source, scope.ServiceProvider.GetRequiredService<ISapFiscalDocumentSource>());
+        Assert.IsType<UnavailableSalesInvoiceNfeCanceller>(scope.ServiceProvider.GetRequiredService<ISalesInvoiceNfeCanceller>());
     }
 }

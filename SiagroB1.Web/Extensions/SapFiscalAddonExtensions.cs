@@ -41,6 +41,8 @@ public static class SapFiscalAddonExtensions
             services.AddHttpClient<ITaxPlusApiClient, TaxPlusApiClient>();
             services.AddSingleton<TaxPlusBatchResolver>();
             services.AddScoped<TaxPlusInvoiceProbeBuilder>();
+            // Documento -> lote resolvido: o mesmo para XML/DANFE e para o cancelamento.
+            services.AddScoped<TaxPlusSalesInvoiceLocator>();
             services.AddScoped<ISapFiscalDocumentSource, TaxPlusApiFiscalDocumentSource>();
             services.AddScoped<SapSalesInvoiceFiscalFilesService>();
             // Cancelamento pelo Siagro (pede ao TaxPlus, depois cancela a nota no SAP). Também pela classe (sem estado):
