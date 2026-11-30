@@ -52,12 +52,9 @@ public class SapSalesInvoiceFiscalFilesService(AppDbContext app, ITaxPlusApiClie
         if (invoice.NfeStatus != NfeStatus.Authorized || string.IsNullOrWhiteSpace(invoice.ChaveNFe))
             throw new DefaultException(OnlyAuthorizedMessage);
 
-        // OINV.BPLId é o Branch.Code em texto.
-        int? branchId = int.TryParse(invoice.BranchCode?.Trim(), out var branch) ? branch : null;
         try
         {
-            var probe = (await probes.BuildAsync([new SapInvoiceRef(docEntry, branchId)], ct))[docEntry]
-                with { AccessKey = invoice.ChaveNFe };
+            var probe = await probes.BuildForSalesInvoiceAsync(docEntry, invoice.BranchCode, invoice.ChaveNFe, ct);
             var resolved = await resolver.ResolveAsync(api, probe, ct)
                            ?? throw new DefaultException(NotFoundInTaxPlusMessage);
             return (resolved.BatchId, invoice.ChaveNFe.Trim());

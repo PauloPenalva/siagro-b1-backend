@@ -97,6 +97,8 @@ public static class ServiceCollectionExtensions
         services.AddScoped<Application.Services.SalesInvoices.ISalesInvoiceErpDraft, Application.Services.SalesInvoices.NullSalesInvoiceErpDraft>();
         // "Transmitir NF-e": o Siagro assina e envia à SEFAZ (GAC-1226 parte B; em SAPB1, efetiva o esboço no SAP).
         services.AddScoped<Application.Services.Nfe.ISalesInvoiceNfeIssuer, Application.Services.Nfe.SefazSalesInvoiceNfeIssuer>();
+        // "Cancelar NF-e": o Siagro envia o evento à SEFAZ (GAC-1226; em SAPB1, pelo TaxPlus — ver AddSapFiscalAddon).
+        services.AddScoped<Application.Services.Nfe.ISalesInvoiceNfeCanceller, Application.Services.Nfe.SefazSalesInvoiceNfeCanceller>();
 
         return services;
     }

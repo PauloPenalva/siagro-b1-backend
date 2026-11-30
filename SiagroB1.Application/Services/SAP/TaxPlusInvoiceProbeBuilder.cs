@@ -43,4 +43,16 @@ public class TaxPlusInvoiceProbeBuilder(SapErpDbContext sap, AppDbContext app)
 
         return result;
     }
+
+    /// <summary>
+    /// Sonda da nota de um documento de saída do Siagro (XML/DANFE e cancelamento): a filial é o <c>BranchCode</c> do
+    /// documento (o <c>OINV.BPLId</c> em texto) e a chave de acesso é a já gravada nele.
+    /// </summary>
+    public async Task<TaxPlusInvoiceProbe> BuildForSalesInvoiceAsync(int docEntry, string? branchCode, string? accessKey,
+        CancellationToken ct = default)
+    {
+        int? branchId = int.TryParse(branchCode?.Trim(), out var branch) ? branch : null;
+        var probe = (await BuildAsync([new SapInvoiceRef(docEntry, branchId)], ct))[docEntry];
+        return probe with { AccessKey = string.IsNullOrWhiteSpace(accessKey) ? null : accessKey.Trim() };
+    }
 }

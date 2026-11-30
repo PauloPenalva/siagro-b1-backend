@@ -90,6 +90,23 @@ public static class SalesInvoiceNfeLock
     public const string SapIssuedInvoiceMessage =
         "A nota fiscal deste documento já existe no SAP: cancele a nota no SAP e o Siagro acompanha pela sincronização.";
 
+    /// <summary>
+    /// GAC-1226: <c>NfeStatusReason</c> do documento emitido pelo Siagro no SAP enquanto o cancelamento que o Siagro
+    /// pediu ao TaxPlus está em aberto (o <c>NfeStatus</c> continua Autorizada). Fica aqui, ao lado das travas que o leem;
+    /// o serviço de cancelamento do SAP o repete como <c>SapSalesInvoiceCancelService.RequestedReason</c>.
+    /// </summary>
+    public const string SiagroCancellationRequestedReason = "Cancelamento da NF-e solicitado ao TaxPlus. Aguardando a SEFAZ.";
+
+    public const string SiagroCancellationRequestedMessage =
+        "O cancelamento da NF-e deste documento foi solicitado ao TaxPlus: aguarde e use Atualizar situação.";
+
+    /// <summary>Cancelamento pedido pelo Siagro ao TaxPlus em aberto: nota no SAP e o retorno da espera.</summary>
+    public static bool IsSiagroCancellationRequested(SalesInvoice invoice) =>
+        IsSiagroCancellationRequested(invoice.SapDocEntry, invoice.NfeStatusReason);
+
+    public static bool IsSiagroCancellationRequested(int? sapDocEntry, string? nfeStatusReason) =>
+        sapDocEntry is not null && nfeStatusReason == SiagroCancellationRequestedReason;
+
     public const string SiagroIssuedTaxDocumentMessage =
         "Número, série e chave deste documento vêm do SAP: ele foi emitido pelo Siagro.";
 

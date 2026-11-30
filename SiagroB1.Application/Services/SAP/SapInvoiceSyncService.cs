@@ -75,7 +75,8 @@ public class SapInvoiceSyncService(
     ISapServiceLayerClient? serviceLayer = null,
     SapDocumentRequestLog? requests = null,
     SapServiceLayerOptions? serviceLayerOptions = null,
-    SapInvoiceDraftKeyLookup? draftKeyLookup = null)
+    SapInvoiceDraftKeyLookup? draftKeyLookup = null,
+    SapSalesInvoiceCancelService? siagroCancel = null)
 {
     /// <summary>Resposta do "Sincronizar agora" quando outra execução da mesma empresa está em andamento.</summary>
     public const string BusyMessage = "Já existe uma sincronização em andamento. Tente novamente em instantes.";
@@ -247,7 +248,11 @@ public class SapInvoiceSyncService(
             }
         }
 
-        var linked = await LoadLinkedInvoicesAsync(ct);
+        // Cancelamento pedido pelo Siagro ao TaxPlus: continua primeiro (consulta própria, sem a janela da fonte por
+        // nota) e o documento fica fora do tratamento normal nesta rodada — que marcaria "cancelada só no add-on" ou
+        // cancelaria por outro caminho enquanto o pedido do Siagro está em aberto.
+        var siagroCancellations = await ContinueSiagroCancellationsAsync(ct);
+        var linked = (await LoadLinkedInvoicesAsync(ct)).Where(x => !siagroCancellations.Contains(x.Key)).ToList();
 
         SapRead read;
 
@@ -289,6 +294,35 @@ public class SapInvoiceSyncService(
 
         settings.InvoiceSyncLastRunAt = now;
         await context.SaveChangesAsync(ct);
+    }
+
+    /// <summary>
+    /// Documentos com cancelamento pedido pelo Siagro em aberto (<see cref="SapSalesInvoiceCancelService.IsRequestOpen"/>):
+    /// cada um continua no próprio escopo. O serviço (<c>siagroCancel</c>, opcional) só existe com a API do TaxPlus; sem
+    /// ele, nada. Falha num documento (inclusive a trava tomada pelo "Cancelar" em andamento) só vai para o log; ele
+    /// segue fora da rodada.
+    /// </summary>
+    private async Task<HashSet<Guid>> ContinueSiagroCancellationsAsync(CancellationToken ct)
+    {
+        if (siagroCancel is null)
+            return [];
+
+        var open = (await siagroCancel.FindOpenRequestsAsync(ct)).ToHashSet();
+
+        foreach (var key in open)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                await RunInCompanyScopeAsync(sp => sp.GetRequiredService<SapSalesInvoiceCancelService>().ContinueAsync(key, ct));
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                logger.LogError(e, "Falha ao continuar o cancelamento pedido pelo Siagro do documento de saída {Key}.", key);
+            }
+        }
+
+        return open;
     }
 
     /// <summary>
@@ -607,7 +641,13 @@ public class SapInvoiceSyncService(
             if (held is null)
                 throw new DefaultException(BusyMessage);
 
-            if (document.InvoiceStatus is InvoiceStatus.Pending or InvoiceStatus.Confirmed)
+            // Cancelamento pedido pelo Siagro em aberto: só ele continua (como na rodada).
+            var continued = false;
+            if (siagroCancel is not null)
+                await RunInCompanyScopeAsync(async sp =>
+                    continued = await sp.GetRequiredService<SapSalesInvoiceCancelService>().ContinueAsync(document.Key, ct));
+
+            if (!continued && document.InvoiceStatus is InvoiceStatus.Pending or InvoiceStatus.Confirmed)
             {
                 if (document.SapDocEntry is { } docEntry)
                 {

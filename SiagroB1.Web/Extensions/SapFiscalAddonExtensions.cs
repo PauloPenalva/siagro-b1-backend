@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Interfaces;
@@ -31,6 +32,10 @@ public static class SapFiscalAddonExtensions
             services.AddScoped<TaxPlusInvoiceProbeBuilder>();
             services.AddScoped<ISapFiscalDocumentSource, TaxPlusApiFiscalDocumentSource>();
             services.AddScoped<SapSalesInvoiceFiscalFilesService>();
+            // Cancelamento pelo Siagro (pede ao TaxPlus, depois cancela a nota no SAP). Também pela classe (sem estado):
+            // a rotina e o "Atualizar situação" o resolvem como opcional, pois só existe neste modo.
+            services.AddScoped<ISalesInvoiceNfeCanceller, SapSalesInvoiceCancelService>();
+            services.AddScoped<SapSalesInvoiceCancelService>();
         }
         else if (string.Equals(addon, "InvOne", StringComparison.OrdinalIgnoreCase)
                  && !string.IsNullOrWhiteSpace(configuration.GetConnectionString("SapFiscalAddonDB")))
@@ -38,10 +43,12 @@ public static class SapFiscalAddonExtensions
             services.AddDbContext<InvOneDbContext>(o =>
                 o.UseSqlServer(configuration.GetConnectionString("SapFiscalAddonDB")));
             services.AddScoped<ISapFiscalDocumentSource, InvOneFiscalDocumentSource>();
+            services.AddScoped<ISalesInvoiceNfeCanceller, UnavailableSalesInvoiceNfeCanceller>();
         }
         else
         {
             services.AddScoped<ISapFiscalDocumentSource, NullSapFiscalDocumentSource>();
+            services.AddScoped<ISalesInvoiceNfeCanceller, UnavailableSalesInvoiceNfeCanceller>();
         }
 
         return services;
