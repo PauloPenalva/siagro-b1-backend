@@ -56,7 +56,6 @@ public class TaxPlusApiClientTests
         Assert.Equal("198236", doc.Number);
         Assert.Equal("1", doc.Series);
         Assert.Equal("C004587", doc.CardCode);
-        Assert.False(doc.SapCancelled);
 
         var authorization = Assert.Single(doc.History, h => h.StatusId == 4 && h.Protocol != null);
         Assert.Equal("135260011017951", authorization.Protocol);
@@ -83,7 +82,6 @@ public class TaxPlusApiClientTests
 
         Assert.NotNull(doc);
         Assert.Equal(10, doc.StatusId);
-        Assert.True(doc.SapCancelled);
         Assert.Equal(31, doc.History[0].StatusId);
     }
 

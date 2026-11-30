@@ -111,7 +111,7 @@ public class SapSalesInvoiceCancelServiceTests
         }
 
         public static TaxPlusDocument Document(int statusId, params TaxPlusHistoryEntry[] history) =>
-            new(BatchId, statusId, InvoiceEntry, AccessKey, "198236", "1", "C0001", false, history);
+            new(BatchId, statusId, InvoiceEntry, AccessKey, "198236", "1", "C0001", history);
 
         public Task<IReadOnlyList<TaxPlusIssuer>> GetIssuersAsync(CancellationToken ct = default) =>
             Task.FromResult<IReadOnlyList<TaxPlusIssuer>>([new TaxPlusIssuer("93", "12345678000199", "Filial")]);

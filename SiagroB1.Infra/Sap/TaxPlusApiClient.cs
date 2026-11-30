@@ -75,7 +75,6 @@ public sealed class TaxPlusApiClient : ITaxPlusApiClient
             NullIfEmpty(Str(doc, "numeroNfe")),
             NullIfEmpty(Str(doc, "serie")),
             NullIfEmpty(Str(doc, "cardCode")),
-            string.Equals(Str(doc, "cANCELED"), "Y", StringComparison.OrdinalIgnoreCase),
             history);
     }
 

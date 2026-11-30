@@ -36,7 +36,7 @@ public class TaxPlusBatchResolverTests
 
     private static TaxPlusDocument Doc(string batchId, int docEntry = 310028, string? cardCode = "C001",
         string? number = "000123", string? key = null) =>
-        new(batchId, 4, docEntry, key, number, "1", cardCode, false, []);
+        new(batchId, 4, docEntry, key, number, "1", cardCode, []);
 
     private static TaxPlusInvoiceProbe Probe(int? branchId = 1, string? serial = "123", string? key = null,
         string? taxId = BranchTaxId) =>

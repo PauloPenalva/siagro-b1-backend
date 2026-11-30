@@ -12,11 +12,6 @@ namespace SiagroB1.Application.Services.SAP;
 public class TaxPlusApiFiscalDocumentSource(ITaxPlusApiClient api, TaxPlusBatchResolver resolver,
     TaxPlusInvoiceProbeBuilder probes, ILogger<TaxPlusApiFiscalDocumentSource> logger) : ISapFiscalDocumentSource
 {
-    private const int AuthorizedStatus = 4;
-    private const int CancellationRequestedStatus = 8;
-    private static readonly int[] CancelledStatuses = [10, 28];
-    private static readonly int[] RejectedStatuses = [5, 12, 25];
-
     /// <summary>Falhas transitórias seguidas numa mesma consulta que param as perguntas do restante (API pendurada).</summary>
     public const int ConsecutiveTransientFailureLimit = 3;
 
@@ -48,7 +43,7 @@ public class TaxPlusApiFiscalDocumentSource(ITaxPlusApiClient api, TaxPlusBatchR
         var result = new Dictionary<int, string>();
         await foreach (var (docEntry, resolved) in ResolveAllAsync(invoices, ct))
         {
-            if (resolved.Document.StatusId != AuthorizedStatus) continue;
+            if (resolved.Document.StatusId != TaxPlusStatus.Authorized) continue;
             try
             {
                 var purpose = InvOneFiscalDocumentSource.ReadPurposeFromXml(await api.GetXmlAsync(resolved.BatchId, ct));
@@ -68,23 +63,23 @@ public class TaxPlusApiFiscalDocumentSource(ITaxPlusApiClient api, TaxPlusBatchR
     {
         var status = document.StatusId;
         var authorization = document.History
-            .Where(h => h.StatusId == AuthorizedStatus && !string.IsNullOrWhiteSpace(h.Protocol))
+            .Where(h => h.StatusId == TaxPlusStatus.Authorized && !string.IsNullOrWhiteSpace(h.Protocol))
             .OrderByDescending(h => h.ReturnedAt ?? h.AddedAt ?? DateTime.MinValue)
             .FirstOrDefault();
-        var rejected = RejectedStatuses.Contains(status);
+        var rejected = TaxPlusStatus.IsRejected(status);
 
         string? reason = null;
         if (rejected)
             reason = document.History.Where(h => h.StatusId == status)
                 .OrderByDescending(h => h.AddedAt ?? DateTime.MinValue)
                 .Select(h => h.Text?.Trim()).FirstOrDefault(t => !string.IsNullOrEmpty(t));
-        else if (status == AuthorizedStatus)
+        else if (status == TaxPlusStatus.Authorized)
             reason = authorization?.Text?.Split('\n')[0].Trim();
 
-        return new SapFiscalDocumentInfo(document.DocEntry, document.AccessKey, status == AuthorizedStatus,
-            CancelledStatuses.Contains(status), authorization?.Protocol, rejected, reason,
+        return new SapFiscalDocumentInfo(document.DocEntry, document.AccessKey, status == TaxPlusStatus.Authorized,
+            TaxPlusStatus.IsCancelled(status), authorization?.Protocol, rejected, reason,
             authorization == null ? null : authorization.ReturnedAt ?? authorization.AddedAt,
-            CompanyScoped: true, CancellationRequested: status == CancellationRequestedStatus);
+            CompanyScoped: true);
     }
 
     /// <summary>

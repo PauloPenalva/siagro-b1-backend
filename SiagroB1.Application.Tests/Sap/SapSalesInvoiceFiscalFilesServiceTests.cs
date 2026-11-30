@@ -29,7 +29,7 @@ public class SapSalesInvoiceFiscalFilesServiceTests
         {
             if (Failure != null) throw Failure;
             TaxPlusDocument? doc = batchId == BatchId
-                ? new TaxPlusDocument(batchId, 4, 310027, AccessKey, "198236", "1", "C004587", false, [])
+                ? new TaxPlusDocument(batchId, 4, 310027, AccessKey, "198236", "1", "C004587", [])
                 : null;
             return Task.FromResult(doc);
         }

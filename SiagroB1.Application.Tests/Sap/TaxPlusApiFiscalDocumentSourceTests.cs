@@ -89,7 +89,6 @@ public class TaxPlusApiFiscalDocumentSourceTests
         Assert.True(info.Authorized);
         Assert.False(info.Cancelled);
         Assert.False(info.Rejected);
-        Assert.False(info.CancellationRequested);
         Assert.True(info.CompanyScoped);
         Assert.Equal("35261111735975000265550010001982361835483678", info.AccessKey);
         Assert.Equal("135260011017951", info.Protocol);
@@ -106,7 +105,6 @@ public class TaxPlusApiFiscalDocumentSourceTests
         Assert.True(info.Cancelled);
         Assert.False(info.Rejected);
         Assert.False(info.Authorized);
-        Assert.False(info.CancellationRequested);
         Assert.NotNull(info.Protocol);
         Assert.NotNull(info.AuthorizedAt);
     }
@@ -124,7 +122,7 @@ public class TaxPlusApiFiscalDocumentSourceTests
     }
 
     [Fact]
-    public async Task Map_status_8_is_cancellation_requested_and_not_authorized()
+    public async Task Map_status_8_is_not_authorized_nor_cancelled()
     {
         var document = await RealDocument("consultar-authorized.json",
             json => json.Replace("\"statusId\":\"4\",\"companyId\"", "\"statusId\":\"8\",\"companyId\""));
@@ -132,7 +130,6 @@ public class TaxPlusApiFiscalDocumentSourceTests
         var info = TaxPlusApiFiscalDocumentSource.Map(document);
 
         Assert.Equal(8, document.StatusId);
-        Assert.True(info.CancellationRequested);
         Assert.False(info.Authorized);
         Assert.False(info.Cancelled);
         Assert.Equal("135260011017951", info.Protocol);

@@ -9,7 +9,24 @@ public record TaxPlusHistoryEntry(int StatusId, string? Environment, DateTime? A
 
 /// <summary>Documento fiscal do TaxPlus. A situação é <c>StatusId</c>, nunca o histórico mais recente.</summary>
 public record TaxPlusDocument(string BatchId, int StatusId, int DocEntry, string? AccessKey, string? Number,
-    string? Series, string? CardCode, bool SapCancelled, IReadOnlyList<TaxPlusHistoryEntry> History);
+    string? Series, string? CardCode, IReadOnlyList<TaxPlusHistoryEntry> History);
+
+/// <summary>
+/// Situações do TaxPlus, num lugar só: <c>statusId</c> do documento (4 autorizada; 5, 12 e 25 rejeitada; 8 cancelamento
+/// solicitado; 10 e 28 cancelada) e a linha do histórico que só registra arquivo salvo (31).
+/// </summary>
+public static class TaxPlusStatus
+{
+    public const int Authorized = 4;
+    public const int CancellationRequested = 8;
+
+    /// <summary>Linha do histórico "Arquivo ... salvo": não é situação nem motivo.</summary>
+    public const int FileSavedHistory = 31;
+
+    public static bool IsCancelled(int statusId) => statusId is 10 or 28;
+
+    public static bool IsRejected(int statusId) => statusId is 5 or 12 or 25;
+}
 
 /// <summary>
 /// Falha da API do TaxPlus. <c>Transient</c> = 503, timeout ou conexão (tentar depois);
