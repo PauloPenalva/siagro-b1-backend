@@ -77,9 +77,29 @@ Pela Service Layer (`GET CreditNotes(n)`):
   `CFOPCode 1504`, depósito "02"; `Comments` "DEV REF NF 197933.".
 - CFOP e imposto são do SAP, a partir da `Usage`; o Siagro manda só a `Usage`.
 
-Não verificado (vai para a sondagem real, seção 9): criar esboço de nota de crédito pela Service Layer (com e sem
-base), efetivar, gravar `U_ChaveAcesso`, cancelar; e o lote da nota de crédito no TaxPlus (tipo 14 conferido só
-no banco do add-on de produção; a consulta de duas notas antigas respondeu "Nenhum documento encontrado").
+### 4.1 Sondagem real (30/11/2026, base de teste, pela Service Layer como manager)
+
+- **Esboço baseado:** `POST Drafts` com `DocObjectCode oCreditNotes`, `SequenceCode 44` e linha só com
+  `BaseType 13 / BaseEntry 310026 / BaseLine 0 / Quantity 40 / Usage 70 / WarehouseCode "02"` → 201 (esboço 131421).
+  O SAP copiou item e preço da nota, aceitou a quantidade parcial (40 de 100), definiu `CFOPCode 1504`, reservou o
+  número (`SequenceSerial 198240`) e copiou o transporte da venda. `TaxExtension.NFRef` recebeu o texto de
+  `Comments`.
+- **Esboço externo:** `SequenceCode -2`, `SequenceSerial 999001`, `SeriesString "7"`, `SequenceModel "39"`,
+  `TaxDate` diferente de `DocDate`, `U_ChaveAcesso` com 44 dígitos, linha com `ItemCode`, `Quantity`, `UnitPrice`,
+  `Usage`, `WarehouseCode` → 201 (esboço 131422), `CFOPCode 1504`.
+- **Efetivar** (`DraftsService_SaveDraftToDocument`) → 204 nos dois; o esboço fica `bost_Close`.
+- **Nota do cliente (18784):** o TaxPlus não criou processo ("Nenhum documento encontrado") — não tenta transmitir.
+- **Nota própria (18785):** o TaxPlus transmitiu sozinho; lote `931418785` (**tipo 14 confirmado**, entidade 93);
+  a SEFAZ rejeitou com 267 "Chave de Acesso referenciada inexistente" porque a nota base de teste (310026) nunca
+  foi autorizada — ou seja, o add-on referencia a chave da nota base por conta própria.
+- **Cancelar:** `POST CreditNotes(n)/Cancel` → 204; a nota fica `Cancelled tYES` e nasce outra `ORIN` de estorno
+  (`CancelStatus csCancellation`), como em `OINV`. Repetir → 400 código `-5002`. A nota de saída base continuou
+  aberta.
+- Sobras na base de teste: notas de crédito 18784 e 18785 canceladas (estornos 18786 e 18787); número de NF
+  198240 consumido.
+
+Ainda não visto: devolução própria **autorizada** (precisa de venda autorizada viva; fica para o teste real) e
+o cancelamento da NF-e de devolução pelo TaxPlus.
 
 ## 5. Caminhos considerados
 
@@ -232,8 +252,6 @@ TaxPlus (13 × 14), ramos da sincronização. `SapDocEntry` da devolução guard
 
 ## 10. Em aberto
 
-- Se a Service Layer aceita esboço de nota de crédito com sequência `-2` e número digitado, e se o add-on
-  interfere (validação da chave, tentativa de transmissão).
-- Tipo do lote da nota de crédito no TaxPlus e a entidade emissora.
+- Devolução própria autorizada de ponta a ponta e o cancelamento dela (seção 4.1: só vista a rejeição 267).
 - CEAGUI: o Fiscal precisa concordar com devolução confirmada sem nota fora dos livros até a nota existir.
 - Ordem de entrega: a Parte A pode ir sozinha para a CEAGUI antes da Parte B.
