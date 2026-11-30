@@ -770,6 +770,8 @@ public class SapInvoiceSyncIssuedDocumentsTests
 
         public Task ConvertDraftAsync(int draftEntry, CancellationToken ct = default) => inner.ConvertDraftAsync(draftEntry, ct);
 
+        public Task CancelInvoiceAsync(int docEntry, CancellationToken ct = default) => inner.CancelInvoiceAsync(docEntry, ct);
+
         public Task<SapDocumentResult?> FindDraftByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default) =>
             inner.FindDraftByReferenceAsync(reference, cardCode, ct);
 

@@ -348,6 +348,9 @@ public class SapDraftOrphanCleanerTests
         public Task ConvertDraftAsync(int draftEntry, CancellationToken ct = default) =>
             throw new InvalidOperationException("a limpeza nunca efetiva esboço");
 
+        public Task CancelInvoiceAsync(int docEntry, CancellationToken ct = default) =>
+            throw new InvalidOperationException("a limpeza nunca cancela nota");
+
         public Task<SapDocumentResult?> FindDraftByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default) =>
             Failing.Contains(reference) ? throw Failure
                 : Task.FromResult(Drafts.GetValueOrDefault(reference));

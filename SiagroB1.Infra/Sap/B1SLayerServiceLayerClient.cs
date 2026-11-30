@@ -73,6 +73,31 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
         });
     }
 
+    public async Task CancelInvoiceAsync(int docEntry, CancellationToken ct = default)
+    {
+        options.EnsureWritable();
+        ct.ThrowIfCancellationRequested();
+
+        await RunAsync(isWrite: true, ct, async () =>
+        {
+            try
+            {
+                await Request($"Invoices({docEntry})/Cancel").PostAsync();
+            }
+            catch (SLException sl) when (sl.ErrorDetails?.Code.ToString() == AlreadyClosedErrorCode)
+            {
+                // -5002 é um código genérico de regra de negócio: só vale como "já cancelada" se a releitura confirmar.
+                // Falha de conectividade na releitura sobe pelo RunAsync como resultado desconhecido.
+                var json = await Request("Invoices", docEntry).Select("DocEntry,Cancelled").GetStringAsync();
+                if (!IsAlreadyCancelled(AlreadyClosedErrorCode, ReadCancelledFlag(json)))
+                {
+                    throw;
+                }
+            }
+            return true;
+        });
+    }
+
     public async Task<SapDocumentResult?> FindDraftByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default)
     {
         EnsureConfigured();
@@ -113,6 +138,35 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
     }
 
     // ---- Peças puras (testadas sem rede) ----
+
+    private const string AlreadyClosedErrorCode = "-5002";
+
+    /// <summary>
+    /// "Documento já fechado e não pode ser cancelado" (-5002) só é sucesso quando a releitura da nota diz
+    /// <c>Cancelled = tYES</c>: o código é genérico e também vale para nota fechada por outro motivo.
+    /// </summary>
+    internal static bool IsAlreadyCancelled(string? errorCode, string? cancelledFlag) =>
+        string.Equals(errorCode?.Trim(), AlreadyClosedErrorCode, StringComparison.Ordinal)
+        && string.Equals(cancelledFlag?.Trim(), "tYES", StringComparison.Ordinal);
+
+    /// <summary>Campo <c>Cancelled</c> do <c>GET Invoices(n)</c>; ausente ou ilegível = nulo (não confirma nada).</summary>
+    private static string? ReadCancelledFlag(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            return document.RootElement.ValueKind == JsonValueKind.Object
+                   && document.RootElement.TryGetProperty("Cancelled", out var flag)
+                   && flag.ValueKind == JsonValueKind.String
+                ? flag.GetString()
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
 
     /// <summary>
     /// Corpo do <c>GET Drafts(n)</c>: com <c>DocumentStatus</c>, <c>bost_Open</c> é aberto e qualquer outro é fechado;
