@@ -137,6 +137,31 @@ public class TaxPlusApiClientTests
     }
 
     [Fact]
+    public async Task M1_GetPdf_200_with_json_failure_is_a_refusal_with_the_addon_message()
+    {
+        var (client, _) = CreateJson("{\"sucesso\":false,\"menssagem\":\"Documento não foi autorizado! :: at Invent.Pdf\"}");
+
+        var ex = await Assert.ThrowsAsync<TaxPlusApiException>(() => client.GetPdfAsync("9313310028"));
+
+        Assert.False(ex.Transient);
+        Assert.Equal("Documento não foi autorizado!", ex.Message);
+    }
+
+    [Fact]
+    public async Task M1_GetPdf_200_with_something_that_is_not_a_pdf_is_refused()
+    {
+        var (client, _) = Create(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("<html>erro</html>", Encoding.UTF8, "text/html"),
+        });
+
+        var ex = await Assert.ThrowsAsync<TaxPlusApiException>(() => client.GetPdfAsync("9313310027"));
+
+        Assert.False(ex.Transient);
+        Assert.Equal("O TaxPlus não devolveu o DANFE.", ex.Message);
+    }
+
+    [Fact]
     public async Task GetPdf_unauthorized_document_is_a_refusal_with_the_addon_message()
     {
         var (client, _) = CreateJson(

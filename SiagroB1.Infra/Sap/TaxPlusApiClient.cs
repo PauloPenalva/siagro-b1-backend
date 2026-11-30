@@ -101,15 +101,41 @@ public sealed class TaxPlusApiClient : ITaxPlusApiClient
     public async Task<byte[]> GetPdfAsync(string batchId, CancellationToken ct = default)
     {
         using var response = await SendAsync(HttpMethod.Get, $"consultar/pdf?batchId={Uri.EscapeDataString(batchId)}&modelo={Model}", null, ct);
+        byte[] bytes;
         try
         {
-            return await response.Content.ReadAsByteArrayAsync(ct);
+            bytes = await response.Content.ReadAsByteArrayAsync(ct);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && !ct.IsCancellationRequested)
         {
             throw Unavailable(ex);
         }
+
+        if (IsPdf(bytes))
+        {
+            return bytes;
+        }
+
+        // 200 que não é PDF: o add-on pode mandar o erro em JSON ({"sucesso":false,"menssagem":...}).
+        var text = Encoding.UTF8.GetString(bytes);
+        try
+        {
+            using var doc = JsonDocument.Parse(text);
+            EnsureSuccess(doc.RootElement);
+        }
+        catch (JsonException)
+        {
+            // não é JSON: cai na mensagem genérica
+        }
+
+        throw new TaxPlusApiException(MessageFromBody(text) ?? NoDanfeMessage, false);
     }
+
+    private const string NoDanfeMessage = "O TaxPlus não devolveu o DANFE.";
+
+    /// <summary>Assinatura do PDF (<c>%PDF</c>) no começo do corpo.</summary>
+    private static bool IsPdf(byte[] bytes) =>
+        bytes.Length >= 4 && bytes[0] == 0x25 && bytes[1] == 0x50 && bytes[2] == 0x44 && bytes[3] == 0x46;
 
     public async Task RequestCancellationAsync(string batchId, string reason, CancellationToken ct = default)
     {
