@@ -162,20 +162,8 @@ switch (erp.ToUpper().Trim())
         builder.Services.AddScoped<SiagroB1.Application.Services.Nfe.ISalesInvoiceNfeIssuer,
             SiagroB1.Application.Services.SAP.SapSalesInvoiceIssueService>();
 
-        // Add-on fiscal do cliente (chave de acesso e status da NF-e das invoices do SAP).
-        if (string.Equals(builder.Configuration["SAPB1:FiscalAddon"]?.Trim(), "InvOne", StringComparison.OrdinalIgnoreCase)
-            && !string.IsNullOrWhiteSpace(builder.Configuration.GetConnectionString("SapFiscalAddonDB")))
-        {
-            builder.Services.AddDbContext<SiagroB1.Infra.Context.InvOneDbContext>(options =>
-                options.UseSqlServer(builder.Configuration.GetConnectionString("SapFiscalAddonDB")));
-            builder.Services.AddScoped<SiagroB1.Domain.Interfaces.ISapFiscalDocumentSource,
-                SiagroB1.Application.Services.SAP.InvOneFiscalDocumentSource>();
-        }
-        else
-        {
-            builder.Services.AddScoped<SiagroB1.Domain.Interfaces.ISapFiscalDocumentSource,
-                SiagroB1.Application.Services.SAP.NullSapFiscalDocumentSource>();
-        }
+        // Add-on fiscal do cliente (chave de acesso e status da NF-e das invoices do SAP): TaxPlusApi, InvOne ou nenhum.
+        builder.Services.AddSapFiscalAddon(builder.Configuration);
         break;
     
     case "STANDALONE":

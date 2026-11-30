@@ -189,6 +189,134 @@ public class ServiceSettingsMapperTests
     }
 
     [Fact]
+    public void ToEdits_Web_Sapb1_WritesTaxPlusApiSettings()
+    {
+        var s = Sapb1();
+        s.SapFiscalAddon = "TaxPlusApi";
+        s.TaxPlusApiUrl = "http://servidor:5000";
+        s.TaxPlusApiToken = "token-secreto";
+
+        var edits = ServiceSettingsMapper.ToEdits(ServiceKind.Web, s);
+
+        Assert.Equal("TaxPlusApi", Str(edits, "SAPB1:FiscalAddon"));
+        Assert.Equal("http://servidor:5000", Str(edits, "SAPB1:TaxPlusApi:Url"));
+        Assert.Equal("token-secreto", Str(edits, "SAPB1:TaxPlusApi:Token"));
+    }
+
+    [Fact]
+    public void ToEdits_Web_EmptyFiscalAddonFieldsAreLeftOut()
+    {
+        var edits = ServiceSettingsMapper.ToEdits(ServiceKind.Web, Sapb1());
+
+        Assert.DoesNotContain("SAPB1:FiscalAddon", edits.Keys);
+        Assert.DoesNotContain("SAPB1:TaxPlusApi:Url", edits.Keys);
+        Assert.DoesNotContain("SAPB1:TaxPlusApi:Token", edits.Keys);
+    }
+
+    [Fact]
+    public void ToEdits_Standalone_IgnoresTaxPlusApiSettings()
+    {
+        var s = Sapb1();
+        s.ErpMode = "STANDALONE";
+        s.SapFiscalAddon = "TaxPlusApi";
+        s.TaxPlusApiToken = "x";
+
+        Assert.DoesNotContain("SAPB1:TaxPlusApi:Token", ServiceSettingsMapper.ToEdits(ServiceKind.Web, s).Keys);
+    }
+
+    [Fact]
+    public void FromClientFiles_ReadsTaxPlusApiSettings()
+    {
+        var web = JsonNode.Parse("""{"SAPB1":{"FiscalAddon":"TaxPlusApi","TaxPlusApi":{"Url":"http://srv:5000","Token":"abc"}}}""")!.AsObject();
+
+        var s = ServiceSettingsMapper.FromClientFiles(web, null, null);
+
+        Assert.Equal("TaxPlusApi", s.SapFiscalAddon);
+        Assert.Equal("http://srv:5000", s.TaxPlusApiUrl);
+        Assert.Equal("abc", s.TaxPlusApiToken);
+    }
+
+    [Fact]
+    public void Reinstall_KeepsStoredTokenAndInvOneSettingsUntouched()
+    {
+        // Instalação existente com InvOne + token: ler e regravar sem mexer não pode apagar nada.
+        var web = JsonNode.Parse("""{"ConnectionStrings":{"SapFiscalAddonDB":"Server=x;Database=y"},"SAPB1":{"FiscalAddon":"InvOne","TaxPlusApi":{"Url":"http://srv:5000","Token":"abc"}}}""")!.AsObject();
+        var s = ServiceSettingsMapper.FromClientFiles(web, null, null);
+        s.ErpMode = "SAPB1";
+        s.TaxPlusApiToken = ""; // campo de senha deixado vazio na tela
+
+        var merged = AppSettingsMerger.Merge(new JsonObject(), web,
+            ServiceSettingsMapper.ToEdits(ServiceKind.Web, s), ServiceSettingsMapper.DropPaths(ServiceKind.Web));
+
+        Assert.Equal("InvOne", merged.Result["SAPB1"]!["FiscalAddon"]!.GetValue<string>());
+        Assert.Equal("abc", merged.Result["SAPB1"]!["TaxPlusApi"]!["Token"]!.GetValue<string>());
+        Assert.Equal("Server=x;Database=y", merged.Result["ConnectionStrings"]!["SapFiscalAddonDB"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void FromClientFiles_NewInstall_DefaultsFiscalAddonToTaxPlusApi()
+    {
+        Assert.Equal("TaxPlusApi", ServiceSettingsMapper.FromClientFiles(null, null, null).SapFiscalAddon);
+    }
+
+    [Fact]
+    public void FromClientFiles_Sapb1WithEmptyOrAbsentFiscalAddon_DefaultsToTaxPlusApi()
+    {
+        var absent = JsonNode.Parse("""{"Erp":"SAPB1","SAPB1":{"ServiceLayerUrl":"https://sap/b1s/v2/"}}""")!.AsObject();
+        var empty = JsonNode.Parse("""{"Erp":"SAPB1","SAPB1":{"FiscalAddon":""}}""")!.AsObject();
+
+        Assert.Equal("TaxPlusApi", ServiceSettingsMapper.FromClientFiles(absent, null, null).SapFiscalAddon);
+        Assert.Equal("TaxPlusApi", ServiceSettingsMapper.FromClientFiles(empty, null, null).SapFiscalAddon);
+    }
+
+    [Theory]
+    [InlineData("InvOne")]
+    [InlineData("TaxPlusApi")]
+    public void FromClientFiles_StoredFiscalAddonIsKept(string stored)
+    {
+        var web = JsonNode.Parse($$$"""{"Erp":"SAPB1","SAPB1":{"FiscalAddon":"{{{stored}}}"}}""")!.AsObject();
+
+        Assert.Equal(stored, ServiceSettingsMapper.FromClientFiles(web, null, null).SapFiscalAddon);
+    }
+
+    [Fact]
+    public void Upgrade_WithStoredInvOne_DoesNotSwitchToApi()
+    {
+        var web = JsonNode.Parse("""{"Erp":"SAPB1","SAPB1":{"FiscalAddon":"InvOne"}}""")!.AsObject();
+        var s = ServiceSettingsMapper.FromClientFiles(web, null, null);
+
+        var edits = ServiceSettingsMapper.ToEdits(ServiceKind.Web, s);
+
+        Assert.Equal("InvOne", Str(edits, "SAPB1:FiscalAddon"));
+        Assert.DoesNotContain("SAPB1:TaxPlusApi:Url", edits.Keys);
+    }
+
+    [Fact]
+    public void Standalone_WithDefaultFiscalAddon_WritesNothingAboutIt()
+    {
+        var s = ServiceSettingsMapper.FromClientFiles(null, null, null);
+        Assert.False(s.IsSapB1);
+
+        foreach (var kind in new[] { ServiceKind.Web, ServiceKind.Gateway, ServiceKind.Reports })
+        {
+            var keys = ServiceSettingsMapper.ToEdits(kind, s).Keys;
+            Assert.DoesNotContain(keys, k => k.StartsWith("SAPB1:FiscalAddon") || k.StartsWith("SAPB1:TaxPlusApi"));
+        }
+    }
+
+    [Fact]
+    public void NewInstall_ChoosingNone_WritesNoFiscalAddon()
+    {
+        var s = ServiceSettingsMapper.FromClientFiles(null, null, null);
+        s.ErpMode = "SAPB1";
+        s.SapFiscalAddon = ""; // "Nenhum" escolhido no combo
+
+        var edits = ServiceSettingsMapper.ToEdits(ServiceKind.Web, s);
+
+        Assert.DoesNotContain("SAPB1:FiscalAddon", edits.Keys);
+    }
+
+    [Fact]
     public void FromClientFiles_Yokotobi()
     {
         var web = JsonFile.Load(Path.Combine("Fixtures", "yokotobi-web.Production.json"));

@@ -64,7 +64,6 @@ public class RepositoryDefaultsTests
 
     [Theory]
     [InlineData("ConnectionStrings:SapFiscalAddonDB")]
-    [InlineData("SAPB1:FiscalAddon")]
     [InlineData("SAPB1:CompanyDB")]
     [InlineData("SAPB1:UserName")]
     [InlineData("SAPB1:Password")]
@@ -81,6 +80,21 @@ public class RepositoryDefaultsTests
             ServiceSettingsMapper.ToEdits(ServiceKind.Web, settings), ServiceSettingsMapper.DropPaths(ServiceKind.Web));
 
         Assert.Contains(key, merged.NewKeys, StringComparer.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Web_Sapb1ClientWithoutFiscalAddon_GetsTaxPlusApiAsInstallerDefault()
+    {
+        // Decisão do cliente: a API do TaxPlus é o padrão. SAPB1:FiscalAddon deixa de ser "chave nova"
+        // (vinda do pacote) porque o assistente a grava explicitamente.
+        var client = JsonFile.Load(Path.Combine("Fixtures", "yokotobi-web.Production.json"));
+        var settings = ServiceSettingsMapper.FromClientFiles(client, null, null);
+
+        var merged = AppSettingsMerger.Merge(
+            PackagedDefaults("Web"), client,
+            ServiceSettingsMapper.ToEdits(ServiceKind.Web, settings), ServiceSettingsMapper.DropPaths(ServiceKind.Web));
+
+        Assert.Equal("TaxPlusApi", merged.Result["SAPB1"]!["FiscalAddon"]!.GetValue<string>());
     }
 
     [Theory]

@@ -349,8 +349,9 @@ public class SapInvoiceSyncIssuedDocumentsTests
         Assert.Equal(SapInvoiceSyncService.CancelledInSapReason, saved.NfeStatusReason);
     }
 
+    // M7 (revisão final): texto neutro, também com a fonte TaxPlus.
     private const string InvOneOnlyCancelled =
-        "O InvOne indica a NF-e cancelada, mas a nota não está cancelada no SAP: confira e cancele a nota no SAP.";
+        "O add-on fiscal indica a NF-e cancelada, mas a nota não está cancelada no SAP: confira e cancele a nota no SAP.";
 
     [Fact]
     public async Task Cancelled_only_in_invone_marks_the_pendency_and_does_not_cancel()
@@ -769,6 +770,8 @@ public class SapInvoiceSyncIssuedDocumentsTests
         public Task DeleteDraftAsync(int draftEntry, CancellationToken ct = default) => inner.DeleteDraftAsync(draftEntry, ct);
 
         public Task ConvertDraftAsync(int draftEntry, CancellationToken ct = default) => inner.ConvertDraftAsync(draftEntry, ct);
+
+        public Task CancelInvoiceAsync(int docEntry, CancellationToken ct = default) => inner.CancelInvoiceAsync(docEntry, ct);
 
         public Task<SapDocumentResult?> FindDraftByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default) =>
             inner.FindDraftByReferenceAsync(reference, cardCode, ct);

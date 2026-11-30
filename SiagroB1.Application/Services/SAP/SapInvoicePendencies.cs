@@ -68,7 +68,7 @@ public static class SapInvoicePendencies
     {
         null => 0,
         _ when IsDuplicateFamily(reason) => 4,
-        SapInvoiceSyncService.InvOneOnlyCancelledMessage => 1,
+        SapInvoiceSyncService.InvOneOnlyCancelledMessage or SapInvoiceSyncService.LegacyInvOneOnlyCancelledMessage => 1,
         _ when reason.StartsWith(TotalMismatchPrefix, StringComparison.Ordinal) => 2,
         // Recusa de cancelamento por regra de negócio e os demais textos (inclusive os do esboço).
         _ => 3,

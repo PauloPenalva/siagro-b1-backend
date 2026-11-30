@@ -62,6 +62,22 @@ public class SapInvoicePendenciesTests
     }
 
     [Fact]
+    public void M7_addon_only_cancelled_text_is_neutral_and_the_old_invone_text_keeps_the_same_rank()
+    {
+        const string legacy =
+            "O InvOne indica a NF-e cancelada, mas a nota não está cancelada no SAP: confira e cancele a nota no SAP.";
+
+        Assert.Equal(
+            "O add-on fiscal indica a NF-e cancelada, mas a nota não está cancelada no SAP: confira e cancele a nota no SAP.",
+            SapInvoiceSyncService.InvOneOnlyCancelledMessage);
+        Assert.Equal(1, SapInvoicePendencies.Rank(SapInvoiceSyncService.InvOneOnlyCancelledMessage));
+        Assert.Equal(1, SapInvoicePendencies.Rank(legacy));
+        Assert.True(SapInvoiceSyncService.IsAddonOnlyCancelledPendency(legacy));
+        Assert.True(SapInvoiceSyncService.IsAddonOnlyCancelledPendency(SapInvoiceSyncService.InvOneOnlyCancelledMessage));
+        Assert.False(SapInvoiceSyncService.IsAddonOnlyCancelledPendency("Existe devolução pendente para este documento."));
+    }
+
+    [Fact]
     public void Duplicate_family_is_the_duplicate_and_the_adopted_cancelled_texts_only()
     {
         Assert.True(SapInvoicePendencies.IsDuplicateFamily(

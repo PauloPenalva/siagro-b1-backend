@@ -90,6 +90,31 @@ public static class SalesInvoiceNfeLock
     public const string SapIssuedInvoiceMessage =
         "A nota fiscal deste documento já existe no SAP: cancele a nota no SAP e o Siagro acompanha pela sincronização.";
 
+    /// <summary>
+    /// GAC-1226: <c>NfeStatusReason</c> do documento emitido pelo Siagro no SAP enquanto o cancelamento que o Siagro
+    /// pediu ao TaxPlus está em aberto (o <c>NfeStatus</c> continua Autorizada). Fica aqui, ao lado das travas que o leem;
+    /// o serviço de cancelamento do SAP o repete como <c>SapSalesInvoiceCancelService.RequestedReason</c>.
+    /// </summary>
+    public const string SiagroCancellationRequestedReason = "Cancelamento da NF-e solicitado ao TaxPlus. Aguardando a SEFAZ.";
+
+    /// <summary>
+    /// GAC-1226: segundo estado do mesmo pedido — a SEFAZ já cancelou a NF-e e falta cancelar a nota no SAP (recusa ou
+    /// resultado incerto do SAP, ou documento recusado por regra de negócio). Também trava.
+    /// </summary>
+    public const string SiagroCancellationSapPendingReason =
+        "NF-e cancelada na SEFAZ. Aguardando o cancelamento da nota no SAP.";
+
+    public const string SiagroCancellationRequestedMessage =
+        "O cancelamento da NF-e deste documento foi solicitado ao TaxPlus: aguarde e use Atualizar situação.";
+
+    /// <summary>Cancelamento pedido pelo Siagro ao TaxPlus em aberto: nota no SAP e o retorno da espera.</summary>
+    public static bool IsSiagroCancellationRequested(SalesInvoice invoice) =>
+        IsSiagroCancellationRequested(invoice.SapDocEntry, invoice.NfeStatusReason);
+
+    public static bool IsSiagroCancellationRequested(int? sapDocEntry, string? nfeStatusReason) =>
+        sapDocEntry is not null
+        && nfeStatusReason is SiagroCancellationRequestedReason or SiagroCancellationSapPendingReason;
+
     public const string SiagroIssuedTaxDocumentMessage =
         "Número, série e chave deste documento vêm do SAP: ele foi emitido pelo Siagro.";
 
@@ -111,6 +136,11 @@ public static class SalesInvoiceNfeLock
 
         if (status == NfeStatus.Processing)
             throw new DefaultException(NfeLockRules.ProcessingMessage);
+
+        // Cancelamento pedido pelo Siagro ao TaxPlus em aberto (GAC-1226): travado como o "aguardando autorização".
+        if (IsSiagroCancellationRequested((int?)entry.OriginalValues[nameof(SalesInvoice.SapDocEntry)],
+                (string?)entry.OriginalValues[nameof(SalesInvoice.NfeStatusReason)]))
+            throw new DefaultException(SiagroCancellationRequestedMessage);
 
         // Vinculado à NF do SAP (GAC-1226): a NF-e saiu no SAP; cliente, data e filial são os dela.
         if (WasSapLinked(entry) && NfeLockRules.AnyChanged(entry, SapLinkedHeaderFields))
@@ -188,14 +218,18 @@ public static class SalesInvoiceNfeLock
     /// <summary>Chamado DEPOIS do SetValues da linha. A Conferência de entregas mexe em campos fora do XML e passa.</summary>
     /// <param name="confirmedFrozen">Ver <see cref="IsConfirmedFrozen"/>.</param>
     /// <param name="sapLinked">Documento vinculado a uma NF do SAP: item, quantidade e preço ficam travados.</param>
+    /// <param name="siagroCancellationRequested">Ver <see cref="IsSiagroCancellationRequested(SalesInvoice)"/>.</param>
     public static void EnsureItemEditable(NfeStatus invoiceStatus, EntityEntry<SalesInvoiceItem> entry,
-        bool confirmedFrozen = false, bool sapLinked = false)
+        bool confirmedFrozen = false, bool sapLinked = false, bool siagroCancellationRequested = false)
     {
         if (sapLinked && NfeLockRules.AnyChanged(entry, SapLinkedItemFields))
             throw new DefaultException(SapLinkedLinesMessage);
 
         if (invoiceStatus == NfeStatus.Processing)
             throw new DefaultException(NfeLockRules.ProcessingMessage);
+
+        if (siagroCancellationRequested)
+            throw new DefaultException(SiagroCancellationRequestedMessage);
 
         if (NfeLockRules.IsFrozen(invoiceStatus) && NfeLockRules.AnyChanged(entry, ItemFiscalFields))
             throw new DefaultException(NfeLockRules.FrozenMessage(invoiceStatus));
@@ -273,6 +307,13 @@ public static class SalesInvoiceNfeLock
             throw new DefaultException(
                 $"O documento {invoice.InvoiceNumber} está aguardando a autorização da NF-e no SAP: " +
                 "use Atualizar situação e tente de novo depois de autorizada.");
+
+        // GAC-1226: cancelamento pedido pelo Siagro ao TaxPlus em aberto. A recusa devolveria o documento, que sai da
+        // sincronização e não acompanharia mais o cancelamento (nem a devolução de saldo dele).
+        if (invoice.SapDraftEntry is not null && IsSiagroCancellationRequested(invoice))
+            throw new DefaultException(
+                $"O documento {invoice.InvoiceNumber} está com o cancelamento da NF-e solicitado ao TaxPlus: " +
+                "aguarde a conclusão e use Atualizar situação.");
     }
 
     public static void EnsureManualTaxDocument(SalesInvoice invoice)

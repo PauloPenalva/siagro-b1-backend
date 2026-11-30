@@ -38,4 +38,11 @@ public interface ISapServiceLayerClient
     /// resposta: a mesma falha de conectividade das buscas.
     /// </summary>
     Task<SapDraftState> GetDraftStateAsync(int draftEntry, CancellationToken ct = default);
+
+    /// <summary>
+    /// <c>POST Invoices(n)/Cancel</c> → 204, sem corpo. Nota já cancelada (erro -5002 e <c>Cancelled = tYES</c> na releitura)
+    /// também é sucesso. Outra recusa: <c>DefaultException("O SAP recusou: ...")</c>; sem resposta: <c>SapResultUnknownException</c>
+    /// (quem chama relê a nota no SAP depois).
+    /// </summary>
+    Task CancelInvoiceAsync(int docEntry, CancellationToken ct = default);
 }

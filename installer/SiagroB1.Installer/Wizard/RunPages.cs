@@ -74,6 +74,12 @@ public sealed class SummaryPageViewModel(WizardState state, WizardServices servi
             ? $"Modo SAPB1: banco {s.SapDatabase}, {s.SapCommonDatabase}, Service Layer {s.SapServiceLayerUrl}"
               + (string.IsNullOrWhiteSpace(s.SapUserName) ? "" : $" (usuário {s.SapUserName}, banco {s.SapCompanyDb})")
             : "Modo STANDALONE");
+        if (s.IsSapB1 && !string.IsNullOrWhiteSpace(s.SapFiscalAddon))
+        {
+            // O token da API nunca entra no resumo.
+            Lines.Add($"Add-on fiscal: {s.SapFiscalAddon}"
+                      + (string.Equals(s.SapFiscalAddon, "TaxPlusApi", StringComparison.Ordinal) ? $" ({s.TaxPlusApiUrl})" : ""));
+        }
         Lines.Add($"Empresa: {s.CompanyName}  ·  Acesso: {s.PublicBaseUrl}");
 
         var integrations = s.Integrations.Keys.Concat(s.ServiceEdits.Values.SelectMany(e => e.Keys)).ToList();

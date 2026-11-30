@@ -12,6 +12,7 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
     public List<SapDraftRequest> CreatedDrafts { get; } = [];
     public List<int> DeletedDrafts { get; } = [];
     public List<int> ConvertedDrafts { get; } = [];
+    public List<int> CancelledInvoices { get; } = [];
 
     /// <summary>Documento devolvido por <see cref="CreateDraftAsync"/>.</summary>
     public SapDocumentResult? NextDraft { get; set; }
@@ -23,6 +24,7 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
     public Exception? FailDeleteWith { get; set; }
     public Exception? FailFindDraftWith { get; set; }
     public Exception? FailFindInvoiceWith { get; set; }
+    public Exception? FailCancelWith { get; set; }
 
     /// <summary>
     /// Efetivação que o SAP FAZ mas cuja resposta se perde (timeout depois de gravar): registra a efetivação e só
@@ -103,6 +105,14 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
         if (DraftByReference?.DocEntry == draftEntry) DraftByReference = null;
         if (InvoiceAfterConvert is not null) InvoiceByReference = InvoiceAfterConvert;
         if (ConvertThenFailWith is not null) throw ConvertThenFailWith;
+        return Task.CompletedTask;
+    }
+
+    public Task CancelInvoiceAsync(int docEntry, CancellationToken ct = default)
+    {
+        if (FailCancelWith is not null) throw FailCancelWith;
+
+        CancelledInvoices.Add(docEntry);
         return Task.CompletedTask;
     }
 

@@ -210,6 +210,14 @@ public sealed class ErpPageViewModel(WizardState state, WizardServices services)
     public string SapCompanyDb { get => S.SapCompanyDb; set { S.SapCompanyDb = value; OnPropertyChanged(); } }
     public string SapUserName { get => S.SapUserName; set { S.SapUserName = value; OnPropertyChanged(); } }
     public string SapPassword { get => S.SapPassword; set { S.SapPassword = value; OnPropertyChanged(); } }
+    public string SapFiscalAddon
+    {
+        get => S.SapFiscalAddon;
+        set { S.SapFiscalAddon = value ?? ""; OnPropertyChanged(); OnPropertyChanged(nameof(IsTaxPlusApi)); }
+    }
+    public bool IsTaxPlusApi => string.Equals(S.SapFiscalAddon, "TaxPlusApi", StringComparison.Ordinal);
+    public string TaxPlusApiUrl { get => S.TaxPlusApiUrl; set { S.TaxPlusApiUrl = value; OnPropertyChanged(); } }
+    public string TaxPlusApiToken { get => S.TaxPlusApiToken; set { S.TaxPlusApiToken = value; OnPropertyChanged(); } }
     public bool SapAllowUntrustedCertificate { get => S.SapAllowUntrustedCertificate; set { S.SapAllowUntrustedCertificate = value; OnPropertyChanged(); } }
 
     public override IReadOnlyList<string> Validate()
@@ -225,6 +233,17 @@ public sealed class ErpPageViewModel(WizardState state, WizardServices services)
             && !string.Equals(SapCompanyDb.Trim(), SapDatabase.Trim(), StringComparison.OrdinalIgnoreCase))
         {
             errors.Add($"O banco do login da Service Layer ({SapCompanyDb}) tem de ser o banco da empresa no SAP ({SapDatabase}).");
+        }
+        // Com a API do TaxPlus o Web recusa subir sem endereço e token; o token já gravado volta
+        // preenchido na reinstalação, então o campo só fica vazio se nunca foi informado.
+        if (IsTaxPlusApi)
+        {
+            if (!Uri.TryCreate(TaxPlusApiUrl, UriKind.Absolute, out var taxPlusUri)
+                || (taxPlusUri.Scheme != Uri.UriSchemeHttp && taxPlusUri.Scheme != Uri.UriSchemeHttps))
+            {
+                errors.Add("Informe o endereço da API do TaxPlus.");
+            }
+            if (string.IsNullOrWhiteSpace(TaxPlusApiToken)) errors.Add("Informe o token da API do TaxPlus.");
         }
         return errors;
     }

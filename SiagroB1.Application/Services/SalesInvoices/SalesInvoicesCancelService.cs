@@ -49,13 +49,18 @@ public class SalesInvoicesCancelService(
             divergenceVoidReason: SalesInvoiceDivergenceRules.UnlinkedReason);
 
     /// <summary>Ensaio antes de falar com a SEFAZ: só as regras de negócio, nada é alterado.</summary>
-    public async Task EnsureCanCancelAsync(Guid key)
+    /// <param name="sapIssuedCancellation">GAC-1226: o cancelamento pelo Siagro em SAPB1 (pedido ao TaxPlus, depois a
+    /// nota no SAP) é o único caminho que cancela documento com nota no SAP; ele passa sem a trava
+    /// <see cref="SalesInvoiceNfeLock.EnsureNoSapIssuedInvoice"/> e com as mesmas regras de negócio.</param>
+    public async Task EnsureCanCancelAsync(Guid key, bool sapIssuedCancellation = false)
     {
         var invoice = await db.Context.SalesInvoices.AsNoTracking().FirstOrDefaultAsync(x => x.Key == key)
                       ?? throw new NotFoundException("Documento de saída não encontrado.");
 
-        // GAC-1226 parte B: nota emitida pelo Siagro que já existe no SAP não se cancela pelo Siagro (nem a NF-e).
-        SalesInvoiceNfeLock.EnsureNoSapIssuedInvoice(invoice);
+        // GAC-1226 parte B: nota emitida pelo Siagro que já existe no SAP não se cancela pelo Siagro (nem a NF-e) — a
+        // não ser pelo cancelamento pelo TaxPlus.
+        if (!sapIssuedCancellation)
+            SalesInvoiceNfeLock.EnsureNoSapIssuedInvoice(invoice);
 
         await EnsureBusinessRulesAsync(invoice);
 

@@ -22,6 +22,12 @@ public interface ISapFiscalDocumentSource
     /// <summary>False quando não há add-on configurado.</summary>
     bool IsAvailable { get; }
 
+    /// <summary>
+    /// True quando cada nota custa uma chamada à fonte (API do TaxPlus): quem chama restringe a varredura a poucas
+    /// notas. False (padrão) para a fonte que lê um banco em lote.
+    /// </summary>
+    bool QueriesPerDocument => false;
+
     Task<IReadOnlyDictionary<int, SapFiscalDocumentInfo>> GetForInvoicesAsync(
         IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default);
 
