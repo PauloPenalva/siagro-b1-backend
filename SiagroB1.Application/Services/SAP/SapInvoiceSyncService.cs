@@ -927,6 +927,8 @@ public class SapInvoiceSyncService(
                 invoice.NfeStatus = NfeStatus.Cancelled;
                 invoice.NfeCancelledAt ??= clock.GetLocalNow().DateTime;
                 invoice.NfeCancellationReason ??= CancelledInSapReason;
+                // O último retorno era o da autorização ("Autorizado o uso da NF-e."): não vale mais para a cancelada.
+                invoice.NfeStatusReason = CancelledInSapReason;
 
                 // Mesmo AppDbContext do escopo: o cancelamento lê a entidade rastreada, já com o NfeStatus novo.
                 await sp.GetRequiredService<SalesInvoicesCancelService>().CancelAfterNfeAsync(item.Key, SyncUser);

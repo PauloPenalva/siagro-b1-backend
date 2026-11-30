@@ -345,6 +345,8 @@ public class SapInvoiceSyncIssuedDocumentsTests
         Assert.Equal(InvoiceStatus.Cancelled, saved.InvoiceStatus);
         Assert.Equal(SapInvoiceSyncService.SyncUser, saved.CanceledBy);
         Assert.False(saved.SapCancelPending);
+        // O último retorno não pode continuar "Autorizado o uso da NF-e." num documento cancelado.
+        Assert.Equal(SapInvoiceSyncService.CancelledInSapReason, saved.NfeStatusReason);
     }
 
     private const string InvOneOnlyCancelled =
