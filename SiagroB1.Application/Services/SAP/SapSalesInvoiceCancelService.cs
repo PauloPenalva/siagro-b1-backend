@@ -1,3 +1,4 @@
+using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.Nfe;
@@ -8,8 +9,16 @@ using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra;
+using SiagroB1.Infra.Context;
+using SiagroB1.Infra.Sap;
 
 namespace SiagroB1.Application.Services.SAP;
+
+/// <summary>Desfecho de uma continuação da rotina (<see cref="SapSalesInvoiceCancelService.ContinueInRoundAsync"/>).</summary>
+/// <param name="HadOpenRequest">Havia cancelamento pedido pelo Siagro em aberto.</param>
+/// <param name="ServiceLayerUnavailable">A Service Layer não pôde ser usada (login recusado, não configurada, sem
+/// resposta, resultado incerto, guarda de ambiente): a rodada não chama mais o SAP.</param>
+public sealed record SiagroCancellationContinuation(bool HadOpenRequest, bool ServiceLayerUnavailable);
 
 /// <summary>
 /// "Cancelar" do documento de saída emitido pelo Siagro em SAPB1 com a API do TaxPlus (GAC-1226, spec §5.7). Ordem
@@ -29,15 +38,20 @@ namespace SiagroB1.Application.Services.SAP;
 /// <c>NfeCancellationReason</c>. Com a NF-e cancelada e a nota do SAP ainda devida (recusa do SAP, resultado incerto ou
 /// documento recusado), o retorno passa a <c>SapPendingReason</c>, que também trava, com a pendência
 /// <c>SapCancelPending</c>.</item>
+/// <item>Saídas da espera (revisão final, I1): nota já cancelada no SAP (<c>OINV.CANCELED = 'Y'</c>) conta como NF-e
+/// cancelada; situação 5/12/25 com histórico novo é rejeição do evento; pedido pendente há mais de
+/// <see cref="PendingRequestTimeoutMinutes"/> minutos é encerrado e destrava o documento (se a NF-e for cancelada depois,
+/// o monitor acusa a pendência "cancelada só no add-on").</item>
 /// <item>Os pedidos (<see cref="SapDocumentRequestLog"/>) gravam em escopo próprio: sobrevivem a qualquer falha daqui.</item>
 /// </list>
 /// </remarks>
 public class SapSalesInvoiceCancelService(
     IUnitOfWork db,
     ITaxPlusApiClient api,
-    TaxPlusBatchResolver resolver,
-    TaxPlusInvoiceProbeBuilder probes,
+    TaxPlusSalesInvoiceLocator locator,
     ISapServiceLayerClient sap,
+    SapServiceLayerOptions serviceLayerOptions,
+    SapErpDbContext sapDb,
     SapDocumentRequestLog log,
     SalesInvoicesCancelService cancel,
     NfeNumberReservationService emissionLock,
@@ -49,9 +63,25 @@ public class SapSalesInvoiceCancelService(
     public const string SapPendingReason = SalesInvoiceNfeLock.SiagroCancellationSapPendingReason;
     public const string NotReceivedMessage = "O pedido de cancelamento não chegou ao TaxPlus. Tente novamente.";
 
+    /// <summary>Prazo do pedido de cancelamento pendente no TaxPlus; vencido, o pedido é encerrado (I1).</summary>
+    public const int PendingRequestTimeoutMinutes = 60;
+
+    public const string TimeoutMessage =
+        "O TaxPlus não concluiu o cancelamento da NF-e. Confira a nota no SAP e tente novamente.";
+
+    /// <summary>
+    /// Marca no <c>LastError</c> do <c>CancelNfe</c> ainda pendente: o envio do pedido falhou de forma transitória (sem
+    /// resposta). Só com ela a situação 4 sem histórico novo quer dizer "o pedido não chegou" (M2). Pedido pendente não
+    /// aparece na faixa de erro do documento.
+    /// </summary>
+    public const string SendUnconfirmedMarker = "[sem resposta ao envio] O TaxPlus não respondeu ao pedido de cancelamento.";
+
     /// <summary>Trava do documento tomada por outra operação (Transmitir, Cancelar, Atualizar situação, rotina).</summary>
     public const string BusyMessage = "Já existe uma operação em andamento para este documento. Tente novamente em instantes.";
     public const string SapRefusedPrefix = "A NF-e foi cancelada na SEFAZ, mas o SAP recusou cancelar a nota: ";
+
+    /// <summary>A Service Layer não pôde ser usada (login, configuração, conectividade): nada foi recusado pelo SAP.</summary>
+    public const string SapUnavailablePrefix = "A NF-e foi cancelada na SEFAZ, mas não foi possível cancelar a nota no SAP agora: ";
     public const int JustificationMinLength = 15, JustificationMaxLength = 255;
 
     /// <summary>Último retorno do documento cancelado por este caminho.</summary>
@@ -80,20 +110,20 @@ public class SapSalesInvoiceCancelService(
     private const int QueryAttempts = 5;
     private static readonly TimeSpan QueryInterval = TimeSpan.FromSeconds(2);
 
-    private const int AuthorizedStatus = 4;
-    private const int CancellationRequestedStatus = 8;
-    private static readonly int[] CancelledStatuses = [10, 28];
-
-    /// <summary>Linha do histórico do TaxPlus que só registra arquivo salvo ("Arquivo ... salvo"): não é motivo.</summary>
-    private const int FileSavedHistoryStatus = 31;
-
     private const int ProtocolMaxLength = 20;
 
     private readonly Func<TimeSpan, CancellationToken, Task> _delay = delay ?? Task.Delay;
 
-    private enum Step { Waiting, Rejected, NotReceived, SapRefused, SapUnknown, DocumentRefused, Cancelled }
+    private enum Step
+    {
+        Waiting, Rejected, NotReceived, TimedOut, SapRefused, SapUnknown, SapUnavailable, SapSkipped, DocumentRefused,
+        Cancelled,
+    }
 
-    private sealed record Progress(Step Step, string? Message = null);
+    /// <param name="TransientApiFailure">A consulta ao TaxPlus falhou de forma transitória (a espera da ação para).</param>
+    /// <param name="StopsServiceLayer">A Service Layer não pode ser usada: a rodada não a chama mais.</param>
+    private sealed record Progress(Step Step, string? Message = null, bool TransientApiFailure = false,
+        bool StopsServiceLayer = false);
 
     /// <summary>
     /// Há cancelamento pedido pelo Siagro em aberto? Último <c>CancelNfe</c> pendente, ou bem-sucedido com o documento
@@ -133,14 +163,15 @@ public class SapSalesInvoiceCancelService(
         }
 
         // A SEFAZ responde em segundos: a ação acompanha um pouco; o resto fica com a rotina e o "Atualizar situação".
+        // TaxPlus sem resposta: a ação não espera mais (M3); o pedido segue em aberto.
         Progress? progress = null;
         for (var attempt = 0; attempt < QueryAttempts; attempt++)
         {
             if (attempt > 0 || requestedNow)
                 await _delay(QueryInterval, CancellationToken.None);
 
-            progress = await ContinueCoreAsync(key, userName, interactive: true, CancellationToken.None);
-            if (progress?.Step != Step.Waiting)
+            progress = await ContinueCoreAsync(key, userName, interactive: true, callSap: true, CancellationToken.None);
+            if (progress?.Step != Step.Waiting || progress.TransientApiFailure)
                 break;
         }
 
@@ -148,13 +179,23 @@ public class SapSalesInvoiceCancelService(
     }
 
     /// <summary>
-    /// Continua o cancelamento pedido pelo Siagro (rotina e "Atualizar situação"). true = havia pedido em aberto.
+    /// Continua o cancelamento pedido pelo Siagro ("Atualizar situação"). true = havia pedido em aberto.
     /// Recusa (<see cref="DefaultException"/> com <see cref="BusyMessage"/>) com a trava do documento tomada por outra operação.
     /// </summary>
-    public async Task<bool> ContinueAsync(Guid key, CancellationToken ct = default)
+    /// <param name="callSap">false = só o passo do TaxPlus (a Service Layer não está disponível para quem chama).</param>
+    public async Task<bool> ContinueAsync(Guid key, CancellationToken ct = default, bool callSap = true) =>
+        (await ContinueInRoundAsync(key, callSap, ct)).HadOpenRequest;
+
+    /// <summary>
+    /// Continuação da rotina: o passo do TaxPlus sempre; o do SAP só com <paramref name="callSap"/>. O desfecho diz se a
+    /// Service Layer ficou indisponível (a rodada para de chamá-la). Recusa com <see cref="BusyMessage"/> como
+    /// <see cref="ContinueAsync"/>.
+    /// </summary>
+    public async Task<SiagroCancellationContinuation> ContinueInRoundAsync(Guid key, bool callSap, CancellationToken ct = default)
     {
         await using var _ = await AcquireDocumentLockAsync(key);
-        return await ContinueCoreAsync(key, SapInvoiceSyncService.SyncUser, interactive: false, ct) is not null;
+        var progress = await ContinueCoreAsync(key, SapInvoiceSyncService.SyncUser, interactive: false, callSap, ct);
+        return new SiagroCancellationContinuation(progress is not null, progress?.StopsServiceLayer == true);
     }
 
     /// <summary>
@@ -198,16 +239,21 @@ public class SapSalesInvoiceCancelService(
     /// </summary>
     public static string RejectedCancellationReason(TaxPlusDocument document)
     {
-        var text = document.History.FirstOrDefault(h => h.StatusId != FileSavedHistoryStatus)?.Text?.Trim();
+        var text = document.History.FirstOrDefault(h => h.StatusId != TaxPlusStatus.FileSavedHistory)?.Text?.Trim();
         return string.IsNullOrEmpty(text) ? RejectedWithoutReasonMessage : text;
     }
 
     /// <summary>
     /// Abre o pedido e o envia ao TaxPlus. Recusa do TaxPlus desfaz o estado e lança a mensagem do add-on. Falha
-    /// transitória (sem resposta) deixa o pedido em aberto: ele pode ter chegado, e a consulta decide.
+    /// transitória (sem resposta) deixa o pedido em aberto, com <see cref="SendUnconfirmedMarker"/>: ele pode ter chegado,
+    /// e a consulta decide.
     /// </summary>
     private async Task RequestAsync(SalesInvoice invoice, string reason, string userName)
     {
+        // Sem poder gravar no SAP, a NF-e cancelada deixaria a nota viva sem saída (I2): nada é pedido ao TaxPlus.
+        if (serviceLayerOptions.WriteBlockReason is { } blocked)
+            throw new DefaultException(blocked);
+
         // Ensaio das regras de negócio do cancelamento: o que recusaria o documento recusa ANTES da SEFAZ.
         try
         {
@@ -221,7 +267,7 @@ public class SapSalesInvoiceCancelService(
         (string BatchId, TaxPlusDocument Document)? resolved;
         try
         {
-            resolved = await ResolveAsync(invoice, CancellationToken.None);
+            resolved = await LocateAsync(invoice, CancellationToken.None);
         }
         catch (TaxPlusApiException ex)
         {
@@ -230,7 +276,7 @@ public class SapSalesInvoiceCancelService(
 
         if (resolved is not { } found)
             throw new DefaultException(SapSalesInvoiceFiscalFilesService.NotFoundInTaxPlusMessage);
-        if (found.Document.StatusId != AuthorizedStatus)
+        if (found.Document.StatusId != TaxPlusStatus.Authorized)
             throw new DefaultException(NotAuthorizedInTaxPlusMessage);
 
         var previousStatusReason = invoice.NfeStatusReason;
@@ -253,6 +299,7 @@ public class SapSalesInvoiceCancelService(
             logger.LogWarning(ex,
                 "TaxPlus sem resposta ao pedido de cancelamento do documento {Key}: o pedido fica em aberto e a consulta decide.",
                 invoice.Key);
+            await log.CloseAsync(requestKey, SapRequestStatus.Pending, error: SendUnconfirmedMarker);
         }
         catch (TaxPlusApiException ex)
         {
@@ -267,7 +314,9 @@ public class SapSalesInvoiceCancelService(
 
     /// <summary>Um passo com a consulta mais recente; nulo = sem pedido em aberto.</summary>
     /// <param name="interactive">Ação do usuário ("Cancelar"): pode abrir linha nova de <c>CancelInvoice</c>.</param>
-    private async Task<Progress?> ContinueCoreAsync(Guid key, string userName, bool interactive, CancellationToken ct)
+    /// <param name="callSap">false = o passo que chama a Service Layer fica de fora (rodada sem ela).</param>
+    private async Task<Progress?> ContinueCoreAsync(Guid key, string userName, bool interactive, bool callSap,
+        CancellationToken ct)
     {
         // Sempre do banco: a instância rastreada de uma volta anterior da espera não enxerga o que outro caminho gravou
         // (ex.: o documento já cancelado) — nesse caso, nada a fazer.
@@ -282,65 +331,125 @@ public class SapSalesInvoiceCancelService(
             return null;
 
         // Bem-sucedido = a NF-e já foi cancelada: falta só a nota do SAP, sem consultar nem pedir de novo.
-        if (last!.Status == SapRequestStatus.Pending)
-        {
-            TaxPlusDocument? document;
-            try
-            {
-                document = (await ResolveAsync(invoice, ct))?.Document;
-            }
-            catch (TaxPlusApiException ex)
-            {
-                logger.LogWarning(ex, "TaxPlus: consulta do cancelamento do documento {Key} falhou (transitória: {Transient}).",
-                    key, ex.Transient);
-                return new Progress(Step.Waiting);
-            }
+        if (last!.Status == SapRequestStatus.Pending
+            && await FollowNfeCancellationAsync(invoice, docEntry, last, userName, ct) is { } stopped)
+            return stopped;
 
-            if (document is null)
-            {
-                logger.LogWarning("TaxPlus: nota do documento {Key} não localizada ao acompanhar o cancelamento.", key);
-                return new Progress(Step.Waiting);
-            }
-
-            if (document.StatusId == AuthorizedStatus)
-                return IsNewerThan(document, last.CreatedAt)
-                    ? await RejectAsync(invoice, last.Key, document, userName, ct)
-                    : await NotReceivedAsync(invoice, last.Key, document, userName);
-
-            if (!CancelledStatuses.Contains(document.StatusId))
-            {
-                if (document.StatusId != CancellationRequestedStatus)
-                    logger.LogWarning("TaxPlus: situação {Status} inesperada no cancelamento do documento {Key}; segue aguardando.",
-                        document.StatusId, key);
-                return new Progress(Step.Waiting);
-            }
-
-            var cancellation = document.History.FirstOrDefault(h =>
-                CancelledStatuses.Contains(h.StatusId) && !string.IsNullOrWhiteSpace(h.Protocol));
-            if (cancellation is not null)
-            {
-                var protocol = cancellation.Protocol!.Trim();
-                invoice.NfeCancellationProtocol = protocol.Length <= ProtocolMaxLength ? protocol : protocol[..ProtocolMaxLength];
-                invoice.NfeCancelledAt = cancellation.ReturnedAt ?? cancellation.AddedAt;
-            }
-
-            // NF-e cancelada: o retorno passa a dizer que falta a nota do SAP (e continua travando o documento).
-            invoice.NfeStatusReason = SapPendingReason;
-            Touch(invoice, userName);
-            await db.SaveChangesAsync();
-
-            await log.CloseAsync(last.Key, SapRequestStatus.Succeeded);
-        }
-
-        return await CancelSapInvoiceAsync(invoice, docEntry, last.CreatedAt, userName, interactive, ct);
+        return await CancelSapInvoiceAsync(invoice, docEntry, last.CreatedAt, userName, interactive, callSap, ct);
     }
 
     /// <summary>
-    /// Situação 4 depois do pedido só é rejeição do evento se o histórico tem linha (fora as de arquivo salvo) mais nova
-    /// que o pedido; sem ela, o pedido não chegou ao TaxPlus (ex.: falha transitória no envio).
+    /// Acompanha o pedido pendente pela consulta do TaxPlus. Nulo = NF-e cancelada (pedido fechado como bem-sucedido;
+    /// segue para a nota do SAP); senão, o desfecho do passo (espera, rejeição, não chegou, prazo vencido).
+    /// </summary>
+    private async Task<Progress?> FollowNfeCancellationAsync(SalesInvoice invoice, int docEntry, SapDocumentRequest last,
+        string userName, CancellationToken ct)
+    {
+        TaxPlusDocument? document = null;
+        var transientFailure = false;
+        try
+        {
+            document = (await LocateAsync(invoice, ct))?.Document;
+            if (document is null)
+                logger.LogWarning("TaxPlus: nota do documento {Key} não localizada ao acompanhar o cancelamento.", invoice.Key);
+        }
+        catch (TaxPlusApiException ex)
+        {
+            logger.LogWarning(ex, "TaxPlus: consulta do cancelamento do documento {Key} falhou (transitória: {Transient}).",
+                invoice.Key, ex.Transient);
+            transientFailure = ex.Transient;
+        }
+
+        if (document is not null)
+        {
+            var status = document.StatusId;
+            if (TaxPlusStatus.IsCancelled(status))
+            {
+                RecordCancellationProtocol(invoice, document);
+                await CloseNfeCancelledAsync(invoice, last.Key, userName);
+                return null;
+            }
+
+            // Voltou a autorizada, ou ficou rejeitada, com histórico posterior ao pedido: o evento foi rejeitado.
+            if ((status == TaxPlusStatus.Authorized || TaxPlusStatus.IsRejected(status))
+                && IsNewerThan(document, last.CreatedAt))
+                return await RejectAsync(invoice, last.Key, document, userName);
+
+            // Situação 4 sem histórico novo só é "não chegou" quando o envio ficou sem resposta (M2); com o POST aceito,
+            // segue aguardando (o prazo dá a saída).
+            if (status == TaxPlusStatus.Authorized && last.LastError == SendUnconfirmedMarker)
+                return await NotReceivedAsync(invoice, last.Key, document, userName);
+
+            if (status != TaxPlusStatus.CancellationRequested && status != TaxPlusStatus.Authorized
+                                                               && !TaxPlusStatus.IsRejected(status))
+                logger.LogWarning("TaxPlus: situação {Status} inesperada no cancelamento do documento {Key}; segue aguardando.",
+                    status, invoice.Key);
+        }
+
+        // O passo não avançou. Nota já cancelada no SAP (à mão, ou pelo add-on depois de homologar): a NF-e também está.
+        if (await IsCancelledInSapAsync(invoice, docEntry, ct))
+        {
+            logger.LogWarning(
+                "Nota {DocEntry} do documento {Key} cancelada no SAP com o pedido de cancelamento ainda em aberto no TaxPlus: segue para o documento.",
+                docEntry, invoice.Key);
+            await CloseNfeCancelledAsync(invoice, last.Key, userName);
+            return null;
+        }
+
+        if (clock.GetLocalNow().DateTime - last.CreatedAt > TimeSpan.FromMinutes(PendingRequestTimeoutMinutes))
+            return await TimeOutAsync(invoice, last.Key, document, userName);
+
+        return new Progress(Step.Waiting, TransientApiFailure: transientFailure);
+    }
+
+    private static void RecordCancellationProtocol(SalesInvoice invoice, TaxPlusDocument document)
+    {
+        var cancellation = document.History.FirstOrDefault(h =>
+            TaxPlusStatus.IsCancelled(h.StatusId) && !string.IsNullOrWhiteSpace(h.Protocol));
+        if (cancellation is null)
+            return;
+
+        var protocol = cancellation.Protocol!.Trim();
+        invoice.NfeCancellationProtocol = protocol.Length <= ProtocolMaxLength ? protocol : protocol[..ProtocolMaxLength];
+        invoice.NfeCancelledAt = cancellation.ReturnedAt ?? cancellation.AddedAt;
+    }
+
+    /// <summary>NF-e cancelada: o retorno passa a dizer que falta a nota do SAP (e continua travando o documento).</summary>
+    private async Task CloseNfeCancelledAsync(SalesInvoice invoice, Guid requestKey, string userName)
+    {
+        invoice.NfeStatusReason = SapPendingReason;
+        Touch(invoice, userName);
+        await db.SaveChangesAsync();
+
+        await log.CloseAsync(requestKey, SapRequestStatus.Succeeded);
+    }
+
+    /// <summary>
+    /// <c>OINV.CANCELED = 'Y'</c> da nota do documento, na base da própria empresa, com a filial conferida (como na
+    /// rodada). Banco do SAP fora do ar: "não se sabe" = não cancelada.
+    /// </summary>
+    private async Task<bool> IsCancelledInSapAsync(SalesInvoice invoice, int docEntry, CancellationToken ct)
+    {
+        try
+        {
+            var row = await sapDb.SapInvoices.AsNoTracking().Where(i => i.DocEntry == docEntry)
+                .Select(i => new { i.Canceled, i.BPLId }).FirstOrDefaultAsync(ct);
+            return row is { Canceled: "Y" }
+                   && string.Equals(row.BPLId?.ToString(), invoice.BranchCode?.Trim(), StringComparison.Ordinal);
+        }
+        catch (Exception e) when (e is DbException or TimeoutException)
+        {
+            logger.LogWarning(e, "Situação da nota {DocEntry} do documento {Key} não lida no SAP.", docEntry, invoice.Key);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Situação 4 ou 5/12/25 depois do pedido só é rejeição do evento se o histórico tem linha (fora as de arquivo salvo)
+    /// mais nova que o pedido.
     /// </summary>
     private static bool IsNewerThan(TaxPlusDocument document, DateTime requestedAt) =>
-        document.History.FirstOrDefault(h => h.StatusId != FileSavedHistoryStatus)?.AddedAt > requestedAt;
+        document.History.FirstOrDefault(h => h.StatusId != TaxPlusStatus.FileSavedHistory)?.AddedAt > requestedAt;
 
     /// <summary>
     /// O pedido não chegou ao TaxPlus: fecha como recusado e devolve ao documento o retorno da autorização (o do TaxPlus;
@@ -349,18 +458,38 @@ public class SapSalesInvoiceCancelService(
     private async Task<Progress> NotReceivedAsync(SalesInvoice invoice, Guid requestKey, TaxPlusDocument document,
         string userName)
     {
-        await log.CloseAsync(requestKey, SapRequestStatus.Failed, error: NotReceivedMessage);
-        invoice.NfeStatusReason = NfeStatusText.Truncate(
-            TaxPlusApiFiscalDocumentSource.Map(document).StatusReason ?? SapInvoiceSyncService.AuthorizedReason);
-        invoice.NfeCancellationReason = null;
-        Touch(invoice, userName);
-        await db.SaveChangesAsync();
+        await RestoreAuthorizationAsync(invoice, requestKey, NotReceivedMessage, document, userName);
         return new Progress(Step.NotReceived);
     }
 
-    /// <summary>Evento de cancelamento rejeitado (documento de volta à situação 4): nada é cancelado no SAP.</summary>
-    private async Task<Progress> RejectAsync(SalesInvoice invoice, Guid requestKey, TaxPlusDocument document,
-        string userName, CancellationToken ct)
+    /// <summary>
+    /// Prazo vencido sem a NF-e cancelada (nem a nota no SAP): fecha como recusado e destrava o documento, como no "não
+    /// chegou". Se a NF-e for cancelada depois, o monitor acusa a pendência "cancelada só no add-on".
+    /// </summary>
+    private async Task<Progress> TimeOutAsync(SalesInvoice invoice, Guid requestKey, TaxPlusDocument? document,
+        string userName)
+    {
+        logger.LogWarning("Cancelamento da NF-e do documento {Key} pendente há mais de {Minutes} minutos no TaxPlus: encerrado.",
+            invoice.Key, PendingRequestTimeoutMinutes);
+        await RestoreAuthorizationAsync(invoice, requestKey, TimeoutMessage,
+            document?.StatusId == TaxPlusStatus.Authorized ? document : null, userName);
+        return new Progress(Step.TimedOut);
+    }
+
+    /// <summary>Fecha o pedido como recusado e devolve o retorno da autorização; a justificativa sai (destrava).</summary>
+    private async Task RestoreAuthorizationAsync(SalesInvoice invoice, Guid requestKey, string error,
+        TaxPlusDocument? authorizedDocument, string userName)
+    {
+        await log.CloseAsync(requestKey, SapRequestStatus.Failed, error: error);
+        var reason = authorizedDocument is null ? null : TaxPlusApiFiscalDocumentSource.Map(authorizedDocument).StatusReason;
+        invoice.NfeStatusReason = NfeStatusText.Truncate(reason ?? SapInvoiceSyncService.AuthorizedReason);
+        invoice.NfeCancellationReason = null;
+        Touch(invoice, userName);
+        await db.SaveChangesAsync();
+    }
+
+    /// <summary>Evento de cancelamento rejeitado (documento de volta à situação 4 ou rejeitado): nada é cancelado no SAP.</summary>
+    private async Task<Progress> RejectAsync(SalesInvoice invoice, Guid requestKey, TaxPlusDocument document, string userName)
     {
         var text = RejectedCancellationReason(document);
         await log.CloseAsync(requestKey, SapRequestStatus.Failed, error: text);
@@ -372,25 +501,37 @@ public class SapSalesInvoiceCancelService(
     }
 
     /// <summary>
-    /// NF-e cancelada na SEFAZ: cancela a nota no SAP. O cliente da Service Layer devolve normalmente também para a nota
-    /// já cancelada (o add-on de produção pode tê-la cancelado sozinho).
+    /// NF-e cancelada na SEFAZ: cancela a nota no SAP. Nota já cancelada no SAP (<c>OINV.CANCELED = 'Y'</c>) não chama a
+    /// Service Layer. O cliente da Service Layer também devolve normalmente para a nota já cancelada (-5002 conferido).
     /// </summary>
     /// <param name="cycleStartedAt">Criação do <c>CancelNfe</c> em aberto: só as linhas de <c>CancelInvoice</c> deste
     /// pedido contam.</param>
     private async Task<Progress> CancelSapInvoiceAsync(SalesInvoice invoice, int docEntry, DateTime cycleStartedAt,
-        string userName, bool interactive, CancellationToken ct)
+        string userName, bool interactive, bool callSap, CancellationToken ct)
     {
         var previous = await log.LastAsync(invoice.Key, SapRequestOperation.CancelInvoice);
         if (previous is not null && previous.CreatedAt < cycleStartedAt)
             previous = null;
 
-        // Nota já cancelada no SAP por este pedido (o documento é que foi recusado): não chama o SAP de novo.
-        if (previous?.Status == SapRequestStatus.Succeeded)
+        // Nota já cancelada no SAP por este pedido (o documento é que foi recusado), ou fora do Siagro: não chama o SAP.
+        if (previous?.Status == SapRequestStatus.Succeeded || await IsCancelledInSapAsync(invoice, docEntry, ct))
             return await CancelDocumentAsync(invoice, userName, ct);
 
-        // A rotina reaproveita a linha recusada (uma linha por pedido, não uma por rodada); o usuário abre linha nova.
+        // Rodada sem a Service Layer (não registrada, guarda fechada ou fora do ar): fica para a próxima.
+        if (!callSap)
+            return new Progress(Step.SapSkipped);
+
+        if (serviceLayerOptions.WriteBlockReason is { } blocked)
+        {
+            logger.LogWarning("Cancelamento da nota {DocEntry} do documento {Key} adiado: {Reason}", docEntry, invoice.Key,
+                blocked);
+            return new Progress(Step.SapUnavailable, blocked, StopsServiceLayer: true);
+        }
+
+        // A rotina reaproveita a linha recusada ou incerta (uma linha por pedido, não uma por rodada); o usuário abre
+        // linha nova.
         Guid requestKey;
-        if (previous?.Status == SapRequestStatus.Failed && !interactive)
+        if (previous?.Status is SapRequestStatus.Failed or SapRequestStatus.Unknown && !interactive)
         {
             requestKey = previous.Key;
             await log.CloseAsync(requestKey, SapRequestStatus.Pending);
@@ -403,6 +544,22 @@ public class SapSalesInvoiceCancelService(
         {
             await sap.CancelInvoiceAsync(docEntry, ct);
         }
+        catch (SapResultUnknownException e)
+        {
+            logger.LogWarning(e, "SAP não confirmou o cancelamento da nota {DocEntry} do documento {Key}.", docEntry,
+                invoice.Key);
+            await log.CloseAsync(requestKey, SapRequestStatus.Unknown, docEntry: docEntry, error: e.Message);
+            return new Progress(Step.SapUnknown, StopsServiceLayer: true);
+        }
+        catch (Exception e) when (!ct.IsCancellationRequested && SapServiceLayerError.StopsTheRound(e))
+        {
+            // Login recusado, não configurada, sem resposta: o SAP não avaliou o pedido — não é recusa da nota, e a
+            // rodada não chama mais a Service Layer (login repetido pode bloquear o usuário do SAP).
+            logger.LogWarning(e, "Service Layer indisponível ao cancelar a nota {DocEntry} do documento {Key}.", docEntry,
+                invoice.Key);
+            await log.CloseAsync(requestKey, SapRequestStatus.Failed, docEntry: docEntry, error: e.Message);
+            return new Progress(Step.SapUnavailable, e.Message, StopsServiceLayer: true);
+        }
         catch (DefaultException e)
         {
             // Período fechado, pagamento vinculado...: a NF-e já está cancelada; o pedido continua em aberto e a
@@ -411,13 +568,6 @@ public class SapSalesInvoiceCancelService(
             SapInvoicePendencies.TrySet(invoice, SapRefusedPrefix + e.Message, logger);
             await db.SaveChangesAsync();
             return new Progress(Step.SapRefused, e.Message);
-        }
-        catch (SapResultUnknownException e)
-        {
-            logger.LogWarning(e, "SAP não confirmou o cancelamento da nota {DocEntry} do documento {Key}.", docEntry,
-                invoice.Key);
-            await log.CloseAsync(requestKey, SapRequestStatus.Unknown, docEntry: docEntry, error: e.Message);
-            return new Progress(Step.SapUnknown);
         }
 
         await log.CloseAsync(requestKey, SapRequestStatus.Succeeded, docEntry: docEntry);
@@ -469,10 +619,14 @@ public class SapSalesInvoiceCancelService(
                 throw new DefaultException(RejectedPrefix + progress.Message);
             case Step.NotReceived:
                 throw new DefaultException(NotReceivedMessage);
+            case Step.TimedOut:
+                throw new DefaultException(TimeoutMessage);
             case Step.SapRefused:
                 throw new DefaultException(SapRefusedPrefix + progress.Message);
             case Step.SapUnknown:
                 throw new DefaultException(SapUnknownMessage);
+            case Step.SapUnavailable:
+                throw new DefaultException(SapUnavailablePrefix + progress.Message);
             case Step.DocumentRefused:
                 throw new DefaultException(DocumentRefusedPrefix + progress.Message);
         }
@@ -502,11 +656,8 @@ public class SapSalesInvoiceCancelService(
         }
     }
 
-    private async Task<(string BatchId, TaxPlusDocument Document)?> ResolveAsync(SalesInvoice invoice, CancellationToken ct)
-    {
-        var probe = await probes.BuildForSalesInvoiceAsync(invoice.SapDocEntry!.Value, invoice.BranchCode, invoice.ChaveNFe, ct);
-        return await resolver.ResolveAsync(api, probe, ct);
-    }
+    private Task<(string BatchId, TaxPlusDocument Document)?> LocateAsync(SalesInvoice invoice, CancellationToken ct) =>
+        locator.LocateAsync(invoice.SapDocEntry!.Value, invoice.BranchCode, invoice.ChaveNFe, ct);
 
     private static void Touch(SalesInvoice invoice, string userName)
     {

@@ -16,6 +16,7 @@ using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra;
 using SiagroB1.Infra.Companies;
 using SiagroB1.Infra.Context;
+using SiagroB1.Infra.Sap;
 
 namespace SiagroB1.Application.Tests.Sap;
 
@@ -48,6 +49,17 @@ public class SapSalesInvoiceCancelServiceTests
     private readonly InMemorySapInvoiceSyncLock _syncLock = new();
     private readonly TimeProvider _clock = new FixedClock(new DateTimeOffset(2026, 11, 30, 12, 0, 0, TimeSpan.Zero));
 
+    /// <summary>
+    /// Relógio do serviço de cancelamento (I1c, revisão final): começa no "agora" real, a mesma base do <c>CreatedAt</c>
+    /// dos pedidos (gravado com <c>DateTime.Now</c>); o teste o adianta para vencer o prazo do pedido em aberto. O
+    /// relógio fixo acima continua sendo o da rodada (janela da fonte por nota).
+    /// </summary>
+    private readonly ManualTimeProvider _cancelClock = new(DateTimeOffset.Now);
+
+    /// <summary>Configuração da Service Layer (I2): válida e do mesmo banco; o teste troca para fechar a guarda.</summary>
+    private SapServiceLayerOptions _serviceLayerOptions = new("http://sl.local:50000/b1s/v2/", "SBO_TESTE", "manager",
+        "senha", false, "SBO_TESTE");
+
     public SapSalesInvoiceCancelServiceTests()
     {
         var services = new ServiceCollection();
@@ -64,11 +76,13 @@ public class SapSalesInvoiceCancelServiceTests
         services.AddScoped<SalesInvoicesDeleteService>();
         services.AddScoped<SalesInvoicesChangeLogService>();
         services.AddScoped<ICompanyContext>(_ => new FakeCompanyContext());
-        services.AddSingleton<TimeProvider>(_clock);
+        services.AddSingleton<TimeProvider>(_cancelClock);
         services.AddSingleton<SapErpDbContext>(_sap);
         services.AddSingleton<ITaxPlusApiClient>(_api);
         services.AddSingleton<TaxPlusBatchResolver>();
         services.AddScoped<TaxPlusInvoiceProbeBuilder>();
+        services.AddScoped<TaxPlusSalesInvoiceLocator>();
+        services.AddTransient(_ => _serviceLayerOptions);
         services.AddSingleton<ISapServiceLayerClient>(_serviceLayer);
         services.AddSingleton<NfeNumberReservationService>(_emission);
         services.AddScoped(sp => new SapDocumentRequestLog(
@@ -503,14 +517,21 @@ public class SapSalesInvoiceCancelServiceTests
 
     // ---------- rotina ----------
 
+    /// <summary>
+    /// Rodada como a da produção em SAPB1: com a Service Layer, o registro de pedidos e a configuração (I2, revisão final:
+    /// sem a Service Layer a rodada não chama o SAP). <paramref name="withServiceLayer"/> = false monta a rodada sem ela.
+    /// </summary>
     private SapInvoiceSyncService Sync(Microsoft.Extensions.Logging.ILogger<SapInvoiceSyncService>? logger = null,
-        SapSalesInvoiceCancelService? siagroCancel = null) =>
+        SapSalesInvoiceCancelService? siagroCancel = null, bool withServiceLayer = true) =>
         new(new AppDbContext(TestDb.Options(_dbName)), _sap,
             new TaxPlusApiFiscalDocumentSource(_api, _provider.GetRequiredService<TaxPlusBatchResolver>(),
                 new TaxPlusInvoiceProbeBuilder(_sap, new AppDbContext(TestDb.Options(_dbName))),
                 NullLogger<TaxPlusApiFiscalDocumentSource>.Instance),
             _provider.GetRequiredService<IServiceScopeFactory>(), _clock, logger ?? NullLogger<SapInvoiceSyncService>.Instance,
             new FakeCompanyContext(), _syncLock,
+            serviceLayer: withServiceLayer ? _serviceLayer : null,
+            requests: withServiceLayer ? _requests : null,
+            serviceLayerOptions: withServiceLayer ? _serviceLayerOptions : null,
             siagroCancel: siagroCancel
                           ?? _provider.CreateScope().ServiceProvider.GetRequiredService<SapSalesInvoiceCancelService>());
 
@@ -745,10 +766,10 @@ public class SapSalesInvoiceCancelServiceTests
     private sealed class FakeDbException() : System.Data.Common.DbException("banco fora do ar");
 
     private sealed class FailingOpenRequestsService(
-        IUnitOfWork db, ITaxPlusApiClient api, TaxPlusBatchResolver resolver, TaxPlusInvoiceProbeBuilder probes,
-        ISapServiceLayerClient sap, SapDocumentRequestLog log, SalesInvoicesCancelService cancel,
-        NfeNumberReservationService emissionLock, TimeProvider clock)
-        : SapSalesInvoiceCancelService(db, api, resolver, probes, sap, log, cancel, emissionLock, clock,
+        IUnitOfWork db, ITaxPlusApiClient api, TaxPlusSalesInvoiceLocator locator, ISapServiceLayerClient sap,
+        SapServiceLayerOptions serviceLayerOptions, SapErpDbContext sapDb, SapDocumentRequestLog log,
+        SalesInvoicesCancelService cancel, NfeNumberReservationService emissionLock, TimeProvider clock)
+        : SapSalesInvoiceCancelService(db, api, locator, sap, serviceLayerOptions, sapDb, log, cancel, emissionLock, clock,
             NullLogger<SapSalesInvoiceCancelService>.Instance)
     {
         public override Task<IReadOnlyList<Guid>> FindOpenRequestsAsync(CancellationToken ct = default) =>
@@ -780,5 +801,304 @@ public class SapSalesInvoiceCancelServiceTests
         Assert.Equal(SapSalesInvoiceCancelService.RequestedReason, outcome.Reason);
         Assert.Single(_api.CancellationRequests);
         Assert.Equal(Justification, (await ReloadAsync(scenario.InvoiceKey)).NfeCancellationReason);
+    }
+
+    // ---------- revisão final (I1, I2, I3, M2, M3) ----------
+
+    private static TaxPlusHistoryEntry NewerEntry(int statusId, string text) =>
+        new(statusId, "2", DateTime.Now.AddMinutes(5), null, null, text);
+
+    private async Task<Guid> OpenCancelNfeAsync(Guid key, SapRequestStatus? closeAs = null)
+    {
+        var request = await _requests.OpenAsync(key, SapRequestOperation.CancelNfe, SapDocumentRequestLog.NewReference(),
+            "tester");
+        if (closeAs is { } status)
+            await _requests.CloseAsync(request, status);
+        return request;
+    }
+
+    [Fact]
+    public async Task I1_waiting_request_with_the_sap_invoice_cancelled_cancels_the_document()
+    {
+        // Nota cancelada direto no SAP com o pedido parado em 8: OINV.CANCELED = 'Y' libera.
+        var scenario = await SeedAuthorizedAsync();
+        _api.Answer(Requested);
+        await CancelAsync(scenario.InvoiceKey);
+        await MarkSapInvoiceCancelledAsync();
+
+        Assert.True(await ContinueAsync(scenario.InvoiceKey));
+
+        var saved = await ReloadAsync(scenario.InvoiceKey);
+        Assert.Equal(InvoiceStatus.Cancelled, saved.InvoiceStatus);
+        Assert.Equal(NfeStatus.Cancelled, saved.NfeStatus);
+        Assert.Equal(Justification, saved.NfeCancellationReason);
+        Assert.False(saved.SapCancelPending);
+        Assert.Equal((30_000m, ShipmentLoadStatus.Open), await LoadAsync(scenario.LoadKey));
+        Assert.Equal(SapRequestStatus.Succeeded, Assert.Single(await RequestsAsync(SapRequestOperation.CancelNfe)).Status);
+        // A nota já está cancelada no SAP: a Service Layer não é chamada.
+        Assert.Empty(_serviceLayer.CancelledInvoices);
+        Assert.Empty(await RequestsAsync(SapRequestOperation.CancelInvoice));
+    }
+
+    [Fact]
+    public async Task I1_api_failure_with_the_sap_invoice_cancelled_still_cancels_the_document()
+    {
+        var scenario = await SeedAuthorizedAsync();
+        _api.Answer(Requested);
+        await CancelAsync(scenario.InvoiceKey);
+        await MarkSapInvoiceCancelledAsync();
+        _api.Answer(() => throw new TaxPlusApiException("TaxPlus indisponível, tente novamente.", true));
+
+        await ContinueAsync(scenario.InvoiceKey);
+
+        Assert.Equal(InvoiceStatus.Cancelled, (await ReloadAsync(scenario.InvoiceKey)).InvoiceStatus);
+    }
+
+    [Fact]
+    public async Task I1_rejected_status_with_newer_history_is_a_rejected_cancellation_event()
+    {
+        var scenario = await SeedAuthorizedAsync();
+        _api.Answer(Requested, () => FakeTaxPlusApi.Document(12,
+            new TaxPlusHistoryEntry(31, "2", DateTime.Now.AddMinutes(6), null, null, "Arquivo XML salvo"),
+            NewerEntry(12, "Rejeição: Duplicidade de evento")));
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => CancelAsync(scenario.InvoiceKey));
+
+        Assert.Equal(SapSalesInvoiceCancelService.RejectedPrefix + "Rejeição: Duplicidade de evento", ex.Message);
+        var saved = await ReloadAsync(scenario.InvoiceKey);
+        Assert.Equal(NfeStatus.Authorized, saved.NfeStatus);
+        Assert.Equal("Rejeição: Duplicidade de evento", saved.NfeStatusReason);
+        Assert.Null(saved.NfeCancellationReason);
+        var request = Assert.Single(await RequestsAsync(SapRequestOperation.CancelNfe));
+        Assert.Equal(SapRequestStatus.Failed, request.Status);
+        Assert.Equal("Rejeição: Duplicidade de evento", request.LastError);
+        Assert.Empty(_serviceLayer.CancelledInvoices);
+    }
+
+    [Fact]
+    public async Task I1_rejected_status_without_newer_history_keeps_waiting()
+    {
+        var scenario = await SeedAuthorizedAsync();
+        _api.Answer(() => FakeTaxPlusApi.Document(12,
+            new TaxPlusHistoryEntry(12, "2", new DateTime(2026, 11, 29, 8, 0, 0), null, null, "Rejeição antiga")));
+
+        var outcome = await CancelAsync(scenario.InvoiceKey);
+
+        Assert.Equal(SapSalesInvoiceCancelService.RequestedReason, outcome.Reason);
+        Assert.Equal(SapRequestStatus.Pending, Assert.Single(await RequestsAsync(SapRequestOperation.CancelNfe)).Status);
+    }
+
+    [Fact]
+    public async Task I1_request_pending_for_more_than_an_hour_times_out_and_unlocks_the_document()
+    {
+        var scenario = await SeedAuthorizedAsync();
+        _api.Answer(Requested);
+        await CancelAsync(scenario.InvoiceKey);
+        _cancelClock.Advance(TimeSpan.FromMinutes(61));
+
+        Assert.True(await ContinueAsync(scenario.InvoiceKey));
+
+        Assert.Equal(60, SapSalesInvoiceCancelService.PendingRequestTimeoutMinutes);
+        var request = Assert.Single(await RequestsAsync(SapRequestOperation.CancelNfe));
+        Assert.Equal(SapRequestStatus.Failed, request.Status);
+        Assert.Equal("O TaxPlus não concluiu o cancelamento da NF-e. Confira a nota no SAP e tente novamente.",
+            request.LastError);
+        var saved = await ReloadAsync(scenario.InvoiceKey);
+        Assert.Equal(NfeStatus.Authorized, saved.NfeStatus);
+        Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
+        Assert.Equal(SapInvoiceSyncService.AuthorizedReason, saved.NfeStatusReason);
+        Assert.Null(saved.NfeCancellationReason);
+        Assert.False(SalesInvoiceNfeLock.IsSiagroCancellationRequested(saved));
+        Assert.Empty(_serviceLayer.CancelledInvoices);
+    }
+
+    [Fact]
+    public async Task I1_request_pending_for_less_than_an_hour_keeps_waiting()
+    {
+        var scenario = await SeedAuthorizedAsync();
+        _api.Answer(Requested);
+        await CancelAsync(scenario.InvoiceKey);
+        _cancelClock.Advance(TimeSpan.FromMinutes(59));
+
+        await ContinueAsync(scenario.InvoiceKey);
+
+        Assert.Equal(SapRequestStatus.Pending, Assert.Single(await RequestsAsync(SapRequestOperation.CancelNfe)).Status);
+        Assert.Equal(SapSalesInvoiceCancelService.RequestedReason, (await ReloadAsync(scenario.InvoiceKey)).NfeStatusReason);
+    }
+
+    [Fact]
+    public async Task I1_cancel_after_the_timeout_shows_the_timeout_message()
+    {
+        var scenario = await SeedAuthorizedAsync();
+        _api.Answer(Requested);
+        await CancelAsync(scenario.InvoiceKey);
+        _cancelClock.Advance(TimeSpan.FromMinutes(61));
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => CancelAsync(scenario.InvoiceKey));
+
+        Assert.Equal(SapSalesInvoiceCancelService.TimeoutMessage, ex.Message);
+        Assert.Single(_api.CancellationRequests);
+    }
+
+    /// <summary>
+    /// Documento com a pendência antiga de "cancelada só no add-on" e um pedido do Siagro que vence o prazo nesta
+    /// rodada: o tratamento normal, na mesma rodada, vê a NF-e autorizada no TaxPlus e tira a pendência.
+    /// </summary>
+    private async Task<SalesInvoiceDivergenceScenario> SeedTimedOutRequestWithAddonPendencyAsync()
+    {
+        var scenario = await SeedAuthorizedAsync(i =>
+        {
+            i.NfeStatusReason = SapSalesInvoiceCancelService.RequestedReason;
+            i.NfeCancellationReason = Justification;
+            i.SapCancelPending = true;
+            i.SapCancelPendingReason = SapInvoiceSyncService.LegacyInvOneOnlyCancelledMessage;
+        });
+        await OpenCancelNfeAsync(scenario.InvoiceKey);
+        _cancelClock.Advance(TimeSpan.FromMinutes(61));
+        return scenario;
+    }
+
+    [Fact]
+    public async Task I1_request_closed_in_the_round_goes_back_to_the_normal_treatment_in_the_same_round()
+    {
+        var scenario = await SeedTimedOutRequestWithAddonPendencyAsync();
+
+        await Sync().ExecuteAsync(CancellationToken.None, force: true);
+
+        Assert.Equal(SapRequestStatus.Failed, Assert.Single(await RequestsAsync(SapRequestOperation.CancelNfe)).Status);
+        Assert.False((await ReloadAsync(scenario.InvoiceKey)).SapCancelPending);
+    }
+
+    [Fact]
+    public async Task I1_request_closed_by_refresh_goes_back_to_the_normal_treatment()
+    {
+        var scenario = await SeedTimedOutRequestWithAddonPendencyAsync();
+
+        await Sync().RefreshOneAsync(scenario.InvoiceKey);
+
+        Assert.Equal(SapRequestStatus.Failed, Assert.Single(await RequestsAsync(SapRequestOperation.CancelNfe)).Status);
+        Assert.False((await ReloadAsync(scenario.InvoiceKey)).SapCancelPending);
+    }
+
+    [Fact]
+    public async Task M2_authorized_without_newer_history_after_an_accepted_post_keeps_waiting()
+    {
+        // O POST foi aceito: situação 4 sem histórico novo não é "não chegou" (o prazo do I1 dá a saída).
+        var scenario = await SeedAuthorizedAsync();
+        _api.Answer(() => FakeTaxPlusApi.Document(4));
+
+        var outcome = await CancelAsync(scenario.InvoiceKey);
+
+        Assert.Equal(SapSalesInvoiceCancelService.RequestedReason, outcome.Reason);
+        Assert.Equal(SapRequestStatus.Pending, Assert.Single(await RequestsAsync(SapRequestOperation.CancelNfe)).Status);
+        Assert.Equal(Justification, (await ReloadAsync(scenario.InvoiceKey)).NfeCancellationReason);
+    }
+
+    [Fact]
+    public async Task M3_transient_api_failure_during_the_wait_ends_the_wait_at_once()
+    {
+        var scenario = await SeedAuthorizedAsync();
+        _api.Answer(() => throw new TaxPlusApiException("TaxPlus indisponível, tente novamente.", true));
+
+        var outcome = await CancelAsync(scenario.InvoiceKey);
+
+        Assert.Equal(SapSalesInvoiceCancelService.RequestedReason, outcome.Reason);
+        Assert.Single(_delays);
+        // Uma consulta da resolução antes do pedido + a que falhou.
+        Assert.Equal(2, _api.DocumentQueries);
+    }
+
+    [Fact]
+    public async Task I2_blocked_service_layer_refuses_before_asking_taxplus()
+    {
+        var scenario = await SeedAuthorizedAsync();
+        _serviceLayerOptions = _serviceLayerOptions with { SapDatabase = "SBO_PRODUCAO" };
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => CancelAsync(scenario.InvoiceKey));
+
+        Assert.Equal(_serviceLayerOptions.WriteBlockReason, ex.Message);
+        Assert.Equal(0, _api.DocumentQueries);
+        Assert.Empty(_api.CancellationRequests);
+        Assert.Empty(await RequestsAsync(SapRequestOperation.CancelNfe));
+    }
+
+    [Fact]
+    public async Task I2_routine_without_service_layer_follows_the_nfe_but_does_not_call_sap()
+    {
+        var scenario = await SeedAuthorizedAsync();
+        _api.Answer(Requested);
+        await CancelAsync(scenario.InvoiceKey);
+        _api.Answer(Cancelled);
+
+        await Sync(withServiceLayer: false).ExecuteAsync(CancellationToken.None, force: true);
+
+        Assert.Equal(SapRequestStatus.Succeeded, Assert.Single(await RequestsAsync(SapRequestOperation.CancelNfe)).Status);
+        var saved = await ReloadAsync(scenario.InvoiceKey);
+        Assert.Equal(SapSalesInvoiceCancelService.SapPendingReason, saved.NfeStatusReason);
+        Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
+        Assert.False(saved.SapCancelPending);
+        Assert.Empty(_serviceLayer.CancelledInvoices);
+        Assert.Empty(await RequestsAsync(SapRequestOperation.CancelInvoice));
+    }
+
+    [Fact]
+    public async Task I2_login_refused_in_the_routine_stops_the_other_cancellations_and_marks_no_refusal()
+    {
+        // Dois documentos com a NF-e já cancelada e a nota do SAP devida.
+        var first = await SeedAuthorizedAsync(i => i.NfeStatusReason = SapSalesInvoiceCancelService.SapPendingReason);
+        var second = new SalesInvoice
+        {
+            Key = Guid.NewGuid(), CardCode = "C0001", BranchCode = "3", InvoiceNumber = "DS310099",
+            InvoiceStatus = InvoiceStatus.Confirmed, InvoiceType = SalesInvoiceType.Normal, SapDocEntry = 310099,
+            SapDraftEntry = 131499, NfeStatus = NfeStatus.Authorized,
+            ChaveNFe = "35261112345678000199550010001982371000000016",
+            NfeStatusReason = SapSalesInvoiceCancelService.SapPendingReason,
+        };
+        _context.SalesInvoices.Add(second);
+        await _context.SaveChangesAsync();
+        _sap.SapInvoices.Add(new SapInvoice
+        {
+            DocEntry = 310099, DocNum = 310099, CardCode = "C0001", Serial = 198237, SeriesStr = "1", BPLId = 3, Canceled = "N",
+        });
+        await _sap.SaveChangesAsync();
+        await OpenCancelNfeAsync(first.InvoiceKey, SapRequestStatus.Succeeded);
+        await OpenCancelNfeAsync(second.Key, SapRequestStatus.Succeeded);
+        _serviceLayer.FailCancelWith = SapServiceLayerError.LoginRefused(null);
+
+        await Sync().ExecuteAsync(CancellationToken.None, force: true);
+
+        // Uma tentativa só (a linha abre logo antes da chamada); nenhuma pendência de "o SAP recusou".
+        var attempt = Assert.Single(await RequestsAsync(SapRequestOperation.CancelInvoice));
+        Assert.Equal(SapRequestStatus.Failed, attempt.Status);
+        Assert.False((await ReloadAsync(first.InvoiceKey)).SapCancelPending);
+        Assert.False((await ReloadAsync(second.Key)).SapCancelPending);
+    }
+
+    [Fact]
+    public async Task I2_unknown_invoice_cancel_line_is_reused_by_the_routine()
+    {
+        var scenario = await SeedAuthorizedAsync();
+        _api.Answer(Cancelled);
+        _serviceLayer.FailCancelWith = new SapResultUnknownException("Sem resposta do SAP.");
+        await Assert.ThrowsAsync<DefaultException>(() => CancelAsync(scenario.InvoiceKey));
+
+        await Sync().ExecuteAsync(CancellationToken.None, force: true);
+        await Sync().ExecuteAsync(CancellationToken.None, force: true);
+
+        var line = Assert.Single(await RequestsAsync(SapRequestOperation.CancelInvoice));
+        Assert.Equal(SapRequestStatus.Unknown, line.Status);
+        Assert.NotNull(line.UpdatedAt);
+    }
+
+    [Fact]
+    public async Task I3_document_without_access_key_is_not_located_for_cancellation()
+    {
+        var scenario = await SeedAuthorizedAsync(i => i.ChaveNFe = null);
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => CancelAsync(scenario.InvoiceKey));
+
+        Assert.Equal(SapSalesInvoiceFiscalFilesService.NotFoundInTaxPlusMessage, ex.Message);
+        Assert.Equal(0, _api.DocumentQueries);
+        Assert.Empty(_api.CancellationRequests);
     }
 }
