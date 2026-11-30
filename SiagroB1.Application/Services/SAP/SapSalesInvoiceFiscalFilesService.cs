@@ -11,8 +11,7 @@ namespace SiagroB1.Application.Services.SAP;
 /// resolvido pela nota do SAP (<c>SapDocEntry</c>); a mensagem de <see cref="TaxPlusApiException"/> já é própria
 /// para o usuário.
 /// </summary>
-public class SapSalesInvoiceFiscalFilesService(AppDbContext app, ITaxPlusApiClient api, TaxPlusBatchResolver resolver,
-    TaxPlusInvoiceProbeBuilder probes)
+public class SapSalesInvoiceFiscalFilesService(AppDbContext app, ITaxPlusApiClient api, TaxPlusSalesInvoiceLocator locator)
 {
     public const string OnlyAuthorizedMessage = "XML e DANFE só estão disponíveis para NF-e autorizada.";
     public const string NotFoundInTaxPlusMessage = "A nota não foi localizada no TaxPlus.";
@@ -54,8 +53,7 @@ public class SapSalesInvoiceFiscalFilesService(AppDbContext app, ITaxPlusApiClie
 
         try
         {
-            var probe = await probes.BuildForSalesInvoiceAsync(docEntry, invoice.BranchCode, invoice.ChaveNFe, ct);
-            var resolved = await resolver.ResolveAsync(api, probe, ct)
+            var resolved = await locator.LocateAsync(docEntry, invoice.BranchCode, invoice.ChaveNFe, ct)
                            ?? throw new DefaultException(NotFoundInTaxPlusMessage);
             return (resolved.BatchId, invoice.ChaveNFe.Trim());
         }

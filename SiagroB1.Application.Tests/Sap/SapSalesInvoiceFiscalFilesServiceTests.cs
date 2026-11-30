@@ -51,7 +51,8 @@ public class SapSalesInvoiceFiscalFilesServiceTests
     }
 
     private static async Task<(SapSalesInvoiceFiscalFilesService Service, FakeApi Api, Guid Key)> Create(
-        NfeStatus status = NfeStatus.Authorized, int? sapDocEntry = 310027, bool withSapRow = true)
+        NfeStatus status = NfeStatus.Authorized, int? sapDocEntry = 310027, bool withSapRow = true,
+        string accessKey = AccessKey)
     {
         var sap = SapLookupTestContext.Create();
         var app = new AppDbContext(TestDb.Options($"fiscal-files-{Guid.NewGuid()}"));
@@ -63,15 +64,16 @@ public class SapSalesInvoiceFiscalFilesServiceTests
         app.Branchs.Add(new Branch { Code = "7", BranchName = "Pilar", TaxId = "12345678000199" });
         var invoice = new SalesInvoice
         {
-            Key = Guid.NewGuid(), CardCode = "C004587", BranchCode = "7", NfeStatus = status, ChaveNFe = AccessKey,
+            Key = Guid.NewGuid(), CardCode = "C004587", BranchCode = "7", NfeStatus = status, ChaveNFe = accessKey,
             SapDocEntry = sapDocEntry,
         };
         app.SalesInvoices.Add(invoice);
         await app.SaveChangesAsync();
 
         var api = new FakeApi();
-        var service = new SapSalesInvoiceFiscalFilesService(app, api, new TaxPlusBatchResolver(),
-            new TaxPlusInvoiceProbeBuilder(sap, app));
+        // M4 (revisão final): "documento -> lote" num colaborador só, o mesmo do cancelamento.
+        var service = new SapSalesInvoiceFiscalFilesService(app, api,
+            new TaxPlusSalesInvoiceLocator(api, new TaxPlusBatchResolver(), new TaxPlusInvoiceProbeBuilder(sap, app)));
         return (service, api, invoice.Key);
     }
 
@@ -147,5 +149,17 @@ public class SapSalesInvoiceFiscalFilesServiceTests
         var (service, _, _) = await Create();
 
         await Assert.ThrowsAsync<NotFoundException>(() => service.GetXmlAsync(Guid.NewGuid()));
+    }
+
+    [Fact]
+    public async Task I3_document_key_that_is_not_a_valid_access_key_is_not_located_by_number()
+    {
+        // O número da nota bate com o do TaxPlus, mas sem a chave do documento a nota não se confirma.
+        var (service, api, key) = await Create(accessKey: "198236");
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => service.GetXmlAsync(key));
+
+        Assert.Equal(SapSalesInvoiceFiscalFilesService.NotFoundInTaxPlusMessage, ex.Message);
+        Assert.Equal(0, api.FileCalls);
     }
 }

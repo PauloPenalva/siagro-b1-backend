@@ -11,7 +11,7 @@ namespace SiagroB1.Application.Tests.Sap;
 public class SapFiscalAddonRegistrationTests
 {
     private static IConfiguration Config(string? addon, string? token = "tok-secreto", string? url = "http://taxplus.local:5000",
-        string? sapFiscalAddonDb = null)
+        string? sapFiscalAddonDb = null, string? sapDb = "Server=x;Database=SBO_X;User Id=u;Password=senha-secreta")
     {
         var values = new Dictionary<string, string?>
         {
@@ -20,6 +20,8 @@ public class SapFiscalAddonRegistrationTests
             ["SAPB1:TaxPlusApi:Url"] = url,
             ["SAPB1:TaxPlusApi:Token"] = token,
             ["ConnectionStrings:SapFiscalAddonDB"] = sapFiscalAddonDb,
+            // I3 (revisão final): em TaxPlusApi a subida confere SAPB1:CompanyDB com o banco do SapDB.
+            ["ConnectionStrings:SapDB"] = sapDb,
         };
         return new ConfigurationBuilder().AddInMemoryCollection(values).Build();
     }
@@ -72,5 +74,52 @@ public class SapFiscalAddonRegistrationTests
         services.AddSapFiscalAddon(Config(addon));
 
         Assert.Equal(typeof(NullSapFiscalDocumentSource), SourceImplementation(services));
+    }
+
+    // ---------- I3 (revisão final): guarda de ambiente na subida ----------
+
+    [Fact]
+    public void I3_TaxPlusApi_with_company_db_different_from_the_sapdb_database_refuses_to_start()
+    {
+        var ex = Assert.Throws<DefaultException>(() => new ServiceCollection().AddSapFiscalAddon(
+            Config("TaxPlusApi", sapDb: "Server=x;Database=SBO_PRODUCAO;User Id=u;Password=senha-secreta")));
+
+        Assert.Contains("SAPB1:CompanyDB", ex.Message);
+        Assert.Contains("ConnectionStrings:SapDB", ex.Message);
+        Assert.DoesNotContain("senha-secreta", ex.Message);
+        Assert.DoesNotContain("tok-secreto", ex.Message);
+        Assert.DoesNotContain("Server=", ex.Message);
+    }
+
+    [Theory]
+    [InlineData("Server=x;User Id=u;Password=senha-secreta")]
+    [InlineData(null)]
+    public void I3_TaxPlusApi_without_a_database_in_sapdb_refuses_to_start(string? sapDb)
+    {
+        var ex = Assert.Throws<DefaultException>(() =>
+            new ServiceCollection().AddSapFiscalAddon(Config("TaxPlusApi", sapDb: sapDb)));
+
+        Assert.Contains("ConnectionStrings:SapDB", ex.Message);
+        Assert.DoesNotContain("senha-secreta", ex.Message);
+    }
+
+    [Fact]
+    public void I3_TaxPlusApi_compares_the_database_names_ignoring_case()
+    {
+        var services = new ServiceCollection();
+
+        services.AddSapFiscalAddon(Config("TaxPlusApi", sapDb: "Server=x;Database=sbo_x;User Id=u;Password=p"));
+
+        Assert.Equal(typeof(TaxPlusApiFiscalDocumentSource), SourceImplementation(services));
+    }
+
+    [Fact]
+    public void I3_InvOne_does_not_check_the_sapdb_database()
+    {
+        var services = new ServiceCollection();
+
+        services.AddSapFiscalAddon(Config("InvOne", sapFiscalAddonDb: "Server=x;Database=y", sapDb: null));
+
+        Assert.Equal(typeof(InvOneFiscalDocumentSource), SourceImplementation(services));
     }
 }

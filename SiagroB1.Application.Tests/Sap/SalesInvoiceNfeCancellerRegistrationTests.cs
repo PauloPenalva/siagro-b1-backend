@@ -27,6 +27,8 @@ public class SalesInvoiceNfeCancellerRegistrationTests
             ["SAPB1:TaxPlusApi:Url"] = "http://taxplus.local:5000",
             ["SAPB1:TaxPlusApi:Token"] = "tok-secreto",
             ["ConnectionStrings:SapFiscalAddonDB"] = sapFiscalAddonDb,
+            // I3 (revisão final): em TaxPlusApi a subida confere SAPB1:CompanyDB com o banco do SapDB.
+            ["ConnectionStrings:SapDB"] = "Server=x;Database=SBO_X",
         }).Build();
 
     private static Type? Canceller(IServiceCollection services) =>

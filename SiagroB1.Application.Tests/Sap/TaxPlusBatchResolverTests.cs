@@ -1,5 +1,9 @@
+using System.Net;
+using System.Text;
 using SiagroB1.Application.Services.SAP;
+using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Interfaces;
+using SiagroB1.Infra.Sap;
 
 namespace SiagroB1.Application.Tests.Sap;
 
@@ -193,5 +197,71 @@ public class TaxPlusBatchResolverTests
 
         api.Documents.Clear();
         Assert.Null(await resolver.ResolveAsync(api, Probe()));
+    }
+
+    // ---------- I3 (revisão final): chave obrigatória quando conhecida; mais de uma candidata confirmando = nenhuma ----------
+
+    [Fact]
+    public async Task I3_known_keys_that_differ_do_not_confirm_even_with_the_same_number()
+    {
+        var api = TwoIssuers();
+        api.Documents["9313310028"] = Doc("9313310028", number: "123", key: new string('2', 44));
+
+        Assert.Null(await new TaxPlusBatchResolver().ResolveAsync(api, Probe(serial: "123", key: new string('1', 44))));
+    }
+
+    [Fact]
+    public async Task I3_more_than_one_candidate_confirming_returns_null_logs_and_does_not_cache()
+    {
+        var api = new FakeApi();
+        api.Issuers.Add(new TaxPlusIssuer("3", BranchTaxId, "Produção"));
+        api.Issuers.Add(new TaxPlusIssuer("93", BranchTaxId, "Teste"));
+        api.Documents["313310028"] = Doc("313310028");
+        api.Documents["9313310028"] = Doc("9313310028");
+        var logger = new TestLogger<TaxPlusBatchResolver>();
+        var resolver = new TaxPlusBatchResolver(logger);
+
+        Assert.Null(await resolver.ResolveAsync(api, Probe()));
+        Assert.Contains(logger.Entries, e => e.Level == Microsoft.Extensions.Logging.LogLevel.Warning);
+
+        api.Queried.Clear();
+        Assert.Null(await resolver.ResolveAsync(api, Probe()));
+        Assert.Equal(["313310028", "9313310028"], api.Queried);
+    }
+
+    private sealed class FixtureHandler(string json) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json"),
+            });
+    }
+
+    /// <summary>
+    /// Espelho da verificação real (T11, 30/11/2026): a lista real tem as entidades 3 (produção) e 93 (teste) com o CNPJ
+    /// 11.735.975/0002-65; o lote da 3 devolve a cópia de produção (mesmo DocEntry, cliente e número, outra chave) e só a
+    /// 93 tem a nota de teste. Resultado: 93.
+    /// </summary>
+    [Fact]
+    public async Task I3_real_issuer_list_with_production_and_test_for_the_same_cnpj_confirms_93()
+    {
+        const string pilarTaxId = "11735975000265";
+        var json = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Sap", "Fixtures", "TaxPlus", "entidadesemissoras.json"),
+            Encoding.UTF8);
+        var realClient = new TaxPlusApiClient(new HttpClient(new FixtureHandler(json)),
+            new TaxPlusApiOptions("http://taxplus.local/", "t", "SBO_X"));
+        var api = new FakeApi();
+        api.Issuers.AddRange(await realClient.GetIssuersAsync());
+        var testKey = "35261111735975000265550010001982361835483678";
+        var productionKey = "35261111735975000265550010001982361000000017";
+        api.Documents["313310028"] = Doc("313310028", number: "198236", key: productionKey);
+        api.Documents["9313310028"] = Doc("9313310028", number: "198236", key: testKey);
+        var resolver = new TaxPlusBatchResolver();
+
+        var result = await resolver.ResolveAsync(api, new TaxPlusInvoiceProbe(310028, 2, "C001", "198236", testKey, pilarTaxId));
+
+        Assert.Equal(["313310028", "9313310028"], api.Queried);
+        Assert.Equal("9313310028", result!.Value.BatchId);
     }
 }

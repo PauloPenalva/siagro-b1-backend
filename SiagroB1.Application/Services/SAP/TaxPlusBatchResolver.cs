@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using SiagroB1.Domain.Interfaces;
 
 namespace SiagroB1.Application.Services.SAP;
@@ -15,9 +17,11 @@ public record TaxPlusInvoiceProbe(int DocEntry, int? BranchId, string? CardCode,
 /// lote da nota. Singleton: guarda só o cache filial -> entidade; o cliente da API entra por parâmetro
 /// porque é registrado como HttpClient tipado (transitório). Não acessa banco.
 /// </summary>
-public class TaxPlusBatchResolver
+public class TaxPlusBatchResolver(ILogger<TaxPlusBatchResolver>? logger = null)
 {
     public const int SalesInvoiceDocType = 13;
+
+    private readonly ILogger _logger = logger ?? NullLogger<TaxPlusBatchResolver>.Instance;
 
     private readonly ConcurrentDictionary<int, string> _issuerByBranch = new();
 
@@ -42,16 +46,27 @@ public class TaxPlusBatchResolver
         var taxId = ResolveTaxId(invoice);
         if (taxId == null) return null;
 
+        // Todas as candidatas são sondadas: a lista mistura produção e teste com o mesmo CNPJ, e a primeira que confirma
+        // não é necessariamente a única.
         var issuers = await api.GetIssuersAsync(ct);
+        var found = new List<(string IssuerId, (string BatchId, TaxPlusDocument Document) Resolved)>();
         foreach (var issuer in issuers.Where(i => OnlyDigits(i.TaxId) == taxId))
         {
-            var confirmed = await TryConfirmAsync(api, issuer.Id, invoice, ct);
-            if (confirmed == null) continue;
-            if (invoice.BranchId is int id) _issuerByBranch[id] = issuer.Id;
-            return confirmed;
+            if (await TryConfirmAsync(api, issuer.Id, invoice, ct) is { } confirmed)
+                found.Add((issuer.Id, confirmed));
         }
 
-        return null;
+        if (found.Count > 1)
+        {
+            _logger.LogWarning(
+                "TaxPlus: a nota {DocEntry} confirma em mais de uma entidade emissora ({Issuers}); nenhuma é usada.",
+                invoice.DocEntry, string.Join(", ", found.Select(f => f.IssuerId)));
+            return null;
+        }
+
+        if (found.Count == 0) return null;
+        if (invoice.BranchId is int id) _issuerByBranch[id] = found[0].IssuerId;
+        return found[0].Resolved;
     }
 
     private static async Task<(string BatchId, TaxPlusDocument Document)?> TryConfirmAsync(ITaxPlusApiClient api,
@@ -67,20 +82,19 @@ public class TaxPlusBatchResolver
         if (document.DocEntry != invoice.DocEntry) return false;
         if (!string.Equals(document.CardCode?.Trim(), invoice.CardCode?.Trim(), StringComparison.OrdinalIgnoreCase))
             return false;
-        return SameNumber(document.Number, invoice.Serial) || SameKey(document.AccessKey, invoice.AccessKey);
+        // Chave conhecida dos dois lados decide sozinha: a cópia de teste repete DocEntry, cliente e número.
+        if (IsAccessKey(document.AccessKey) && IsAccessKey(invoice.AccessKey))
+            return OnlyDigits(document.AccessKey) == OnlyDigits(invoice.AccessKey);
+        return SameNumber(document.Number, invoice.Serial);
     }
+
+    private static bool IsAccessKey(string? value) => OnlyDigits(value).Length == 44;
 
     private static bool SameNumber(string? a, string? b)
     {
         var left = a?.Trim().TrimStart('0');
         var right = b?.Trim().TrimStart('0');
         return !string.IsNullOrEmpty(left) && left == right;
-    }
-
-    private static bool SameKey(string? a, string? b)
-    {
-        var left = OnlyDigits(a);
-        return left.Length == 44 && left == OnlyDigits(b);
     }
 
     private static string? ResolveTaxId(TaxPlusInvoiceProbe invoice)

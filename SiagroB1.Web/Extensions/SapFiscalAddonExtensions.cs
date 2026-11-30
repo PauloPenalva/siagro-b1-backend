@@ -25,6 +25,17 @@ public static class SapFiscalAddonExtensions
             if (missing.Count > 0)
                 throw new DefaultException($"A API do TaxPlus não está configurada. Falta preencher: {string.Join(", ", missing)}.");
 
+            // Guarda de ambiente (a mesma comparação da Service Layer): a API responde pelo banco da URL (CompanyDB) e o
+            // Siagro lê as notas do SapDB. Bancos diferentes = notas de um ambiente consultadas e canceladas no outro.
+            var sapDatabase = SapServiceLayerOptions.From(configuration).SapDatabase;
+            if (string.IsNullOrWhiteSpace(sapDatabase))
+                throw new DefaultException(
+                    "Não foi possível conferir o ambiente da API do TaxPlus: ConnectionStrings:SapDB não informa o banco.");
+            if (!string.Equals(options.CompanyDb, sapDatabase, StringComparison.OrdinalIgnoreCase))
+                throw new DefaultException(
+                    $"O banco da API do TaxPlus (SAPB1:CompanyDB = {options.CompanyDb}) é diferente do banco que o SiagroB1 lê "
+                    + $"(ConnectionStrings:SapDB = {sapDatabase}).");
+
             services.AddSingleton(options);
             // O próprio cliente aplica o timeout de 30 s por chamada; o padrão do HttpClient (100 s) não o atrapalha.
             services.AddHttpClient<ITaxPlusApiClient, TaxPlusApiClient>();
