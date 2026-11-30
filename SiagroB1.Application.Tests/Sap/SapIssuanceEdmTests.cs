@@ -97,4 +97,13 @@ public class SapIssuanceEdmTests
         Assert.Equal("Edm.String", function.Parameters.Single(p => p.Name == "BranchCode").Type.FullName());
         Assert.True(function.ReturnType.IsCollection());
     }
+
+    [Fact]
+    public void SalesInvoicesSapDanfe_is_a_function_taking_the_invoice_key()
+    {
+        var function = Model().SchemaElements.OfType<IEdmFunction>().Single(f => f.Name == "SalesInvoicesSapDanfe");
+
+        Assert.Equal("Edm.Guid", function.Parameters.Single(p => p.Name == "Key").Type.FullName());
+        Assert.False(function.IsBound);
+    }
 }

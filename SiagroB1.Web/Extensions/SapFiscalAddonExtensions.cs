@@ -30,6 +30,7 @@ public static class SapFiscalAddonExtensions
             services.AddSingleton<TaxPlusBatchResolver>();
             services.AddScoped<TaxPlusInvoiceProbeBuilder>();
             services.AddScoped<ISapFiscalDocumentSource, TaxPlusApiFiscalDocumentSource>();
+            services.AddScoped<SapSalesInvoiceFiscalFilesService>();
         }
         else if (string.Equals(addon, "InvOne", StringComparison.OrdinalIgnoreCase)
                  && !string.IsNullOrWhiteSpace(configuration.GetConnectionString("SapFiscalAddonDB")))
