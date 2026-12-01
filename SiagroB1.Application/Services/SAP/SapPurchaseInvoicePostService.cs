@@ -11,6 +11,7 @@ using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra;
+using SiagroB1.Infra.Context;
 using SiagroB1.Infra.Sap;
 
 namespace SiagroB1.Application.Services.SAP;
@@ -37,8 +38,9 @@ namespace SiagroB1.Application.Services.SAP;
 /// <para>
 /// Resultado incerto (timeout na criação ou na efetivação, ou a gravação do Siagro que falhou depois da nota): o pedido
 /// fica Unknown e a próxima tentativa começa pela sonda (<see cref="ProbePreviousAttemptAsync"/>), com a referência e o
-/// esboço DAQUELA tentativa: nota viva → adota (nada criado nem efetivado); esboço aberto → efetiva se ainda bate com o
-/// documento, senão troca; nada → cria outro só depois do tempo mínimo da venda. Nunca duas notas para um documento.
+/// esboço DAQUELA tentativa: nota viva que bate linha a linha → adota (nada criado nem efetivado); esboço aberto → nunca
+/// efetivado, sempre trocado (exclusão guardada + esboço novo do documento atual); nada → cria outro só depois do tempo
+/// mínimo da venda. Nunca duas notas para um documento.
 /// </para>
 /// </remarks>
 public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate, ISapServiceLayerClient sap,
@@ -90,6 +92,14 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
     public const string DraftNotDeletedMessage =
         "O esboço da nota de entrada deixado no SAP por uma tentativa anterior não pôde ser apagado ({0}). Tente excluir de novo.";
 
+    /// <summary>A nota viva da tentativa anterior já é a nota de outro documento do Siagro: nunca adotada. {DocNum, número interno}.</summary>
+    public const string NoteOfAnotherDocumentMessage =
+        "A nota de entrada {0} do SAP já está vinculada ao documento {1} do Siagro: confira no SAP antes de confirmar este.";
+
+    /// <summary>Outro documento do Siagro com a nota <paramref name="docEntry"/>; estática para o teste de tradução.</summary>
+    internal static IQueryable<PurchaseInvoice> LinkedToAnotherDocumentQuery(AppDbContext db, int docEntry, Guid documentKey) =>
+        db.PurchaseInvoices.AsNoTracking().Where(p => p.SapDocEntry == docEntry && p.Key != documentKey);
+
     /// <summary>Erro gravado no pedido de criação incerto que o tempo mínimo provou não ter acontecido.</summary>
     private const string CreateDidNotHappenError =
         "A criação do esboço não aconteceu no SAP: nada achado pela referência depois do tempo mínimo.";
@@ -103,10 +113,8 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
     /// <param name="DraftEntry">O esboço do ciclo: o do pedido ou, sem ele (timeout na criação), o achado pela referência.</param>
     /// <param name="LiveNote">A nota VIVA do ciclo (relida em OPCH pelo DocEntry); cancelada nunca aparece aqui.</param>
     /// <param name="DraftState">Situação do esboço pelo DocEntry; <see cref="SapDraftState.NotFound"/> sem esboço conhecido.</param>
-    /// <param name="OpenDraft">O esboço aberto como a busca pela referência o devolve (número, série, total e linhas), para
-    /// conferir com o documento; nulo se não está aberto ou a busca não o trouxe.</param>
     internal sealed record PreviousAttempt(SapDocumentRequest Create, int? DraftEntry, SapPurchaseInvoiceRef? LiveNote,
-        SapDraftState DraftState, SapDocumentResult? OpenDraft = null);
+        SapDraftState DraftState);
 
     /// <summary>O núcleo de efetivar e adotar da venda (<see cref="SapDraftConversionCore"/>), sem registro próprio no DI.</summary>
     private readonly SapDraftConversionCore _core = new(sap, log, clock, logger, draftKeyLookup);
@@ -152,6 +160,13 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         if (attempt is not null)
             await EnsureAttemptCanContinueAsync(invoice, ordered, attempt);
 
+        // Adoção (F3/F4): a nota já existe e acabou de ser conferida contra o documento (número, série, linhas, total,
+        // não vinculada a outro documento). As regras que só valem para CRIAR (unidade de estoque, data, montagem do
+        // esboço) não barram a nota que já está lá, e outra nota viva digitada à mão não recusa: o PostAsync adota a do
+        // documento e confirma com o aviso que cita as duas (TwoLiveNotesMessage).
+        if (attempt?.LiveNote is not null)
+            return;
+
         // Em SAPB1 o parceiro vem do banco do SAP: falha dele é a mesma recusa de leitura das outras.
         var supplierTaxId = (await ReadSapAsync(() => partners.GetByIdAsync(invoice.CardCode!)))?.TaxId;
         var itemCodes = ordered.Where(l => !string.IsNullOrWhiteSpace(l.ItemCode)).Select(l => l.ItemCode!.Trim()).ToList();
@@ -165,7 +180,7 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         SapPurchaseInvoiceDraftBuilder.Build(invoice, ordered, await BranchAsync(invoice), SapDocumentRequestLog.NewReference(),
             null);
 
-        await EnsureNoDuplicateAsync(invoice, attempt?.LiveNote?.DocEntry);
+        await EnsureNoDuplicateAsync(invoice);
     }
 
     public async Task PostAsync(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> lines, string userName)
@@ -193,17 +208,8 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
 
             if (attempt is { DraftState: SapDraftState.Open, DraftEntry: { } open })
             {
-                if (DraftMatches(invoice, ordered, freeOfCharge, attempt.OpenDraft))
-                {
-                    // Criação incerta cujo esboço apareceu: o pedido dela passa a registrar o esboço.
-                    if (attempt.Create.Status is SapRequestStatus.Pending or SapRequestStatus.Unknown)
-                        await _core.CloseQuietlyAsync(attempt.Create.Key, SapRequestStatus.Succeeded, open);
-
-                    await ConvertAndReadBackAsync(invoice, ordered, target, open, attempt.Create.Reference, userName);
-                    return;
-                }
-
-                // Documento editado depois da tentativa: o esboço velho sai (nunca apagando uma nota) e outro é criado.
+                // F1: esboço aberto de tentativa anterior NUNCA é efetivado (o documento Pendente pode ter mudado em
+                // qualquer campo): exclusão guardada e esboço novo montado do documento atual.
                 if (await ReplaceLeftoverDraftAsync(invoice, ordered, target, attempt, open, userName))
                     return;
             }
@@ -289,15 +295,10 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
 
             var target = TargetOf(invoice);
             var reference = create.Reference;
-            SapDocumentResult? draftByReference = null;
-            var draftEntry = create.SapDraftEntry;
-            if (draftEntry is null)
-            {
-                // Timeout na criação: o esboço, se nasceu, só se acha pela referência.
-                draftByReference = await sap.FindDraftByReferenceAsync(reference, invoice.CardCode,
-                    SapMarketingDocument.PurchaseInvoice);
-                draftEntry = draftByReference?.DocEntry;
-            }
+            // Timeout na criação: o esboço, se nasceu, só se acha pela referência.
+            var draftEntry = create.SapDraftEntry
+                             ?? (await sap.FindDraftByReferenceAsync(reference, invoice.CardCode,
+                                 SapMarketingDocument.PurchaseInvoice))?.DocEntry;
 
             if (await LiveNoteOfAttemptAsync(target, draftEntry, reference) is { } live)
                 return new PreviousAttempt(create, draftEntry ?? live.DraftKey, live, SapDraftState.Closed);
@@ -305,14 +306,7 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
             if (draftEntry is not { } entry)
                 return new PreviousAttempt(create, null, null, SapDraftState.NotFound);
 
-            var state = await sap.GetDraftStateAsync(entry);
-            if (state != SapDraftState.Open)
-                return new PreviousAttempt(create, entry, null, state);
-
-            draftByReference ??= await sap.FindDraftByReferenceAsync(reference, invoice.CardCode,
-                SapMarketingDocument.PurchaseInvoice);
-            return new PreviousAttempt(create, entry, null, state,
-                draftByReference?.DocEntry == entry ? draftByReference : null);
+            return new PreviousAttempt(create, entry, null, await sap.GetDraftStateAsync(entry));
         }
         catch (Exception e)
         {
@@ -350,8 +344,8 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
     {
         if (attempt.LiveNote is { } live)
         {
-            if (await NoteMismatchAsync(invoice, ordered, live) is { } mismatch)
-                throw new DefaultException(mismatch);
+            if (await AdoptionRefusalAsync(invoice, ordered, live) is { } refusal)
+                throw new DefaultException(refusal);
             return;
         }
 
@@ -377,16 +371,46 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
             throw new DefaultException(CreateUnconfirmedMessage);
     }
 
-    /// <summary>Nulo = a nota bate com o documento (número, série e total na tolerância da Task 4); senão a recusa.</summary>
-    private async Task<string?> NoteMismatchAsync(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> ordered,
+    /// <summary>
+    /// O que impede adotar a nota viva da tentativa anterior; nulo = pode adotar. Já vinculada a outro documento do Siagro
+    /// → <see cref="NoteOfAnotherDocumentMessage"/>. Número, série e cada linha (F2: mesma quantidade de linhas e, pela
+    /// posição/LineNum, item aparado sem caixa, quantidade e total da linha na tolerância) mais o total pela regra da Task 4
+    /// (<see cref="SapPurchaseInvoiceTotalCheck"/>) → senão <see cref="NoteMismatchMessage"/>. Falha de leitura →
+    /// <see cref="UnconfirmedMessage"/>, como a sonda.
+    /// </summary>
+    private async Task<string?> AdoptionRefusalAsync(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> ordered,
         SapPurchaseInvoiceRef note)
     {
-        var freeOfCharge = await FreeOfChargeAsync(ordered);
-        var expected = ordered.Where(l => l.UsageCode is not { } usage || !freeOfCharge.Contains(usage)).Sum(l => l.Total);
-        var matches = SameNumber(invoice, note.Serial) && SameSeries(invoice, note.SeriesStr)
-                      // DocTotal nulo no banco do SAP: sem como conferir, vale o número e a série (como a adoção da venda).
-                      && (note.DocTotal is not { } total || Math.Abs(total - expected) <= SapSalesInvoiceDraftService.TotalTolerance);
-        if (matches)
+        string? otherDocument;
+        IReadOnlySet<int> freeOfCharge;
+        IReadOnlyList<SapPurchaseLineAmount> sapLines;
+        try
+        {
+            otherDocument = await LinkedToAnotherDocumentQuery(db.Context, note.DocEntry, invoice.Key)
+                .Select(p => p.InvoiceNumber).FirstOrDefaultAsync();
+            freeOfCharge = await FreeOfChargeAsync(ordered);
+            sapLines = await reader.ReadLineAmountsAsync(note.DocEntry);
+        }
+        catch (Exception e)
+        {
+            logger.LogError(e, "Falha ao conferir a nota {DocEntry} da tentativa anterior do documento {Key}.", note.DocEntry,
+                invoice.Key);
+            throw new DefaultException(UnconfirmedMessage);
+        }
+
+        if (otherDocument is not null)
+        {
+            logger.LogError("Nota de entrada {DocEntry} da tentativa anterior do documento {Key} já é do documento {Other}.",
+                note.DocEntry, invoice.Key, otherDocument);
+            return string.Format(NoteOfAnotherDocumentMessage, note.DocNum, otherDocument);
+        }
+
+        if (SameNumber(invoice, note.Serial) && SameSeries(invoice, note.SeriesStr) && SameLines(ordered, sapLines)
+            // DocTotal nulo no banco do SAP: as linhas (uma a uma) já conferem; sem o total do cabeçalho para comparar.
+            && (note.DocTotal is not { } docTotal || SapPurchaseInvoiceTotalCheck.Evaluate(
+                new SapDocumentResult(note.DocEntry, note.DocNum, docTotal, note.Serial, note.SeriesStr,
+                    sapLines.Select(l => new SapDocumentLineResult(null, null, l.LineTotal)).ToList()),
+                ordered, freeOfCharge) is null))
             return null;
 
         logger.LogWarning("Nota de entrada {DocEntry} da tentativa anterior do documento {Key} não bate com o documento.",
@@ -394,11 +418,25 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         return string.Format(NoteMismatchMessage, note.DocNum, note.Serial, note.SeriesStr?.Trim(), note.DocTotal ?? 0m);
     }
 
-    /// <summary>O esboço aberto da tentativa anterior bate com o documento: número, série e total (regra da Task 4).</summary>
-    private static bool DraftMatches(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> ordered,
-        IReadOnlySet<int> freeOfCharge, SapDocumentResult? draft) =>
-        draft is not null && SameNumber(invoice, draft.SequenceSerial) && SameSeries(invoice, draft.SeriesString)
-        && SapPurchaseInvoiceTotalCheck.Evaluate(draft, ordered, freeOfCharge) is null;
+    /// <summary>Linha a linha, pela posição em <c>Ordered</c> = LineNum: item, quantidade e total da linha.</summary>
+    private static bool SameLines(IReadOnlyList<PurchaseInvoiceItem> ordered, IReadOnlyList<SapPurchaseLineAmount> sapLines)
+    {
+        if (sapLines.Count != ordered.Count || sapLines.Select(l => l.LineNum).Distinct().Count() != sapLines.Count)
+            return false;
+
+        var byLine = sapLines.ToDictionary(l => l.LineNum);
+        for (var i = 0; i < ordered.Count; i++)
+        {
+            if (!byLine.TryGetValue(i, out var sapLine)
+                || !string.Equals(sapLine.ItemCode?.Trim(), ordered[i].ItemCode?.Trim(), StringComparison.OrdinalIgnoreCase)
+                || sapLine.Quantity != ordered[i].Quantity
+                || sapLine.LineTotal is not { } lineTotal
+                || Math.Abs(lineTotal - ordered[i].Total) > SapSalesInvoiceDraftService.TotalTolerance)
+                return false;
+        }
+
+        return true;
+    }
 
     private static bool SameNumber(PurchaseInvoice invoice, int? serial) =>
         int.TryParse(invoice.TaxDocumentNumber?.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var number)
@@ -435,15 +473,15 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
     }
 
     /// <summary>
-    /// Esboço aberto da tentativa anterior que não bate com o documento: apagado pela exclusão guardada (nunca apaga uma
-    /// nota). Apagou → false (quem chama cria outro). O esboço virou nota (antes ou depois do DELETE) → a nota é tratada
+    /// Esboço aberto de tentativa anterior (nunca efetivado, F1): apagado pela exclusão guardada (nunca apaga uma nota).
+    /// Apagou → false (quem chama cria outro do documento atual). O esboço virou nota (antes ou depois do DELETE) → a nota é tratada
     /// como nota viva: adotada (true) se bate, senão <see cref="NoteMismatchMessage"/>. Não apagou → recusa.
     /// </summary>
     private async Task<bool> ReplaceLeftoverDraftAsync(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> ordered,
         SapDraftTarget target, PreviousAttempt attempt, int draftEntry, string userName)
     {
         var reference = attempt.Create.Reference;
-        logger.LogWarning("Esboço {DraftEntry} da tentativa {Reference} não bate com o documento {Key}: será trocado.",
+        logger.LogWarning("Esboço {DraftEntry} da tentativa {Reference} do documento {Key} sobrou aberto: será trocado.",
             draftEntry, reference, invoice.Key);
         var deleteKey = await log.OpenAsync(invoice.Key, SapRequestOperation.DeleteDraft, reference, userName, RequestType);
         string? notDeleted;
@@ -457,8 +495,8 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
             await _core.CloseQuietlyAsync(deleteKey, SapRequestStatus.Unknown, draftEntry, error: UnconfirmedMessage);
             if (await ProbePreviousAttemptAsync(invoice) is { LiveNote: { } live } again && again.Create.Key == attempt.Create.Key)
             {
-                if (await NoteMismatchAsync(invoice, ordered, live) is { } mismatch)
-                    throw new DefaultException(mismatch);
+                if (await AdoptionRefusalAsync(invoice, ordered, live) is { } refusal)
+                    throw new DefaultException(refusal);
                 await AdoptAsync(invoice, ordered, again, live, userName);
                 return true;
             }
@@ -854,10 +892,9 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
                 draftEntry, invoice.Key, notDeleted);
     }
 
-    /// <param name="adopted">A nota da tentativa anterior deste documento, que o PostAsync adota: não é duplicidade.</param>
-    private async Task EnsureNoDuplicateAsync(PurchaseInvoice invoice, int? adopted)
+    private async Task EnsureNoDuplicateAsync(PurchaseInvoice invoice)
     {
-        var duplicates = (await LiveNotesAsync(invoice)).Where(n => n.DocEntry != adopted).ToList();
+        var duplicates = await LiveNotesAsync(invoice);
         if (duplicates.Count > 0)
             throw new DefaultException(DuplicateText(invoice, duplicates));
     }

@@ -87,6 +87,17 @@ public class SapPurchaseInvoicePostUncertainTests
         Assert.Equal("1102", saved.Items.Single().Cfop);
     }
 
+    /// <summary>Anti-objetivo: no máximo uma efetivação e nunca dois esboços vivos (abertos) no SAP.</summary>
+    private static async Task AssertNeverTwoAsync(PurchaseInvoiceSapScenario s)
+    {
+        Assert.True(s.Sap.ConvertedDrafts.Count <= 1);
+        var open = 0;
+        foreach (var entry in new[] { DraftEntry, SecondDraftEntry })
+            if (await s.Sap.GetDraftStateAsync(entry) == SapDraftState.Open)
+                open++;
+        Assert.True(open <= 1);
+    }
+
     private static async Task<string> FirstReferenceAsync(PurchaseInvoiceSapScenario s) =>
         (await s.RequestsAsync()).First(r => r.Operation == SapRequestOperation.CreateDraft).Reference;
 
@@ -159,14 +170,18 @@ public class SapPurchaseInvoicePostUncertainTests
         Assert.Empty(s.Sap.ConvertedDrafts);
         await s.AssertNothingPostedInSiagroAsync();
 
-        // Passado o tempo mínimo com o esboço ainda aberto: efetiva UMA vez, o mesmo esboço.
+        // F1: passado o tempo mínimo com o esboço velho ainda aberto, ele NUNCA é efetivado: exclusão guardada e esboço
+        // novo do documento atual, uma efetivação só.
+        ProgramSecondPosting(s);
         s.Clock.Advance(Settled);
         NewRequest(s);
         await s.ConfirmAsync();
 
-        await AssertConfirmedWithAsync(s, DocEntry, DraftEntry);
-        Assert.Equal([DraftEntry], s.Sap.ConvertedDrafts);
-        Assert.Equal(1, s.Sap.CreateAttempts);
+        await AssertConfirmedWithAsync(s, SecondDocEntry, SecondDraftEntry);
+        Assert.Equal([DraftEntry], s.Sap.DeletedDrafts);
+        Assert.Equal([SecondDraftEntry], s.Sap.ConvertedDrafts);
+        Assert.Equal(2, s.Sap.CreateAttempts);
+        await AssertNeverTwoAsync(s);
     }
 
     [Fact]
@@ -219,7 +234,7 @@ public class SapPurchaseInvoicePostUncertainTests
     // ---------- Item 1: a sonda usa a referência e o esboço da tentativa ANTERIOR ----------
 
     [Fact]
-    public async Task Late_draft_is_found_by_the_previous_attempt_reference_and_converted_without_creating_another()
+    public async Task Late_draft_is_found_by_the_previous_attempt_reference_and_replaced_never_converted()
     {
         var s = await ScenarioAsync();
         s.Sap.FailCreateWith = Timeout();
@@ -231,14 +246,18 @@ public class SapPurchaseInvoicePostUncertainTests
         s.Sap.PurchaseInvoiceReferenceMatches = r => r == previous;
         s.Sap.PurchaseInvoiceDraftByReference = OpenDraft(DraftEntry);
         s.Sap.SeedOpenPurchaseInvoiceDraft(DraftEntry);
+        ProgramSecondPosting(s);
         NewRequest(s);
         await s.ConfirmAsync();
 
-        await AssertConfirmedWithAsync(s, DocEntry, DraftEntry);
-        Assert.Equal((1, 1), (s.Sap.CreateAttempts, s.Sap.ConvertedDrafts.Count));
-        var create = Assert.Single((await s.RequestsAsync()).Where(r => r.Operation == SapRequestOperation.CreateDraft));
-        Assert.Equal((SapRequestStatus.Succeeded, (int?)DraftEntry), (create.Status, create.SapDraftEntry));
+        // F1: achado pela referência anterior (e só por ela), apagado com a guarda e trocado por um esboço novo.
+        await AssertConfirmedWithAsync(s, SecondDocEntry, SecondDraftEntry);
+        Assert.Equal([DraftEntry], s.Sap.DeletedDrafts);
+        Assert.Equal([SecondDraftEntry], s.Sap.ConvertedDrafts);
+        var delete = (await s.RequestsAsync()).Single(r => r.Operation == SapRequestOperation.DeleteDraft);
+        Assert.Equal((SapRequestStatus.Succeeded, previous, (int?)DraftEntry), (delete.Status, delete.Reference, delete.SapDraftEntry));
         Assert.Contains(previous, s.Sap.PurchaseInvoiceReferencesLookedUp);
+        await AssertNeverTwoAsync(s);
     }
 
     [Fact]
@@ -433,7 +452,12 @@ public class SapPurchaseInvoicePostUncertainTests
         await AssertConfirmedWithAsync(s, DocEntry, DraftEntry);
         Assert.Equal((1, 1), (s.Sap.CreateAttempts, s.Sap.ConvertedDrafts.Count));
         Assert.DoesNotContain(reversed, s.Sap.PurchaseInvoiceReferencesLookedUp);
-        Assert.Null(await s.Log.LastOpenCreateAsync(Guid.NewGuid(), SapRequestDocumentType.PurchaseInvoice));
+        // O ciclo aberto agora é o novo (referência nova), nunca o estornado.
+        var open = await s.Log.LastOpenCreateAsync(s.Key, SapRequestDocumentType.PurchaseInvoice);
+        Assert.NotNull(open);
+        Assert.NotEqual(reversed, open.Reference);
+        Assert.Equal((int?)DraftEntry, open.SapDraftEntry);
+        await AssertNeverTwoAsync(s);
     }
 
     [Fact]
@@ -477,6 +501,7 @@ public class SapPurchaseInvoicePostUncertainTests
         Assert.Equal(SapPurchaseInvoicePostService.TaxReadFailedMessage, saved.SapPendingReason);
         var conversion = (await s.RequestsAsync()).Single(r => r.Operation == SapRequestOperation.ConvertDraft);
         Assert.Equal((SapRequestStatus.Succeeded, (int?)DocEntry), (conversion.Status, conversion.SapDocEntry));
+        await AssertNeverTwoAsync(s);
     }
 
     [Fact]
@@ -489,6 +514,7 @@ public class SapPurchaseInvoicePostUncertainTests
         Assert.Equal(SapPurchaseInvoicePostService.SaveFailedMessage, e.Message);
         var conversion = (await s.RequestsAsync()).Single(r => r.Operation == SapRequestOperation.ConvertDraft);
         Assert.Equal((SapRequestStatus.Unknown, (int?)DocEntry), (conversion.Status, conversion.SapDocEntry));
+        await AssertNeverTwoAsync(s);
     }
 
     [Fact]
@@ -500,6 +526,8 @@ public class SapPurchaseInvoicePostUncertainTests
         var e = await Assert.ThrowsAsync<DefaultException>(() => ConfirmWithFailingSaveAsync(s, failRollback: true));
 
         Assert.Equal("Recusa do SAP na criação.", e.Message);
+        await AssertNeverTwoAsync(s);
+        Assert.Empty(s.Sap.ConvertedDrafts);
     }
 
     [Fact]
@@ -514,6 +542,170 @@ public class SapPurchaseInvoicePostUncertainTests
             s.Service(partners: partners).EnsureCanPostAsync(document, document.Items.ToList()));
 
         Assert.Equal(SapSalesInvoiceDraftService.SapReadFailedMessage, e.Message);
+        Assert.Equal(0, s.Sap.CreateAttempts);
+        await AssertNeverTwoAsync(s);
+    }
+
+    // ---------- rodada de correção 1 da Task 7 ----------
+
+    [Fact]
+    public async Task F1_leftover_draft_matching_number_series_and_total_is_never_converted_after_an_edit()
+    {
+        var s = await ScenarioAsync();
+        s.Sap.FailConvertWith = Timeout();
+        await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync());
+        s.Sap.FailConvertWith = null;
+        s.Sap.PurchaseInvoiceDraftByReference = OpenDraft(DraftEntry);
+
+        // Mesmo número, série e total (750 x 2,00 = 1.500), outra quantidade: o esboço velho não é mais o documento.
+        NewRequest(s);
+        await s.UpdateAsync(d =>
+        {
+            var line = d.Items.Single();
+            line.Quantity = 750m;
+            line.UnitPrice = 2m;
+        });
+        ProgramSecondPosting(s);
+        s.Clock.Advance(Settled);
+        NewRequest(s);
+        await s.ConfirmAsync();
+
+        await AssertConfirmedWithAsync(s, SecondDocEntry, SecondDraftEntry);
+        Assert.Equal([DraftEntry], s.Sap.DeletedDrafts);
+        Assert.Equal([SecondDraftEntry], s.Sap.ConvertedDrafts);
+        Assert.Equal(750m, s.Sap.CreatedPurchaseInvoiceDrafts.Last().DocumentLines.Single().Quantity);
+        await AssertNeverTwoAsync(s);
+    }
+
+    [Theory]
+    [InlineData("quantity")]
+    [InlineData("item")]
+    public async Task F2_adopted_note_is_compared_line_by_line_with_the_current_document(string edit)
+    {
+        var s = await ScenarioAsync();
+        await Assert.ThrowsAsync<DefaultException>(() => ConfirmWithFailingSaveAsync(s));
+
+        NewRequest(s);
+        await s.UpdateAsync(d =>
+        {
+            var line = d.Items.Single();
+            switch (edit)
+            {
+                case "quantity":
+                    (line.Quantity, line.UnitPrice) = (750m, 2m); // mesmo total
+                    break;
+                case "item":
+                    line.ItemCode = "MILHO";
+                    break;
+            }
+        });
+        NewRequest(s);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync());
+
+        Assert.Equal(string.Format(SapPurchaseInvoicePostService.NoteMismatchMessage, DocNum, 992115, "007", 1500m), e.Message);
+        var saved = await s.LoadAsync();
+        Assert.Equal((InvoiceStatus.Pending, (int?)null), (saved.InvoiceStatus, saved.SapDocEntry));
+        Assert.Equal((1, 1), (s.Sap.CreateAttempts, s.Sap.ConvertedDrafts.Count));
+        await AssertNeverTwoAsync(s);
+    }
+
+    [Fact]
+    public async Task F2_free_of_charge_note_with_zero_total_is_still_compared_line_by_line()
+    {
+        var s = await ScenarioAsync();
+        // Remessa (utilização sem cobrança): a nota nasce com DocTotal 0 e LineTotal cheio.
+        await s.UpdateAsync(d => d.Items.Single().UsageCode = FreeOfChargeUsage);
+        s.ProgramPosting(docTotal: 0m);
+        await Assert.ThrowsAsync<DefaultException>(() => ConfirmWithFailingSaveAsync(s));
+        (await s.SapDb.SapPurchaseInvoices.SingleAsync(n => n.DocEntry == DocEntry)).DocTotal = 0m;
+        await s.SapDb.SaveChangesAsync();
+
+        // Mesma soma (750 x 2,00), outra quantidade: o total 0 não acusa nada; a linha acusa.
+        NewRequest(s);
+        await s.UpdateAsync(d => (d.Items.Single().Quantity, d.Items.Single().UnitPrice) = (750m, 2m));
+        NewRequest(s);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync());
+
+        Assert.Equal(string.Format(SapPurchaseInvoicePostService.NoteMismatchMessage, DocNum, 992115, "007", 0m), e.Message);
+        Assert.Equal(InvoiceStatus.Pending, (await s.LoadAsync()).InvoiceStatus);
+        await AssertNeverTwoAsync(s);
+    }
+
+    [Fact]
+    public async Task F3_adoption_is_not_blocked_by_a_unit_changed_in_sap_after_the_posting()
+    {
+        var s = await ScenarioAsync();
+        await Assert.ThrowsAsync<DefaultException>(() => ConfirmWithFailingSaveAsync(s));
+        // Depois do lançamento, a unidade de estoque do item mudou no SAP: só barra a CRIAÇÃO de uma nota nova.
+        (await s.SapDb.Items.SingleAsync(i => i.ItemCode == "TRIGO")).InventoryUom = "SC";
+        await s.SapDb.SaveChangesAsync();
+
+        NewRequest(s);
+        await s.ConfirmAsync();
+
+        await AssertConfirmedWithAsync(s, DocEntry, DraftEntry);
+        Assert.Equal((1, 1), (s.Sap.CreateAttempts, s.Sap.ConvertedDrafts.Count));
+        await AssertNeverTwoAsync(s);
+    }
+
+    [Fact]
+    public async Task F3_note_already_linked_to_another_document_is_never_adopted()
+    {
+        var s = await ScenarioAsync();
+        await Assert.ThrowsAsync<DefaultException>(() => ConfirmWithFailingSaveAsync(s));
+        NewRequest(s);
+        var other = await s.Db.Context.PurchaseInvoices.AsNoTracking().SingleAsync(i => i.Key == s.Key);
+        other.Key = Guid.NewGuid();
+        other.InvoiceNumber = "DE000999";
+        other.InvoiceStatus = InvoiceStatus.Confirmed;
+        other.SapDocEntry = DocEntry;
+        other.SapDraftEntry = null;
+        other.SapDocNum = DocNum;
+        s.Db.Context.PurchaseInvoices.Add(other);
+        await s.Db.SaveChangesAsync();
+        NewRequest(s);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync());
+
+        Assert.Equal(string.Format(SapPurchaseInvoicePostService.NoteOfAnotherDocumentMessage, DocNum, "DE000999"), e.Message);
+        Assert.Equal(InvoiceStatus.Pending, (await s.LoadAsync()).InvoiceStatus);
+        Assert.Equal((1, 1), (s.Sap.CreateAttempts, s.Sap.ConvertedDrafts.Count));
+    }
+
+    [Fact]
+    public async Task F4_second_live_note_typed_by_hand_does_not_block_the_adoption_after_a_failed_save()
+    {
+        var s = await ScenarioAsync();
+        await Assert.ThrowsAsync<DefaultException>(() => ConfirmWithFailingSaveAsync(s));
+        // Alguém digitou a mesma nota à mão no SAP: duas vivas.
+        s.AddNote(139500, 5100);
+        await s.SapDb.SaveChangesAsync();
+
+        NewRequest(s);
+        await s.ConfirmAsync();
+
+        await AssertConfirmedWithAsync(s, DocEntry, DraftEntry);
+        Assert.Equal(string.Format(SapPurchaseInvoicePostService.TwoLiveNotesMessage, Number, Series, DocNum, "5100"),
+            (await s.LoadAsync()).SapPendingReason);
+        Assert.Equal((1, 1), (s.Sap.CreateAttempts, s.Sap.ConvertedDrafts.Count));
+    }
+
+    [Fact]
+    public async Task F5_read_failure_while_comparing_the_adopted_note_refuses_like_the_probe()
+    {
+        var s = await ScenarioAsync();
+        await Assert.ThrowsAsync<DefaultException>(() => ConfirmWithFailingSaveAsync(s));
+        var before = await s.RequestsAsync();
+        NewRequest(s);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync(s.Service(new FailingLineAmountsReader(s.SapDb))));
+
+        Assert.Equal(SapPurchaseInvoicePostService.UnconfirmedMessage, e.Message);
+        Assert.Equal(before.Select(r => (r.Key, r.Status)), (await s.RequestsAsync()).Select(r => (r.Key, r.Status)));
+        Assert.Equal(InvoiceStatus.Pending, (await s.LoadAsync()).InvoiceStatus);
+        await AssertNeverTwoAsync(s);
     }
 
     // ---------- apoio ----------
@@ -551,6 +743,13 @@ public class SapPurchaseInvoicePostUncertainTests
         public Task CancelAsync(PurchaseInvoice invoice, string userName) => inner.CancelAsync(invoice, userName);
         public Task CancelNotSavedAsync(PurchaseInvoice invoice, Exception failure) => inner.CancelNotSavedAsync(invoice, failure);
         public Task DeleteLeftoverDraftAsync(PurchaseInvoice invoice, string userName) => inner.DeleteLeftoverDraftAsync(invoice, userName);
+    }
+
+    /// <summary>Leitor cujas linhas da nota (item, quantidade, total) não podem ser lidas.</summary>
+    private sealed class FailingLineAmountsReader(SapErpDbContext sap) : SapPurchaseInvoiceReader(sap)
+    {
+        public override Task<IReadOnlyList<SapPurchaseLineAmount>> ReadLineAmountsAsync(int docEntry,
+            CancellationToken ct = default) => throw new TimeoutException("SapDB sem resposta");
     }
 
     /// <summary>Leitor cujas linhas de imposto vêm com LineNum repetido.</summary>

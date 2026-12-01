@@ -69,6 +69,31 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
     }
 
     [Fact]
+    public void Line_amounts_translate()
+    {
+        using var sap = SqlServer();
+
+        var sql = SapPurchaseInvoiceReader.LineAmountsQuery(sap, 5001).ToQueryString();
+
+        Assert.Contains("[PCH1]", sql);
+        Assert.Contains("[DocEntry] = @", sql);
+        Assert.Contains("[ItemCode]", sql);
+        Assert.Contains("[Quantity]", sql);
+        Assert.Contains("[LineTotal]", sql);
+    }
+
+    [Fact]
+    public void Note_linked_to_another_document_translates()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapPurchaseInvoicePostService.LinkedToAnotherDocumentQuery(db, 139120, Guid.NewGuid()).ToQueryString();
+
+        Assert.Contains("[SapDocEntry] = @", sql);
+        Assert.Contains("[Key] <> @", sql);
+    }
+
+    [Fact]
     public void Master_data_lookups_translate()
     {
         using var sap = SqlServer();

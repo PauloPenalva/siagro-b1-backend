@@ -11,6 +11,9 @@ public sealed record SapPurchaseInvoiceRef(int DocEntry, int DocNum, string? Can
     public bool IsLive => Canceled is null or "N";
 }
 
+/// <summary>Linha da nota de entrada do SAP (PCH1) com o que a adoção confere contra o documento.</summary>
+public sealed record SapPurchaseLineAmount(int LineNum, string? ItemCode, decimal? Quantity, decimal? LineTotal);
+
 /// <summary>Base, alíquota e valor de um imposto numa linha da nota do SAP.</summary>
 public readonly record struct SapTaxAmount(decimal Base, decimal Rate, decimal Value);
 
@@ -117,6 +120,16 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
 
     internal static IQueryable<SapPurchaseInvoiceRef> ByDocEntriesQuery(SapErpDbContext sap, IReadOnlyCollection<int> docEntries) =>
         ToRef(sap.SapPurchaseInvoices.AsNoTracking().Where(i => docEntries.Contains(i.DocEntry)));
+
+    /// <summary>Item, quantidade e total de cada linha da nota (PCH1), por LineNum.</summary>
+    public virtual async Task<IReadOnlyList<SapPurchaseLineAmount>> ReadLineAmountsAsync(int docEntry,
+        CancellationToken ct = default) =>
+        (await LineAmountsQuery(sap, docEntry).ToListAsync(ct)).OrderBy(l => l.LineNum).ToList();
+
+    internal static IQueryable<SapPurchaseLineAmount> LineAmountsQuery(SapErpDbContext sap, int docEntry) =>
+        sap.SapPurchaseInvoiceLines.AsNoTracking()
+            .Where(l => l.DocEntry == docEntry)
+            .Select(l => new SapPurchaseLineAmount(l.LineNum, l.ItemCode, l.Quantity, l.LineTotal));
 
     internal static IQueryable<LineRow> LinesQuery(SapErpDbContext sap, int docEntry) =>
         sap.SapPurchaseInvoiceLines.AsNoTracking()
