@@ -261,10 +261,14 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
     {
         // K2: o ciclo é lido ANTES do estorno — um Confirmar novo logo depois dele abriria outro ciclo, que não é desta nota.
         var cycleReference = await OpenCycleReferenceAsync(row.Key);
+        var reversed = false;
         try
         {
-            await RunInCompanyScopeAsync(sp => sp.GetRequiredService<PurchaseInvoicesReverseConfirmService>()
-                .ExecuteAsync(row.Key, SapInvoiceSyncService.SyncUser, sapAlreadyCancelled: true));
+            // BE-I1: só se o documento ainda aponta a nota vista cancelada (conferido sob a trava, pelo Estornar).
+            await RunInCompanyScopeAsync(async sp => reversed = await sp
+                .GetRequiredService<PurchaseInvoicesReverseConfirmService>()
+                .ExecuteAsync(row.Key, SapInvoiceSyncService.SyncUser, sapAlreadyCancelled: true,
+                    expectedSapDocEntry: row.DocEntry));
         }
         catch (DefaultException e) when (e.Message == SapPurchaseInvoicePostService.BusyMessage)
         {
@@ -295,6 +299,15 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             await WarnAsync(row.Key, i => i.InvoiceStatus == InvoiceStatus.Confirmed && i.SapDocEntry == row.DocEntry,
                 invoice => string.Format(CultureInfo.InvariantCulture, CancelledButKeptMessage,
                     CancellationDate(note, invoice.SapPendingReason, invoice.SapPendingAt), e.Message), interactive, ct);
+            return;
+        }
+
+        if (!reversed)
+        {
+            // O documento já não aponta a nota cancelada (estornado e confirmado de novo nesse meio tempo): nada a fazer,
+            // e o ciclo, que agora pode ser de outra nota, não é fechado.
+            logger.LogInformation("Documento de entrada {Key} já não aponta a nota {DocEntry} cancelada no SAP; nada feito.",
+                row.Key, row.DocEntry);
             return;
         }
 

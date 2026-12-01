@@ -853,6 +853,40 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
         Assert.Equal(newCreate, (await s.Log.LastOpenCreateAsync(s.Key, SapRequestDocumentType.PurchaseInvoice))?.Key);
     }
 
+    /// <summary>
+    /// BE-I1: a rodada leu o documento Confirmado na nota N1 (cancelada no SAP); antes de chegar nele o usuário estornou e
+    /// confirmou de novo (nota N2, viva). O estorno da rodada não pode pegar N2: o documento continua Confirmado em N2 e o
+    /// ciclo de N2 continua aberto.
+    /// </summary>
+    [Fact]
+    public async Task BE_I1_sync_never_reverses_a_document_that_now_points_to_another_note()
+    {
+        var s = await PurchaseInvoicesReverseSapTests.ConfirmedAsync();
+        CancelInSap(s, DocEntry, CancelledOn);
+        var hook = new LockThatRunsOnceFirst(async () =>
+        {
+            s.Db.Context.ChangeTracker.Clear();
+            await s.ReverseAsync();
+            s.ProgramNextPosting(131431, 139121, 5002);
+            s.Db.Context.ChangeTracker.Clear();
+            await s.ConfirmAsync();
+            s.Db.Context.ChangeTracker.Clear();
+        });
+
+        await new Harness(s, hook).SyncAsync();
+
+        var saved = await s.LoadAsync();
+        Assert.Equal((InvoiceStatus.Confirmed, (int?)139121, (int?)5002), (saved.InvoiceStatus, saved.SapDocEntry, saved.SapDocNum));
+        Assert.Null(saved.SapPendingReason);
+        Assert.Equal("1102", saved.Items.Single().Cfop);
+        // O ciclo de N2 continua aberto e nenhum CancelInvoice da sincronização foi gravado.
+        var requests = await s.RequestsAsync();
+        Assert.DoesNotContain(requests, r => r.Operation == SapRequestOperation.CancelInvoice
+                                             && r.CreatedBy == SapInvoiceSyncService.SyncUser);
+        var open = await s.Log.LastOpenCreateAsync(s.Key, SapRequestDocumentType.PurchaseInvoice);
+        Assert.Equal(131431, open?.SapDraftEntry);
+    }
+
     /// <summary>K4: a linha de OPCH com o DocEntry do documento é de OUTRO fornecedor: não é a nota dele.</summary>
     [Fact]
     public async Task K4_note_of_another_supplier_is_treated_as_not_found_and_never_reversed()
