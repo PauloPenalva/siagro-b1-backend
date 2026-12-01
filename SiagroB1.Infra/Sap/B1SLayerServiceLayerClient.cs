@@ -73,22 +73,26 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
         });
     }
 
-    public async Task CancelInvoiceAsync(int docEntry, CancellationToken ct = default)
+    public Task CancelInvoiceAsync(int docEntry, CancellationToken ct = default) =>
+        CancelDocumentAsync(SapMarketingDocument.Invoice, docEntry, ct);
+
+    public async Task CancelDocumentAsync(SapMarketingDocument document, int docEntry, CancellationToken ct = default)
     {
         options.EnsureWritable();
         ct.ThrowIfCancellationRequested();
 
+        var entitySet = SapMarketingDocumentInfo.EntitySet(document);
         await RunAsync(isWrite: true, ct, async () =>
         {
             try
             {
-                await Request($"Invoices({docEntry})/Cancel").PostAsync();
+                await Request(CancelResource(document, docEntry)).PostAsync();
             }
             catch (SLException sl) when (sl.ErrorDetails?.Code.ToString() == AlreadyClosedErrorCode)
             {
                 // -5002 é um código genérico de regra de negócio: só vale como "já cancelada" se a releitura confirmar.
                 // Falha de conectividade na releitura sobe pelo RunAsync como resultado desconhecido.
-                var json = await Request("Invoices", docEntry).Select("DocEntry,Cancelled").GetStringAsync();
+                var json = await Request(entitySet, docEntry).Select("DocEntry,Cancelled").GetStringAsync();
                 if (!IsAlreadyCancelled(AlreadyClosedErrorCode, ReadCancelledFlag(json)))
                 {
                     throw;
@@ -98,29 +102,42 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
         });
     }
 
-    public async Task<SapDocumentResult?> FindDraftByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default)
+    public Task<SapDocumentResult?> FindDraftByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default) =>
+        FindDraftByReferenceAsync(reference, cardCode, SapMarketingDocument.Invoice, ct);
+
+    /// <summary>
+    /// O filtro do servidor é o mesmo para todo tipo (<c>Drafts</c> + referência); o tipo é conferido no cliente pelo
+    /// <c>DocObjectCode</c> de cada linha, como já se fazia com <c>bost_Open</c>.
+    /// </summary>
+    public async Task<SapDocumentResult?> FindDraftByReferenceAsync(
+        string reference, string? cardCode, SapMarketingDocument document, CancellationToken ct = default)
     {
         EnsureConfigured();
         ct.ThrowIfCancellationRequested();
 
         var json = await RunAsync(isWrite: false, ct, () => Request("Drafts")
             .Filter(ReferenceFilter(reference, cardCode)).OrderBy("DocEntry desc").Top(20).GetStringAsync());
-        return PickLatestDraft(json, reference);
+        return PickLatestDraft(json, reference, document);
     }
+
+    public Task<SapDocumentResult?> FindInvoiceByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default) =>
+        FindDocumentByReferenceAsync(SapMarketingDocument.Invoice, reference, cardCode, ct);
 
     /// <summary>
     /// Nunca devolve o documento de cancelamento. Prefere a nota não cancelada; se só existir a original
     /// cancelada (<c>CancelStatus = csYes</c>), devolve-a assim mesmo — o cancelamento é tratado pela
-    /// sincronização das invoices, não aqui.
+    /// sincronização das invoices, não aqui. Vale para <c>Invoices</c> e <c>CreditNotes</c>.
     /// </summary>
-    public async Task<SapDocumentResult?> FindInvoiceByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default)
+    public async Task<SapDocumentResult?> FindDocumentByReferenceAsync(
+        SapMarketingDocument document, string reference, string? cardCode, CancellationToken ct = default)
     {
         EnsureConfigured();
         ct.ThrowIfCancellationRequested();
 
-        var json = await RunAsync(isWrite: false, ct, () => Request("Invoices")
+        var entitySet = SapMarketingDocumentInfo.EntitySet(document);
+        var json = await RunAsync(isWrite: false, ct, () => Request(entitySet)
             .Filter(ReferenceFilter(reference, cardCode)).OrderBy("DocEntry desc").Top(20).GetStringAsync());
-        return PickLatestInvoice(json, reference);
+        return PickLatestDocument(json, reference);
     }
 
     /// <summary>
@@ -257,17 +274,26 @@ public sealed class B1SLayerServiceLayerClient(SapServiceLayerOptions options, I
     private static SapDocumentResult Normalize(SapDocumentResult document) =>
         document.DocumentLines is null ? document with { DocumentLines = [] } : document;
 
-    /// <summary>Só esboço ABERTO de nota (o convertido fica fechado) com a referência exata; o mais recente.</summary>
-    internal static SapDocumentResult? PickLatestDraft(string json, string reference) =>
+    /// <summary>Só esboço ABERTO do tipo pedido (o convertido fica fechado) com a referência exata; o mais recente.</summary>
+    internal static SapDocumentResult? PickLatestDraft(
+        string json, string reference, SapMarketingDocument document = SapMarketingDocument.Invoice) =>
         PickLatest(json, reference,
-            row => Is(row, "DocumentStatus", "bost_Open") && Is(row, "DocObjectCode", "oInvoices"),
+            row => Is(row, "DocumentStatus", "bost_Open")
+                   && Is(row, "DocObjectCode", SapMarketingDocumentInfo.DocObjectCode(document)),
             _ => 0);
+
+    /// <summary>Recurso do cancelamento: <c>Invoices(n)/Cancel</c> ou <c>CreditNotes(n)/Cancel</c>.</summary>
+    internal static string CancelResource(SapMarketingDocument document, int docEntry) =>
+        $"{SapMarketingDocumentInfo.EntitySet(document)}({docEntry})/Cancel";
 
     /// <summary>
     /// Sem o documento de cancelamento (no SAP ele é outra linha de OINV com o mesmo <c>Comments</c> e
     /// <c>DocEntry</c> maior); a nota não cancelada vence a original cancelada; depois, a mais recente.
     /// </summary>
-    internal static SapDocumentResult? PickLatestInvoice(string json, string reference) =>
+    internal static SapDocumentResult? PickLatestInvoice(string json, string reference) => PickLatestDocument(json, reference);
+
+    /// <summary>Mesma escolha para qualquer tipo de nota (OINV e ORIN têm o mesmo <c>CancelStatus</c>).</summary>
+    internal static SapDocumentResult? PickLatestDocument(string json, string reference) =>
         PickLatest(json, reference,
             row => !Is(row, "CancelStatus", "csCancellation", missingMatches: false),
             row => Is(row, "CancelStatus", "csYes", missingMatches: false) ? 1 : 0);

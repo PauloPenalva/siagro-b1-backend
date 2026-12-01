@@ -45,4 +45,36 @@ public interface ISapServiceLayerClient
     /// (quem chama relê a nota no SAP depois).
     /// </summary>
     Task CancelInvoiceAsync(int docEntry, CancellationToken ct = default);
+
+    // ---- Por tipo de documento (GAC-1226: nota de crédito). Implementação padrão: só a nota de saída, pelos métodos acima,
+    // para que implementações antigas continuem compilando; o cliente real e o falso de teste sobrescrevem. ----
+
+    /// <summary>
+    /// Como <see cref="FindDraftByReferenceAsync(string, string?, CancellationToken)"/>, só esboços do tipo pedido
+    /// (<c>DocObjectCode</c>): a referência de uma venda nunca acha esboço de nota de crédito, e vice-versa.
+    /// </summary>
+    Task<SapDocumentResult?> FindDraftByReferenceAsync(
+        string reference, string? cardCode, SapMarketingDocument document, CancellationToken ct = default) =>
+        document == SapMarketingDocument.Invoice
+            ? FindDraftByReferenceAsync(reference, cardCode, ct)
+            : throw new NotSupportedException($"Tipo de documento sem suporte nesta implementação: {document}.");
+
+    /// <summary>
+    /// Como <see cref="FindInvoiceByReferenceAsync"/>, para o tipo pedido (<c>Invoices</c> ou <c>CreditNotes</c>). Nunca
+    /// devolve o documento de cancelamento (<c>CancelStatus = csCancellation</c>).
+    /// </summary>
+    Task<SapDocumentResult?> FindDocumentByReferenceAsync(
+        SapMarketingDocument document, string reference, string? cardCode, CancellationToken ct = default) =>
+        document == SapMarketingDocument.Invoice
+            ? FindInvoiceByReferenceAsync(reference, cardCode, ct)
+            : throw new NotSupportedException($"Tipo de documento sem suporte nesta implementação: {document}.");
+
+    /// <summary>
+    /// Como <see cref="CancelInvoiceAsync"/>, para o tipo pedido (<c>POST CreditNotes(n)/Cancel</c> na nota de crédito). A
+    /// regra "-5002 + <c>Cancelled = tYES</c> = já cancelada" é a mesma.
+    /// </summary>
+    Task CancelDocumentAsync(SapMarketingDocument document, int docEntry, CancellationToken ct = default) =>
+        document == SapMarketingDocument.Invoice
+            ? CancelInvoiceAsync(docEntry, ct)
+            : throw new NotSupportedException($"Tipo de documento sem suporte nesta implementação: {document}.");
 }
