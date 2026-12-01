@@ -7734,6 +7734,12 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<string>("TaxComments")
                         .HasColumnType("VARCHAR(500) DEFAULT ''");
 
+                    b.Property<DateTime?>("TaxDocumentIssueDate")
+                        .HasColumnType("datetime2");
+
+                    b.Property<bool>("TaxDocumentIssuedByThirdParty")
+                        .HasColumnType("bit");
+
                     b.Property<int>("TaxDocumentKind")
                         .HasColumnType("int");
 
