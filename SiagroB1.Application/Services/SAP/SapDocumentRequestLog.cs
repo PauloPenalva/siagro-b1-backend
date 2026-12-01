@@ -56,6 +56,13 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
     /// </summary>
     public static SapMarketingDocument DocumentKindOf(SalesInvoice invoice) => KindOf(DocumentTypeOf(invoice));
 
+    /// <summary>
+    /// <see cref="DocumentKindOf(SalesInvoice)"/> pelos dois campos que decidem, para quem lê o documento por projeção
+    /// (a sincronização) sem carregar a entidade.
+    /// </summary>
+    public static SapMarketingDocument DocumentKindOf(SalesInvoiceType invoiceType, bool isNfeReturn) =>
+        KindOf(DocumentTypeOf(invoiceType, isNfeReturn));
+
     public static SapMarketingDocument KindOf(SapRequestDocumentType type) =>
         type == SapRequestDocumentType.SalesReturn ? SapMarketingDocument.CreditMemo : SapMarketingDocument.Invoice;
 
