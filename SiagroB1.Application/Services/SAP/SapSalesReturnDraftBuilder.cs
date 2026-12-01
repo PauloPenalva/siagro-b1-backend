@@ -1,0 +1,176 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
+using SiagroB1.Application.Services.SalesInvoices;
+using SiagroB1.Domain.Dtos.Sap;
+using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Exceptions;
+
+namespace SiagroB1.Application.Services.SAP;
+
+/// <summary>Linha da nota de saída no SAP (INV1) que a devolução referencia: número da linha, item e quantidade.</summary>
+public sealed record SapInvoiceLineRef(int LineNum, string? ItemCode, decimal Quantity);
+
+/// <summary>
+/// Monta o esboço da nota de crédito da devolução de venda (GAC-1226 fatia 2, spec §7.1 e §7.3). Função pura, como
+/// <see cref="SapSalesInvoiceDraftBuilder"/>: não acessa banco nem rede. Quantidade e preço saem como estão na linha da
+/// devolução (o mesmo que a venda faz); imposto e CFOP quem decide é o SAP pela natureza (<c>Usage</c>, obrigatória).
+/// </summary>
+/// <remarks>
+/// <b>Baseado</b> (nota própria): linhas <c>BaseType 13</c> na nota de saída da venda, achadas pelo item, sem item nem
+/// preço (o SAP copia da nota). <b>Externo</b> (nota do cliente): sequência <c>-2</c>, número/série/modelo/data e chave
+/// da nota do cliente, linhas por item e preço, sem base. O SAP copia o <c>Comments</c> do esboço baseado para o
+/// <c>TaxExtension.NFRef</c> (sondagem real, §4.1): o texto leva só a referência e o texto da própria devolução.
+/// </remarks>
+public static class SapSalesReturnDraftBuilder
+{
+    public const string OriginLineNotFoundMessage = "A linha do produto {0} não foi localizada na nota {1} do SAP.";
+
+    public const string OriginLineAmbiguousMessage =
+        "O produto {0} aparece em mais de uma linha da nota {1} do SAP: não há como saber qual linha a devolução devolve.";
+
+    public const string MissingUsageMessage =
+        "A devolução do documento {0} não tem natureza de operação: confira a natureza na venda de origem.";
+
+    /// <summary>Tipo de objeto da nota de saída do SAP (<c>oInvoices</c>), o <c>BaseType</c> das linhas baseadas.</summary>
+    private const int InvoiceObjectType = 13;
+
+    /// <summary>Sequência "externa" do SAP: o número é o da nota do cliente.</summary>
+    private const int ExternalSequenceCode = -2;
+
+    /// <summary>Modelo fiscal "39" = NF-e (55) no SAP.</summary>
+    private const string NfeSequenceModel = "39";
+
+    /// <summary>Mesmo limite do <c>Comments</c> da venda.</summary>
+    private const int CommentsMaxLength = 254;
+
+    private static readonly string CreditNotes = SapMarketingDocumentInfo.DocObjectCode(SapMarketingDocument.CreditMemo);
+
+    /// <summary>
+    /// Esboço baseado (nota própria). <paramref name="originLines"/>: linhas da nota de saída no SAP. Cada linha da
+    /// devolução casa com a linha da nota de mesmo item; nenhuma ou mais de uma recusa, e nada é montado.
+    /// </summary>
+    public static SapDraftRequest BuildBased(SalesInvoice returnInvoice, SalesInvoice origin, Branch branch,
+        IReadOnlyList<SapInvoiceLineRef> originLines, string reference, string? loadCode)
+    {
+        var (branchId, warehouse) = EnsureBranch(branch);
+        var sequence = branch.SapNfSequenceCode
+                       ?? throw new DefaultException($"A filial {branch.Code} está sem a sequência de NF do SAP configurada.");
+
+        if (origin.SapDocEntry is not { } baseEntry)
+            throw new DefaultException($"O documento {origin.InvoiceNumber} não tem nota de saída no SAP para a devolução se basear.");
+
+        var docDate = DocDate(returnInvoice);
+        var noteNumber = OriginNoteText(origin);
+
+        var lines = new List<SapDraftLine>();
+        foreach (var item in returnInvoice.Items)
+        {
+            var usage = Usage(item, origin);
+            var matches = originLines.Where(l => string.Equals(l.ItemCode, item.ItemCode, StringComparison.Ordinal)).ToList();
+
+            if (matches.Count == 0)
+                throw new DefaultException(string.Format(OriginLineNotFoundMessage, item.ItemCode, noteNumber));
+            if (matches.Count > 1)
+                throw new DefaultException(string.Format(OriginLineAmbiguousMessage, item.ItemCode, noteNumber));
+
+            lines.Add(SapDraftLine.Based(InvoiceObjectType, baseEntry, matches[0].LineNum, item.Quantity, warehouse, usage));
+        }
+
+        var comments = SapSalesInvoiceDraftBuilder.Comments(reference, returnInvoice.InvoiceNumber, loadCode);
+        var own = OneLine(returnInvoice.Comments);
+        if (own.Length > 0)
+            comments = Cut($"{comments} {own}");
+
+        return new SapDraftRequest(
+            DocObjectCode: CreditNotes,
+            CardCode: returnInvoice.CardCode,
+            BPL_IDAssignedToInvoice: branchId,
+            DocDate: docDate,
+            SequenceCode: sequence,
+            PaymentGroupCode: null,
+            Comments: comments,
+            ClosingRemarks: null,
+            TaxExtension: null,
+            DocumentLines: lines);
+    }
+
+    /// <summary>
+    /// Esboço externo (nota do cliente, "Informar Nota Fiscal" em SAPB1). Número e série vão como o SAP os guarda: o
+    /// número inteiro (sem zeros à esquerda) e a série sem zeros à esquerda ("007" → "7").
+    /// </summary>
+    public static SapDraftRequest BuildExternal(SalesInvoice returnInvoice, SalesInvoice origin, Branch branch,
+        InformTaxDocumentRequest taxDocument, string reference)
+    {
+        var (branchId, warehouse) = EnsureBranch(branch);
+        var docDate = DocDate(returnInvoice);
+
+        if (!int.TryParse(taxDocument.Number?.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var number))
+            throw new DefaultException($"O número da nota informada ({taxDocument.Number}) não é numérico.");
+
+        var series = taxDocument.Series?.Trim() ?? string.Empty;
+        if (series.Length == 0 || !series.All(char.IsAsciiDigit))
+            throw new DefaultException($"A série da nota informada ({taxDocument.Series}) não é numérica.");
+        series = series.TrimStart('0');
+        if (series.Length == 0) series = "0";
+
+        var lines = returnInvoice.Items
+            .Select(item => SapDraftLine.Priced(item.ItemCode!, item.Quantity, item.UnitPrice, warehouse, Usage(item, origin)))
+            .ToList();
+
+        var comments = Cut(
+            $"{SapSalesInvoiceDraftBuilder.Comments(reference, returnInvoice.InvoiceNumber, null)} DEV REF NF {OriginNoteText(origin)}.");
+
+        return new SapDraftRequest(
+            DocObjectCode: CreditNotes,
+            CardCode: returnInvoice.CardCode,
+            BPL_IDAssignedToInvoice: branchId,
+            DocDate: docDate,
+            SequenceCode: ExternalSequenceCode,
+            PaymentGroupCode: null,
+            Comments: comments,
+            ClosingRemarks: null,
+            TaxExtension: null,
+            DocumentLines: lines,
+            TaxDate: taxDocument.IssueDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            SequenceSerial: number,
+            SeriesString: series,
+            SequenceModel: NfeSequenceModel,
+            UserFields: new Dictionary<string, object> { ["U_ChaveAcesso"] = taxDocument.AccessKey });
+    }
+
+    private static (int BranchId, string Warehouse) EnsureBranch(Branch branch)
+    {
+        if (!int.TryParse(branch.Code, NumberStyles.None, CultureInfo.InvariantCulture, out var branchId))
+            throw new DefaultException($"A filial {branch.Code} não corresponde a uma filial do SAP.");
+
+        if (string.IsNullOrWhiteSpace(branch.SapWarehouseCode))
+            throw new DefaultException($"A filial {branch.Code} está sem o depósito do SAP configurado.");
+
+        return (branchId, branch.SapWarehouseCode);
+    }
+
+    private static string DocDate(SalesInvoice returnInvoice)
+    {
+        if (returnInvoice.Items.Count == 0)
+            throw new DefaultException($"A devolução {returnInvoice.InvoiceNumber} não tem itens.");
+
+        return returnInvoice.InvoiceDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+               ?? throw new DefaultException("O documento está sem data.");
+    }
+
+    private static int Usage(SalesInvoiceItem item, SalesInvoice origin) =>
+        item.UsageCode ?? throw new DefaultException(string.Format(MissingUsageMessage, origin.InvoiceNumber));
+
+    /// <summary>Número da nota de saída como o SAP o mostra (sem zeros à esquerda); sem número, o DocEntry.</summary>
+    private static string OriginNoteText(SalesInvoice origin)
+    {
+        var number = origin.TaxDocumentNumber?.Trim().TrimStart('0');
+        return string.IsNullOrEmpty(number) ? origin.SapDocEntry?.ToString(CultureInfo.InvariantCulture) ?? "-" : number;
+    }
+
+    /// <summary>Texto da devolução em uma linha só (quebras e espaços repetidos viram um espaço).</summary>
+    private static string OneLine(string? text) =>
+        string.IsNullOrWhiteSpace(text) ? string.Empty : Regex.Replace(text, @"\s+", " ").Trim();
+
+    private static string Cut(string text) => text.Length <= CommentsMaxLength ? text : text[..CommentsMaxLength];
+}
