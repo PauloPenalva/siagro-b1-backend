@@ -24,7 +24,9 @@ public class SapSalesReturnIssueServiceTests : IDisposable
     private const int CreditMemoEntry = 9001;
     private const string Reference = "B1C2D3E4F5A6";
     private const string Unconfirmed = "O SAP não confirmou a efetivação do esboço. Use Atualizar situação antes de transmitir de novo.";
-    private const string NoDraft = "Este documento não tem esboço no SAP: estorne a confirmação e confirme de novo.";
+    // A devolução de recusa não estorna (SalesInvoicesReverseConfirmService): a saída é Cancelar (spec §6.5) ou informar.
+    private const string NoDraft =
+        "Esta devolução não tem esboço da nota de crédito no SAP: cancele a devolução e registre a recusa de novo, ou informe a nota do cliente.";
     private const string AlreadyIssued = "A nota fiscal deste documento já existe no SAP.";
 
     /// <summary>Agora: 27/11/2026 10h em Brasília. O documento é gravado no mesmo fuso (o do relógio).</summary>
@@ -321,5 +323,65 @@ public class SapSalesReturnIssueServiceTests : IDisposable
 
         Assert.Equal(NoDraft, e.Message);
         Assert.Empty(_s.Sap.ConvertedDrafts);
+    }
+
+    [Fact]
+    public async Task Confirmed_return_without_any_draft_is_refused_with_the_return_text()
+    {
+        var invoice = await ConfirmedReturnAsync(adjust: i => i.SapDraftEntry = null);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service().IssueAsync(invoice.Key, "tester", null));
+
+        Assert.Equal(NoDraft, e.Message);
+        Assert.Empty(_s.Sap.ConvertedDrafts);
+        Assert.Equal(0, _s.Sap.DraftStateLookups);
+    }
+
+    // ---------------------------------------------------------------- faixa de erro (Task 11, fix 2)
+
+    private const string Refusal = "O SAP recusou: -10 - Quantidade insuficiente no depósito 02";
+
+    [Fact]
+    public async Task Last_error_of_the_document_shows_the_refused_conversion_of_a_return()
+    {
+        var invoice = await ConfirmedReturnAsync();
+        _s.Sap.FailConvertWith = new DefaultException(Refusal);
+        await Assert.ThrowsAsync<DefaultException>(() => Service().IssueAsync(invoice.Key, "tester", null));
+
+        Assert.Equal(Refusal, await _s.Log.LastErrorOfDocumentAsync(invoice.Key));
+        // A faixa da tela (função OData) usa o tipo do documento.
+        var result = await new SiagroB1.Web.Functions.SalesInvoices.SalesInvoicesSapLastErrorController(_s.Log)
+            .GetAsync(invoice.Key);
+        Assert.Equal(Refusal, Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(result).Value);
+    }
+
+    [Fact]
+    public async Task Last_error_of_the_document_of_a_sale_is_unchanged()
+    {
+        await _s.SeedAsync();
+        var sale = _s.Invoice();
+        sale.InvoiceStatus = InvoiceStatus.Confirmed;
+        _s.Db.Context.SalesInvoices.Add(sale);
+        await _s.Db.SaveChangesAsync();
+        var request = await _s.Log.OpenAsync(sale.Key, SapRequestOperation.ConvertDraft, Reference, "tester");
+        await _s.Log.CloseAsync(request, SapRequestStatus.Failed, error: Refusal);
+        // Pedido de devolução com a mesma chave (não acontece; prova que o tipo filtra) não aparece para a venda.
+        var other = await _s.Log.OpenAsync(sale.Key, SapRequestOperation.ConvertDraft, Reference, "tester",
+            SapRequestDocumentType.SalesReturn);
+        await _s.Log.CloseAsync(other, SapRequestStatus.Succeeded);
+
+        Assert.Equal(Refusal, await _s.Log.LastErrorOfDocumentAsync(sale.Key));
+        Assert.Equal(await _s.Log.LastErrorAsync(sale.Key), await _s.Log.LastErrorOfDocumentAsync(sale.Key));
+    }
+
+    [Fact]
+    public async Task Last_error_of_an_unknown_document_reads_the_sale_requests()
+    {
+        await _s.SeedAsync();
+        var key = Guid.NewGuid();
+        var request = await _s.Log.OpenAsync(key, SapRequestOperation.ConvertDraft, Reference, "tester");
+        await _s.Log.CloseAsync(request, SapRequestStatus.Failed, error: Refusal);
+
+        Assert.Equal(Refusal, await _s.Log.LastErrorOfDocumentAsync(key));
     }
 }

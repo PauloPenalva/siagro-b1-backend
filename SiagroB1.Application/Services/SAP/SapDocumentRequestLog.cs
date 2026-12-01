@@ -29,7 +29,10 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
     /// (<see cref="SapRequestDocumentType.SalesReturn"/>); o resto, nota de saída.
     /// </summary>
     public static SapRequestDocumentType DocumentTypeOf(SalesInvoice invoice) =>
-        invoice.InvoiceType == SalesInvoiceType.Return && invoice.IsNfeReturn
+        DocumentTypeOf(invoice.InvoiceType, invoice.IsNfeReturn);
+
+    private static SapRequestDocumentType DocumentTypeOf(SalesInvoiceType invoiceType, bool isNfeReturn) =>
+        invoiceType == SalesInvoiceType.Return && isNfeReturn
             ? SapRequestDocumentType.SalesReturn
             : SapRequestDocumentType.SalesInvoice;
 
@@ -114,22 +117,42 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
     /// </summary>
     public Task<string> LastErrorAsync(Guid documentKey,
         SapRequestDocumentType documentType = SapRequestDocumentType.SalesInvoice) =>
+        RunAsync(db => LastErrorAsync(db, documentKey, documentType));
+
+    /// <summary>
+    /// <see cref="LastErrorAsync(Guid, SapRequestDocumentType)"/> com o tipo tirado do próprio documento
+    /// (<see cref="DocumentTypeOf"/>): a faixa da devolução mostra os pedidos da nota de crédito. Documento inexistente
+    /// lê os pedidos da venda (como antes).
+    /// </summary>
+    public Task<string> LastErrorOfDocumentAsync(Guid documentKey) =>
         RunAsync(async db =>
         {
-            var last = await db.SapDocumentRequests.AsNoTracking()
-                .Where(r => r.DocumentType == documentType && r.DocumentKey == documentKey)
-                .OrderByDescending(r => r.CreatedAt)
-                .Select(r => new { r.Status, r.LastError })
+            var document = await db.SalesInvoices.AsNoTracking()
+                .Where(i => i.Key == documentKey)
+                .Select(i => new { i.InvoiceType, i.IsNfeReturn })
                 .FirstOrDefaultAsync();
-
-            if (last is null || last.Status is not (SapRequestStatus.Failed or SapRequestStatus.Unknown))
-                return string.Empty;
-
-            if (!string.IsNullOrWhiteSpace(last.LastError))
-                return last.LastError;
-
-            return last.Status == SapRequestStatus.Unknown ? UnknownWithoutErrorMessage : FailedWithoutErrorMessage;
+            var type = document is null
+                ? SapRequestDocumentType.SalesInvoice
+                : DocumentTypeOf(document.InvoiceType, document.IsNfeReturn);
+            return await LastErrorAsync(db, documentKey, type);
         });
+
+    private static async Task<string> LastErrorAsync(AppDbContext db, Guid documentKey, SapRequestDocumentType documentType)
+    {
+        var last = await db.SapDocumentRequests.AsNoTracking()
+            .Where(r => r.DocumentType == documentType && r.DocumentKey == documentKey)
+            .OrderByDescending(r => r.CreatedAt)
+            .Select(r => new { r.Status, r.LastError })
+            .FirstOrDefaultAsync();
+
+        if (last is null || last.Status is not (SapRequestStatus.Failed or SapRequestStatus.Unknown))
+            return string.Empty;
+
+        if (!string.IsNullOrWhiteSpace(last.LastError))
+            return last.LastError;
+
+        return last.Status == SapRequestStatus.Unknown ? UnknownWithoutErrorMessage : FailedWithoutErrorMessage;
+    }
 
     private async Task<T> RunAsync<T>(Func<AppDbContext, Task<T>> work)
     {

@@ -59,6 +59,14 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
     NfeNumberReservationService emissionLock, SapInvoiceDraftKeyLookup? draftKeyLookup = null) : ISalesInvoiceNfeIssuer
 {
     public const string NoDraftMessage = "Este documento não tem esboço no SAP: estorne a confirmação e confirme de novo.";
+
+    /// <summary>
+    /// Devolução sem esboço da nota de crédito. Não manda estornar: a devolução de recusa de carga não estorna
+    /// (SalesInvoicesReverseConfirmService); a saída é Cancelar (spec §6.5) ou informar a nota do cliente.
+    /// </summary>
+    public const string ReturnNoDraftMessage =
+        "Esta devolução não tem esboço da nota de crédito no SAP: cancele a devolução e registre a recusa de novo, " +
+        "ou informe a nota do cliente.";
     public const string AlreadyIssuedMessage = "A nota fiscal deste documento já existe no SAP.";
     public const string UnconfirmedMessage =
         "O SAP não confirmou a efetivação do esboço. Use Atualizar situação antes de transmitir de novo.";
@@ -87,7 +95,7 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
         var draftEntry = invoice.SapDraftEntry!.Value;
 
         var reference = await log.FindDraftReferenceAsync(invoice.Key, draftEntry, TypeOf(invoice))
-            ?? throw new DefaultException(NoDraftMessage);
+            ?? throw new DefaultException(NoDraftMessageFor(invoice));
 
         // Antes da data: a nota de uma tentativa anterior existe no SAP, qualquer que seja o dia de hoje.
         var (requestKey, found) = await AdoptPreviousAsync(invoice, reference);
@@ -154,7 +162,7 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
                     draftEntry, invoice.Key);
                 throw new DefaultException(SapInvoiceSyncService.DraftClosedOutsideMessage);
             default:
-                throw new DefaultException(NoDraftMessage);
+                throw new DefaultException(NoDraftMessageFor(invoice));
         }
     }
 
@@ -164,6 +172,10 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
     /// esboço foi criado.
     /// </summary>
     private static SapMarketingDocument KindOf(SalesInvoice invoice) => SapDocumentRequestLog.DocumentKindOf(invoice);
+
+    /// <summary>Texto de "sem esboço" do tipo: a venda manda estornar; a devolução, cancelar ou informar a nota.</summary>
+    private static string NoDraftMessageFor(SalesInvoice invoice) =>
+        KindOf(invoice) == SapMarketingDocument.CreditMemo ? ReturnNoDraftMessage : NoDraftMessage;
 
     /// <summary>Tipo dos pedidos do documento: as consultas ao registro nunca misturam venda e devolução.</summary>
     private static SapRequestDocumentType TypeOf(SalesInvoice invoice) => SapDocumentRequestLog.TypeOf(KindOf(invoice));
@@ -226,7 +238,7 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
             // R18: nota digitada (faturado antes de ligar a filial, ou "Informar Nota Fiscal" no Pendente).
             if (SapSalesInvoiceDraftService.HasManualTaxDocument(invoice))
                 throw new DefaultException(ManualTaxDocumentMessage);
-            throw new DefaultException(NoDraftMessage);
+            throw new DefaultException(NoDraftMessageFor(invoice));
         }
 
         // Em qualquer NfeStatus, inclusive Rejeitada: depois da nota no SAP, rejeição é tratada pelo Fiscal no SAP.

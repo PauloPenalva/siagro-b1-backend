@@ -559,4 +559,77 @@ public sealed class SapSalesReturnDraftServiceTests : IDisposable
         Assert.Equal(2, _sap.CreatedCreditMemoDrafts.Count());
         Assert.Equal([FirstDraftEntry + 1], _sap.DeletedDrafts);
     }
+
+    // ---------------------------------------------------------------- saída do "sem esboço" (Task 11, fix 1)
+    // O Transmitir da devolução sem esboço manda cancelar (a devolução de recusa não estorna): o Cancelar tem de passar.
+
+    private async Task<SalesInvoice> RefusalReturnWithDraftAsync()
+    {
+        await SeedAsync();
+        await NfeLoadRefusalTestSeed.RefuseService(_s.Db, "SAPB1", erpDraft: DraftService(_s.Db))
+            .ExecuteAsync(Request(10_000m), "tester");
+        var returned = Assert.Single(await ReturnsAsync());
+        Assert.Equal(FirstDraftEntry, returned.SapDraftEntry);
+        Assert.NotNull(returned.ShipmentLoadRefusalKey);
+        return returned;
+    }
+
+    private async Task CancelRefusalReturnAsync(SalesInvoice returned, Recorder recorder)
+    {
+        var draft = DraftService(recorder);
+        await NfeLoadRefusalTestSeed.CancelService(_s.Db, NfeLoadRefusalTestSeed.Complete(_s.Db),
+                NfeLoadRefusalTestSeed.Reopen(_s.Db, "SAPB1", erpDraft: draft), erpDraft: draft, transaction: recorder)
+            .ExecuteAsync(returned.Key, "tester");
+    }
+
+    private async Task AssertRefusalUndoneAsync(SalesInvoice returned)
+    {
+        var returns = await ReturnsAsync();
+        var cancelled = Assert.Single(returns);
+        Assert.Equal(InvoiceStatus.Cancelled, cancelled.InvoiceStatus);
+        Assert.Null(cancelled.SapDraftEntry);
+        // Refaturamento (Task 5): a recusa é cancelada e não sobra devolução viva.
+        Assert.Equal(ShipmentLoadRefusalStatus.Cancelled,
+            (await _s.Db.Context.ShipmentLoadRefusals.AsNoTracking().SingleAsync(r => r.Key == returned.ShipmentLoadRefusalKey))
+            .Status);
+        Assert.Contains(await _s.Db.Context.ShipmentLoadMovements.AsNoTracking().ToListAsync(),
+            m => m.MovementType == ShipmentLoadMovementType.RefusalCancelled);
+        Assert.Empty(_sap.CreatedDrafts.Skip(1));
+    }
+
+    [Fact]
+    public async Task Cancelling_a_refusal_return_whose_draft_vanished_in_sap_succeeds_and_undoes_the_refusal()
+    {
+        var returned = await RefusalReturnWithDraftAsync();
+        // Apagado à mão no SAP: o DELETE do cliente real trata 404 como sucesso (contrato do DeleteDraftAsync).
+        _sap.DraftStates[FirstDraftEntry] = SapDraftState.NotFound;
+        var recorder = new Recorder(_s.Db);
+
+        await CancelRefusalReturnAsync(returned, recorder);
+
+        Assert.Equal(["Begin", "Commit"], recorder.Log);
+        Assert.Equal([FirstDraftEntry], _sap.DeletedDrafts);
+        await AssertRefusalUndoneAsync(returned);
+        var deletion = Assert.Single(await RequestsAsync(), r => r.Operation == SapRequestOperation.DeleteDraft);
+        Assert.Equal(SapRequestDocumentType.SalesReturn, deletion.DocumentType);
+        Assert.Equal(SapRequestStatus.Succeeded, deletion.Status);
+    }
+
+    [Fact]
+    public async Task Cancelling_a_refusal_return_without_any_draft_succeeds_without_calling_sap()
+    {
+        var returned = await RefusalReturnWithDraftAsync();
+        var tracked = await _s.Db.Context.SalesInvoices.SingleAsync(i => i.Key == returned.Key);
+        tracked.SapDraftEntry = null;
+        await _s.Db.SaveChangesAsync();
+        _s.Db.Context.ChangeTracker.Clear();
+        var recorder = new Recorder(_s.Db);
+
+        await CancelRefusalReturnAsync(returned, recorder);
+
+        Assert.Equal(["Begin", "Commit"], recorder.Log);
+        Assert.Empty(_sap.DeletedDrafts);
+        await AssertRefusalUndoneAsync(returned);
+        Assert.DoesNotContain(await RequestsAsync(), r => r.Operation == SapRequestOperation.DeleteDraft);
+    }
 }
