@@ -216,4 +216,233 @@ public class SapPurchaseInvoiceFinalReviewTests
 
         Assert.Equal("A nota 992115/7 deste fornecedor já está lançada no SAP (nota de entrada 7777).", e.Message);
     }
+
+    // ---------- BE-T1: commit do Confirmar que falha depois do SaveChanges ----------
+
+    /// <summary>Rollback do SQL Server de verdade (o InMemory não desfaz) com o commit que falha.</summary>
+    private sealed class CommitFailsUnitOfWork(SiagroB1.Infra.UnitOfWork inner) : SiagroB1.Infra.IUnitOfWork
+    {
+        private readonly SnapshotRollbackUnitOfWork _snapshot = new(inner);
+        public SiagroB1.Infra.Context.AppDbContext Context => inner.Context;
+        public Task BeginTransactionAsync() => _snapshot.BeginTransactionAsync();
+        public Task CommitAsync() => throw new InvalidOperationException("commit recusado pelo SQL Server");
+        public Task RollbackAsync() => _snapshot.RollbackAsync();
+        public Task SaveChangesAsync() => _snapshot.SaveChangesAsync();
+    }
+
+    private static Task ConfirmWithAsync(PurchaseInvoiceSapScenario s, SiagroB1.Infra.IUnitOfWork unit) =>
+        TaxTestServices.PurchaseConfirm(s.Db, "SAPB1", PurchaseNfeTestSeed.Partners(), erpDocument: s.Service(),
+            confirmDb: unit).ExecuteAsync(s.Key, "tester");
+
+    [Fact]
+    public async Task BE_T1_commit_failure_with_real_rollback_leaves_pending_and_the_next_confirm_adopts()
+    {
+        var s = await CreateAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => ConfirmWithAsync(s, new CommitFailsUnitOfWork(s.Db)));
+
+        Assert.Equal(SapPurchaseInvoicePostService.SaveFailedMessage, e.Message);
+        var pending = await s.LoadAsync();
+        Assert.Equal((InvoiceStatus.Pending, (int?)null, (int?)null, (int?)null),
+            (pending.InvoiceStatus, pending.SapDocEntry, pending.SapDocNum, pending.SapDraftEntry));
+        Assert.Null(pending.Items.Single().SapTaxCode);
+        var conversion = (await s.RequestsAsync()).Single(r => r.Operation == SapRequestOperation.ConvertDraft);
+        Assert.Equal((SapRequestStatus.Unknown, (int?)DocEntry), (conversion.Status, conversion.SapDocEntry));
+
+        s.Db.Context.ChangeTracker.Clear();
+        await s.ConfirmAsync();
+
+        var saved = await s.LoadAsync();
+        Assert.Equal((InvoiceStatus.Confirmed, (int?)DocEntry), (saved.InvoiceStatus, saved.SapDocEntry));
+        Assert.Single(s.Sap.ConvertedDrafts);
+        Assert.Equal(string.Empty, await s.Log.LastErrorAsync(s.Key, SapRequestDocumentType.PurchaseInvoice));
+    }
+
+    /// <summary>
+    /// BE-T1(b): commit ambíguo — o banco gravou e o cliente recebeu erro. O documento está certo (Confirmado com a nota):
+    /// a faixa vermelha não pode continuar dizendo que o Siagro não gravou.
+    /// </summary>
+    [Fact]
+    public async Task BE_T1_ambiguous_commit_never_leaves_the_save_failed_strip_on_the_confirmed_document()
+    {
+        var s = await CreateAsync();
+
+        await Assert.ThrowsAsync<DefaultException>(() =>
+            ConfirmWithAsync(s, new SiagroB1.Application.Tests.PurchaseInvoices.PurchaseInvoicesReverseSapTests.AmbiguousCommitUnitOfWork(s.Db)));
+
+        var saved = await s.LoadAsync();
+        Assert.Equal((InvoiceStatus.Confirmed, (int?)DocEntry), (saved.InvoiceStatus, saved.SapDocEntry));
+        Assert.Equal(string.Empty, await s.Log.LastErrorAsync(s.Key, SapRequestDocumentType.PurchaseInvoice));
+    }
+
+    // ---------- BE-T3: a original cancelada achada pela referência ----------
+
+    /// <summary>
+    /// Reconfirmar depois do estorno com a busca pela referência devolvendo a ORIGINAL CANCELADA (o SAP real faz isso) e o
+    /// ciclo dela ainda aberto (o registro do cancelamento se perdeu): a sonda roda e a cancelada nunca é adotada.
+    /// </summary>
+    [Fact]
+    public async Task BE_T3_cancelled_original_found_by_reference_is_never_adopted_even_when_the_probe_runs()
+    {
+        var s = await CreateAsync();
+        await s.ConfirmAsync();
+        s.Db.Context.ChangeTracker.Clear();
+        await s.ReverseAsync();
+        // O pedido de cancelamento some (o registro falhou): o ciclo da nota cancelada continua aberto para a sonda.
+        s.Db.Context.SapDocumentRequests.RemoveRange(
+            s.Db.Context.SapDocumentRequests.Where(r => r.Operation == SapRequestOperation.CancelInvoice));
+        await s.Db.Context.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+        Assert.NotNull(await s.Log.LastOpenCreateAsync(s.Key, SapRequestDocumentType.PurchaseInvoice));
+        var original = s.Sap.PurchaseInvoiceByReference;
+        Assert.Equal(DocEntry, original?.DocEntry);
+
+        s.ProgramNextPosting(131431, 139121, 5002);
+        await s.ConfirmAsync();
+
+        var saved = await s.LoadAsync();
+        Assert.Equal((InvoiceStatus.Confirmed, (int?)139121), (saved.InvoiceStatus, saved.SapDocEntry));
+        Assert.Equal([DraftEntry, 131431], s.Sap.ConvertedDrafts);
+        // A busca pela referência da tentativa anterior devolveu a original (cancelada); ela foi ignorada.
+        Assert.Contains((await s.RequestsAsync()).First(r => r.Operation == SapRequestOperation.CreateDraft).Reference,
+            s.Sap.PurchaseInvoiceReferencesLookedUp);
+    }
+
+    [Fact]
+    public async Task BE_T3_hardened_fake_refuses_to_cancel_a_reversal_row_or_a_missing_note()
+    {
+        var s = await CreateAsync();
+        s.AddNote(139300, 5300, canceled: "C");
+        await s.SapDb.SaveChangesAsync();
+
+        await Assert.ThrowsAsync<DefaultException>(() =>
+            s.Sap.CancelDocumentAsync(SiagroB1.Domain.Dtos.Sap.SapMarketingDocument.PurchaseInvoice, 139300));
+        await Assert.ThrowsAsync<DefaultException>(() =>
+            s.Sap.CancelDocumentAsync(SiagroB1.Domain.Dtos.Sap.SapMarketingDocument.PurchaseInvoice, 424242));
+        Assert.Empty(s.Sap.CancelledPurchaseInvoices);
+    }
+
+    [Fact]
+    public async Task BE_T3_hardened_fake_refuses_to_convert_a_deleted_purchase_draft_and_matches_references_strictly()
+    {
+        var s = await CreateAsync();
+        var draft = SiagroB1.Application.Services.SAP.SapPurchaseInvoiceDraftBuilder.Build(
+            (await s.LoadAsync()), (await s.LoadAsync()).Items.ToList(),
+            await s.Db.Context.Branchs.AsNoTracking().SingleAsync(b => b.Code == "01"), "ABCDEF123456", null);
+        var created = await s.Sap.CreateDraftAsync(draft);
+        await s.Sap.ConvertDraftAsync(created.DocEntry);
+
+        Assert.NotNull(await s.Sap.FindDocumentByReferenceAsync(SiagroB1.Domain.Dtos.Sap.SapMarketingDocument.PurchaseInvoice,
+            "ABCDEF123456", Supplier()));
+        Assert.Null(await s.Sap.FindDocumentByReferenceAsync(SiagroB1.Domain.Dtos.Sap.SapMarketingDocument.PurchaseInvoice,
+            "000000000000", Supplier()));
+
+        await s.Sap.DeleteDraftAsync(created.DocEntry);
+        await Assert.ThrowsAsync<DefaultException>(() => s.Sap.ConvertDraftAsync(created.DocEntry));
+    }
+
+    private static string Supplier() => PurchaseNfeTestSeed.Supplier;
+
+    // ---------- BE-T4: -5002 com a nota viva ----------
+
+    [Fact]
+    public async Task BE_T4_sap_refusal_of_a_live_note_shows_the_sap_message_on_reverse_and_cancel()
+    {
+        var s = await CreateAsync();
+        await s.ConfirmAsync();
+        const string sapRefusal = "Documento já fechado [OPCH.DocStatus] (-5002)";
+        s.Sap.FailCancelPurchaseInvoiceWith = new DefaultException(sapRefusal);
+
+        s.Db.Context.ChangeTracker.Clear();
+        var reverse = await Assert.ThrowsAsync<DefaultException>(() => s.ReverseAsync());
+        s.Db.Context.ChangeTracker.Clear();
+        var cancel = await Assert.ThrowsAsync<DefaultException>(() => s.CancelAsync());
+
+        Assert.Equal((sapRefusal, sapRefusal), (reverse.Message, cancel.Message));
+        var saved = await s.LoadAsync();
+        Assert.Equal((InvoiceStatus.Confirmed, (int?)DocEntry), (saved.InvoiceStatus, saved.SapDocEntry));
+        Assert.Equal(sapRefusal, await s.Log.LastErrorAsync(s.Key, SapRequestDocumentType.PurchaseInvoice));
+        Assert.Empty(s.Sap.CancelledPurchaseInvoices);
+    }
+
+    // ---------- BE-T6: nota mista ----------
+
+    /// <summary>
+    /// BE-T6: Confirmar de ponta a ponta com nota MISTA — linha sem cobrança (remessa, utilização 56) e linha de compra.
+    /// O total do SAP só conta a linha com cobrança; o imposto de cada linha é gravado.
+    /// </summary>
+    [Fact]
+    public async Task BE_T6_mixed_note_with_a_free_of_charge_line_confirms_and_stores_the_tax_of_each_line()
+    {
+        var s = await CreateAsync();
+        s.Db.Context.PurchaseInvoicesItems.Add(new PurchaseInvoiceItem
+        {
+            Key = Guid.NewGuid(), PurchaseInvoiceKey = s.Key, ItemCode = "MILHO", ItemName = "MILHO EM GRAOS",
+            UnitOfMeasureCode = "KG", Quantity = 1000m, UnitPrice = 0.8m, UsageCode = FreeOfChargeUsage,
+        });
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+        // Esboço na ordem do builder (MILHO, TRIGO): DocTotal só da compra (1.500), LineTotal cheio nas duas.
+        s.Sap.NextDraft = new SiagroB1.Domain.Dtos.Sap.SapDocumentResult(DraftEntry, null, 1500m, null, null,
+            [new("1910-F01", "1910", 800m), new("1102-F01", "1102", 1500m)]);
+        s.Sap.PurchaseInvoiceAfterConvert = new SiagroB1.Domain.Dtos.Sap.SapDocumentResult(DocEntry, DocNum, 1500m, 992115, Series, []);
+        s.Sap.BeforeConvert = draft =>
+        {
+            s.AddNote(DocEntry, DocNum, draftKey: draft);
+            s.AdjustSapLine = l => { if (l.ItemCode == "MILHO") (l.TaxCode, l.CfopCode, l.CstCode) = ("1910-F01", "1910", "0.41"); };
+            s.AddLine(DocEntry, 0, "MILHO", 800m);
+            s.AdjustSapLine = null;
+            s.AddLine(DocEntry, 1, "TRIGO", 1500m);
+            s.SapDb.SaveChanges();
+        };
+
+        await s.ConfirmAsync();
+
+        var saved = await s.LoadAsync();
+        Assert.Equal((InvoiceStatus.Confirmed, (int?)DocEntry, (string?)null),
+            (saved.InvoiceStatus, saved.SapDocEntry, saved.SapPendingReason));
+        var milho = saved.Items.Single(l => l.ItemCode == "MILHO");
+        var trigo = saved.Items.Single(l => l.ItemCode == "TRIGO");
+        Assert.Equal(("1910-F01", "1910", "41", 96m), (milho.SapTaxCode, milho.Cfop, milho.CstIcms, milho.IcmsValue));
+        Assert.Equal(("1102-F01", "1102", "00", 180m), (trigo.SapTaxCode, trigo.Cfop, trigo.CstIcms, trigo.IcmsValue));
+        Assert.Single(s.Sap.ConvertedDrafts);
+    }
+
+    // ---------- BE-M1 (testes): textos literais dos caminhos principais ----------
+
+    [Fact]
+    public async Task Literal_text_of_the_unit_refusal()
+    {
+        var s = await CreateAsync();
+        await s.UpdateAsync(d => d.Items.Single().UnitOfMeasureCode = "TON");
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync());
+
+        Assert.Equal("Linha 1 (TRIGO): a unidade TON é diferente da unidade de estoque do item no SAP (KG). Ajuste a quantidade e o preço para KG.",
+            e.Message);
+    }
+
+    [Fact]
+    public async Task Literal_text_of_the_line_charges_refusal()
+    {
+        var s = await CreateAsync();
+        await s.UpdateAsync(d => d.Items.Single().FreightValue = 10m);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync());
+
+        Assert.Equal("Este documento tem frete, seguro, desconto ou outras despesas na linha: lance esta nota no SAP.", e.Message);
+    }
+
+    [Fact]
+    public async Task Literal_text_of_the_adopt_only_refusal()
+    {
+        var s = await CreateAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            TaxTestServices.PurchaseConfirm(s.Db, "SAPB1", PurchaseNfeTestSeed.Partners(), erpDocument: s.Service(),
+                confirmDb: s.Counting).ExecuteAsync(s.Key, "sync", adoptOnly: true));
+
+        Assert.Equal("Nenhuma nota de entrada viva de uma tentativa anterior deste documento foi achada no SAP para adotar: nada foi lançado.",
+            e.Message);
+    }
 }

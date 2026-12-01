@@ -82,11 +82,40 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
     /// <summary>Referências pedidas nas buscas de nota e de esboço de nota de entrada, em ordem.</summary>
     public List<string> PurchaseInvoiceReferencesLookedUp { get; } = [];
 
+    /// <summary>
+    /// Revisão final BE-T3: a nota e o esboço de nota de entrada que ESTE falso produziu (esboço criado aqui, nota da
+    /// efetivação dele) só são achados pela referência gravada no <c>Comments</c> daquele esboço — como o SAP real, que
+    /// filtra pelo <c>Comments</c>. O que o teste programou à mão continua achável por qualquer referência (ou pelo
+    /// <see cref="PurchaseInvoiceReferenceMatches"/>). Ligado por padrão no cenário da nota de entrada.
+    /// </summary>
+    public bool StrictPurchaseReferences { get; set; }
+
+    /// <summary>
+    /// Situação da nota de entrada em OPCH pelo DocEntry, para o cancelamento (BE-T3): (existe, CANCELED). Com valor, o
+    /// falso recusa cancelar o que não é uma nota viva — DocEntry fora de OPCH ou linha de estorno ('C') — e trata a nota já
+    /// cancelada ('Y') como o cliente real trata a resposta -5002 relida como <c>tYES</c>. Nulo = o comportamento de sempre.
+    /// </summary>
+    public Func<int, (bool Exists, string? Canceled)>? PurchaseInvoiceCancelState { get; set; }
+
+    /// <summary>Comments de cada esboço de nota de entrada criado aqui, pelo DocEntry.</summary>
+    private readonly Dictionary<int, string> _purchaseDraftComments = [];
+
+    /// <summary>A nota que a última efetivação de esboço de nota de entrada tornou achável, e o Comments daquele esboço.</summary>
+    private (SapDocumentResult Note, string Comments)? _purchaseNoteOfDraft;
+
     private SapDocumentResult? ByPurchaseInvoiceReference(string reference, SapDocumentResult? programmed)
     {
         PurchaseInvoiceReferencesLookedUp.Add(reference);
+        if (programmed is null)
+            return null;
+        if (StrictPurchaseReferences && ProducedHereComments(programmed) is { } comments)
+            return comments.Contains(reference, StringComparison.Ordinal) ? programmed : null;
         return PurchaseInvoiceReferenceMatches is null || PurchaseInvoiceReferenceMatches(reference) ? programmed : null;
     }
+
+    /// <summary>Comments do esboço que produziu <paramref name="programmed"/> aqui (a nota dele); nulo se veio do teste.</summary>
+    private string? ProducedHereComments(SapDocumentResult programmed) =>
+        _purchaseNoteOfDraft is { } note && ReferenceEquals(note.Note, programmed) ? note.Comments : null;
 
     /// <summary>Esboços criados como nota de entrada (pedido completo), em ordem.</summary>
     public IEnumerable<SapDraftRequest> CreatedPurchaseInvoiceDrafts =>
@@ -217,6 +246,7 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
                 break;
             case SapMarketingDocument.PurchaseInvoice:
                 _purchaseInvoiceDraftEntries.Add(created.DocEntry);
+                _purchaseDraftComments[created.DocEntry] = draft.Comments;
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(draft), kind, null);
@@ -243,6 +273,10 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
     public Task ConvertDraftAsync(int draftEntry, CancellationToken ct = default)
     {
         if (FailConvertWith is not null) throw FailConvertWith;
+        // BE-T3: o SAP não efetiva esboço de nota de entrada que não existe mais (apagado). O esboço já efetivado o SAP
+        // efetiva de novo (fato do SAP de teste, restrições globais): isso o falso continua aceitando.
+        if (_purchaseInvoiceDraftEntries.Contains(draftEntry) && DeletedDrafts.Contains(draftEntry))
+            throw new SiagroB1.Domain.Exceptions.DefaultException($"Esboço {draftEntry} não encontrado no SAP.");
 
         BeforeConvert?.Invoke(draftEntry);
         ConvertedDrafts.Add(draftEntry);
@@ -256,7 +290,13 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
         }
         else if (_purchaseInvoiceDraftEntries.Contains(draftEntry))
         {
-            if (PurchaseInvoiceAfterConvert is not null) PurchaseInvoiceByReference = PurchaseInvoiceAfterConvert;
+            if (PurchaseInvoiceAfterConvert is not null)
+            {
+                PurchaseInvoiceByReference = PurchaseInvoiceAfterConvert;
+                _purchaseNoteOfDraft = _purchaseDraftComments.TryGetValue(draftEntry, out var comments)
+                    ? (PurchaseInvoiceAfterConvert, comments)
+                    : null;
+            }
         }
         else if (InvoiceAfterConvert is not null)
         {
@@ -286,6 +326,18 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
                 return Task.CompletedTask;
             case SapMarketingDocument.PurchaseInvoice:
                 if (FailCancelPurchaseInvoiceWith is not null) throw FailCancelPurchaseInvoiceWith;
+                if (PurchaseInvoiceCancelState?.Invoke(docEntry) is { } state)
+                {
+                    // BE-T3: só a nota viva se cancela; a cancelada responde -5002 e o cliente a aceita relida como tYES.
+                    if (!state.Exists || state.Canceled == "C")
+                        throw new SiagroB1.Domain.Exceptions.DefaultException(
+                            $"O documento {docEntry} não pode ser cancelado (não é uma nota de entrada viva).");
+                    if (state.Canceled == "Y")
+                    {
+                        PurchaseInvoiceCancelsAlreadyClosed++;
+                        return Task.CompletedTask;
+                    }
+                }
                 if (CancelledPurchaseInvoices.Contains(docEntry))
                 {
                     // 400 -5002 "já fechada": o cliente real relê Cancelled = tYES e devolve normalmente.

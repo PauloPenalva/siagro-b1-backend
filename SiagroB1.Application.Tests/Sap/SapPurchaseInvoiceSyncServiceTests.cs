@@ -1251,4 +1251,104 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
 
         Assert.True(SapPurchaseInvoicePostService.IsBusy(e));
     }
+
+    // ---------- revisão final: testes BE-T2 e BE-T5 ----------
+
+    /// <summary>
+    /// BE-T2: a gravação do Siagro falhou depois da efetivação E o registro de pedidos não conseguiu fechar a efetivação
+    /// (ela fica como aberta, Pending, sem a nota). Mesmo assim: a rodada acha a nota viva pelo esboço do ciclo e o
+    /// documento é confirmado por adoção — nunca uma segunda efetivação.
+    /// </summary>
+    [Fact]
+    public async Task BE_T2_registry_that_failed_with_the_save_still_leads_to_adoption_by_the_round()
+    {
+        var s = await PendingAsync();
+        await SeedPostedButNotSavedAsync(s, TimeSpan.FromMinutes(20));
+        // O que sobra quando o fechamento do pedido de efetivação também falha: Pending, sem nota e sem erro.
+        var conversion = await s.Db.Context.SapDocumentRequests.SingleAsync(r => r.Operation == SapRequestOperation.ConvertDraft);
+        (conversion.Status, conversion.SapDocEntry, conversion.LastError) = (SapRequestStatus.Pending, null, null);
+        await s.Db.Context.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+
+        Assert.Contains(s.Key, await SapPurchaseInvoiceSyncService.PendingCandidatesQuery(s.Db.Context,
+            DateTime.Now.AddMinutes(1)).ToListAsync());
+
+        await new Harness(s).SyncAsync();
+
+        var saved = await s.LoadAsync();
+        Assert.Equal((InvoiceStatus.Confirmed, (int?)DocEntry), (saved.InvoiceStatus, saved.SapDocEntry));
+        Assert.Empty(s.Sap.ConvertedDrafts);
+        Assert.Equal(0, s.Sap.CreateAttempts);
+    }
+
+    /// <summary>BE-T5: mês fiscal fechado com a trava não reentrante — o motivo exato e nenhuma recusa por reentrada.</summary>
+    [Fact]
+    public async Task BE_T5_closed_fiscal_month_with_a_non_reentrant_lock_keeps_the_exact_reason()
+    {
+        var s = await PurchaseInvoicesReverseSapTests.ConfirmedAsync();
+        await s.UpdateAsync(d => d.Items.Single().MovesFiscalInventory = true);
+        s.Db.Context.FiscalStockPeriods.Add(new FiscalStockPeriod
+            { BranchCode = "01", Year = 2026, Month = 11, Status = FiscalStockPeriodStatus.Closed });
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+        CancelInSap(s, DocEntry, CancelledOn);
+        s.Lock.NonReentrant = true;
+
+        await new Harness(s).SyncAsync();
+
+        Assert.Equal(string.Format(CultureInfo.InvariantCulture, SapPurchaseInvoiceSyncService.CancelledButKeptMessage,
+                CancelledOn.Date,
+                "O estoque fiscal de 11/2026 da filial 01 está fechado. Use uma data de entrada no estoque a partir de 01/12/2026 ou peça a reabertura do mês."),
+            (await s.LoadAsync()).SapPendingReason);
+        Assert.Equal((0, 0), (s.Lock.ReentrantRefusals, s.Lock.LocksHeld));
+    }
+
+    /// <summary>BE-T5: Confirmar recusado no ramo B com a trava não reentrante — o motivo exato e nenhuma recusa por reentrada.</summary>
+    [Fact]
+    public async Task BE_T5_refused_adoption_with_a_non_reentrant_lock_keeps_the_exact_reason()
+    {
+        var s = await PendingAsync();
+        await SeedPostedButNotSavedAsync(s, TimeSpan.FromMinutes(20));
+        await s.UpdateAsync(d => d.Items.Single().Quantity = 999m);
+        s.Lock.NonReentrant = true;
+
+        await new Harness(s).SyncAsync();
+
+        var mismatch = string.Format(SapPurchaseInvoicePostService.NoteMismatchMessage, DocNum, 992115, "007", 1500m);
+        Assert.Equal(string.Format(SapPurchaseInvoiceSyncService.LiveNoteNotConfirmedMessage, DocNum, mismatch),
+            (await s.LoadAsync()).SapPendingReason);
+        Assert.Equal((0, 0), (s.Lock.ReentrantRefusals, s.Lock.LocksHeld));
+    }
+
+    /// <summary>BE-T5: filial desligada (K5) com a trava não reentrante — o motivo exato e nenhuma recusa por reentrada.</summary>
+    [Fact]
+    public async Task BE_T5_branch_switched_off_with_a_non_reentrant_lock_keeps_the_exact_reason()
+    {
+        var s = await PendingAsync();
+        await SeedPostedButNotSavedAsync(s, TimeSpan.FromMinutes(20));
+        var branch = await s.Db.Context.Branchs.SingleAsync(b => b.Code == "01");
+        branch.SapWarehouseCode = "";
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+        s.Lock.NonReentrant = true;
+
+        await new Harness(s).SyncAsync();
+
+        Assert.Equal(string.Format(SapPurchaseInvoiceSyncService.BranchOffWithLiveNoteMessage, DocNum),
+            (await s.LoadAsync()).SapPendingReason);
+        Assert.Equal((0, 0), (s.Lock.ReentrantRefusals, s.Lock.LocksHeld));
+    }
+
+    /// <summary>BE-M1 (textos literais): o aviso da nota cancelada no SAP, como o usuário o lê.</summary>
+    [Fact]
+    public async Task Literal_text_of_the_note_cancelled_in_sap_warning()
+    {
+        var s = await PurchaseInvoicesReverseSapTests.ConfirmedAsync();
+        CancelInSap(s, DocEntry, CancelledOn);
+
+        await new Harness(s).SyncAsync();
+
+        Assert.Equal("A nota de entrada foi cancelada no SAP em 29/11/2026: confira e confirme de novo, ou cancele o documento.",
+            (await s.LoadAsync()).SapPendingReason);
+    }
 }

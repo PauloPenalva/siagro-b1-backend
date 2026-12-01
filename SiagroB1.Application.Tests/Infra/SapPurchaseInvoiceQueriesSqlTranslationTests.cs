@@ -224,4 +224,16 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("NOT EXISTS", sql);
         Assert.Contains("[SapDocEntry] IS NULL", sql);
     }
+
+    /// <summary>BE-T1b: a faixa do último erro confere se o documento já aponta a nota da efetivação incerta.</summary>
+    [Fact]
+    public void Document_points_to_note_lookup_translates()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapDocumentRequestLog.PurchaseInvoicePointsToNoteQuery(db, Guid.NewGuid(), 139120).ToQueryString();
+
+        Assert.Contains("[PURCHASE_INVOICES]", sql);
+        Assert.Contains("[SapDocEntry] = @", sql);
+    }
 }

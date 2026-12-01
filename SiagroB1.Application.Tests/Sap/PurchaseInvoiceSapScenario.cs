@@ -116,6 +116,12 @@ internal sealed class PurchaseInvoiceSapScenario
 
         scenario.ProgramPosting();
         scenario.ProgramCancellation();
+        // BE-T3: o falso da Service Layer tão exigente quanto o SAP real para a nota de entrada.
+        scenario.Sap.StrictPurchaseReferences = true;
+        scenario.Sap.PurchaseInvoiceCancelState = docEntry =>
+            scenario.SapDb.SapPurchaseInvoices.AsNoTracking().FirstOrDefault(n => n.DocEntry == docEntry) is { } note
+                ? (true, note.Canceled)
+                : (false, null);
         return scenario;
     }
 
@@ -178,12 +184,12 @@ internal sealed class PurchaseInvoiceSapScenario
 
     /// <summary>
     /// A próxima confirmação cria o esboço <paramref name="draftEntry"/>, que vira a nota <paramref name="docEntry"/>
-    /// (número <paramref name="number"/>). A nota da tentativa anterior deixa de ser achada pela referência nova (o SAP
-    /// real filtra pelo <c>Comments</c>).
+    /// (número <paramref name="number"/>). A nota da tentativa anterior continua achável só pela referência DELA (o SAP real
+    /// filtra pelo <c>Comments</c> e devolve até a original cancelada; o falso, estrito, faz o mesmo — revisão final BE-T3:
+    /// antes este passo zerava a busca e escondia isso).
     /// </summary>
     public void ProgramNextPosting(int draftEntry, int docEntry, int docNum, int number = 992115)
     {
-        Sap.PurchaseInvoiceByReference = null;
         Sap.NextDraft = new SapDocumentResult(draftEntry, null, 1500m, null, null,
             [new SapDocumentLineResult("1102-F01", "1102", 1500m)]);
         Sap.PurchaseInvoiceAfterConvert = new SapDocumentResult(docEntry, docNum, 1500m, number, Series, []);

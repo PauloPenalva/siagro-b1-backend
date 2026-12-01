@@ -238,10 +238,17 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
         var last = await db.SapDocumentRequests.AsNoTracking()
             .Where(r => r.DocumentType == documentType && r.DocumentKey == documentKey)
             .OrderByDescending(r => r.CreatedAt)
-            .Select(r => new { r.Status, r.LastError })
+            .Select(r => new { r.Status, r.LastError, r.Operation, r.SapDocEntry })
             .FirstOrDefaultAsync();
 
         if (last is null || last.Status is not (SapRequestStatus.Failed or SapRequestStatus.Unknown))
+            return string.Empty;
+
+        // Nota de entrada (revisão final BE-T1b): efetivação incerta cuja nota JÁ é a do documento — o commit ambíguo do
+        // Confirmar (o banco gravou e o cliente recebeu erro). O documento está certo: o "não gravou" não vale mais.
+        if (documentType == SapRequestDocumentType.PurchaseInvoice
+            && last is { Operation: SapRequestOperation.ConvertDraft, Status: SapRequestStatus.Unknown, SapDocEntry: { } note }
+            && await PurchaseInvoicePointsToNoteQuery(db, documentKey, note).AnyAsync())
             return string.Empty;
 
         if (!string.IsNullOrWhiteSpace(last.LastError))
@@ -249,6 +256,10 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
 
         return last.Status == SapRequestStatus.Unknown ? UnknownWithoutErrorMessage : FailedWithoutErrorMessage;
     }
+
+    /// <summary>O Documento de Entrada já aponta a nota <paramref name="docEntry"/>; estática para o teste de tradução.</summary>
+    internal static IQueryable<PurchaseInvoice> PurchaseInvoicePointsToNoteQuery(AppDbContext db, Guid documentKey, int docEntry) =>
+        db.PurchaseInvoices.AsNoTracking().Where(p => p.Key == documentKey && p.SapDocEntry == docEntry);
 
     private async Task<T> RunAsync<T>(Func<AppDbContext, Task<T>> work)
     {
