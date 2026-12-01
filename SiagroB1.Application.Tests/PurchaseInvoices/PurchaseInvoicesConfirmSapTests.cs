@@ -256,7 +256,8 @@ public class PurchaseInvoicesConfirmSapTests
 
         var e = await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync());
 
-        Assert.Equal(SapPurchaseInvoicePostService.UnconfirmedMessage, e.Message);
+        // Task 7: nada achado pela referência depois do timeout → a mensagem própria da criação incerta.
+        Assert.Equal(SapPurchaseInvoicePostService.CreateUnconfirmedMessage, e.Message);
         Assert.Equal(SapRequestStatus.Unknown, Assert.Single(await s.RequestsAsync()).Status);
         await s.AssertNothingPostedInSiagroAsync();
     }
@@ -430,7 +431,10 @@ public class PurchaseInvoicesConfirmSapTests
         var s = await CreateAsync();
         var failing = new FailOnSaveErp(s.Service());
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => s.ConfirmAsync(failing));
+        // Revisão da Task 6: a nota já lançada troca a exceção crua pela mensagem de negócio.
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync(failing));
+
+        Assert.Equal(SapPurchaseInvoicePostService.SaveFailedMessage, e.Message);
 
         var conversion = (await s.RequestsAsync()).Single(r => r.Operation == SapRequestOperation.ConvertDraft);
         Assert.Equal((SapRequestStatus.Unknown, (int?)DocEntry), (conversion.Status, conversion.SapDocEntry));
@@ -605,7 +609,7 @@ public class PurchaseInvoicesConfirmSapTests
 
         public Task PostSavedAsync(Domain.Entities.PurchaseInvoice invoice) => inner.PostSavedAsync(invoice);
 
-        public Task PostNotSavedAsync(Domain.Entities.PurchaseInvoice invoice, Exception failure) =>
+        public Task<bool> PostNotSavedAsync(Domain.Entities.PurchaseInvoice invoice, Exception failure) =>
             inner.PostNotSavedAsync(invoice, failure);
     }
 }

@@ -48,7 +48,8 @@ internal sealed class PurchaseInvoiceSapScenario
     public SapLookupTestContext SapDb { get; } = SapLookupTestContext.Create();
     public FakeNfeNumberReservationService Lock { get; } = new();
 
-    public ManualTimeProvider Clock { get; } = new(new DateTimeOffset(2026, 12, 1, 15, 0, 0, TimeSpan.Zero));
+    /// <summary>Relógio do serviço; trocável para alinhar com a hora real dos pedidos (gravados com <c>DateTime.Now</c>).</summary>
+    public ManualTimeProvider Clock { get; set; } = new(new DateTimeOffset(2026, 12, 1, 15, 0, 0, TimeSpan.Zero));
 
     public SapServiceLayerOptions Options { get; set; } =
         new("http://sl.local:50000/b1s/v2/", "SBO_X", "manager", "senha", false, "SBO_X");
@@ -114,9 +115,10 @@ internal sealed class PurchaseInvoiceSapScenario
     }
 
     /// <summary>O serviço do lançamento, com o leitor do banco do SAP (ou um de teste).</summary>
-    public SapPurchaseInvoicePostService Service(SapPurchaseInvoiceReader? reader = null) =>
+    public SapPurchaseInvoicePostService Service(SapPurchaseInvoiceReader? reader = null,
+        SiagroB1.Domain.Interfaces.IBusinessPartnerService? partners = null) =>
         new(Counting, TaxTestServices.IssuanceGate(Db, Erp), Sap, Log, Options, reader ?? new SapPurchaseInvoiceReader(SapDb),
-            PurchaseNfeTestSeed.Partners(), Lock, Clock, NullLogger<SapPurchaseInvoicePostService>.Instance,
+            partners ?? PurchaseNfeTestSeed.Partners(), Lock, Clock, NullLogger<SapPurchaseInvoicePostService>.Instance,
             new SapInvoiceDraftKeyLookup(SapDb));
 
     /// <summary>Confirmar pelo serviço de sempre, com a porta do ERP e a unidade de trabalho que conta as transações.</summary>

@@ -158,6 +158,41 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
             .OrderByDescending(r => r.CreatedAt)
             .FirstOrDefaultAsync());
 
+    /// <summary>
+    /// Último pedido CreateDraft do documento cujo ciclo segue aberto: Status != Failed e sem pedido DeleteDraft ou
+    /// CancelInvoice Succeeded com a mesma referência e o mesmo documento.
+    /// </summary>
+    /// <remarks>
+    /// O ponteiro do esboço no documento não sobrevive ao rollback do Siagro; o pedido sobrevive (escopo próprio). É daqui
+    /// que a sonda da tentativa anterior do Confirmar da nota de entrada parte (GAC-1226 fatia 3).
+    /// </remarks>
+    public Task<SapDocumentRequest?> LastOpenCreateAsync(Guid documentKey, SapRequestDocumentType documentType) =>
+        RunAsync(db => OpenCreatesQuery(db, documentKey, documentType).FirstOrDefaultAsync());
+
+    /// <summary>Consulta de <see cref="LastOpenCreateAsync"/>, mais recente primeiro; estática para o teste de tradução.</summary>
+    internal static IQueryable<SapDocumentRequest> OpenCreatesQuery(AppDbContext db, Guid documentKey,
+        SapRequestDocumentType documentType) =>
+        db.SapDocumentRequests.AsNoTracking()
+            .Where(r => r.DocumentType == documentType && r.DocumentKey == documentKey
+                && r.Operation == SapRequestOperation.CreateDraft && r.Status != SapRequestStatus.Failed
+                && !db.SapDocumentRequests.Any(c => c.DocumentType == documentType && c.DocumentKey == documentKey
+                    && c.Reference == r.Reference && c.Status == SapRequestStatus.Succeeded
+                    && (c.Operation == SapRequestOperation.DeleteDraft || c.Operation == SapRequestOperation.CancelInvoice)))
+            .OrderByDescending(r => r.CreatedAt);
+
+    /// <summary>Último pedido da operação com a referência <paramref name="reference"/> (o ciclo de um esboço).</summary>
+    public Task<SapDocumentRequest?> LastOfReferenceAsync(Guid documentKey, SapRequestOperation operation,
+        SapRequestDocumentType documentType, string reference) =>
+        RunAsync(db => OfReferenceQuery(db, documentKey, operation, documentType, reference).FirstOrDefaultAsync());
+
+    /// <summary>Consulta de <see cref="LastOfReferenceAsync"/>, mais recente primeiro; estática para o teste de tradução.</summary>
+    internal static IQueryable<SapDocumentRequest> OfReferenceQuery(AppDbContext db, Guid documentKey,
+        SapRequestOperation operation, SapRequestDocumentType documentType, string reference) =>
+        db.SapDocumentRequests.AsNoTracking()
+            .Where(r => r.DocumentType == documentType && r.DocumentKey == documentKey && r.Operation == operation
+                && r.Reference == reference)
+            .OrderByDescending(r => r.CreatedAt);
+
     public const string UnknownWithoutErrorMessage =
         "O SAP não confirmou a última operação deste documento. Use Atualizar situação.";
 

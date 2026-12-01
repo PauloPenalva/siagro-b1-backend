@@ -64,6 +64,21 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
     /// <summary>Buscas de nota de entrada pela referência, inclusive as que falharam.</summary>
     public int PurchaseInvoiceLookups { get; private set; }
 
+    /// <summary>
+    /// Com valor: a nota e o esboço de nota de entrada só são achados pela referência que o predicado aceita (o SAP real
+    /// filtra pelo <c>Comments</c>). Nulo = qualquer referência (o comportamento de sempre).
+    /// </summary>
+    public Func<string, bool>? PurchaseInvoiceReferenceMatches { get; set; }
+
+    /// <summary>Referências pedidas nas buscas de nota e de esboço de nota de entrada, em ordem.</summary>
+    public List<string> PurchaseInvoiceReferencesLookedUp { get; } = [];
+
+    private SapDocumentResult? ByPurchaseInvoiceReference(string reference, SapDocumentResult? programmed)
+    {
+        PurchaseInvoiceReferencesLookedUp.Add(reference);
+        return PurchaseInvoiceReferenceMatches is null || PurchaseInvoiceReferenceMatches(reference) ? programmed : null;
+    }
+
     /// <summary>Esboços criados como nota de entrada (pedido completo), em ordem.</summary>
     public IEnumerable<SapDraftRequest> CreatedPurchaseInvoiceDrafts =>
         CreatedDrafts.Where(d => SapMarketingDocumentInfo.FromDocObjectCode(d.DocObjectCode) == SapMarketingDocument.PurchaseInvoice);
@@ -280,7 +295,7 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
                 : Task.FromResult(CreditMemoDraftByReference),
             SapMarketingDocument.PurchaseInvoice => FailFindPurchaseInvoiceDraftWith is not null
                 ? throw FailFindPurchaseInvoiceDraftWith
-                : Task.FromResult(PurchaseInvoiceDraftByReference),
+                : Task.FromResult(ByPurchaseInvoiceReference(reference, PurchaseInvoiceDraftByReference)),
             _ => throw new ArgumentOutOfRangeException(nameof(document), document, null),
         };
 
@@ -298,7 +313,7 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
                 PurchaseInvoiceLookups++;
                 return FailFindPurchaseInvoiceWith is not null
                     ? throw FailFindPurchaseInvoiceWith
-                    : Task.FromResult(PurchaseInvoiceByReference);
+                    : Task.FromResult(ByPurchaseInvoiceReference(reference, PurchaseInvoiceByReference));
             default:
                 throw new ArgumentOutOfRangeException(nameof(document), document, null);
         }

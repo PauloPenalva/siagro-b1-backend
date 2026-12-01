@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using SiagroB1.Application.Services.SAP;
+using SiagroB1.Domain.Enums;
 using SiagroB1.Infra.Context;
 
 namespace SiagroB1.Application.Tests.Infra;
@@ -93,5 +94,36 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[CANCELED]", sql);
         Assert.DoesNotContain("[OINV]", sql);
         Assert.DoesNotContain("[ORIN]", sql);
+    }
+
+    private static AppDbContext AppSqlServer() => new(new DbContextOptionsBuilder<AppDbContext>()
+        .UseSqlServer("Server=.;Database=none;Trusted_Connection=True").Options);
+
+    [Fact]
+    public void Last_open_create_translates_with_the_closing_requests_as_not_exists()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapDocumentRequestLog.OpenCreatesQuery(db, Guid.NewGuid(), SapRequestDocumentType.PurchaseInvoice)
+            .Take(1).ToQueryString();
+
+        Assert.Contains("[SAP_DOCUMENT_REQUESTS]", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("NOT EXISTS", sql);
+        Assert.Contains("[Reference] = ", sql);
+        Assert.Contains("[Operation]", sql);
+        Assert.Contains("ORDER BY", sql);
+    }
+
+    [Fact]
+    public void Last_request_of_a_reference_translates()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapDocumentRequestLog.OfReferenceQuery(db, Guid.NewGuid(), SapRequestOperation.ConvertDraft,
+            SapRequestDocumentType.PurchaseInvoice, "A1B2C3D4E5F6").Take(1).ToQueryString();
+
+        Assert.Contains("[Reference] = @", sql);
+        Assert.Contains("[DocumentKey] = @", sql);
+        Assert.Contains("ORDER BY", sql);
     }
 }

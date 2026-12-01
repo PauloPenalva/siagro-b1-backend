@@ -32,8 +32,11 @@ public interface IPurchaseInvoiceErpDocument
     /// <summary>A gravação do Siagro deu certo depois de <see cref="PostAsync"/>. Nunca lança.</summary>
     Task PostSavedAsync(PurchaseInvoice invoice);
 
-    /// <summary>A gravação do Siagro falhou (ou algo depois de <see cref="PostAsync"/> lançou). Nunca lança.</summary>
-    Task PostNotSavedAsync(PurchaseInvoice invoice, Exception failure);
+    /// <summary>
+    /// A gravação do Siagro falhou (ou algo depois de <see cref="PostAsync"/> lançou). Nunca lança. Devolve se a nota já
+    /// estava lançada no ERP (o Confirmar troca então a exceção crua pela mensagem de "lançada, mas não gravada").
+    /// </summary>
+    Task<bool> PostNotSavedAsync(PurchaseInvoice invoice, Exception failure);
 }
 
 /// <summary>Sem ERP (STANDALONE): sem trava, nada lança, nada a fazer.</summary>
@@ -50,5 +53,5 @@ public sealed class NullPurchaseInvoiceErpDocument : IPurchaseInvoiceErpDocument
 
     public Task PostSavedAsync(PurchaseInvoice invoice) => Task.CompletedTask;
 
-    public Task PostNotSavedAsync(PurchaseInvoice invoice, Exception failure) => Task.CompletedTask;
+    public Task<bool> PostNotSavedAsync(PurchaseInvoice invoice, Exception failure) => Task.FromResult(false);
 }

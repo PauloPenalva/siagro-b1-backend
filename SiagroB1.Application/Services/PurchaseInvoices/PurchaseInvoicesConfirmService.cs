@@ -3,7 +3,9 @@ using SiagroB1.Application.Services.Accounting.Postings;
 using SiagroB1.Application.Services.Financials;
 using SiagroB1.Application.Services.StorageCustody;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Services.Taxes;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
@@ -36,7 +38,8 @@ public class PurchaseInvoicesConfirmService(
     FiscalStockPeriodGuard? periodGuard = null,
     AccountingAssignmentGuard? dimensionGuard = null,
     IAccountingPostingService? accounting = null,
-    IPurchaseInvoiceErpDocument? erp = null)
+    IPurchaseInvoiceErpDocument? erp = null,
+    ILogger<PurchaseInvoicesConfirmService>? logger = null)
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
@@ -126,8 +129,21 @@ public class PurchaseInvoicesConfirmService(
         }
         catch (Exception e)
         {
-            await erp.PostNotSavedAsync(invoice, e);
-            await db.RollbackAsync();
+            var posted = await erp.PostNotSavedAsync(invoice, e);
+            try
+            {
+                await db.RollbackAsync();
+            }
+            catch (Exception rollback)
+            {
+                // A falha do rollback não esconde o erro original (nem a nota já lançada).
+                logger?.LogError(rollback, "Rollback da confirmação do documento de entrada {Key} falhou.", invoice.Key);
+            }
+
+            // A nota já está no ERP e o Siagro não gravou: a mensagem de negócio (a próxima confirmação a adota). O erro
+            // original foi registrado no log e no pedido por PostNotSavedAsync.
+            if (posted)
+                throw new DefaultException(SapPurchaseInvoicePostService.SaveFailedMessage);
             throw;
         }
 
