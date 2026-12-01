@@ -7,6 +7,12 @@ namespace SiagroB1.Infra.Context;
 
 public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(options)
 {
+    /// <summary>Índice único do DocEntry do SAP no documento de saída que não é devolução marcada (nota de saída, OINV).</summary>
+    public const string SalesInvoiceSapDocEntryIndexName = "IX_SALES_INVOICES_SapDocEntry";
+
+    /// <summary>Índice único do DocEntry do SAP na devolução marcada para nota (nota de crédito, ORIN).</summary>
+    public const string SalesReturnSapDocEntryIndexName = "IX_SALES_INVOICES_SapDocEntry_Return";
+
     public DbSet<State> States { get; set; }
     public DbSet<Branch> Branchs { get; set; }
     public DbSet<UnitOfMeasure> UnitsOfMeasure { get; set; }
@@ -567,11 +573,20 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             .HasFilter($"[ChaveNFe] IS NOT NULL AND [InvoiceStatus] <> {(int)InvoiceStatus.Cancelled}");
 
         // Uma invoice do SAP, um documento de saída ativo (GAC-1226). Filtrado porque cancelar/devolver o documento
-        // LIBERA a invoice para um novo vínculo.
+        // LIBERA a invoice para um novo vínculo. Dois universos de DocEntry (revisão final B-I1): a devolução marcada
+        // para nota (IsNfeReturn = 1) guarda o DocEntry da NOTA DE CRÉDITO (ORIN), que o SAP numera à parte da nota de
+        // saída (OINV) — ORIN n e OINV n podem coexistir. Só a devolução tem IsNfeReturn = 1 (SalesInvoicesCreateService
+        // grava IsNfeReturn = nfeReturn && Return; o PATCH restaura a coluna): o filtro do índice filtrado do SQL Server
+        // não aceita OR/NOT composto, então a divisão é feita por essa coluna só.
         modelBuilder.Entity<SalesInvoice>()
-            .HasIndex(x => x.SapDocEntry)
+            .HasIndex(x => x.SapDocEntry, SalesInvoiceSapDocEntryIndexName)
             .IsUnique()
-            .HasFilter($"[SapDocEntry] IS NOT NULL AND [InvoiceStatus] <> {(int)InvoiceStatus.Cancelled} AND [InvoiceStatus] <> {(int)InvoiceStatus.Returned}");
+            .HasFilter($"[SapDocEntry] IS NOT NULL AND [InvoiceStatus] <> {(int)InvoiceStatus.Cancelled} AND [InvoiceStatus] <> {(int)InvoiceStatus.Returned} AND [IsNfeReturn] = 0");
+
+        modelBuilder.Entity<SalesInvoice>()
+            .HasIndex(x => x.SapDocEntry, SalesReturnSapDocEntryIndexName)
+            .IsUnique()
+            .HasFilter($"[SapDocEntry] IS NOT NULL AND [InvoiceStatus] <> {(int)InvoiceStatus.Cancelled} AND [InvoiceStatus] <> {(int)InvoiceStatus.Returned} AND [IsNfeReturn] = 1");
 
         // GAC-1226: divergência entre o efetivo da carga e a NF do SAP. Cascade na NF (documento Pendente excluído leva
         // o registro junto); NoAction na carga. Um registro ABERTO por documento — a anulada libera o índice.
