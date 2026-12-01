@@ -4,6 +4,7 @@ using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.SalesInvoices;
 using SiagroB1.Domain.Dtos.Nfe;
+using SiagroB1.Domain.Dtos.Sap;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
@@ -24,6 +25,14 @@ public sealed record SiagroCancellationContinuation(bool HadOpenRequest, bool Se
 /// "Cancelar" do documento de saída emitido pelo Siagro em SAPB1 com a API do TaxPlus (GAC-1226, spec §5.7). Ordem
 /// fixa: NF-e na SEFAZ (pedido ao TaxPlus) → nota no SAP (Service Layer) → documento no Siagro (caminho pós-NF-e, que
 /// devolve os saldos de carga e contrato). Nada é cancelado no SAP antes de a SEFAZ confirmar.
+/// <para>
+/// A devolução de venda com NF-e própria autorizada (GAC-1226 fatia 2, spec §7.4/§7.5) passa pela MESMA máquina: o tipo do
+/// documento vem só de <see cref="SapDocumentRequestLog.DocumentKindOf(SalesInvoice)"/> — lote 14 com a nota de crédito,
+/// <c>CreditNotes(n)/Cancel</c>, situação lida no ORIN, pedidos gravados como
+/// <see cref="SapRequestDocumentType.SalesReturn"/>. O último passo é o da sincronização para a nota de crédito cancelada
+/// no SAP com NF-e própria (NF-e cancelada + cancelamento pós-NF-e, que reabre a recusa). Nota do cliente e nota pendente
+/// não são deste serviço (<see cref="CustomerNoteMessage"/>, <see cref="PendingReturnMessage"/>).
+/// </para>
 /// </summary>
 /// <remarks>
 /// <list type="bullet">
@@ -38,7 +47,8 @@ public sealed record SiagroCancellationContinuation(bool HadOpenRequest, bool Se
 /// <c>NfeCancellationReason</c>. Com a NF-e cancelada e a nota do SAP ainda devida (recusa do SAP, resultado incerto ou
 /// documento recusado), o retorno passa a <c>SapPendingReason</c>, que também trava, com a pendência
 /// <c>SapCancelPending</c>.</item>
-/// <item>Saídas da espera (revisão final, I1): nota já cancelada no SAP (<c>OINV.CANCELED = 'Y'</c>) conta como NF-e
+/// <item>Saídas da espera (revisão final, I1): nota já cancelada no SAP (<c>OINV.CANCELED = 'Y'</c>; <c>ORIN</c> na
+/// devolução) conta como NF-e
 /// cancelada; situação 5/12/25 com histórico novo é rejeição do evento; pedido pendente há mais de
 /// <see cref="PendingRequestTimeoutMinutes"/> minutos é encerrado e destrava o documento (se a NF-e for cancelada depois,
 /// o monitor acusa a pendência "cancelada só no add-on").</item>
@@ -94,6 +104,20 @@ public class SapSalesInvoiceCancelService(
 
     public const string OnlyAuthorizedMessage = "Só NF-e autorizada pode ser cancelada.";
 
+    /// <summary>Devolução com a nota do cliente (informada, ou esboço externo "X"): não há NF-e nossa a cancelar (§7.5).</summary>
+    public const string CustomerNoteMessage =
+        "Esta devolução tem a nota emitida pelo cliente: cancele a nota de crédito no SAP e o Siagro acompanha.";
+
+    /// <summary>
+    /// Devolução com a nota pendente: não tem nota de crédito a cancelar; sai pelo "Cancelar" comum (reabertura da recusa,
+    /// Task 5). A tela já a manda para lá; isto é a rede de segurança.
+    /// </summary>
+    public const string PendingReturnMessage =
+        "Esta devolução está com a nota pendente: o Cancelar do documento a cancela sem passar pelo TaxPlus.";
+
+    /// <summary>Devolução marcada que não está Confirmada: a máquina só cancela a nota de crédito da devolução confirmada.</summary>
+    public const string UnconfirmedReturnMessage = "Só a devolução confirmada tem a nota de crédito cancelada pelo Siagro.";
+
     public const string NotAuthorizedInTaxPlusMessage =
         "A NF-e deste documento não está autorizada no TaxPlus: use Atualizar situação antes de cancelar.";
 
@@ -144,12 +168,14 @@ public class SapSalesInvoiceCancelService(
 
         if (invoice.InvoiceStatus == InvoiceStatus.Cancelled)
             throw new DefaultException("Documento já está cancelado.");
+        if (KindOf(invoice) == SapMarketingDocument.CreditMemo)
+            await EnsureOwnReturnNoteAsync(invoice);
         if (invoice.SapDraftEntry is null || invoice.SapDocEntry is null)
             throw new DefaultException(NotIssuedMessage);
         if (invoice.NfeStatus != NfeStatus.Authorized)
             throw new DefaultException(OnlyAuthorizedMessage);
 
-        var last = await log.LastAsync(key, SapRequestOperation.CancelNfe);
+        var last = await log.LastAsync(key, SapRequestOperation.CancelNfe, TypeOf(invoice));
         var requestedNow = false;
         if (!IsRequestOpen(last?.Status, invoice.InvoiceStatus))
         {
@@ -204,13 +230,13 @@ public class SapSalesInvoiceCancelService(
     /// </summary>
     public async Task<bool> HasOpenRequestAsync(Guid key, CancellationToken ct = default)
     {
-        var status = await db.Context.SalesInvoices.AsNoTracking().Where(x => x.Key == key && x.SapDocEntry != null)
-            .Select(x => x.InvoiceStatus).FirstOrDefaultAsync(ct);
-        if (status is not (InvoiceStatus.Pending or InvoiceStatus.Confirmed))
+        var document = await db.Context.SalesInvoices.AsNoTracking().Where(x => x.Key == key && x.SapDocEntry != null)
+            .Select(x => new { x.InvoiceStatus, x.InvoiceType, x.IsNfeReturn }).FirstOrDefaultAsync(ct);
+        if (document?.InvoiceStatus is not (InvoiceStatus.Pending or InvoiceStatus.Confirmed))
             return false;
 
-        var last = await log.LastAsync(key, SapRequestOperation.CancelNfe);
-        return IsRequestOpen(last?.Status, status);
+        var last = await log.LastAsync(key, SapRequestOperation.CancelNfe, TypeOf(document.InvoiceType, document.IsNfeReturn));
+        return IsRequestOpen(last?.Status, document.InvoiceStatus);
     }
 
     /// <summary>Documentos vivos com pedido em aberto (<see cref="IsRequestOpen"/>), para a rotina.</summary>
@@ -219,14 +245,20 @@ public class SapSalesInvoiceCancelService(
         var rows = await (
                 from request in db.Context.SapDocumentRequests.AsNoTracking()
                 join invoice in db.Context.SalesInvoices.AsNoTracking() on request.DocumentKey equals invoice.Key
-                where request.DocumentType == SapRequestDocumentType.SalesInvoice
-                      && request.Operation == SapRequestOperation.CancelNfe
+                where request.Operation == SapRequestOperation.CancelNfe
                       && invoice.SapDocEntry != null && invoice.SapDraftEntry != null
                       && (invoice.InvoiceStatus == InvoiceStatus.Pending || invoice.InvoiceStatus == InvoiceStatus.Confirmed)
-                select new { request.DocumentKey, request.Status, request.CreatedAt, invoice.InvoiceStatus })
+                select new
+                {
+                    request.DocumentKey, request.DocumentType, request.Status, request.CreatedAt, invoice.InvoiceStatus,
+                    invoice.InvoiceType, invoice.IsNfeReturn,
+                })
             .ToListAsync(ct);
 
-        return rows.GroupBy(r => r.DocumentKey)
+        // Só os pedidos do tipo do documento (nota de saída, ou nota de crédito da devolução), como nas demais consultas
+        // do registro de pedidos.
+        return rows.Where(r => r.DocumentType == TypeOf(r.InvoiceType, r.IsNfeReturn))
+            .GroupBy(r => r.DocumentKey)
             .Select(g => g.OrderByDescending(r => r.CreatedAt).First())
             .Where(r => IsRequestOpen(r.Status, r.InvoiceStatus))
             .Select(r => r.DocumentKey)
@@ -283,7 +315,7 @@ public class SapSalesInvoiceCancelService(
         var previousCancellationReason = invoice.NfeCancellationReason;
 
         var requestKey = await log.OpenAsync(invoice.Key, SapRequestOperation.CancelNfe,
-            SapDocumentRequestLog.NewReference(), userName);
+            SapDocumentRequestLog.NewReference(), userName, TypeOf(invoice));
 
         invoice.NfeCancellationReason = reason;
         invoice.NfeStatusReason = RequestedReason;
@@ -326,7 +358,7 @@ public class SapSalesInvoiceCancelService(
             || invoice.InvoiceStatus is not (InvoiceStatus.Pending or InvoiceStatus.Confirmed))
             return null;
 
-        var last = await log.LastAsync(key, SapRequestOperation.CancelNfe);
+        var last = await log.LastAsync(key, SapRequestOperation.CancelNfe, TypeOf(invoice));
         if (!IsRequestOpen(last?.Status, invoice.InvoiceStatus))
             return null;
 
@@ -432,8 +464,12 @@ public class SapSalesInvoiceCancelService(
     {
         try
         {
-            var row = await sapDb.SapInvoices.AsNoTracking().Where(i => i.DocEntry == docEntry)
-                .Select(i => new { i.Canceled, i.BPLId }).FirstOrDefaultAsync(ct);
+            // A nota de crédito da devolução é lida no ORIN, nunca no OINV (DocEntry de sequências próprias).
+            var row = KindOf(invoice) == SapMarketingDocument.CreditMemo
+                ? await sapDb.SapCreditMemos.AsNoTracking().Where(i => i.DocEntry == docEntry)
+                    .Select(i => new { i.Canceled, i.BPLId }).FirstOrDefaultAsync(ct)
+                : await sapDb.SapInvoices.AsNoTracking().Where(i => i.DocEntry == docEntry)
+                    .Select(i => new { i.Canceled, i.BPLId }).FirstOrDefaultAsync(ct);
             return row is { Canceled: "Y" }
                    && string.Equals(row.BPLId?.ToString(), invoice.BranchCode?.Trim(), StringComparison.Ordinal);
         }
@@ -509,7 +545,7 @@ public class SapSalesInvoiceCancelService(
     private async Task<Progress> CancelSapInvoiceAsync(SalesInvoice invoice, int docEntry, DateTime cycleStartedAt,
         string userName, bool interactive, bool callSap, CancellationToken ct)
     {
-        var previous = await log.LastAsync(invoice.Key, SapRequestOperation.CancelInvoice);
+        var previous = await log.LastAsync(invoice.Key, SapRequestOperation.CancelInvoice, TypeOf(invoice));
         if (previous is not null && previous.CreatedAt < cycleStartedAt)
             previous = null;
 
@@ -538,11 +574,12 @@ public class SapSalesInvoiceCancelService(
         }
         else
             requestKey = await log.OpenAsync(invoice.Key, SapRequestOperation.CancelInvoice,
-                SapDocumentRequestLog.NewReference(), userName);
+                SapDocumentRequestLog.NewReference(), userName, TypeOf(invoice));
 
         try
         {
-            await sap.CancelInvoiceAsync(docEntry, ct);
+            // Invoices(n)/Cancel na venda, CreditNotes(n)/Cancel na devolução.
+            await sap.CancelDocumentAsync(KindOf(invoice), docEntry, ct);
         }
         catch (SapResultUnknownException e)
         {
@@ -656,8 +693,37 @@ public class SapSalesInvoiceCancelService(
         }
     }
 
+    /// <summary>Lote da nota no TaxPlus: tipo 13 na venda, 14 (nota de crédito, dados do ORIN) na devolução.</summary>
     private Task<(string BatchId, TaxPlusDocument Document)?> LocateAsync(SalesInvoice invoice, CancellationToken ct) =>
-        locator.LocateAsync(invoice.SapDocEntry!.Value, invoice.BranchCode, invoice.ChaveNFe, ct);
+        locator.LocateAsync(invoice.SapDocEntry!.Value, invoice.BranchCode, invoice.ChaveNFe, KindOf(invoice), ct);
+
+    /// <summary>Documento do SAP do documento: decidido só pelo helper compartilhado (esboço, Transmitir, sincronização).</summary>
+    private static SapMarketingDocument KindOf(SalesInvoice invoice) => SapDocumentRequestLog.DocumentKindOf(invoice);
+
+    /// <summary>Tipo dos pedidos do documento no registro (<see cref="SapRequestDocumentType.SalesReturn"/> na devolução).</summary>
+    private static SapRequestDocumentType TypeOf(SalesInvoice invoice) => SapDocumentRequestLog.TypeOf(KindOf(invoice));
+
+    private static SapRequestDocumentType TypeOf(SalesInvoiceType invoiceType, bool isNfeReturn) =>
+        SapDocumentRequestLog.TypeOf(SapDocumentRequestLog.DocumentKindOf(invoiceType, isNfeReturn));
+
+    /// <summary>
+    /// Devolução (GAC-1226 §7.5): só a NF-e própria autorizada da devolução confirmada passa por aqui. Nota do cliente
+    /// (informada, ou esboço externo "X" ainda sem a nota gravada) e nota pendente recusam antes de qualquer chamada ao
+    /// TaxPlus ou ao SAP — e antes da justificativa, que a nota do cliente nem pede.
+    /// </summary>
+    private async Task EnsureOwnReturnNoteAsync(SalesInvoice invoice)
+    {
+        if (invoice.TaxDocumentIssuedByThirdParty)
+            throw new DefaultException(CustomerNoteMessage);
+        if (invoice.SapDraftEntry is { } draft
+            && SapDocumentRequestLog.IsExternalReference(
+                await log.FindDraftReferenceAsync(invoice.Key, draft, SapRequestDocumentType.SalesReturn)))
+            throw new DefaultException(CustomerNoteMessage);
+        if (invoice.InvoiceStatus != InvoiceStatus.Confirmed)
+            throw new DefaultException(UnconfirmedReturnMessage);
+        if (SalesReturnTaxDocument.IsPending(invoice))
+            throw new DefaultException(PendingReturnMessage);
+    }
 
     private static void Touch(SalesInvoice invoice, string userName)
     {
