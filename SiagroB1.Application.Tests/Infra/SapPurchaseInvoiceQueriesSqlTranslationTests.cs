@@ -71,6 +71,9 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[CSTfPIS]", lines);
         Assert.Contains("[CSTfCOFINS]", lines);
         Assert.Contains("[TaxCode]", lines);
+        // BE-I3b: quantidade e total da linha para casar o imposto pelo conteúdo.
+        Assert.Contains("[Quantity]", lines);
+        Assert.Contains("[LineTotal]", lines);
         Assert.Contains("[PCH4]", taxes);
         Assert.Contains("[OSTT]", taxes);
         Assert.Contains("[staType]", taxes);

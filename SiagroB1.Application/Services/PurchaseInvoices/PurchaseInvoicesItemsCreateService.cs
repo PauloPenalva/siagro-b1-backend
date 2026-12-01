@@ -43,6 +43,9 @@ public class PurchaseInvoicesItemsCreateService(
 
         PurchaseInvoiceNfeLock.EnsureLineCanBeAdded(invoice);
 
+        // BE-X1: em SAPB1 o nome da natureza vem do serviço de naturezas (o motor fiscal não roda).
+        await taxApply.ResolveUsageNameAsync(item, codeChanged: true);
+
         // Dimensões gerenciais: o que a linha não trouxe vem do cabeçalho, do fornecedor e da natureza; depois valida.
         // No-op fora do STANDALONE.
         await AccountingAssignmentWiring.ApplyAsync(dimensionDefaults, dimensionValidator, item, invoice,

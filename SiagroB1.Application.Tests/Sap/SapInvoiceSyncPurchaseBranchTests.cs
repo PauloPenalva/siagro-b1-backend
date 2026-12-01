@@ -26,6 +26,7 @@ public sealed class SapInvoiceSyncPurchaseBranchTests
     {
         public int Count { get; set; }
         public string? Company { get; set; }
+        public bool? ServiceLayerDown { get; set; }
     }
 
     /// <summary>O ramo da compra de mentira: conta as chamadas (na instância de <see cref="Calls"/> do teste) e, se pedido, estoura.</summary>
@@ -33,8 +34,9 @@ public sealed class SapInvoiceSyncPurchaseBranchTests
         : SapPurchaseInvoiceSyncService(null!, null!, null!, null!, null!, TimeProvider.System,
             NullLogger<SapPurchaseInvoiceSyncService>.Instance)
     {
-        public override Task SyncAllAsync(CancellationToken ct)
+        public override Task SyncAllAsync(CancellationToken ct, bool serviceLayerDown = false)
         {
+            calls.ServiceLayerDown = serviceLayerDown;
             calls.Count++;
             calls.Company = scopeCompany.Current?.Code;
             return failure is null ? Task.CompletedTask : throw failure;
@@ -93,6 +95,8 @@ public sealed class SapInvoiceSyncPurchaseBranchTests
 
         Assert.Equal(1, calls.Count);
         Assert.Equal("0007", calls.Company);
+        // BE-M3: a Service Layer não foi achada fora nesta rodada (sem Service Layer configurada, nada a tentar).
+        Assert.False(calls.ServiceLayerDown);
         Assert.NotNull(await LastRunAsync());
     }
 

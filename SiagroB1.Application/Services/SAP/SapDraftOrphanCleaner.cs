@@ -301,7 +301,7 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
     /// Nota de entrada sem esboço aberto nem nota pela referência. O esboço conhecido (do pedido de criação ou do
     /// <c>DeleteDraft</c> do ciclo) ainda é conferido pelo <c>draftKey</c> em OPCH: nota achada → o pedido de criação
     /// recebe esboço e nota com o aviso de conferência, e o ciclo segue aberto para a adoção. Nada → o pedido é marcado
-    /// resolvido como na venda e, se a exclusão do ciclo ficou <c>Unknown</c> (conferência de depois do DELETE que
+    /// resolvido como na venda — com prova (esboço conhecido e leitura por draftKey), Failed: o ciclo fecha (BE-M1) — e, se a exclusão do ciclo ficou <c>Unknown</c> (conferência de depois do DELETE que
     /// falhou), ela fecha <c>Succeeded</c>: o esboço sumiu sem virar nota, o ciclo fecha e a faixa do documento some — só
     /// quando o esboço é conhecido e a leitura por draftKey existe (sem isso o ciclo fica aberto).
     /// </summary>
@@ -323,7 +323,10 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
             return;
         }
 
-        await requests.CloseAsync(request.Key, request.Status,
+        // BE-M1: com prova (o esboço conhecido e a leitura por draftKey disponível), o ciclo resolvido FECHA: o pedido de
+        // criação fica Failed (o esboço sumiu sem virar nota). Sem prova, o status fica e o ciclo segue aberto (P5).
+        var proven = draftEntry is not null && draftKeyLookup is not null;
+        await requests.CloseAsync(request.Key, proven ? SapRequestStatus.Failed : request.Status,
             error: $"{ResolvedPrefix} nenhum esboço aberto nem nota com esta referência no SAP; nada a apagar.");
 
         // Só com prova (P5): o esboço conhecido E a leitura por draftKey disponível. Sem um dos dois, "nada pela referência"

@@ -125,13 +125,21 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             .Select(p => p.Key);
 
     /// <summary>Chamado pela rodada, que já tem a trava da empresa.</summary>
-    public virtual async Task SyncAllAsync(CancellationToken ct)
+    /// <param name="serviceLayerDown">A rodada já achou a Service Layer fora nesta execução (BE-M3): o ramo B, que adota
+    /// pela Service Layer (sonda do Confirmar), fica para a próxima rodada. O ramo A não usa a Service Layer.</param>
+    public virtual async Task SyncAllAsync(CancellationToken ct, bool serviceLayerDown = false)
     {
         _company = companyContext.Current
                    ?? throw new InvalidOperationException(
                        "Sincronização dos documentos de entrada sem empresa definida: não pode rodar no banco padrão.");
 
         await SyncConfirmedAsync(ct);
+        if (serviceLayerDown)
+        {
+            logger.LogDebug("Service Layer fora nesta rodada: documentos de entrada com tentativa anterior ficam para a próxima.");
+            return;
+        }
+
         await SyncPendingAsync(ct);
     }
 
@@ -201,8 +209,10 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             return;
         }
 
-        // Nota viva sem nada a corrigir: nem a trava é pedida.
-        if (!IsOwnConfirmedWarning(row.SapPendingReason) && !row.MissingTax)
+        // Nota viva sem nada a corrigir: nem a trava é pedida. O aviso do imposto (BE-C1: campo que não coube) e o de duas
+        // notas vivas (BE-I3a) também pedem a releitura — senão ficariam para sempre.
+        if (!IsOwnConfirmedWarning(row.SapPendingReason) && !row.MissingTax && !IsTaxWarning(row.SapPendingReason)
+            && !IsTwoLiveNotesWarning(row.SapPendingReason))
             return;
 
         await UnderDocumentLockAsync(row.Key, interactive, async db =>
@@ -214,12 +224,44 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             if (IsOwnConfirmedWarning(invoice.SapPendingReason))
                 PurchaseInvoiceSapTracking.ClearPending(invoice);
 
+            if (IsTwoLiveNotesWarning(invoice.SapPendingReason))
+                await RecheckOtherLiveNotesAsync(invoice, ct);
+
             var lines = await db.PurchaseInvoicesItems.Where(l => l.PurchaseInvoiceKey == invoice.Key).ToListAsync(ct);
-            if (lines.Any(l => l.SapTaxCode is null))
+            if (lines.Any(l => l.SapTaxCode is null) || IsTaxWarning(invoice.SapPendingReason))
                 await RereadTaxesAsync(invoice, lines, ct);
 
             await db.SaveChangesAsync(ct);
         });
+    }
+
+    /// <summary>
+    /// BE-I3(a): o aviso de duas notas vivas (<see cref="SapPurchaseInvoicePostService.TwoLiveNotesMessage"/>) sai quando,
+    /// relidas as notas vivas do mesmo fornecedor/número/série, só resta a do documento. Leitura que falha: o aviso fica.
+    /// </summary>
+    private async Task RecheckOtherLiveNotesAsync(PurchaseInvoice invoice, CancellationToken ct)
+    {
+        if (!int.TryParse(invoice.TaxDocumentNumber?.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var number)
+            || string.IsNullOrWhiteSpace(invoice.CardCode) || string.IsNullOrWhiteSpace(invoice.TaxDocumentSeries))
+            return;
+
+        IReadOnlyList<SapPurchaseInvoiceRef> live;
+        try
+        {
+            live = await reader.FindLiveBySupplierNoteAsync(invoice.CardCode, number, invoice.TaxDocumentSeries.Trim(), ct);
+        }
+        catch (Exception e) when (e is DbException or TimeoutException)
+        {
+            logger.LogWarning(e, "Notas vivas da nota do documento de entrada {Key} não relidas.", invoice.Key);
+            return;
+        }
+
+        if (live.All(n => n.DocEntry == invoice.SapDocEntry))
+        {
+            logger.LogInformation("Documento de entrada {Key}: só resta a nota {DocEntry} viva no SAP; aviso de duas notas retirado.",
+                invoice.Key, invoice.SapDocEntry);
+            PurchaseInvoiceSapTracking.ClearPending(invoice);
+        }
     }
 
     /// <summary>
@@ -242,13 +284,13 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
 
         if (!SapPurchaseInvoicePostService.TryApplyTaxes(SapPurchaseInvoiceDraftBuilder.Ordered(lines), taxes))
         {
-            // O aviso do imposto continua no documento; o log não repete o problema como alerta a cada rodada.
-            logger.LogInformation("Imposto da nota de entrada {DocEntry} ainda não casa com as linhas do documento {Key}.",
+            // O aviso do imposto continua no documento; o log não repete o problema a cada rodada (BE-M6: Debug).
+            logger.LogDebug("Imposto da nota de entrada {DocEntry} ainda não casa com as linhas do documento {Key}.",
                 invoice.SapDocEntry, invoice.Key);
             return;
         }
 
-        if (invoice.SapPendingReason == SapPurchaseInvoicePostService.TaxReadFailedMessage)
+        if (IsTaxWarning(invoice.SapPendingReason))
             PurchaseInvoiceSapTracking.ClearPending(invoice);
     }
 
@@ -270,7 +312,7 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
                 .ExecuteAsync(row.Key, SapInvoiceSyncService.SyncUser, sapAlreadyCancelled: true,
                     expectedSapDocEntry: row.DocEntry));
         }
-        catch (DefaultException e) when (e.Message == SapPurchaseInvoicePostService.BusyMessage)
+        catch (DefaultException e) when (SapPurchaseInvoicePostService.IsBusy(e))
         {
             // Confirmar/Estornar em andamento: normal, fica para a próxima rodada.
             if (interactive)
@@ -451,7 +493,7 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             logger.LogWarning("Nota de entrada {DocEntry} da tentativa anterior adotada pela sincronização no documento {Key}.",
                 live.DocEntry, key);
         }
-        catch (DefaultException e) when (e.Message == SapPurchaseInvoicePostService.BusyMessage)
+        catch (DefaultException e) when (SapPurchaseInvoicePostService.IsBusy(e))
         {
             if (interactive)
                 throw;
@@ -689,7 +731,7 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             {
                 held = await sp.GetRequiredService<IPurchaseInvoiceErpDocument>().LockAsync(key);
             }
-            catch (DefaultException e) when (e.Message == SapPurchaseInvoicePostService.BusyMessage)
+            catch (DefaultException e) when (SapPurchaseInvoicePostService.IsBusy(e))
             {
                 if (interactive)
                     throw;
@@ -713,6 +755,11 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
         MatchesTemplate(reason, NoteNotFoundMessage) || IsCancelledWarning(reason);
 
     private static bool IsCancelledWarning(string? reason) => StartsLike(reason, CancelledInSapMessage);
+
+    private static bool IsTaxWarning(string? reason) => reason == SapPurchaseInvoicePostService.TaxReadFailedMessage;
+
+    private static bool IsTwoLiveNotesWarning(string? reason) =>
+        StartsLike(reason, SapPurchaseInvoicePostService.TwoLiveNotesMessage);
 
     /// <summary>
     /// Avisos de nota viva de tentativa anterior no Pendente (confirmação recusada, filial desligada). Também o Confirmar

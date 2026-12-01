@@ -20,8 +20,11 @@ public sealed record SapPurchaseLineAmount(int LineNum, string? ItemCode, decima
 public readonly record struct SapTaxAmount(decimal Base, decimal Rate, decimal Value);
 
 /// <summary>Linha da nota de entrada do SAP (PCH1) com o ICMS, o PIS e o COFINS calculados pelo SAP (PCH4).</summary>
+/// <param name="Quantity">PCH1.Quantity: com <paramref name="LineTotal"/>, casa o imposto pelo conteúdo quando a posição não
+/// bate (revisão final BE-I3b).</param>
 public sealed record SapPurchaseLineTaxes(int LineNum, string? ItemCode, string? TaxCode, string? Cfop,
-    string? CstIcms, string? CstPis, string? CstCofins, SapTaxAmount Icms, SapTaxAmount Pis, SapTaxAmount Cofins);
+    string? CstIcms, string? CstPis, string? CstCofins, SapTaxAmount Icms, SapTaxAmount Pis, SapTaxAmount Cofins,
+    decimal? Quantity = null, decimal? LineTotal = null);
 
 /// <summary>
 /// Leitura da nota de entrada do SAP (OPCH/PCH1/PCH4) e do cadastro que o lançamento consulta (OUSG, OITM), por SQL no
@@ -84,7 +87,7 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
         {
             var lineTaxes = taxes[l.LineNum].ToList();
             return new SapPurchaseLineTaxes(l.LineNum, l.ItemCode, l.TaxCode, l.CfopCode, l.CstCode, l.CstPis, l.CstCofins,
-                Sum(lineTaxes, "ICMS"), Sum(lineTaxes, "PIS"), Sum(lineTaxes, "COFINS"));
+                Sum(lineTaxes, "ICMS"), Sum(lineTaxes, "PIS"), Sum(lineTaxes, "COFINS"), l.Quantity, l.LineTotal);
         }).ToList();
     }
 
@@ -136,7 +139,8 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
     internal static IQueryable<LineRow> LinesQuery(SapErpDbContext sap, int docEntry) =>
         sap.SapPurchaseInvoiceLines.AsNoTracking()
             .Where(l => l.DocEntry == docEntry)
-            .Select(l => new LineRow(l.LineNum, l.ItemCode, l.TaxCode, l.CfopCode, l.CstCode, l.CstPis, l.CstCofins));
+            .Select(l => new LineRow(l.LineNum, l.ItemCode, l.TaxCode, l.CfopCode, l.CstCode, l.CstPis, l.CstCofins,
+                l.Quantity, l.LineTotal));
 
     internal static IQueryable<TaxRow> LineTaxesQuery(SapErpDbContext sap, int docEntry) =>
         from t in sap.SapPurchaseInvoiceLineTaxes.AsNoTracking()
@@ -155,7 +159,7 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
             .Select(i => new UomRow(i.ItemCode, i.InventoryUom));
 
     internal sealed record LineRow(int LineNum, string? ItemCode, string? TaxCode, string? CfopCode, string? CstCode,
-        string? CstPis, string? CstCofins);
+        string? CstPis, string? CstCofins, decimal? Quantity, decimal? LineTotal);
 
     internal sealed record TaxRow(int LineNum, int StaType, string? StaCode, string? TypeName, decimal? BaseSum,
         decimal? TaxRate, decimal? TaxSum);

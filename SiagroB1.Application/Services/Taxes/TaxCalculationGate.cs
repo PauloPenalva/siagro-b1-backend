@@ -16,6 +16,8 @@ public class TaxCalculationGate(IUnitOfWork db, IConfiguration configuration)
 {
     public bool IsStandalone => ErpMode.IsStandalone(configuration);
 
+    public bool IsSapB1 => ErpMode.IsSapB1(configuration);
+
     public async Task<bool> IsActiveAsync(string? branchCode)
     {
         if (!IsStandalone || string.IsNullOrWhiteSpace(branchCode))

@@ -70,12 +70,13 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
         public InMemorySapInvoiceSyncLock CompanyLock { get; } = new();
         public CountingReader Reader { get; } = new(s.SapDb);
 
-        public SapPurchaseInvoiceSyncService Service(IServiceScopeFactory? scopes = null, SapPurchaseInvoiceReader? reader = null)
+        public SapPurchaseInvoiceSyncService Service(IServiceScopeFactory? scopes = null, SapPurchaseInvoiceReader? reader = null,
+            Microsoft.Extensions.Logging.ILogger<SapPurchaseInvoiceSyncService>? logger = null)
         {
             s.Db.Context.ChangeTracker.Clear();
             return new SapPurchaseInvoiceSyncService(new AppDbContext(TestDb.Options(s.DatabaseName)), reader ?? Reader,
                 scopes ?? Provider.GetRequiredService<IServiceScopeFactory>(), new FakeCompanyContext(), CompanyLock, s.Clock,
-                NullLogger<SapPurchaseInvoiceSyncService>.Instance, s.Log, s.Sap, s.Options);
+                logger ?? NullLogger<SapPurchaseInvoiceSyncService>.Instance, s.Log, s.Sap, s.Options);
         }
 
         public Task SyncAsync() => Service().SyncAllAsync(CancellationToken.None);
@@ -359,7 +360,10 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
         Assert.Null(saved.SapPendingAt);
         Assert.Equal(0, s.Lock.LocksHeld);
 
-        // O aviso que não é da sincronização (duas notas vivas) fica.
+        // O aviso que não é da sincronização (duas notas vivas) fica — enquanto a outra nota continua viva no SAP (BE-I3a:
+        // antes a nota 5100 nem existia em OPCH; agora o aviso sairia sem ela).
+        s.AddNote(139600, 5100);
+        await s.SapDb.SaveChangesAsync();
         var twoNotes = string.Format(SapPurchaseInvoicePostService.TwoLiveNotesMessage, Number, Series, DocNum, 5100);
         await s.UpdateAsync(d => PurchaseInvoiceSapTracking.SetPending(d, twoNotes, DateTime.Now));
         await h.SyncAsync();
@@ -1119,5 +1123,132 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
         var hc = new Harness(confirmed);
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             hc.Service(new FlakyScopeFactory(hc.Provider.GetRequiredService<IServiceScopeFactory>())).RefreshOneAsync(confirmed.Key));
+    }
+
+    // ---------- revisão final ----------
+
+    private static string TwoLiveNotes(params int[] others) =>
+        string.Format(SapPurchaseInvoicePostService.TwoLiveNotesMessage, Number, Series, DocNum, string.Join(", ", others));
+
+    /// <summary>BE-I3(a): o aviso de duas notas vivas sai quando a outra nota é cancelada no SAP — e só então.</summary>
+    [Fact]
+    public async Task BE_I3_two_live_notes_warning_leaves_once_the_other_note_is_cancelled()
+    {
+        var s = await PurchaseInvoicesReverseSapTests.ConfirmedAsync();
+        s.AddNote(139500, 5500);
+        await s.SapDb.SaveChangesAsync();
+        await s.UpdateAsync(d => PurchaseInvoiceSapTracking.SetPending(d, TwoLiveNotes(5500), DateTime.Now));
+        var h = new Harness(s);
+
+        await h.SyncAsync();
+        Assert.Equal(TwoLiveNotes(5500), (await s.LoadAsync()).SapPendingReason);
+
+        s.SapDb.SapPurchaseInvoices.Single(n => n.DocEntry == 139500).Canceled = "Y";
+        await s.SapDb.SaveChangesAsync();
+        await h.SyncAsync();
+
+        var saved = await s.LoadAsync();
+        Assert.Null(saved.SapPendingReason);
+        Assert.Equal((InvoiceStatus.Confirmed, (int?)DocEntry), (saved.InvoiceStatus, saved.SapDocEntry));
+    }
+
+    /// <summary>
+    /// BE-I3(b): o imposto não casou pela posição (linha removida e recriada no documento) — a releitura casa por item,
+    /// quantidade e total, e o aviso sai.
+    /// </summary>
+    [Fact]
+    public async Task BE_I3_tax_warning_leaves_when_the_lines_match_by_content_in_another_order()
+    {
+        var s = await PurchaseInvoicesReverseSapTests.ConfirmedAsync();
+        // A nota do SAP fica com o MILHO na linha 0 e o TRIGO na 1 (ordem diferente da do documento).
+        var sapLines = s.SapDb.SapPurchaseInvoiceLines.Where(l => l.DocEntry == DocEntry).ToList();
+        var sapTaxes = s.SapDb.SapPurchaseInvoiceLineTaxes.Where(t => t.DocEntry == DocEntry).ToList();
+        s.SapDb.SapPurchaseInvoiceLines.RemoveRange(sapLines);
+        s.SapDb.SapPurchaseInvoiceLineTaxes.RemoveRange(sapTaxes);
+        await s.SapDb.SaveChangesAsync();
+        s.AddLine(DocEntry, 0, "MILHO", 600m, quantity: 500m);
+        s.AddLine(DocEntry, 1, "TRIGO", 1500m);
+        await s.SapDb.SaveChangesAsync();
+        // A linha nova entra pelo DbSet (Key preenchida pela navegação viraria UPDATE de linha inexistente).
+        s.Db.Context.PurchaseInvoicesItems.Add(new PurchaseInvoiceItem
+        {
+            Key = Guid.NewGuid(), PurchaseInvoiceKey = s.Key, ItemCode = "MILHO", ItemName = "MILHO EM GRAOS",
+            UnitOfMeasureCode = "KG", Quantity = 500m, UnitPrice = 1.2m, UsageCode = s.PurchaseUsage,
+        });
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+        await s.UpdateAsync(d =>
+        {
+            foreach (var line in d.Items)
+                (line.SapTaxCode, line.Cfop, line.CstIcms, line.IcmsValue) = (null, null, null, 0m);
+            PurchaseInvoiceSapTracking.SetPending(d, SapPurchaseInvoicePostService.TaxReadFailedMessage, DateTime.Now);
+        });
+
+        await new Harness(s).SyncAsync();
+
+        var saved = await s.LoadAsync();
+        Assert.Null(saved.SapPendingReason);
+        Assert.Equal(180m, saved.Items.Single(l => l.ItemCode == "TRIGO").IcmsValue);
+        Assert.Equal(72m, saved.Items.Single(l => l.ItemCode == "MILHO").IcmsValue);
+    }
+
+    /// <summary>BE-M3: a rodada já achou a Service Layer fora — o ramo B (que adota pela Service Layer) nem tenta.</summary>
+    [Fact]
+    public async Task BE_M3_pending_branch_is_skipped_when_the_round_found_the_service_layer_down()
+    {
+        var s = await PendingAsync();
+        await SeedPostedButNotSavedAsync(s, TimeSpan.FromMinutes(20));
+        var h = new Harness(s);
+
+        await h.Service().SyncAllAsync(CancellationToken.None, serviceLayerDown: true);
+
+        var saved = await s.LoadAsync();
+        Assert.Equal((InvoiceStatus.Pending, (int?)null, (string?)null), (saved.InvoiceStatus, saved.SapDocEntry, saved.SapPendingReason));
+        Assert.Equal(0, s.Sap.PurchaseInvoiceLookups);
+        Assert.Equal(0, s.Sap.DraftStateLookups);
+    }
+
+    /// <summary>BE-M6: o imposto que continua sem casar não enche o log a cada rodada (Debug, não Information).</summary>
+    [Fact]
+    public async Task BE_M6_tax_that_still_does_not_match_logs_only_at_debug_level()
+    {
+        var s = await PurchaseInvoicesReverseSapTests.ConfirmedAsync();
+        await s.UpdateAsync(d =>
+        {
+            var line = d.Items.Single();
+            line.ItemCode = "MILHO"; // não casa com a linha do SAP (TRIGO) nem pela posição nem pelo conteúdo
+            (line.SapTaxCode, line.Cfop) = (null, null);
+            PurchaseInvoiceSapTracking.SetPending(d, SapPurchaseInvoicePostService.TaxReadFailedMessage, DateTime.Now);
+        });
+        var logger = new TestLogger<SapPurchaseInvoiceSyncService>();
+
+        await new Harness(s).Service(logger: logger).SyncAllAsync(CancellationToken.None);
+
+        Assert.Equal(SapPurchaseInvoicePostService.TaxReadFailedMessage, (await s.LoadAsync()).SapPendingReason);
+        Assert.DoesNotContain(logger.Entries, e => e.Level >= Microsoft.Extensions.Logging.LogLevel.Information);
+    }
+
+    /// <summary>
+    /// BE-M5: só a recusa da própria trava conta como "ocupado"; uma recusa qualquer com o mesmo texto não é tomada como
+    /// trava ocupada.
+    /// </summary>
+    [Fact]
+    public void BE_M5_busy_is_recognised_by_its_mark_not_by_its_text()
+    {
+        Assert.False(SapPurchaseInvoicePostService.IsBusy(new DefaultException(SapPurchaseInvoicePostService.BusyMessage)));
+        Assert.True(SapPurchaseInvoicePostService.IsBusy(SapPurchaseInvoicePostService.BusyRefusal()));
+        Assert.Equal(SapPurchaseInvoicePostService.BusyMessage, SapPurchaseInvoicePostService.BusyRefusal().Message);
+    }
+
+    [Fact]
+    public async Task BE_M5_document_lock_refusal_carries_the_busy_mark()
+    {
+        var s = await PendingAsync();
+        s.Lock.NonReentrant = true;
+        await using var held = await s.Service().LockAsync(s.Key);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.Service().LockAsync(s.Key));
+
+        Assert.True(SapPurchaseInvoicePostService.IsBusy(e));
     }
 }

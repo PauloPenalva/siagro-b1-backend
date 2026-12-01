@@ -50,6 +50,23 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
     : IPurchaseInvoiceErpDocument
 {
     public const string BusyMessage = "Este documento está sendo lançado ou estornado no SAP. Aguarde e tente de novo.";
+
+    /// <summary>Marca (em <see cref="Exception.Data"/>) da recusa "trava do documento ocupada" (BE-M5).</summary>
+    private const string BusyMark = "SiagroB1.Sap.PurchaseInvoice.Busy";
+
+    /// <summary>A recusa da trava do documento ocupada: <see cref="BusyMessage"/> com a marca de "ocupado".</summary>
+    public static DefaultException BusyRefusal()
+    {
+        var refusal = new DefaultException(BusyMessage);
+        refusal.Data[BusyMark] = true;
+        return refusal;
+    }
+
+    /// <summary>
+    /// A recusa é a da trava do documento ocupada (Confirmar/Estornar em andamento)? Pela marca, nunca pelo texto (BE-M5):
+    /// outra recusa com o mesmo texto não é "ocupado".
+    /// </summary>
+    public static bool IsBusy(Exception e) => e.Data[BusyMark] is true;
     public const string DuplicateMessage = "A nota {0}/{1} deste fornecedor já está lançada no SAP (nota de entrada {2}).";
     public const string TwoLiveNotesMessage =
         "Há mais de uma nota de entrada viva no SAP para a nota {0}/{1} deste fornecedor: o Siagro ficou com a {2}; confira e cancele no SAP a(s) outra(s): {3}.";
@@ -216,7 +233,7 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         catch (DefaultException)
         {
             // A trava devolve DefaultException só quando já está tomada por outra requisição.
-            throw new DefaultException(BusyMessage);
+            throw BusyRefusal();
         }
     }
 
@@ -491,9 +508,12 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
 
         if (otherDocument is not null)
         {
-            logger.LogError("Nota de entrada {DocEntry} da tentativa anterior do documento {Key} já é do documento {Other}.",
+            var refusal = string.Format(NoteOfAnotherDocumentMessage, note.DocNum, otherDocument);
+            // BE-M6: a sincronização repete a conferência a cada rodada; o alerta só quando o aviso ainda não diz isso.
+            logger.Log(AlreadyWarned(invoice, refusal) ? LogLevel.Debug : LogLevel.Error,
+                "Nota de entrada {DocEntry} da tentativa anterior do documento {Key} já é do documento {Other}.",
                 note.DocEntry, invoice.Key, otherDocument);
-            return string.Format(NoteOfAnotherDocumentMessage, note.DocNum, otherDocument);
+            return refusal;
         }
 
         if (SameSupplierAndKey(invoice, note)
@@ -507,10 +527,16 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
                 ordered, freeOfCharge) is null))
             return null;
 
-        logger.LogWarning("Nota de entrada {DocEntry} da tentativa anterior do documento {Key} não bate com o documento.",
+        var mismatch = string.Format(NoteMismatchMessage, note.DocNum, note.Serial, note.SeriesStr?.Trim(), note.DocTotal ?? 0m);
+        logger.Log(AlreadyWarned(invoice, mismatch) ? LogLevel.Debug : LogLevel.Warning,
+            "Nota de entrada {DocEntry} da tentativa anterior do documento {Key} não bate com o documento.",
             note.DocEntry, invoice.Key);
-        return string.Format(NoteMismatchMessage, note.DocNum, note.Serial, note.SeriesStr?.Trim(), note.DocTotal ?? 0m);
+        return mismatch;
     }
+
+    /// <summary>O aviso gravado no documento já traz esta recusa (a sincronização a anexa ao aviso de nota viva).</summary>
+    private static bool AlreadyWarned(PurchaseInvoice invoice, string refusal) =>
+        invoice.SapPendingReason?.Contains(refusal, StringComparison.Ordinal) == true;
 
     /// <summary>
     /// H2: o fornecedor da nota é o do documento (aparado, sem caixa) e, quando a nota tem a chave de acesso
@@ -1026,7 +1052,8 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
             await _core.CloseQuietlyAsync(key, SapRequestStatus.Unknown, draftEntry, note?.DocEntry,
                 note is null
                     ? $"{UnconfirmedMessage} (não foi possível conferir se o esboço {draftEntry} virou nota {when})"
-                    : $"{UnconfirmedMessage} (o esboço {draftEntry} já tinha virado a nota {note.DocEntry} no SAP, {when})");
+                    // BR-M3: o número que o usuário vê no SAP é o DocNum; o DocEntry fica no pedido (SapDocEntry) e no log.
+                    : $"{UnconfirmedMessage} (o esboço {draftEntry} já tinha virado a nota {note.DocNum ?? note.DocEntry} no SAP, {when})");
         }
         catch (Exception e)
         {
@@ -1062,8 +1089,25 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
 
         var notDeleted = await DiscardDraftAsync(target, draftEntry, reference, userName);
         if (notDeleted is not null)
+        {
             logger.LogError("Efetivação recusada pelo SAP e o esboço {DraftEntry} do documento {Key} não foi apagado: {Reason}",
                 draftEntry, invoice.Key, notDeleted);
+            return;
+        }
+
+        // BE-M1: esboço apagado e nunca efetivado — o ciclo está resolvido e fecha para todos os leitores (sonda do
+        // Confirmar, Cancelar/Excluir, sincronização, limpeza): o próprio CreateDraft do ciclo fecha Failed, sem linha nova
+        // — a efetivação recusada continua o pedido mais recente e a faixa do documento segue mostrando a recusa do SAP.
+        try
+        {
+            if (await log.LastOfReferenceAsync(invoice.Key, SapRequestOperation.CreateDraft, RequestType, reference) is { } create)
+                await _core.CloseQuietlyAsync(create.Key, SapRequestStatus.Failed);
+        }
+        catch (Exception e)
+        {
+            logger.LogError(e, "Ciclo do esboço {DraftEntry} do documento {Key} não fechado depois da recusa da efetivação.",
+                draftEntry, invoice.Key);
+        }
     }
 
     private async Task EnsureNoDuplicateAsync(PurchaseInvoice invoice)
@@ -1133,8 +1177,9 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
     }
 
     /// <summary>
-    /// Linha do SAP casada pela posição (LineNum = posição em <c>Ordered</c>) conferindo o item; tudo ou nada. Também a
-    /// releitura do imposto pela sincronização (<see cref="SapPurchaseInvoiceSyncService"/>).
+    /// Linha do SAP casada pela posição (LineNum = posição em <c>Ordered</c>) conferindo o item ou, sem ela, pelo conteúdo
+    /// (item, quantidade e total — BE-I3b); sem casar todas, nada é gravado. Texto que não cabe na coluna fica vazio e o
+    /// resultado é false (BE-C1). Também a releitura do imposto pela sincronização (<see cref="SapPurchaseInvoiceSyncService"/>).
     /// </summary>
     internal static bool TryApplyTaxes(IReadOnlyList<PurchaseInvoiceItem> ordered, IReadOnlyList<SapPurchaseLineTaxes> taxes)
     {
@@ -1142,17 +1187,12 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         if (taxes.Select(t => t.LineNum).Distinct().Count() != taxes.Count)
             return false;
 
-        var byLine = taxes.ToDictionary(t => t.LineNum);
-        var matched = new List<(PurchaseInvoiceItem Line, SapPurchaseLineTaxes Sap)>();
-        for (var i = 0; i < ordered.Count; i++)
-        {
-            if (!byLine.TryGetValue(i, out var sapLine)
-                || !string.Equals(sapLine.ItemCode?.Trim(), ordered[i].ItemCode?.Trim(), StringComparison.OrdinalIgnoreCase))
-                return false;
-            matched.Add((ordered[i], sapLine));
-        }
-
         if (taxes.Count != ordered.Count)
+            return false;
+
+        // Pela posição (LineNum = posição em Ordered) e, sem ela, pelo conteúdo (BE-I3b): linha removida e recriada no
+        // documento muda a ordem, e a adoção já casou as linhas como multiconjunto.
+        if ((MatchByPosition(ordered, taxes) ?? MatchByContent(ordered, taxes)) is not { } matched)
             return false;
 
         // BE-C1: nenhum texto do SAP vira exceção de banco depois de a nota existir. O que não cabe na coluna (ou não se
@@ -1181,6 +1221,49 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         }
 
         return complete;
+    }
+
+    private static bool SameItem(string? a, string? b) =>
+        string.Equals(a?.Trim(), b?.Trim(), StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Linha i do documento ↔ LineNum i do SAP, conferindo o item; nulo se alguma não casa.</summary>
+    private static List<(PurchaseInvoiceItem Line, SapPurchaseLineTaxes Sap)>? MatchByPosition(
+        IReadOnlyList<PurchaseInvoiceItem> ordered, IReadOnlyList<SapPurchaseLineTaxes> taxes)
+    {
+        var byLine = taxes.ToDictionary(t => t.LineNum);
+        var matched = new List<(PurchaseInvoiceItem Line, SapPurchaseLineTaxes Sap)>();
+        for (var i = 0; i < ordered.Count; i++)
+        {
+            if (!byLine.TryGetValue(i, out var sapLine) || !SameItem(sapLine.ItemCode, ordered[i].ItemCode))
+                return null;
+            matched.Add((ordered[i], sapLine));
+        }
+
+        return matched;
+    }
+
+    /// <summary>
+    /// Como a adoção (<see cref="SameLines"/>): cada linha do documento com uma linha do SAP ainda não usada de mesmo item,
+    /// quantidade na <see cref="QuantityTolerance"/> e total na tolerância de R$ 0,01; nulo se alguma não casa.
+    /// </summary>
+    private static List<(PurchaseInvoiceItem Line, SapPurchaseLineTaxes Sap)>? MatchByContent(
+        IReadOnlyList<PurchaseInvoiceItem> ordered, IReadOnlyList<SapPurchaseLineTaxes> taxes)
+    {
+        var unused = taxes.ToList();
+        var matched = new List<(PurchaseInvoiceItem Line, SapPurchaseLineTaxes Sap)>();
+        foreach (var line in ordered)
+        {
+            var index = unused.FindIndex(t => SameItem(t.ItemCode, line.ItemCode)
+                                              && t.Quantity is { } quantity && Math.Abs(quantity - line.Quantity) <= QuantityTolerance
+                                              && t.LineTotal is { } total
+                                              && Math.Abs(total - line.Total) <= SapSalesInvoiceDraftService.TotalTolerance);
+            if (index < 0)
+                return null;
+            matched.Add((line, unused[index]));
+            unused.RemoveAt(index);
+        }
+
+        return matched;
     }
 
     /// <summary>O texto aparado, se cabe em <paramref name="maxLength"/>; senão nulo e <paramref name="complete"/> = false.</summary>

@@ -325,7 +325,7 @@ public class SapInvoiceSyncService(
             // Como a leitura do SAP: sem carimbar a última execução, o próximo minuto tenta de novo.
             logger.LogWarning(e, "Sincronização das invoices do SAP adiada: pedidos de cancelamento do Siagro indisponíveis.");
             // O ramo do Documento de Entrada não depende disso (K3): roda assim mesmo; a rodada segue sem carimbo, como sempre.
-            await SyncPurchaseInvoicesAsync(ct);
+            await SyncPurchaseInvoicesAsync(serviceLayerDown, ct);
             return;
         }
 
@@ -342,7 +342,7 @@ public class SapInvoiceSyncService(
             // Sem carimbar a última execução: o próximo minuto tenta de novo.
             logger.LogWarning(e, "Sincronização das invoices do SAP adiada: SAP ou add-on fiscal indisponível.");
             // O ramo do Documento de Entrada não depende da leitura da venda (K3): roda assim mesmo, sem carimbo.
-            await SyncPurchaseInvoicesAsync(ct);
+            await SyncPurchaseInvoicesAsync(serviceLayerDown, ct);
             return;
         }
 
@@ -363,7 +363,7 @@ public class SapInvoiceSyncService(
         }
 
         // GAC-1226 fatia 3: o Documento de Entrada lançado no SAP (nota cancelada no SAP, nota viva de tentativa anterior).
-        await SyncPurchaseInvoicesAsync(ct);
+        await SyncPurchaseInvoicesAsync(serviceLayerDown, ct);
 
         if (withServiceLayer && !serviceLayerDown)
             await CleanOrphanDraftsAsync(ct);
@@ -1569,14 +1569,15 @@ public class SapInvoiceSyncService(
 
     /// <summary>
     /// Ramo do Documento de Entrada (<see cref="SapPurchaseInvoiceSyncService"/>, só registrado em SAPB1), no escopo da
-    /// empresa; falha dele só vai para o log e não impede o carimbo da rodada.
+    /// empresa; falha dele só vai para o log e não impede o carimbo da rodada. <paramref name="serviceLayerDown"/>: a rodada
+    /// já achou a Service Layer fora — o ramo não a tenta de novo (revisão final BE-M3).
     /// </summary>
-    private async Task SyncPurchaseInvoicesAsync(CancellationToken ct)
+    private async Task SyncPurchaseInvoicesAsync(bool serviceLayerDown, CancellationToken ct)
     {
         try
         {
             await RunInCompanyScopeAsync(sp =>
-                sp.GetService<SapPurchaseInvoiceSyncService>()?.SyncAllAsync(ct) ?? Task.CompletedTask);
+                sp.GetService<SapPurchaseInvoiceSyncService>()?.SyncAllAsync(ct, serviceLayerDown) ?? Task.CompletedTask);
         }
         catch (Exception e) when (!ct.IsCancellationRequested)
         {

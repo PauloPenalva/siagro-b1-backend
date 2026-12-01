@@ -77,7 +77,9 @@ public class PurchaseInvoicesItemsUpdateService(
         existing.SalesInvoiceItemKey = entity.SalesInvoiceItemKey;
         existing.PurchaseInvoiceItemOriginKey = entity.PurchaseInvoiceItemOriginKey;
         existing.PurchaseContractKey = entity.PurchaseContractKey;
+        var usageChanged = existing.UsageCode != entity.UsageCode;
         existing.UsageCode = entity.UsageCode;
+        await taxApply.ResolveUsageNameAsync(existing, usageChanged);
         existing.FreightValue = entity.FreightValue;
         existing.InsuranceValue = entity.InsuranceValue;
         existing.DiscountValue = entity.DiscountValue;

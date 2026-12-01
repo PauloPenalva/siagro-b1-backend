@@ -2,6 +2,7 @@ using SiagroB1.Application.Services.Accounting;
 using SiagroB1.Application.Services.StorageCustody;
 using SiagroB1.Application.Services.StorageDeposits;
 using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.SAP;
 using Microsoft.EntityFrameworkCore;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
@@ -30,6 +31,14 @@ public class PurchaseInvoicesUpdateService(
     AccountingAssignmentValidator? dimensionValidator = null,
     AccountingAssignmentDefaultsResolver? dimensionDefaults = null)
 {
+    /// <summary>
+    /// Revisão final BE-M4 (GAC-1226 fatia 3): com uma tentativa de lançamento da nota de entrada no SAP em aberto (ex.: a
+    /// nota foi lançada e o Siagro não gravou), trocar emissor, tipo, modelo ou filial tiraria o documento do acompanhamento —
+    /// e o Confirmar confirmaria sem adotar a nota viva.
+    /// </summary>
+    public const string OpenSapCycleMessage =
+        "Este documento tem uma tentativa de lançamento da nota de entrada no SAP em aberto: o emissor, o tipo, o modelo e a filial não podem ser trocados agora. Confirme o documento (a nota já lançada é adotada) ou use Atualizar situação.";
+
     public async Task ExecuteAsync(Guid key, PurchaseInvoice entity, string userName)
     {
         var existing = await db.Context.PurchaseInvoices
@@ -40,6 +49,13 @@ public class PurchaseInvoicesUpdateService(
         if (existing.InvoiceStatus != InvoiceStatus.Pending)
             throw new DefaultException(
                 "Somente documento pendente pode ser alterado. Estorne a confirmação antes.");
+
+        // BE-M4: só consulta o registro de pedidos quando um desses campos muda (no STANDALONE nunca há pedido ao SAP).
+        if ((entity.IssuerType != existing.IssuerType || entity.InvoiceType != existing.InvoiceType
+             || entity.TaxDocumentKind != existing.TaxDocumentKind || entity.BranchCode != existing.BranchCode)
+            && await SapDocumentRequestLog.OpenCreatesQuery(db.Context, existing.Key, SapRequestDocumentType.PurchaseInvoice)
+                .AnyAsync())
+            throw new DefaultException(OpenSapCycleMessage);
 
         // Capturado ANTES da cópia do corpo: é com isto que se sabe se a autorização da SEFAZ ficou velha.
         var storedAuthorizationScope = (Key: NormalizeKey(existing.ChaveNFe), existing.TaxDocumentKind, existing.IssuerType);
@@ -304,6 +320,9 @@ public class PurchaseInvoicesUpdateService(
                 await AccountingAssignmentWiring.ApplyAsync(dimensionDefaults, dimensionValidator, newLine, existing,
                     existing.CardCode, previous: null, documentDate: existing.PostingDate ?? existing.IssueDate, itemCode: newLine.ItemCode);
 
+                // BE-X1: em SAPB1 o nome da natureza vem do serviço de naturezas (o motor fiscal não roda).
+                await taxApply.ResolveUsageNameAsync(newLine, codeChanged: true);
+
                 db.Context.PurchaseInvoicesItems.Add(newLine);
 
                 continue;
@@ -335,7 +354,9 @@ public class PurchaseInvoicesUpdateService(
             current.SalesInvoiceItemKey = line.SalesInvoiceItemKey;
             current.PurchaseInvoiceItemOriginKey = line.PurchaseInvoiceItemOriginKey;
             current.PurchaseContractKey = line.PurchaseContractKey;
+            var usageChanged = current.UsageCode != line.UsageCode;
             current.UsageCode = line.UsageCode;
+            await taxApply.ResolveUsageNameAsync(current, usageChanged);
             current.FreightValue = line.FreightValue;
             current.InsuranceValue = line.InsuranceValue;
             current.DiscountValue = line.DiscountValue;

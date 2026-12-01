@@ -27,6 +27,35 @@ public class PurchaseInvoicesTaxApplyService(
 {
     private readonly TaxLineCalculator _lines = new(db, ibsCbsRatesService);
 
+    /// <summary>A natureza da linha não existe no serviço de naturezas do modo (em SAPB1, a do SAP). {0} = código.</summary>
+    public const string UnknownUsageMessage =
+        "A natureza de operação {0} não foi encontrada: escolha outra natureza para a linha.";
+
+    /// <summary>
+    /// Revisão final BE-X1 (GAC-1226 fatia 3): em SAPB1 o motor fiscal, que grava o nome da natureza, não roda. Natureza
+    /// informada ou trocada (<paramref name="codeChanged"/>), ou gravada sem nome → o nome vem do serviço de naturezas do
+    /// modo (o mesmo da entidade <c>Usages</c>); código desconhecido recusa; código limpo limpa o nome. No STANDALONE nada
+    /// muda (o motor fiscal faz isso).
+    /// </summary>
+    public async Task ResolveUsageNameAsync(PurchaseInvoiceItem line, bool codeChanged)
+    {
+        if (!gate.IsSapB1)
+            return;
+
+        if (line.UsageCode is not { } code)
+        {
+            line.UsageName = null;
+            return;
+        }
+
+        if (!codeChanged && !string.IsNullOrWhiteSpace(line.UsageName))
+            return;
+
+        var usage = await usageService.GetByIdAsync(code)
+                    ?? throw new DefaultException(string.Format(UnknownUsageMessage, code));
+        line.UsageName = usage.Name;
+    }
+
     public Task<bool> IsBranchActiveAsync(string? branchCode) => gate.IsActiveAsync(branchCode);
 
     /// <summary>
