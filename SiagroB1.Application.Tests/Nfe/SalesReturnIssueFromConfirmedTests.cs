@@ -290,4 +290,112 @@ public class SalesReturnIssueFromConfirmedTests
         Assert.Equal("A devolução da recusa de carga com a nota pendente não pode ser estornada.", ex.Message);
         Assert.Equal(InvoiceStatus.Confirmed, (await ReturnAsync(s.Db, returnKey)).InvoiceStatus);
     }
+
+    private const string LegacyPendingRefusalMessage =
+        "Esta devolução pertence a uma recusa de carga pendente: transmita a NF-e para concluir a recusa ou cancele a recusa.";
+
+    /// <summary>
+    /// Recusa Pendente LEGADA (dois tempos) segue estritamente pelo código de hoje: conclui pela NF-e autorizada ou pelo
+    /// "Cancelar recusa". Confirmar à mão uma devolução dela é recusado e nada é gravado — senão o "Cancelar recusa"
+    /// desfaria pelo cancelamento genérico uma devolução confirmada sem NF-e.
+    /// </summary>
+    [Theory]
+    [InlineData(NfeStatus.None)]
+    [InlineData(NfeStatus.Rejected)]
+    public async Task Manual_confirm_of_a_return_of_a_legacy_pending_refusal_is_refused_and_writes_nothing(NfeStatus nfe)
+    {
+        var s = await NfeLoadRefusalTestSeed.SeedAsync(documents: 2);
+        var refusalKey = await NfeLoadRefusalTestSeed.RegisterLegacyPendingRefusalAsync(s.Db,
+            new RefusalRequest(s.Load.Key, s.SaleKeys.Select(k => new RefusalLine(k, 10_000m)).ToList(),
+                RefusalDestination.Rebilling, null, "Recusado por umidade", null));
+        var returnA = await s.Db.Context.SalesInvoices
+            .Where(i => i.ShipmentLoadRefusalKey == refusalKey).OrderBy(i => i.InvoiceNumber).FirstAsync();
+        returnA.NfeStatus = nfe;
+        await s.Db.SaveChangesAsync();
+        var saleItemKey = (await s.Db.Context.SalesInvoicesItems.AsNoTracking()
+            .SingleAsync(i => i.SalesInvoiceKey == s.SaleKeys[0])).Key!.Value;
+        var before = await SnapshotAsync(s.Db, returnA.Key, saleItemKey);
+        var loadBefore = await s.Db.Context.ShipmentLoads.AsNoTracking().SingleAsync();
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            NfeLoadRefusalTestSeed.ConfirmService(s.Db, NfeLoadRefusalTestSeed.Complete(s.Db)).ExecuteAsync(returnA.Key, "tester"));
+
+        Assert.Equal(LegacyPendingRefusalMessage, ex.Message);
+        s.Db.Context.ChangeTracker.Clear();
+        Assert.Equal(InvoiceStatus.Pending, (await ReturnAsync(s.Db, returnA.Key)).InvoiceStatus);
+        Assert.Equal(before, await SnapshotAsync(s.Db, returnA.Key, saleItemKey));
+        Assert.Equal(loadBefore.Status, (await s.Db.Context.ShipmentLoads.AsNoTracking().SingleAsync()).Status);
+        Assert.Equal(ShipmentLoadRefusalStatus.Pending,
+            (await s.Db.Context.ShipmentLoadRefusals.AsNoTracking().SingleAsync()).Status);
+    }
+
+    /// <summary>A devolução de recusa CONCLUÍDA (a recusa nova) não é afetada: estorná-la é outro assunto, mas o portão da
+    /// recusa pendente não a toca — prova: a recusa nova cria e confirma a devolução pela mesma entrada.</summary>
+    [Fact]
+    public async Task Return_of_a_completed_refusal_is_confirmed_by_the_refusal_itself()
+    {
+        var s = await NfeLoadRefusalTestSeed.SeedAsync();
+
+        await NfeLoadRefusalTestSeed.RefuseService(s.Db).ExecuteAsync(
+            new RefusalRequest(s.Load.Key, [new RefusalLine(s.SaleKeys[0], 10_000m)], RefusalDestination.Rebilling,
+                null, "Recusado por umidade", null), "tester");
+
+        var returned = await s.Db.Context.SalesInvoices.AsNoTracking().SingleAsync(i => i.InvoiceType == SalesInvoiceType.Return);
+        Assert.Equal(InvoiceStatus.Confirmed, returned.InvoiceStatus);
+        Assert.NotNull(returned.ShipmentLoadRefusalKey);
+    }
+
+    private static SalesInvoicesCancelService Cancel(UnitOfWork db) => new(db,
+        new Services.SalesShipmentReleases.SalesShipmentReleasesRecalculateShippedService(db.Context),
+        new Services.SalesContracts.SalesContractsAllocationDeleteForInvoiceService(db),
+        new ShipmentLoadsBalanceHookService(db.Context, new ShipmentLoadsMovementLogService(db.Context)),
+        NullLogger<SalesInvoicesCancelService>.Instance);
+
+    private sealed record CancelSnapshot(
+        decimal ReturnedQuantity, int Allocations, decimal AllocatedVolume, InvoiceStatus? OriginStatus,
+        decimal OriginDelivered, SalesInvoiceDeliveryStatus? OriginDeliveryStatus);
+
+    private static async Task<CancelSnapshot> CancelSnapshotAsync(NfeReturnScenario s, Guid returnKey)
+    {
+        var context = s.Sale.Db.Context;
+        var returnItemKeys = await context.SalesInvoicesItems.AsNoTracking()
+            .Where(i => i.SalesInvoiceKey == returnKey).Select(i => i.Key!.Value).ToListAsync();
+        var allocations = await context.SalesContractsAllocations.AsNoTracking()
+            .Where(a => returnItemKeys.Contains(a.SalesInvoiceItemKey)).ToListAsync();
+        var saleItem = await context.SalesInvoicesItems.AsNoTracking().SingleAsync(i => i.Key == s.SaleItemKey);
+        var sale = await context.SalesInvoices.AsNoTracking().SingleAsync(i => i.Key == s.Sale.InvoiceKey);
+
+        return new CancelSnapshot(saleItem.ReturnedQuantity, allocations.Count, allocations.Sum(a => a.Volume),
+            sale.InvoiceStatus, saleItem.DeliveredQuantity, saleItem.DeliveryStatus);
+    }
+
+    /// <summary>
+    /// Spec §6.5: a devolução do "Devolver" (venda sem carga) Confirmada com a nota pendente é cancelada pelas regras de
+    /// hoje — o que a confirmação moveu volta exatamente uma vez: o retrato antes de confirmar é o retrato depois de
+    /// cancelar (quantidade devolvida, linhas do ledger da devolução, situação e entrega da venda).
+    /// </summary>
+    [Theory]
+    [InlineData(NfeStatus.None, 10000)]
+    [InlineData(NfeStatus.Rejected, 10000)]
+    [InlineData(NfeStatus.None, 30000)]
+    public async Task Cancelling_a_confirmed_devolver_return_with_the_note_pending_reverts_balances_once(
+        NfeStatus nfe, int quantity)
+    {
+        var s = await SeedWithLedgerAsync();
+        var created = await NfeReturnTestSeed.CreateReturnAsync(s, quantity);
+        var beforeConfirm = await CancelSnapshotAsync(s, created.Key);
+        await NfeLoadRefusalTestSeed.ConfirmService(s.Sale.Db).ExecuteAsync(created.Key, "tester");
+        var confirmed = await s.Sale.Db.Context.SalesInvoices.SingleAsync(i => i.Key == created.Key);
+        confirmed.NfeStatus = nfe;
+        await s.Sale.Db.SaveChangesAsync();
+        var afterConfirm = await CancelSnapshotAsync(s, created.Key);
+        Assert.Equal((decimal)quantity, afterConfirm.ReturnedQuantity);
+        Assert.Equal(-(decimal)quantity, afterConfirm.AllocatedVolume);
+
+        await Cancel(s.Sale.Db).ExecuteAsync(created.Key, "tester");
+
+        s.Sale.Db.Context.ChangeTracker.Clear();
+        Assert.Equal(InvoiceStatus.Cancelled, (await ReturnAsync(s.Sale.Db, created.Key)).InvoiceStatus);
+        Assert.Equal(beforeConfirm, await CancelSnapshotAsync(s, created.Key));
+    }
 }

@@ -43,6 +43,9 @@ public class SalesInvoicesConfirmService(
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
+    public const string LegacyPendingRefusalMessage =
+        "Esta devolução pertence a uma recusa de carga pendente: transmita a NF-e para concluir a recusa ou cancele a recusa.";
+
     /// <summary>Tolerância de fechamento, a mesma casa decimal das quantidades.</summary>
     private const decimal Tolerance = 0.001m;
 
@@ -182,6 +185,18 @@ public class SalesInvoicesConfirmService(
 
             if (invoice.NfeStatus is NfeStatus.Denied or NfeStatus.Cancelled)
                 throw new DefaultException("A NF-e deste documento foi denegada ou cancelada: cancele o documento.");
+
+            // Recusa Pendente LEGADA (dois tempos, de antes da GAC-1226): segue só pelo código de sempre — conclui quando
+            // a NF-e autoriza (o retorno da SEFAZ chama esta confirmação com a NF-e Autorizada) ou é cancelada pelo
+            // "Cancelar recusa", que desfaria pelo cancelamento genérico uma devolução confirmada sem NF-e. A recusa
+            // nova nasce Concluída antes de confirmar as devoluções dela e não passa aqui.
+            if (invoice.NfeStatus != NfeStatus.Authorized &&
+                invoice.ShipmentLoadRefusalKey is { } refusalKey &&
+                await db.Context.ShipmentLoadRefusals.AsNoTracking()
+                    .AnyAsync(r => r.Key == refusalKey && r.Status == ShipmentLoadRefusalStatus.Pending))
+            {
+                throw new DefaultException(LegacyPendingRefusalMessage);
+            }
         }
 
         // Complemento de ICMS (spec 2026-10-18 S7): como a devolução própria, só confirma pela NF-e autorizada — o
