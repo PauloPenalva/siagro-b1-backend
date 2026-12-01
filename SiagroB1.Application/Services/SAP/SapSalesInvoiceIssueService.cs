@@ -401,7 +401,7 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
     /// Nota pelo <c>draftKey</c> na tabela do tipo (<c>OINV</c> para a venda, <c>ORIN</c> para a devolução); sem a
     /// leitura (STANDALONE, testes antigos), nada.
     /// </summary>
-    private async Task<SapDocumentResult?> FindByDraftKeyAsync(SalesInvoice invoice, int draftEntry)
+    internal async Task<SapDocumentResult?> FindByDraftKeyAsync(SalesInvoice invoice, int draftEntry)
     {
         if (draftKeyLookup is null)
             return null;

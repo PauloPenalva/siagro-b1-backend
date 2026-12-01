@@ -363,6 +363,22 @@ public class SapDraftOrphanCleanerTests
 
         public Task<SapDraftState> GetDraftStateAsync(int draftEntry, CancellationToken ct = default) =>
             throw new InvalidOperationException("a limpeza não lê a situação do esboço pelo DocEntry");
+
+        // Só a nota de saída (os testes da limpeza da devolução usam o falso comum).
+        public Task<SapDocumentResult?> FindDraftByReferenceAsync(
+            string reference, string? cardCode, SapMarketingDocument document, CancellationToken ct = default) =>
+            document == SapMarketingDocument.Invoice
+                ? FindDraftByReferenceAsync(reference, cardCode, ct)
+                : throw new InvalidOperationException("estes testes da limpeza só têm nota de saída");
+
+        public Task<SapDocumentResult?> FindDocumentByReferenceAsync(
+            SapMarketingDocument document, string reference, string? cardCode, CancellationToken ct = default) =>
+            document == SapMarketingDocument.Invoice
+                ? FindInvoiceByReferenceAsync(reference, cardCode, ct)
+                : throw new InvalidOperationException("estes testes da limpeza só têm nota de saída");
+
+        public Task CancelDocumentAsync(SapMarketingDocument document, int docEntry, CancellationToken ct = default) =>
+            throw new InvalidOperationException("a limpeza nunca cancela nota");
     }
 
     [Fact]

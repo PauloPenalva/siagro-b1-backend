@@ -1176,21 +1176,13 @@ public class SapInvoiceSyncService(
             {
                 // A trava do documento (a do Transmitir e do cancelamento pelo Siagro): cancelar por dois caminhos ao
                 // mesmo tempo devolveria o saldo duas vezes. Ocupada: fica para a próxima rodada.
-                var emission = sp.GetService<NfeNumberReservationService>();
-                IAsyncDisposable? emissionLock = null;
-                if (emission is not null)
+                var (acquired, emissionLock) = await TryLockDocumentAsync(sp, item.Key);
+                if (!acquired)
                 {
-                    try
-                    {
-                        emissionLock = await emission.AcquireEmissionLockAsync(item.Key);
-                    }
-                    catch (DefaultException)
-                    {
-                        logger.LogInformation(
-                            "Nota do documento de saída {Key} cancelada no SAP, mas o documento está em uso por outra operação; fica para a próxima rodada.",
-                            item.Key);
-                        return;
-                    }
+                    logger.LogInformation(
+                        "Nota do documento de saída {Key} cancelada no SAP, mas o documento está em uso por outra operação; fica para a próxima rodada.",
+                        item.Key);
+                    return;
                 }
 
                 await using var _ = emissionLock;
@@ -1237,21 +1229,13 @@ public class SapInvoiceSyncService(
             await RunInCompanyScopeAsync(async sp =>
             {
                 // A trava do documento (Transmitir, Informar, cancelamento pelo Siagro): ocupada, fica para a próxima rodada.
-                var emission = sp.GetService<NfeNumberReservationService>();
-                IAsyncDisposable? emissionLock = null;
-                if (emission is not null)
+                var (acquired, emissionLock) = await TryLockDocumentAsync(sp, item.Key);
+                if (!acquired)
                 {
-                    try
-                    {
-                        emissionLock = await emission.AcquireEmissionLockAsync(item.Key);
-                    }
-                    catch (DefaultException)
-                    {
-                        logger.LogInformation(
-                            "Nota de crédito da devolução {Key} cancelada no SAP, mas o documento está em uso por outra operação; fica para a próxima rodada.",
-                            item.Key);
-                        return;
-                    }
+                    logger.LogInformation(
+                        "Nota de crédito da devolução {Key} cancelada no SAP, mas o documento está em uso por outra operação; fica para a próxima rodada.",
+                        item.Key);
+                    return;
                 }
 
                 await using var _ = emissionLock;
@@ -1293,8 +1277,57 @@ public class SapInvoiceSyncService(
             return;
         }
 
-        if (item.PendingReason != IncompleteCustomerNoteMessage)
-            await MarkCancelPendingAsync(item.Key, IncompleteCustomerNoteMessage, ct);
+        if (item.PendingReason == IncompleteCustomerNoteMessage)
+            return;
+
+        // Com a trava do documento (revisão final B-M2): um "Informar" em andamento a segura e pode estar gravando a nota
+        // agora. Ocupada: fica para a próxima rodada. Sob a trava, a devolução é relida: já informada (ou com outra nota
+        // de crédito), nada a marcar.
+        await RunInCompanyScopeAsync(async sp =>
+        {
+            var (acquired, emissionLock) = await TryLockDocumentAsync(sp, item.Key);
+            if (!acquired)
+            {
+                logger.LogInformation(
+                    "Nota do cliente da devolução {Key} lançada no SAP sem a nota no Siagro, mas o documento está em uso por outra operação; fica para a próxima rodada.",
+                    item.Key);
+                return;
+            }
+
+            await using var _ = emissionLock;
+
+            var db = sp.GetRequiredService<AppDbContext>();
+            var current = await db.SalesInvoices.AsNoTracking()
+                .Where(x => x.Key == item.Key)
+                .Select(x => new { x.TaxDocumentIssuedByThirdParty, x.SapDocEntry })
+                .FirstOrDefaultAsync(ct);
+            if (current is null || current.TaxDocumentIssuedByThirdParty || current.SapDocEntry != item.DocEntry)
+                return;
+
+            await MarkCancelPendingAsync(db, item.Key, IncompleteCustomerNoteMessage, ct);
+        });
+    }
+
+    /// <summary>
+    /// A trava do documento (a mesma do Transmitir, do Informar e do cancelamento pelo Siagro) para a sincronização.
+    /// Ocupada: <c>Acquired = false</c>, e quem chama deixa o documento para a próxima rodada. Sem o serviço de trava no
+    /// escopo (testes antigos), segue sem ela.
+    /// </summary>
+    private static async Task<(bool Acquired, IAsyncDisposable? Lock)> TryLockDocumentAsync(IServiceProvider sp, Guid key)
+    {
+        var emission = sp.GetService<NfeNumberReservationService>();
+        if (emission is null)
+            return (true, null);
+
+        try
+        {
+            return (true, await emission.AcquireEmissionLockAsync(key));
+        }
+        catch (DefaultException)
+        {
+            // A trava devolve DefaultException só quando já está tomada por outra requisição.
+            return (false, null);
+        }
     }
 
     /// <summary>
@@ -1326,20 +1359,12 @@ public class SapInvoiceSyncService(
         {
             // A trava de emissão do "Transmitir": durante a efetivação o esboço já fechou e a nota ainda não é achada
             // pela referência — sem a trava, isso seria lido como "esboço sumiu". Ocupada: fica para a próxima rodada.
-            var emission = sp.GetService<NfeNumberReservationService>();
-            IAsyncDisposable? emissionLock = null;
-            if (emission is not null)
+            var (acquired, emissionLock) = await TryLockDocumentAsync(sp, item.Key);
+            if (!acquired)
             {
-                try
-                {
-                    emissionLock = await emission.AcquireEmissionLockAsync(item.Key);
-                }
-                catch (DefaultException)
-                {
-                    if (interactive)
-                        throw new DefaultException(SapSalesInvoiceDraftService.TransmittingMessage);
-                    return;
-                }
+                if (interactive)
+                    throw new DefaultException(SapSalesInvoiceDraftService.TransmittingMessage);
+                return;
             }
 
             await using var _ = emissionLock;

@@ -204,7 +204,8 @@ public sealed class SapSalesReturnCancelServiceTests : IDisposable
             var uow = sp.GetRequiredService<UnitOfWork>();
             var draft = DraftService(uow);
             return NfeLoadRefusalTestSeed.CancelService(uow, NfeLoadRefusalTestSeed.Complete(uow),
-                NfeLoadRefusalTestSeed.Reopen(uow, "SAPB1", erpDraft: draft), erpDraft: draft);
+                NfeLoadRefusalTestSeed.Reopen(uow, "SAPB1", erpDraft: draft), erpDraft: draft,
+                transaction: _realRollback ? new SnapshotRollbackUnitOfWork(uow, RollbackPointAsync) : null);
         });
         // Intervalo da espera pela SEFAZ: registrado, nunca esperado.
         services.AddScoped(sp => ActivatorUtilities.CreateInstance<SapSalesInvoiceCancelService>(sp,
@@ -435,6 +436,120 @@ public sealed class SapSalesReturnCancelServiceTests : IDisposable
         Assert.Equal(afterRefusal, await SnapshotAsync());
     }
 
+    /// <summary>Com <c>true</c>, a transação do cancelamento do documento desfaz de verdade o que gravou (ver
+    /// <see cref="SnapshotRollbackUnitOfWork"/>).</summary>
+    private bool _realRollback;
+
+    /// <summary>
+    /// O InMemory ignora transação: o que o cancelamento gravou antes da falha ficaria. Este é o rollback do SQL Server
+    /// para os testes: no Begin guarda as linhas de todas as tabelas; no Rollback devolve o banco a elas (linhas novas saem,
+    /// linhas alteradas voltam). Os pedidos ao SAP ficam de fora — gravam por escopo próprio e sobrevivem ao rollback.
+    /// </summary>
+    private sealed class SnapshotRollbackUnitOfWork(UnitOfWork inner, Func<Task<Func<Task>>> rollbackPoint) : IUnitOfWork
+    {
+        private Func<Task>? _restore;
+        public AppDbContext Context => inner.Context;
+
+        public async Task BeginTransactionAsync()
+        {
+            _restore = await rollbackPoint();
+            await inner.BeginTransactionAsync();
+        }
+
+        public Task CommitAsync() => inner.CommitAsync();
+
+        public async Task RollbackAsync()
+        {
+            await inner.RollbackAsync();
+            if (_restore is not null) await _restore();
+        }
+
+        public Task SaveChangesAsync() => inner.SaveChangesAsync();
+    }
+
+    private async Task<Func<Task>> RollbackPointAsync()
+    {
+        await using var db = new AppDbContext(TestDb.Options(_s.DatabaseName));
+        var saved = new List<(Microsoft.EntityFrameworkCore.Metadata.IEntityType Type, List<object> Rows)>();
+        foreach (var type in db.Model.GetEntityTypes().Where(t => !t.IsOwned() && t.BaseType is null && !t.HasSharedClrType
+                                                                 && t.ClrType != typeof(SapDocumentRequest)))
+            saved.Add((type, await RowsAsync(db, type.ClrType)));
+
+        return async () =>
+        {
+            await using var restore = new AppDbContext(TestDb.Options(_s.DatabaseName));
+            foreach (var (type, rows) in saved)
+            {
+                var key = type.FindPrimaryKey()!.Properties;
+                object[] KeyOf(object row) => key.Select(p => p.PropertyInfo!.GetValue(row)!).ToArray();
+                var before = rows.ToDictionary(r => string.Join("|", KeyOf(r)));
+                foreach (var current in await RowsAsync(restore, type.ClrType, tracked: true))
+                {
+                    if (before.TryGetValue(string.Join("|", KeyOf(current)), out var original))
+                        restore.Entry(current).CurrentValues.SetValues(original);
+                    else
+                        restore.Remove(current);
+                }
+            }
+
+            await restore.SaveChangesAsync();
+        };
+    }
+
+    private static async Task<List<object>> RowsAsync(AppDbContext db, Type clrType, bool tracked = false)
+    {
+        var set = (IQueryable<object>)typeof(DbContext).GetMethod(nameof(DbContext.Set), Type.EmptyTypes)!
+            .MakeGenericMethod(clrType).Invoke(db, null)!;
+        return tracked ? await set.ToListAsync() : await set.AsNoTracking().ToListAsync();
+    }
+
+    /// <summary>
+    /// Revisão final B-I3 (decisão D3): o passo final, DEPOIS de o SAP já ter cancelado a nota de crédito, cria o esboço da
+    /// substituta; a falha dessa criação desfaz o cancelamento do documento e vira pendência — sem cancelar a nota de
+    /// crédito de novo. A nova tentativa conclui com o mesmo retrato do caminho feliz e a nota cancelada uma vez só.
+    /// </summary>
+    [Fact]
+    public async Task Replacement_draft_failing_after_sap_cancelled_the_credit_memo_leaves_a_pendency_and_the_retry_finishes_once()
+    {
+        var ret = await AuthorizedReturnAsync(RefusalDestination.Transshipment);
+        var afterRefusal = await SnapshotAsync();
+        _realRollback = true;
+        _api.Answer(Cancelled);
+        _sap.FailCreateWith = new DefaultException("O SAP recusou: depósito bloqueado.");
+        _sap.FailCreateOnAttempt = 2; // a 1ª foi o esboço da devolução, na recusa
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => CancelAsync(ret.Key));
+
+        Assert.Equal(SapSalesInvoiceCancelService.DocumentRefusedPrefix + "O SAP recusou: depósito bloqueado.", ex.Message);
+        Assert.Equal([CreditMemoEntry], _sap.CancelledCreditMemos);
+        var held = await ReturnAsync(ret.Key);
+        Assert.Equal(InvoiceStatus.Confirmed, held.InvoiceStatus);
+        Assert.True(held.SapCancelPending);
+        Assert.Equal("O SAP recusou: depósito bloqueado.", held.SapCancelPendingReason);
+        Assert.Equal(afterRefusal, await SnapshotAsync());
+        await using (var db = new AppDbContext(TestDb.Options(_s.DatabaseName)))
+            Assert.Single(await db.SalesInvoices.AsNoTracking().Where(i => i.InvoiceType == SalesInvoiceType.Return).ToListAsync());
+        Assert.Equal(SapRequestStatus.Succeeded, Assert.Single(await RequestsAsync(SapRequestOperation.CancelInvoice)).Status);
+
+        _sap.FailCreateWith = null;
+        await CancelAsync(ret.Key, "");
+
+        Assert.Equal([CreditMemoEntry], _sap.CancelledCreditMemos);
+        Assert.Single(_api.CancellationRequests);
+        Assert.Single(await RequestsAsync(SapRequestOperation.CancelInvoice));
+        await using var after = new AppDbContext(TestDb.Options(_s.DatabaseName));
+        var returns = await after.SalesInvoices.AsNoTracking().Where(i => i.InvoiceType == SalesInvoiceType.Return).ToListAsync();
+        var cancelled = returns.Single(r => r.Key == ret.Key);
+        Assert.Equal(InvoiceStatus.Cancelled, cancelled.InvoiceStatus);
+        Assert.False(cancelled.SapCancelPending);
+        var replacement = returns.Single(r => r.Key != ret.Key);
+        Assert.Equal(InvoiceStatus.Confirmed, replacement.InvoiceStatus);
+        Assert.True(SalesReturnTaxDocument.IsPending(replacement));
+        Assert.NotNull(replacement.SapDraftEntry);
+        // Mesmo retrato do caminho feliz com o físico movido: os saldos de depois da recusa, nada voltou duas vezes.
+        Assert.Equal(afterRefusal, await SnapshotAsync());
+    }
+
     [Fact]
     public async Task Credit_memo_already_cancelled_in_sap_counts_as_success()
     {
@@ -524,6 +639,29 @@ public sealed class SapSalesReturnCancelServiceTests : IDisposable
         var ex = await Assert.ThrowsAsync<DefaultException>(() => CancelAsync(ret.Key));
 
         Assert.Equal(SapSalesInvoiceCancelService.PendingReturnMessage, ex.Message);
+        await AssertNothingCalledAsync();
+        Assert.Equal(before, await SnapshotAsync());
+    }
+
+    /// <summary>
+    /// Revisão final B-M1: NF-e própria rejeitada com a nota de crédito viva no SAP. O "Cancelar" do documento recusa
+    /// documento com nota no SAP, então o texto não pode mandar para lá: a saída é cancelar a nota de crédito no SAP.
+    /// </summary>
+    [Fact]
+    public async Task Rejected_own_note_with_the_credit_memo_alive_says_to_cancel_the_credit_memo_in_sap()
+    {
+        var ret = await AuthorizedReturnAsync();
+        await UpdateReturnAsync(ret.Key, r =>
+        {
+            r.NfeStatus = NfeStatus.Rejected;
+            r.NfeStatusReason = "Rejeição: duplicidade";
+        });
+        var before = await SnapshotAsync();
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => CancelAsync(ret.Key));
+
+        Assert.Equal(SapSalesInvoiceCancelService.RejectedReturnWithCreditMemoMessage, ex.Message);
+        Assert.Contains("cancele a nota de crédito no SAP", ex.Message);
         await AssertNothingCalledAsync();
         Assert.Equal(before, await SnapshotAsync());
     }

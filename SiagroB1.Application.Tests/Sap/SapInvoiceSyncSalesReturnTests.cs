@@ -444,6 +444,31 @@ public sealed class SapInvoiceSyncSalesReturnTests : IDisposable
         Assert.False(saved.TaxDocumentIssuedByThirdParty);
     }
 
+    /// <summary>
+    /// Revisão final B-M2: "informe a nota novamente" só é marcada com a trava do documento — um "Informar" em andamento
+    /// (que a segura) pode estar gravando a nota agora. Ocupada: fica para a próxima rodada.
+    /// </summary>
+    [Fact]
+    public async Task Customer_note_pendency_waits_for_the_next_round_while_an_inform_holds_the_document_lock()
+    {
+        var ret = await RefusedReturnAsync();
+        await LinkCustomerNoteAsync(ret.Key, informed: false);
+        _emission.EmissionBusy = true;
+        var attempts = _emission.LockAttempts;
+
+        await Sync(new CountingFiscal()).ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReturnAsync(ret.Key);
+        Assert.True(_emission.LockAttempts > attempts);
+        Assert.False(saved.SapCancelPending);
+        Assert.Null(saved.SapCancelPendingReason);
+
+        _emission.EmissionBusy = false;
+        await Sync(new CountingFiscal()).ExecuteAsync(CancellationToken.None, force: true); // a rodada seguinte
+
+        Assert.Equal(SapInvoiceSyncService.IncompleteCustomerNoteMessage, (await ReturnAsync(ret.Key)).SapCancelPendingReason);
+    }
+
     // ---------------------------------------------------------------- 2b: situação da NF-e da nota de crédito própria
 
     private const string CreditMemoKey = "35261111735975000265550010001982401540468919"; // NF 198240 série 1

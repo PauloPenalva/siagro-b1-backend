@@ -781,6 +781,23 @@ public class SapInvoiceSyncIssuedDocumentsTests
 
         public Task<SapDraftState> GetDraftStateAsync(int draftEntry, CancellationToken ct = default) =>
             inner.GetDraftStateAsync(draftEntry, ct);
+
+        public Task<SapDocumentResult?> FindDraftByReferenceAsync(
+            string reference, string? cardCode, SapMarketingDocument document, CancellationToken ct = default) =>
+            document == SapMarketingDocument.Invoice
+                ? FindDraftByReferenceAsync(reference, cardCode, ct)
+                : inner.FindDraftByReferenceAsync(reference, cardCode, document, ct);
+
+        public Task<SapDocumentResult?> FindDocumentByReferenceAsync(
+            SapMarketingDocument document, string reference, string? cardCode, CancellationToken ct = default) =>
+            document == SapMarketingDocument.Invoice
+                ? FindInvoiceByReferenceAsync(reference, cardCode, ct)
+                : inner.FindDocumentByReferenceAsync(document, reference, cardCode, ct);
+
+        public Task CancelDocumentAsync(SapMarketingDocument document, int docEntry, CancellationToken ct = default) =>
+            document == SapMarketingDocument.Invoice
+                ? CancelInvoiceAsync(docEntry, ct)
+                : inner.CancelDocumentAsync(document, docEntry, ct);
     }
 
     [Fact]

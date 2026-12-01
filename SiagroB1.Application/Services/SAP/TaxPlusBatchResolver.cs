@@ -21,8 +21,6 @@ public record TaxPlusInvoiceProbe(int DocEntry, int? BranchId, string? CardCode,
 /// </summary>
 public class TaxPlusBatchResolver(ILogger<TaxPlusBatchResolver>? logger = null)
 {
-    public const int SalesInvoiceDocType = 13;
-
     private readonly ILogger _logger = logger ?? NullLogger<TaxPlusBatchResolver>.Instance;
 
     private readonly ConcurrentDictionary<int, string> _issuerByBranch = new();

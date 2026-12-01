@@ -115,6 +115,14 @@ public class SapSalesInvoiceCancelService(
     public const string PendingReturnMessage =
         "Esta devolução está com a nota pendente: o Cancelar do documento a cancela sem passar pelo TaxPlus.";
 
+    /// <summary>
+    /// NF-e própria da devolução rejeitada com a nota de crédito viva no SAP (revisão final B-M1): o "Cancelar" do documento
+    /// recusa documento com nota no SAP; quem desfaz é o cancelamento da nota de crédito no SAP, que a sincronização acompanha.
+    /// </summary>
+    public const string RejectedReturnWithCreditMemoMessage =
+        "A NF-e própria desta devolução foi rejeitada e a nota de crédito existe no SAP: cancele a nota de crédito no SAP " +
+        "e o Siagro acompanha.";
+
     /// <summary>Devolução marcada que não está Confirmada: a máquina só cancela a nota de crédito da devolução confirmada.</summary>
     public const string UnconfirmedReturnMessage = "Só a devolução confirmada tem a nota de crédito cancelada pelo Siagro.";
 
@@ -722,7 +730,7 @@ public class SapSalesInvoiceCancelService(
         if (invoice.InvoiceStatus != InvoiceStatus.Confirmed)
             throw new DefaultException(UnconfirmedReturnMessage);
         if (SalesReturnTaxDocument.IsPending(invoice))
-            throw new DefaultException(PendingReturnMessage);
+            throw new DefaultException(invoice.SapDocEntry is null ? PendingReturnMessage : RejectedReturnWithCreditMemoMessage);
     }
 
     private static void Touch(SalesInvoice invoice, string userName)

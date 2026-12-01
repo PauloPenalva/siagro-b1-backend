@@ -153,4 +153,17 @@ public class SapMarketingDocumentKindTests
         Assert.Equal("CreditNotes(12)/Cancel", B1SLayerServiceLayerClient.CancelResource(SapMarketingDocument.CreditMemo, 12));
         Assert.Equal("Invoices(12)/Cancel", B1SLayerServiceLayerClient.CancelResource(SapMarketingDocument.Invoice, 12));
     }
+
+    /// <summary>
+    /// Revisão final B-M6: nenhum membro da Service Layer tem implementação padrão — a de antes lançava
+    /// NotSupportedException para a nota de crédito em qualquer implementação que esquecesse de sobrescrever.
+    /// </summary>
+    [Fact]
+    public void Service_layer_contract_has_no_default_implementation()
+    {
+        var withBody = typeof(SiagroB1.Domain.Interfaces.ISapServiceLayerClient).GetMethods()
+            .Where(m => !m.IsAbstract).Select(m => m.Name).ToList();
+
+        Assert.Empty(withBody);
+    }
 }

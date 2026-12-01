@@ -162,13 +162,15 @@ public class SapSalesReturnTaxDocumentService(IUnitOfWork db, ISapServiceLayerCl
     }
 
     /// <summary>
-    /// <c>SapDocEntry</c> já gravado: aceita só a nota de crédito do esboço EXTERNO atual, achada pela referência dele,
-    /// com o mesmo DocEntry e o número/série digitados. Qualquer outra coisa (a NF-e própria transmitida) recusa.
+    /// <c>SapDocEntry</c> já gravado: aceita só a nota de crédito do esboço EXTERNO atual, achada pela referência dele ou,
+    /// com o <c>Comments</c> editado no SAP, pelo <c>ORIN.draftKey</c> do esboço (revisão final B-M4, como o resto do
+    /// código), com o mesmo DocEntry e o número/série digitados. Qualquer outra coisa (a NF-e própria transmitida) recusa.
     /// </summary>
     private async Task EnsureOwnCreditMemoAsync(SalesInvoice invoice, InformTaxDocumentRequest request, int docEntry)
     {
-        var reference = invoice.SapDraftEntry is { } draft
-            ? await log.FindDraftReferenceAsync(invoice.Key, draft, SapRequestDocumentType.SalesReturn)
+        var draft = invoice.SapDraftEntry;
+        var reference = draft is not null
+            ? await log.FindDraftReferenceAsync(invoice.Key, draft.Value, SapRequestDocumentType.SalesReturn)
             : null;
         if (!SapDocumentRequestLog.IsExternalReference(reference))
             throw new DefaultException(SapSalesInvoiceDraftService.ConvertedInvoiceExistsMessage);
@@ -176,7 +178,8 @@ public class SapSalesReturnTaxDocumentService(IUnitOfWork db, ISapServiceLayerCl
         SapDocumentResult? found;
         try
         {
-            found = await sap.FindDocumentByReferenceAsync(SapMarketingDocument.CreditMemo, reference!, invoice.CardCode);
+            found = await sap.FindDocumentByReferenceAsync(SapMarketingDocument.CreditMemo, reference!, invoice.CardCode)
+                    ?? await issue.FindByDraftKeyAsync(invoice, draft!.Value);
         }
         catch (Exception e)
         {

@@ -298,6 +298,86 @@ public sealed partial class SapSalesReturnTaxDocumentServiceTests
         await AssertOwnCreditMemoStoredAsync(ret.Key, lateDraft, EarlierDay);
     }
 
+    // ---------------------------------------------------------------- "Informar": reinformação com o Comments editado (B-M4)
+
+    [Fact]
+    public async Task Informing_again_finds_the_booked_credit_memo_by_draft_key_when_the_comments_were_edited_in_sap()
+    {
+        var ret = await ConfirmedReturnAsync();
+        _sap.CreditMemoAfterConvert = CustomerCreditMemo();
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            Inform(new FailingSaveUnitOfWork(_s.Db, SavingInformedNote)).InformAsync(Request(ret.Key), "tester"));
+        Assert.Equal(CreditMemoEntry, (await ReloadAsync(ret.Key)).SapDocEntry);
+
+        // Alguém editou o Comments da nota de crédito no SAP: a referência não a acha mais; a ORIN.draftKey acha.
+        _sap.CreditMemoByReference = null;
+        _withDraftKey = true;
+        _sapErp.SapCreditMemos.Add(new SapCreditMemo
+        {
+            DocEntry = CreditMemoEntry, DocNum = 7001, DraftKey = BasedDraftEntry + 1, BPLId = 1, DocTotal = Returned * Price,
+            Serial = 175245, SeriesStr = "7", Canceled = "N",
+        });
+        await _sapErp.SaveChangesAsync();
+
+        await Inform().InformAsync(Request(ret.Key), "tester");
+
+        var done = await ReloadAsync(ret.Key);
+        Assert.True(done.TaxDocumentIssuedByThirdParty);
+        Assert.Equal(CreditMemoEntry, done.SapDocEntry);
+        Assert.Single(_sap.ConvertedDrafts);
+        Assert.Equal(2, _sap.CreatedDrafts.Count);
+        AssertNeverTwoLiveDrafts();
+    }
+
+    [Fact]
+    public async Task Informing_again_with_another_number_is_refused_when_the_credit_memo_is_found_by_draft_key()
+    {
+        var ret = await ConfirmedReturnAsync();
+        _sap.CreditMemoAfterConvert = CustomerCreditMemo();
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            Inform(new FailingSaveUnitOfWork(_s.Db, SavingInformedNote)).InformAsync(Request(ret.Key), "tester"));
+        _sap.CreditMemoByReference = null;
+        _withDraftKey = true;
+        _sapErp.SapCreditMemos.Add(new SapCreditMemo
+        {
+            DocEntry = CreditMemoEntry, DocNum = 7001, DraftKey = BasedDraftEntry + 1, BPLId = 1, DocTotal = Returned * Price,
+            Serial = 175245, SeriesStr = "7", Canceled = "N",
+        });
+        await _sapErp.SaveChangesAsync();
+
+        await AssertRefusedAsync(ret.Key, string.Format(SapSalesReturnTaxDocumentService.CreditMemoMismatchMessage, 175245, "7"),
+            Request(ret.Key, number: "175246"));
+    }
+
+    // ---------------------------------------------------------------- pendência do esboço sumido (B-M5)
+
+    [Fact]
+    public async Task Inform_that_zeroes_the_vanished_draft_pointer_and_then_fails_drops_the_vanished_draft_pendency()
+    {
+        var ret = await ConfirmedReturnAsync();
+        _s.Db.Context.ChangeTracker.Clear();
+        await using (var db = new AppDbContext(TestDb.Options(_s.DatabaseName)))
+        {
+            var stored = await db.SalesInvoices.SingleAsync(i => i.Key == ret.Key);
+            stored.SapCancelPending = true;
+            stored.SapCancelPendingReason = SapInvoiceSyncService.ReturnVanishedDraftMessage;
+            stored.SapCancelDetectedAt = new DateTime(2026, 10, 5, 8, 0, 0);
+            await db.SaveChangesAsync();
+        }
+        _sap.DraftStates[BasedDraftEntry] = SapDraftState.NotFound;
+        _sap.FailCreateWith = new DefaultException("O SAP recusou: série inválida.");
+
+        var saved = await AssertRefusedAsync(ret.Key,
+            "O SAP recusou: série inválida." + SapSalesReturnTaxDocumentService.BasedDraftNotRestoredSuffix);
+
+        // O esboço de que a pendência falava saiu da devolução: a pendência não fica velha.
+        Assert.Null(saved.SapDraftEntry);
+        Assert.False(saved.SapCancelPending);
+        Assert.Null(saved.SapCancelPendingReason);
+        Assert.Null(saved.SapCancelDetectedAt);
+        Assert.Empty(_sap.DeletedDrafts);
+    }
+
     // ---------------------------------------------------------------- "Informar": datas do esboço externo (D1)
 
     [Fact]
