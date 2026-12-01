@@ -18,7 +18,8 @@ namespace SiagroB1.Infra.Queries;
 public static class SalesReturnAutoNetting
 {
     /// <param name="SettlementKey">A ponta do título da devolução (estorná-la estorna o par).</param>
-    public sealed record Line(Guid SettlementKey, Guid ReturnTitleKey, decimal Amount);
+    /// <param name="FirmKey">O firme da venda, a outra ponta.</param>
+    public sealed record Line(Guid SettlementKey, Guid ReturnTitleKey, decimal Amount, Guid FirmKey);
 
     /// <summary>Pontas vivas da compensação automática nos títulos ativos de devolução do documento.</summary>
     public static async Task<List<Line>> LiveAsync(AppDbContext context, Guid salesInvoiceKey)
@@ -62,8 +63,56 @@ public static class SalesReturnAutoNetting
                         && originOf.TryGetValue(title.LineKey, out var originLine)
                         && firm.LineKey == originLine
                         && firm.SalesContractKey == title.SalesContractKey)
-            .Select(n => new Line(n.Key, n.FinancialDocumentKey, n.Amount))
+            .Select(n => new Line(n.Key, n.FinancialDocumentKey, n.Amount, n.Related))
             .ToList();
+    }
+
+    /// <summary>Firme da venda que impede desfazer a compensação (decisão do usuário, 01/12/2026).</summary>
+    /// <param name="ProvisionalCode">Preenchido: o firme está composto neste provisório. Nulo: tem baixa financeira real.</param>
+    public sealed record FirmBlocker(string FirmCode, string? ProvisionalCode);
+
+    /// <summary>
+    /// Rodada residual 2 (Q1/Q2), decisão do usuário de 01/12/2026: o firme da venda que é a outra ponta da compensação
+    /// automática da devolução não pode estar COMPOSTO num provisório nem ter BAIXA FINANCEIRA real viva — parcial ou
+    /// total: recebimento, dação, compensação com outro título, qualquer baixa não estornada que não seja a compensação
+    /// com um título de devolução da MESMA venda (desta ou de outra devolução). Composição vence (é a primeira a desfazer).
+    /// Nulo: pode desfazer.
+    /// </summary>
+    public static async Task<FirmBlocker?> FirmBlockerAsync(AppDbContext context, Guid salesInvoiceKey)
+    {
+        foreach (var firmKey in (await LiveAsync(context, salesInvoiceKey)).Select(l => l.FirmKey).Distinct())
+        {
+            var firm = await context.FinancialDocuments.AsNoTracking()
+                .Where(d => d.Key == firmKey)
+                .Select(d => new { d.Code, d.SalesInvoiceKey })
+                .FirstAsync();
+
+            if (PurchaseFirmPayableRules.ProvisionalOf(context, firmKey) is { } provisionalKey)
+            {
+                var provisionalCode = await context.FinancialDocuments.AsNoTracking()
+                    .Where(d => d.Key == provisionalKey).Select(d => d.Code).FirstOrDefaultAsync();
+                return new FirmBlocker(firm.Code, provisionalCode);
+            }
+
+            // Títulos de devolução da mesma venda: a compensação com eles não é baixa para esta regra.
+            var sameSaleReturns = context.FinancialDocuments
+                .Where(d => d.Nature == FinancialDocumentNature.SalesReturn &&
+                            d.OriginType == FinancialDocumentOrigin.SalesInvoice &&
+                            context.SalesInvoices.Any(i => i.Key == d.SalesInvoiceKey &&
+                                                           i.SalesInvoiceOriginKey == firm.SalesInvoiceKey))
+                .Select(d => d.Key);
+
+            var realSettlement = await context.FinancialSettlements.AsNoTracking()
+                .AnyAsync(x => x.FinancialDocumentKey == firmKey && x.Origin != FinancialSettlementOrigin.Reversal &&
+                               x.Amount != 0m &&
+                               !context.FinancialSettlements.Any(r => r.ReversedSettlementKey == x.Key) &&
+                               !(x.Origin == FinancialSettlementOrigin.Netting && x.RelatedDocumentKey != null &&
+                                 sameSaleReturns.Contains(x.RelatedDocumentKey.Value)));
+            if (realSettlement)
+                return new FirmBlocker(firm.Code, null);
+        }
+
+        return null;
     }
 
     /// <summary>Valor vivo da compensação automática por título de devolução do documento (para descontar da baixa).</summary>

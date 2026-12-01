@@ -371,6 +371,15 @@ public class SalesInvoicesCancelService(
         await InvoiceSettledFinancialGuard.EnsureSalesHasNoSettlementAsync(db.Context, invoice.Key, invoice.InvoiceNumber,
             exemptReturnAutoNetting: true);
 
+        // Decisão do usuário (01/12/2026, rodada residual 2): o firme da venda, a outra ponta da compensação automática,
+        // não pode estar composto nem ter baixa real — recusa aqui, no ensaio de todo caminho (antes de SEFAZ/TaxPlus/SAP)
+        // e de novo no passo final.
+        if (invoice.InvoiceType == SalesInvoiceType.Return &&
+            await SalesReturnAutoNetting.FirmBlockerAsync(db.Context, invoice.Key) is { } blocker)
+            throw new DefaultException(blocker.ProvisionalCode is { } provisional
+                ? $"O título {blocker.FirmCode} da venda está composto no título {provisional}: desfaça a composição antes de cancelar a devolução {invoice.InvoiceNumber}."
+                : $"O título {blocker.FirmCode} da venda possui baixa financeira: estorne a baixa antes de cancelar a devolução {invoice.InvoiceNumber}.");
+
         // A devolução com NF-e confirmada só sai pelo cancelamento da NF-e — que é justamente o caminho afterNfe.
         if (invoice.InvoiceType == SalesInvoiceType.Return && invoice.InvoiceStatus == InvoiceStatus.Confirmed
             && !invoice.IsNfeReturn)

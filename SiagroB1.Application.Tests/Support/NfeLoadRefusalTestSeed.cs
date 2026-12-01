@@ -1,3 +1,4 @@
+using SiagroB1.Application.Services.Financials;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using SiagroB1.Application.Services;
@@ -160,7 +161,8 @@ public static class NfeLoadRefusalTestSeed
     /// do modo, como no container.</param>
     public static SalesInvoicesConfirmService ConfirmService(
         IUnitOfWork db, ShipmentLoadRefusalCompleteService? complete = null, string erp = "STANDALONE",
-        IAccountingPostingService? accounting = null, ISalesInvoiceErpDraft? erpDraft = null) =>
+        IAccountingPostingService? accounting = null, ISalesInvoiceErpDraft? erpDraft = null,
+        FinancialDocumentsSalesFirmSyncService? salesFirmSync = null) =>
         new(db,
             new SalesShipmentReleasesRecalculateShippedService(db.Context),
             new SalesContractsAllocationCreateService(db, new SalesContractsFixedVolumeService(db.Context)),
@@ -172,6 +174,7 @@ public static class NfeLoadRefusalTestSeed
             new FakeStringLocalizer<Resource>(),
             TaxTestServices.Gate(db, erp),
             complete,
+            salesFirmSync: salesFirmSync,
             accounting: accounting,
             issuanceGate: erpDraft is null ? null : TaxTestServices.IssuanceGate(db, erp),
             erpDraft: erpDraft);
@@ -185,10 +188,11 @@ public static class NfeLoadRefusalTestSeed
     /// padrão, <paramref name="db"/>.</param>
     /// <param name="erpDraft">Esboço no ERP (GAC-1226 §7.1), entregue à recusa e à confirmação, como no container.</param>
     public static ShipmentLoadsRefuseService RefuseService(UnitOfWork db, string erp = "STANDALONE",
-        IUnitOfWork? transaction = null, ISalesInvoiceErpDraft? erpDraft = null) =>
+        IUnitOfWork? transaction = null, ISalesInvoiceErpDraft? erpDraft = null,
+        FinancialDocumentsSalesFirmSyncService? salesFirmSync = null) =>
         new(transaction ?? db,
             Create(db, erp),
-            ConfirmService(db, Complete(db), erp, erpDraft: erpDraft),
+            ConfirmService(db, Complete(db), erp, erpDraft: erpDraft, salesFirmSync: salesFirmSync),
             Effects(db),
             new ShipmentLoadsMovementLogService(db.Context),
             Warehouses(),
@@ -271,13 +275,15 @@ public static class NfeLoadRefusalTestSeed
     /// <param name="transaction">Unidade de trabalho do próprio cancelamento; padrão, <paramref name="db"/>.</param>
     public static SalesInvoicesCancelService CancelService(
         UnitOfWork db, ShipmentLoadRefusalCompleteService? complete = null, ShipmentLoadRefusalReopenService? reopen = null,
-        IAccountingPostingService? accounting = null, ISalesInvoiceErpDraft? erpDraft = null, IUnitOfWork? transaction = null) =>
+        IAccountingPostingService? accounting = null, ISalesInvoiceErpDraft? erpDraft = null, IUnitOfWork? transaction = null,
+        FinancialDocumentsSalesFirmSyncService? salesFirmSync = null) =>
         new(transaction ?? db,
             new SalesShipmentReleasesRecalculateShippedService(db.Context),
             new SalesContractsAllocationDeleteForInvoiceService(db),
             new ShipmentLoadsBalanceHookService(db.Context, new ShipmentLoadsMovementLogService(db.Context)),
             NullLogger<SalesInvoicesCancelService>.Instance,
             complete,
+            salesFirmSync: salesFirmSync,
             accounting: accounting,
             refusalReopen: reopen,
             erpDraft: erpDraft);
@@ -287,10 +293,11 @@ public static class NfeLoadRefusalTestSeed
     /// A substituta é criada e confirmada como a recusa cria e confirma as devoluções dela, na regra do modo.
     /// </summary>
     public static ShipmentLoadRefusalReopenService Reopen(IUnitOfWork db, string erp = "STANDALONE",
-        IAccountingPostingService? accounting = null, ISalesInvoiceErpDraft? erpDraft = null) =>
+        IAccountingPostingService? accounting = null, ISalesInvoiceErpDraft? erpDraft = null,
+        FinancialDocumentsSalesFirmSyncService? salesFirmSync = null) =>
         new(db, new ShipmentReleasesRecalculateShippedService(db.Context), new ShipmentLoadsMovementLogService(db.Context),
             new SalesInvoiceNfeReturnBuilder(db, NfeTestSeed.Clock, NfeIssueInputAssembler.BrasiliaZone), Create((UnitOfWork)db, erp),
-            ConfirmService(db, Complete(db), erp, accounting, erpDraft),
+            ConfirmService(db, Complete(db), erp, accounting, erpDraft, salesFirmSync),
             new RefusalTaxDocumentRule(TaxTestServices.Gate(db, erp), TaxTestServices.IssuanceGate(db, erp)));
 
     /// <summary>"Cancelar recusa" (spec 2026-10-09 §5.4).</summary>

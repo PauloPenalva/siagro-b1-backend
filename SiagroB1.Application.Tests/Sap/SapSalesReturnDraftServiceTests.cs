@@ -348,6 +348,27 @@ public sealed class SapSalesReturnDraftServiceTests : IDisposable
         Assert.Equal(1, _sap.CreateAttempts);
     }
 
+    /// <summary>
+    /// Rodada residual 2 (Q4): sem resposta na criação do esboço NA CONFIRMAÇÃO e sem o esboço achado, a confirmação é
+    /// desfeita e ninguém procura o esboço depois — o texto manda conferir no SAP e refazer, não "aguardar".
+    /// </summary>
+    [Fact]
+    public async Task Timeout_creating_the_draft_without_finding_it_undoes_the_confirmation_with_its_own_text()
+    {
+        await SeedAsync();
+        var key = await NfeLoadRefusalTestSeed.CreatePendingTrackedReturnAsync(_s.Db, _s.SaleKeys[0], 5_000m, "SAPB1");
+        var recorder = new Recorder(_s.Db);
+        _sap.FailCreateWith = new SapResultUnknownException("timeout");
+
+        var e = await Assert.ThrowsAnyAsync<Exception>(() =>
+            NfeLoadRefusalTestSeed.ConfirmService(recorder, erp: "SAPB1", erpDraft: DraftService(recorder))
+                .ExecuteAsync(key, "tester"));
+
+        Assert.Contains(SapSalesInvoiceDraftService.ReturnConfirmTimeoutMessage, e.Message);
+        Assert.Contains("confira no SAP se ficou um esboço", e.Message);
+        Assert.DoesNotContain("Aguarde", e.Message);
+    }
+
     // ---------------------------------------------------------------- desfazer
 
     private async Task<SalesInvoice> ConfirmedWithDraftAsync()

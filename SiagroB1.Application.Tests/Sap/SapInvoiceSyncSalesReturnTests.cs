@@ -118,10 +118,16 @@ public sealed class SapInvoiceSyncSalesReturnTests : IDisposable
     private Snapshot _afterSale = null!;
 
     /// <summary>Venda emitida pelo Siagro no SAP, recusada em parte: devolução Confirmada com o esboço baseado 131500.</summary>
-    private async Task<SalesInvoice> RefusedReturnAsync(RefusalDestination destination = RefusalDestination.Rebilling)
+    /// <summary>Firme da venda (rodada residual 2): com <see cref="RefusedReturnAsync"/>(withFirm: true).</summary>
+    private FinancialDocument? _firm;
+
+    private async Task<SalesInvoice> RefusedReturnAsync(RefusalDestination destination = RefusalDestination.Rebilling,
+        bool withFirm = false)
     {
         _s = await NfeLoadRefusalTestSeed.SeedAsync();
         await NfeLoadRefusalTestSeed.ConfigureSapB1Async(_s, _s.SaleKeys.ToArray());
+        if (withFirm)
+            _firm = await AddSaleFirmAsync();
         _afterSale = await SnapshotAsync();
 
         var services = new ServiceCollection();
@@ -138,8 +144,10 @@ public sealed class SapInvoiceSyncSalesReturnTests : IDisposable
         {
             var uow = sp.GetRequiredService<UnitOfWork>();
             var draft = DraftService(uow);
+            var firmSync = withFirm ? FinancialDocumentTestServices.SalesFirmSync(uow, erp: "SAPB1") : null;
             return NfeLoadRefusalTestSeed.CancelService(uow, NfeLoadRefusalTestSeed.Complete(uow),
-                NfeLoadRefusalTestSeed.Reopen(uow, "SAPB1", erpDraft: draft), erpDraft: draft);
+                NfeLoadRefusalTestSeed.Reopen(uow, "SAPB1", erpDraft: draft, salesFirmSync: firmSync), erpDraft: draft,
+                salesFirmSync: firmSync);
         });
         _provider = services.BuildServiceProvider();
         _log = new SapDocumentRequestLog(_provider.GetRequiredService<IServiceScopeFactory>(), new FakeCompanyContext());
@@ -158,7 +166,9 @@ public sealed class SapInvoiceSyncSalesReturnTests : IDisposable
         var request = new RefusalRequest(_s.Load.Key, _s.SaleKeys.Select(k => new RefusalLine(k, Returned)).ToList(),
             destination, destination == RefusalDestination.Rebilling ? null : NfeLoadRefusalTestSeed.DestinationWarehouse,
             "Recusado por umidade");
-        await NfeLoadRefusalTestSeed.RefuseService(_s.Db, "SAPB1", erpDraft: DraftService(_s.Db)).ExecuteAsync(request, "tester");
+        await NfeLoadRefusalTestSeed.RefuseService(_s.Db, "SAPB1", erpDraft: DraftService(_s.Db),
+            salesFirmSync: withFirm ? FinancialDocumentTestServices.SalesFirmSync(_s.Db, erp: "SAPB1") : null)
+            .ExecuteAsync(request, "tester");
 
         var returned = await ReturnAsync();
         Assert.Equal(BasedDraftEntry, returned.SapDraftEntry);
@@ -608,6 +618,61 @@ public sealed class SapInvoiceSyncSalesReturnTests : IDisposable
 
     /// <summary>Só a carga: a devolução cancelada pelo SAP devolve a carga ao saldo de logo depois da venda.</summary>
     private static object LoadOf(Snapshot s) => (s.LoadStatus, s.Invoiced, s.ReturnedToWarehouse, s.Transshipped, s.Available);
+
+    /// <summary>Contrato na linha da venda e o firme dela (em SAPB1 toda natureza gera financeiro).</summary>
+    private async Task<FinancialDocument> AddSaleFirmAsync()
+    {
+        var contract = SiagroB1.Application.Tests.SalesContracts.SalesContractsAllocationTestSupport.NewContract(
+            1_000_000m, cardCode: NfeTestSeed.CardCode);
+        _s.Db.Context.SalesContracts.Add(contract);
+        var line = await _s.Db.Context.SalesInvoicesItems.SingleAsync(i => i.SalesInvoiceKey == _s.SaleKeys[0]);
+        line.SalesContractKey = contract.Key;
+        await _s.Db.SaveChangesAsync();
+        await FinancialDocumentTestServices.SalesFirmSync(_s.Db, erp: "SAPB1").EnqueueSyncAsync([line.Key!.Value], "ana");
+        await _s.Db.SaveChangesAsync();
+        _s.Db.Context.ChangeTracker.Clear();
+        return await _s.Db.Context.FinancialDocuments.AsNoTracking()
+            .SingleAsync(d => d.OriginKey == line.Key && d.Nature == FinancialDocumentNature.Firm);
+    }
+
+    /// <summary>
+    /// Rodada residual 2 (Q2), caminho vindo do SAP: a nota de crédito JÁ foi cancelada no SAP e o firme da venda tem baixa
+    /// real. O cancelamento da devolução recusa; a recusa vira pendência visível com o mesmo texto, repetida a cada rodada,
+    /// sem estornar nada.
+    /// </summary>
+    [Fact]
+    public async Task Sap_cancelled_credit_memo_with_a_real_settlement_on_the_sale_firm_becomes_a_pendency_every_round()
+    {
+        var ret = await RefusedReturnAsync(withFirm: true);
+        var firm = _firm!;
+        await using (var db = new AppDbContext(TestDb.Options(_s.DatabaseName)))
+        {
+            Assert.True((await db.FinancialDocuments.AsNoTracking().SingleAsync(d => d.Key == firm.Key)).SettledAmount > 0m,
+                "a devolução compensou o firme");
+            db.FinancialSettlements.Add(new FinancialSettlement
+            {
+                Key = Guid.NewGuid(), FinancialDocumentKey = firm.Key, SettlementDate = DateTime.Today, Amount = 100m,
+                Origin = FinancialSettlementOrigin.Manual, CreatedAt = DateTime.Now, CreatedBy = "ana",
+            });
+            await db.SaveChangesAsync();
+        }
+        await LinkCustomerNoteAsync(ret.Key, informed: false);
+        await CancelCreditMemoInSapAsync(CustomerCreditMemoEntry);
+        var expected = $"O título {firm.Code} da venda possui baixa financeira: estorne a baixa antes de cancelar a devolução {ret.InvoiceNumber}.";
+
+        for (var round = 0; round < 2; round++)
+        {
+            await Sync().ExecuteAsync(CancellationToken.None, force: true);
+
+            var saved = await ReturnAsync(ret.Key);
+            Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
+            Assert.True(saved.SapCancelPending);
+            Assert.Equal(expected, saved.SapCancelPendingReason);
+        }
+
+        await using var check = new AppDbContext(TestDb.Options(_s.DatabaseName));
+        Assert.False(await check.FinancialSettlements.AnyAsync(x => x.Origin == FinancialSettlementOrigin.Reversal));
+    }
 
     private async Task CancelCreditMemoInSapAsync(int docEntry)
     {

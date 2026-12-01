@@ -61,6 +61,14 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
     /// Sem resposta ao criar o esboço da nota de crédito: ele ainda pode aparecer no SAP. Mesmo conselho da tentativa
     /// seguinte (<see cref="SapSalesInvoiceIssueService.ReturnCreateUnconfirmedMessage"/>): aguardar e tentar de novo.
     /// </summary>
+    /// <summary>
+    /// Sem resposta ao criar o esboço da nota de crédito NA CONFIRMAÇÃO (recusa de carga, confirmação da devolução) e sem o
+    /// esboço achado pela referência: a operação é desfeita e ninguém procura o esboço depois (rodada residual 2, Q4).
+    /// </summary>
+    public const string ReturnConfirmTimeoutMessage =
+        "O SAP não respondeu a tempo ao criar o esboço da nota de crédito e a operação foi desfeita: confira no SAP se ficou " +
+        "um esboço e registre a recusa (ou confirme a devolução) de novo.";
+
     public const string ReturnTimeoutMessage =
         "O SAP não respondeu a tempo ao criar o esboço da nota de crédito. Aguarde alguns minutos e tente de novo: o " +
         "Siagro procura o esboço antes de criar outro.";
@@ -173,7 +181,7 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         catch (SapResultUnknownException e)
         {
             logger.LogWarning(e, "Resultado desconhecido ao criar o esboço {Reference}; procurando pela referência.", reference);
-            result = await FindByReferenceAsync(requestKey, reference, draft.CardCode, kind);
+            result = await FindByReferenceAsync(requestKey, reference, draft.CardCode, kind, returnDocumentDate is not null);
         }
         catch (Exception e)
         {
@@ -611,10 +619,13 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
     }
 
     /// <summary>Timeout na criação: adota o esboço achado pela referência; sem ele, recusa sem repetir a criação.</summary>
+    /// <param name="laterLookup">O esboço será procurado de novo pela próxima tentativa (o "Transmitir" da devolução):
+    /// texto de aguardar. Na confirmação, nada procura depois: texto de conferir no SAP e refazer.</param>
     private async Task<SapDocumentResult> FindByReferenceAsync(Guid requestKey, string reference, string cardCode,
-        SapMarketingDocument kind)
+        SapMarketingDocument kind, bool laterLookup)
     {
-        var timeout = kind == SapMarketingDocument.CreditMemo ? ReturnTimeoutMessage : TimeoutMessage;
+        var timeout = kind != SapMarketingDocument.CreditMemo ? TimeoutMessage
+            : laterLookup ? ReturnTimeoutMessage : ReturnConfirmTimeoutMessage;
         SapDocumentResult? found;
         try
         {

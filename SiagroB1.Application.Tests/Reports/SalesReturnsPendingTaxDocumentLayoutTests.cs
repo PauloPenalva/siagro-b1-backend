@@ -47,6 +47,19 @@ public class SalesReturnsPendingTaxDocumentLayoutTests
         Assert.True(Objects(report)[name].Width >= minimum, $"{name}: {Objects(report)[name].Width}px");
     }
 
+    /// <summary>Rodada residual 2 (Q6): o cabeçalho da última coluna saía ")ias" — todo cabeçalho cabe inteiro.</summary>
+    [Fact]
+    public void Every_header_fits_its_text()
+    {
+        using var report = Load();
+        var problems = Objects(report).Values
+            .Where(o => o.Name.StartsWith("hdr", StringComparison.Ordinal) && o.Width < Required(o.Text.Length))
+            .Select(o => $"{o.Name} (\"{o.Text}\"): precisa {Required(o.Text.Length):0.#}px, tem {o.Width:0.#}px")
+            .ToList();
+
+        Assert.Empty(problems);
+    }
+
     [Fact]
     public void Data_columns_fit_the_page_without_overlap_and_line_up_with_their_headers()
     {

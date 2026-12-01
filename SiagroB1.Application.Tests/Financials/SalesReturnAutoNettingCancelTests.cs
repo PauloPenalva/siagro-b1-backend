@@ -179,6 +179,94 @@ public class SalesReturnAutoNettingCancelTests
         await AssertUndoneAsync(s);
     }
 
+    // ---------------------------------------------------------------- decisão do usuário 01/12 (rodada residual 2, Q1/Q2)
+
+    private static async Task AddFirmSettlementAsync(Scenario s, decimal amount, FinancialSettlementOrigin origin,
+        bool reversed = false)
+    {
+        var line = new FinancialSettlement
+        {
+            Key = Guid.NewGuid(), FinancialDocumentKey = s.Firm.Key, SettlementDate = DateTime.Today, Amount = amount,
+            Origin = origin, CreatedAt = DateTime.Now, CreatedBy = "ana",
+        };
+        s.Seed.Context.FinancialSettlements.Add(line);
+        if (reversed)
+            s.Seed.Context.FinancialSettlements.Add(
+                FinancialDocumentsReverseSettlementService.Mirror(line, "teste", "ana"));
+        await s.Seed.Context.SaveChangesAsync();
+        await FinancialDocumentsRecalculateBalanceService.RecalculateAsync(s.Seed.Context, s.Firm.Key);
+        await s.Seed.Context.SaveChangesAsync();
+        s.Seed.Context.ChangeTracker.Clear();
+    }
+
+    private static string RealSettlementMessage(Scenario s) =>
+        $"O título {s.Firm.Code} da venda possui baixa financeira: estorne a baixa antes de cancelar a devolução DS000002.";
+
+    /// <summary>Recusa no ensaio (antes de SEFAZ/TaxPlus/SAP) e no passo final, sem estornar nada.</summary>
+    private static async Task AssertRefusedEverywhereAsync(Scenario s, string message)
+    {
+        var dryRun = await Assert.ThrowsAsync<DefaultException>(() => s.Seed.Cancel().EnsureCanCancelAsync(s.Return.Key));
+        Assert.Equal(message, dryRun.Message);
+        var sapDryRun = await Assert.ThrowsAsync<DefaultException>(() =>
+            s.Seed.Cancel().EnsureCanCancelAsync(s.Return.Key, sapIssuedCancellation: true));
+        Assert.Equal(message, sapDryRun.Message);
+        var final = await Assert.ThrowsAsync<DefaultException>(() => s.Seed.Cancel().ExecuteAsync(s.Return.Key, "bia"));
+        Assert.Equal(message, final.Message);
+
+        s.Seed.Context.ChangeTracker.Clear();
+        Assert.Equal(InvoiceStatus.Confirmed,
+            (await s.Seed.Context.SalesInvoices.AsNoTracking().SingleAsync(i => i.Key == s.Return.Key)).InvoiceStatus);
+        Assert.DoesNotContain(await SettlementsAsync(s),
+            x => x.Origin == FinancialSettlementOrigin.Reversal && x.FinancialDocumentKey == s.Refund.Key);
+        Assert.NotEqual(FinancialDocumentStatus.Canceled, (await s.Seed.ReloadAsync(s.Refund.Key)).Status);
+    }
+
+    [Fact]
+    public async Task Q1_firm_composed_in_a_provisional_refuses_naming_both_titles()
+    {
+        var s = await NettedReturnAsync();
+        await s.Seed.ComposeAsync(await s.Seed.ReloadAsync(s.Firm.Key));
+        s.Seed.Context.ChangeTracker.Clear();
+        var provisional = await s.Seed.ReloadAsync(s.Seed.Provisional.Key);
+
+        await AssertRefusedEverywhereAsync(s,
+            $"O título {s.Firm.Code} da venda está composto no título {provisional.Code}: desfaça a composição antes de " +
+            "cancelar a devolução DS000002.");
+    }
+
+    [Fact]
+    public async Task Q2_partial_receipt_on_the_firm_refuses()
+    {
+        var s = await NettedReturnAsync();
+        await AddFirmSettlementAsync(s, 1_000m, FinancialSettlementOrigin.Manual);
+
+        await AssertRefusedEverywhereAsync(s, RealSettlementMessage(s));
+    }
+
+    [Theory]
+    [InlineData(FinancialSettlementOrigin.Dation)]
+    [InlineData(FinancialSettlementOrigin.Netting)]
+    public async Task Q2_dation_or_netting_with_another_title_on_the_firm_refuses(FinancialSettlementOrigin origin)
+    {
+        var s = await NettedReturnAsync();
+        await AddFirmSettlementAsync(s, 500m, origin);
+
+        await AssertRefusedEverywhereAsync(s, RealSettlementMessage(s));
+    }
+
+    [Fact]
+    public async Task Q2_settlement_already_reversed_on_the_firm_does_not_count()
+    {
+        var s = await NettedReturnAsync();
+        await AddFirmSettlementAsync(s, 1_000m, FinancialSettlementOrigin.Manual, reversed: true);
+
+        await s.Seed.Cancel().ExecuteAsync(s.Return.Key, "bia");
+
+        s.Seed.Context.ChangeTracker.Clear();
+        Assert.Equal(FinancialDocumentStatus.Canceled, (await s.Seed.ReloadAsync(s.Refund.Key)).Status);
+        Assert.Equal(0m, (await s.Seed.ReloadAsync(s.Firm.Key)).SettledAmount);
+    }
+
     [Fact]
     public async Task Plain_sale_keeps_refusing_a_settled_firm()
     {

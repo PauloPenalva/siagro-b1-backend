@@ -514,4 +514,124 @@ public class RefusalReturnWithoutTaxDocumentCancelTests
         await s.Db.SaveChangesAsync();
         s.Db.Context.ChangeTracker.Clear();
     }
+
+    // ---------------------------------------------------------------- financeiro da devolução de recusa (rodada residual 2, Q3)
+
+    /// <summary>
+    /// A venda com contrato e o firme dela (natureza que gera financeiro: o firme é sincronizado como em SAPB1, onde toda
+    /// natureza conta). Devolve o firme e o serviço de sincronização para os serviços da recusa e do cancelamento.
+    /// </summary>
+    private static async Task<(FinancialDocument Firm, SiagroB1.Application.Services.Financials.FinancialDocumentsSalesFirmSyncService Sync)>
+        WithSaleFirmAsync(NfeLoadRefusalScenario s)
+    {
+        var contract = SiagroB1.Application.Tests.SalesContracts.SalesContractsAllocationTestSupport.NewContract(
+            1_000_000m, cardCode: NfeTestSeed.CardCode);
+        s.Db.Context.SalesContracts.Add(contract);
+        var line = await s.Db.Context.SalesInvoicesItems.SingleAsync(i => i.SalesInvoiceKey == s.SaleKeys[0]);
+        line.SalesContractKey = contract.Key;
+        await s.Db.SaveChangesAsync();
+
+        var sync = FinancialDocumentTestServices.SalesFirmSync(s.Db, erp: "SAPB1");
+        await sync.EnqueueSyncAsync([line.Key!.Value], "ana");
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+
+        var firm = await s.Db.Context.FinancialDocuments.AsNoTracking()
+            .SingleAsync(d => d.OriginKey == line.Key && d.Nature == FinancialDocumentNature.Firm);
+        return (firm, sync);
+    }
+
+    private static async Task<List<Guid>> RefuseWithFirmAsync(NfeLoadRefusalScenario s,
+        SiagroB1.Application.Services.Financials.FinancialDocumentsSalesFirmSyncService sync, decimal quantity,
+        RefusalDestination destination, string? warehouse = null)
+    {
+        await NfeLoadRefusalTestSeed.RefuseService(s.Db, salesFirmSync: sync)
+            .ExecuteAsync(Request(s, quantity, destination, warehouse), "tester");
+        s.Db.Context.ChangeTracker.Clear();
+        return await s.Db.Context.SalesInvoices.AsNoTracking()
+            .Where(i => i.InvoiceType == SalesInvoiceType.Return && i.InvoiceStatus == InvoiceStatus.Confirmed)
+            .OrderBy(i => i.InvoiceNumber).Select(i => i.Key).ToListAsync();
+    }
+
+    private static async Task CancelWithFirmAsync(NfeLoadRefusalScenario s,
+        SiagroB1.Application.Services.Financials.FinancialDocumentsSalesFirmSyncService sync, Guid returnKey)
+    {
+        await NfeLoadRefusalTestSeed.CancelService(s.Db, NfeLoadRefusalTestSeed.Complete(s.Db),
+                NfeLoadRefusalTestSeed.Reopen(s.Db, salesFirmSync: sync), salesFirmSync: sync)
+            .ExecuteAsync(returnKey, "tester");
+        s.Db.Context.ChangeTracker.Clear();
+    }
+
+    private static Task<List<FinancialDocument>> ReturnTitlesAsync(NfeLoadRefusalScenario s, Guid returnKey) =>
+        s.Db.Context.FinancialDocuments.AsNoTracking()
+            .Where(d => d.SalesInvoiceKey == returnKey && d.Nature == FinancialDocumentNature.SalesReturn).ToListAsync();
+
+    private static async Task<decimal> FirmSettledAsync(NfeLoadRefusalScenario s, Guid firmKey) =>
+        (await s.Db.Context.FinancialDocuments.AsNoTracking().SingleAsync(d => d.Key == firmKey)).SettledAmount;
+
+    [Fact]
+    public async Task Cancelling_a_refusal_return_with_the_automatic_netting_undoes_the_refusal_and_the_netting()
+    {
+        var s = await NfeLoadRefusalTestSeed.SeedAsync();
+        var (firm, sync) = await WithSaleFirmAsync(s);
+        var returns = await RefuseWithFirmAsync(s, sync, 10_000m, RefusalDestination.Rebilling);
+        var refund = Assert.Single(await ReturnTitlesAsync(s, returns[0]));
+        Assert.Equal(refund.NetAmount, refund.SettledAmount);
+        Assert.Equal(refund.NetAmount, await FirmSettledAsync(s, firm.Key));
+
+        await CancelWithFirmAsync(s, sync, returns[0]);
+
+        var after = await SnapshotAsync(s);
+        Assert.Equal(ShipmentLoadRefusalStatus.Cancelled, after.Refusal);
+        Assert.Equal(0, after.LiveReturns);
+        Assert.Equal(FinancialDocumentStatus.Canceled, Assert.Single(await ReturnTitlesAsync(s, returns[0])).Status);
+        Assert.Equal(0m, await FirmSettledAsync(s, firm.Key));
+    }
+
+    [Fact]
+    public async Task Replacement_of_a_reshipped_refusal_return_nets_the_reopened_firm_again()
+    {
+        var s = await NfeLoadRefusalTestSeed.SeedAsync();
+        var (firm, sync) = await WithSaleFirmAsync(s);
+        var returns = await RefuseWithFirmAsync(s, sync, 10_000m, RefusalDestination.Warehouse,
+            NfeLoadRefusalTestSeed.DestinationWarehouse);
+        var refund = Assert.Single(await ReturnTitlesAsync(s, returns[0]));
+        await ReshipAsync(s);
+
+        await CancelWithFirmAsync(s, sync, returns[0]);
+
+        Assert.Equal(FinancialDocumentStatus.Canceled, Assert.Single(await ReturnTitlesAsync(s, returns[0])).Status);
+        var replacement = Assert.Single(await s.Db.Context.SalesInvoices.AsNoTracking()
+            .Where(i => i.InvoiceType == SalesInvoiceType.Return && i.InvoiceStatus == InvoiceStatus.Confirmed).ToListAsync());
+        var newRefund = Assert.Single(await ReturnTitlesAsync(s, replacement.Key));
+        Assert.Equal(newRefund.NetAmount, newRefund.SettledAmount);
+        // O firme reaberto pela anulação da compensação antiga é compensado de novo pela substituta: o mesmo valor.
+        Assert.Equal(refund.NetAmount, await FirmSettledAsync(s, firm.Key));
+        var nettings = await s.Db.Context.FinancialSettlements.AsNoTracking()
+            .Where(x => x.FinancialDocumentKey == firm.Key && x.Origin == FinancialSettlementOrigin.Netting).ToListAsync();
+        Assert.Equal(2, nettings.Count);
+        Assert.Single(nettings, n => !s.Db.Context.FinancialSettlements.Any(r => r.ReversedSettlementKey == n.Key));
+    }
+
+    [Fact]
+    public async Task Refusal_return_with_a_partial_receipt_on_the_sale_firm_is_refused()
+    {
+        var s = await NfeLoadRefusalTestSeed.SeedAsync();
+        var (firm, sync) = await WithSaleFirmAsync(s);
+        var returns = await RefuseWithFirmAsync(s, sync, 10_000m, RefusalDestination.Rebilling);
+        s.Db.Context.FinancialSettlements.Add(new FinancialSettlement
+        {
+            Key = Guid.NewGuid(), FinancialDocumentKey = firm.Key, SettlementDate = DateTime.Today, Amount = 1_000m,
+            Origin = FinancialSettlementOrigin.Manual, CreatedAt = DateTime.Now, CreatedBy = "ana",
+        });
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+        var number = (await InvoiceAsync(s, returns[0])).InvoiceNumber;
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => CancelWithFirmAsync(s, sync, returns[0]));
+
+        Assert.Equal($"O título {firm.Code} da venda possui baixa financeira: estorne a baixa antes de cancelar a devolução {number}.",
+            ex.Message);
+        Assert.Equal(ShipmentLoadRefusalStatus.Completed, (await SnapshotAsync(s)).Refusal);
+    }
 }
