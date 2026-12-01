@@ -20,14 +20,15 @@ public class SalesInvoiceConfirmedLockTests
     private const string ConfirmedMessage = "Documento confirmado: estorne a confirmação para alterar.";
 
     private static async Task<(UnitOfWork Db, SalesInvoice Invoice)> SeedAsync(
-        InvoiceStatus status = InvoiceStatus.Confirmed, SalesInvoiceType type = SalesInvoiceType.Normal)
+        InvoiceStatus status = InvoiceStatus.Confirmed, SalesInvoiceType type = SalesInvoiceType.Normal,
+        bool nfeReturn = false)
     {
         var db = TestDb.CreateUnitOfWork();
         db.Context.Branchs.Add(new Branch { Code = "01", BranchName = "MATRIZ", StateCode = "SP", IssuesNfe = true });
         var invoice = new SalesInvoice
         {
             Key = Guid.NewGuid(), CardCode = "C1", BranchCode = "01", InvoiceStatus = status, InvoiceType = type,
-            NfeStatus = NfeStatus.None, InvoiceDate = new DateTime(2026, 10, 2), Comments = "antes",
+            NfeStatus = NfeStatus.None, InvoiceDate = new DateTime(2026, 10, 2), Comments = "antes", IsNfeReturn = nfeReturn,
             Items =
             [
                 new SalesInvoiceItem { Key = Guid.NewGuid(), ItemCode = "SOJA", UnitOfMeasureCode = "KG", Quantity = 10m, UnitPrice = 2m },
@@ -67,6 +68,68 @@ public class SalesInvoiceConfirmedLockTests
         var ex = await Assert.ThrowsAsync<DefaultException>(() => HeaderUpdate(db).ExecuteAsync(invoice.Key, invoice, "tester"));
 
         Assert.Equal(ConfirmedMessage, ex.Message);
+    }
+
+    /// <summary>
+    /// GAC-1226 fatia 3: a devolução própria confirmada já movimentou saldo (carga, contrato, venda) e é dela que a NF-e
+    /// sai depois — travada como o documento Normal confirmado; o caminho para mudar é estornar.
+    /// </summary>
+    [Fact]
+    public async Task Confirmed_own_return_cannot_change_the_volume()
+    {
+        var (db, invoice) = await SeedAsync(type: SalesInvoiceType.Return, nfeReturn: true);
+        invoice.VolumeSpecies = "SACO";
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => HeaderUpdate(db).ExecuteAsync(invoice.Key, invoice, "tester"));
+
+        Assert.Equal(ConfirmedMessage, ex.Message);
+    }
+
+    [Fact]
+    public async Task Confirmed_own_return_line_cannot_change_quantity()
+    {
+        var (db, _) = await SeedAsync(type: SalesInvoiceType.Return, nfeReturn: true);
+        var item = await db.Context.SalesInvoicesItems.SingleAsync();
+        item.Quantity = 5m;
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => ItemUpdate(db).ExecuteAsync(item.Key!.Value, item, "tester"));
+
+        Assert.Equal(ConfirmedMessage, ex.Message);
+    }
+
+    [Fact]
+    public async Task Confirmed_own_return_line_cannot_change_freight()
+    {
+        var (db, _) = await SeedAsync(type: SalesInvoiceType.Return, nfeReturn: true);
+        var item = await db.Context.SalesInvoicesItems.SingleAsync();
+        item.FreightValue = 3m;
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => ItemUpdate(db).ExecuteAsync(item.Key!.Value, item, "tester"));
+
+        Assert.Equal(ConfirmedMessage, ex.Message);
+    }
+
+    [Fact]
+    public async Task Confirmed_own_return_can_change_internal_comments()
+    {
+        var (db, invoice) = await SeedAsync(type: SalesInvoiceType.Return, nfeReturn: true);
+        invoice.Comments = "depois";
+
+        await HeaderUpdate(db).ExecuteAsync(invoice.Key, invoice, "tester");
+
+        Assert.Equal("depois", (await db.Context.SalesInvoices.AsNoTracking().SingleAsync()).Comments);
+    }
+
+    /// <summary>A devolução sem marca de nota (as de sempre) continua editável depois de confirmada.</summary>
+    [Fact]
+    public async Task Confirmed_return_without_the_tax_document_mark_can_still_change_the_volume()
+    {
+        var (db, invoice) = await SeedAsync(type: SalesInvoiceType.Return);
+        invoice.VolumeSpecies = "SACO";
+
+        await HeaderUpdate(db).ExecuteAsync(invoice.Key, invoice, "tester");
+
+        Assert.Equal("SACO", (await db.Context.SalesInvoices.AsNoTracking().SingleAsync()).VolumeSpecies);
     }
 
     [Fact]

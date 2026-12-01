@@ -4,7 +4,6 @@ using SiagroB1.Application.Services.SalesInvoices;
 using SiagroB1.Application.Services.SalesInvoices.Factories;
 using SiagroB1.Application.Services.ShipmentReleases;
 using SiagroB1.Application.Services.StorageTransactions;
-using SiagroB1.Application.Services.Taxes;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
@@ -26,7 +25,10 @@ public sealed record RefusalRequest(
     string Reason,
     TransitLossReason? TransitLossReason = null);
 
-/// <summary>Resultado da recusa. <c>RefusalKey</c> só no modo em dois tempos (filial que emite NF-e pelo Siagro).</summary>
+/// <summary>
+/// Resultado da recusa. <c>RefusalKey</c> só quando as devoluções nasceram marcadas para nota (filial que emite pelo
+/// fluxo do Siagro, <see cref="RefusalTaxDocumentRule"/>): a recusa gravada, já concluída.
+/// </summary>
 public sealed record RefusalResult(ShipmentLoad Load, Guid? RefusalKey);
 
 /// <summary>
@@ -82,8 +84,9 @@ public class ShipmentLoadsRefuseService(
     ShipmentLoadsMovementLogService movementLog,
     IWarehouseService warehouseService,
     ILogger<ShipmentLoadsRefuseService> logger,
-    TaxCalculationGate? gate = null,
-    SalesInvoiceNfeReturnBuilder? nfeReturnBuilder = null)
+    RefusalTaxDocumentRule? taxDocumentRule = null,
+    SalesInvoiceNfeReturnBuilder? nfeReturnBuilder = null,
+    ISalesInvoiceErpDraft? erpDraft = null)
 {
     private const decimal Tolerance = 0.001m;
 
@@ -111,16 +114,22 @@ public class ShipmentLoadsRefuseService(
         var warehouse = await ResolveWarehouseAsync(request);
         var lines = await ResolveLinesAsync(load, request);
 
-        // Spec 2026-10-09: na filial que emite NF-e pelo Siagro a devolução de documento com NF-e só confirma com a
-        // NF-e de entrada autorizada — a recusa vira dois tempos. Fora dela, e para o documento de outro tipo
-        // (papel/talão, que nunca teve NF-e pelo Siagro), o fluxo síncrono de sempre.
-        var deferred = gate is not null && await gate.IsActiveAsync(load.BranchCode) && IsNfeRefusal(lines);
+        // GAC-1226 fatia 2 (spec 2026-11-30 §6.2): um caminho só de conclusão. Na filial que emite pelo fluxo do
+        // Siagro, a devolução de documento com NF-e nasce marcada para nota e é CONFIRMADA aqui, como a de qualquer
+        // outro documento; a nota (emitida ou informada) vem depois e não movimenta saldo de novo.
+        var tracked = taxDocumentRule is not null && await TracksTaxDocumentAsync(lines);
 
-        if (deferred)
-            return new RefusalResult(load, await RegisterDeferredAsync(load, request, warehouse, lines, userName));
+        // Antes de qualquer escrita: origem com NF-e autorizada e devolução montável (natureza de devolução, numeração
+        // de itens). Montar aqui, fora da transação, é o que valida.
+        var built = tracked ? await BuildTrackedReturnsAsync(load, request, lines, userName) : null;
 
         var totalQuantity = decimal.Round(lines.Sum(l => l.Quantity), 3, MidpointRounding.ToEven);
         var firstInvoice = lines[0].Invoice;
+        ShipmentLoadRefusal? refusal = null;
+
+        // GAC-1226 §7.1: em SAPB1 cada devolução marcada nasce com o esboço da nota de crédito no SAP.
+        var draftsInErp = built is not null && erpDraft is not null && taxDocumentRule!.IssuesThroughSap;
+        var returns = new List<SalesInvoice>();
 
         try
         {
@@ -140,10 +149,17 @@ public class ShipmentLoadsRefuseService(
 
             await db.SaveChangesAsync();
 
-            var returns = new List<SalesInvoice>();
-            foreach (var line in lines)
+            // A recusa marcada para nota guarda o vínculo recusa → devoluções que as telas, o "desfazer" e a reabertura
+            // pelo cancelamento da NF-e usam. Nasce CONCLUÍDA, nunca Pendente: a carga não trava, e
+            // ShipmentLoadRefusalCompleteService (chamado pela confirmação de cada devolução) só age sobre Pendente.
+            if (built is not null)
+                refusal = await RegisterCompletedRefusalAsync(load, request, warehouse, userName);
+
+            for (var i = 0; i < lines.Count; i++)
             {
-                returns.Add(await ReturnAsync(load, line, request.Reason, userName));
+                returns.Add(built is not null
+                    ? await ReturnTrackedAsync(built[i], refusal!, userName)
+                    : await ReturnAsync(load, lines[i], request.Reason, userName));
             }
 
             // GAC-1226: o físico do documento divergente devolvido por inteiro é o efetivo, não a NF.
@@ -151,6 +167,7 @@ public class ShipmentLoadsRefuseService(
                 db.Context, request.Destination, totalQuantity,
                 lines.Select(l => (l.Invoice.Key, l.RemainingAfterRefusal)).ToList());
 
+            // Os efeitos do destino, UMA vez, aqui — com ou sem acompanhamento de nota.
             await effects.ApplyAsync(
                 new RefusalEffectsInput(
                     load, request.Destination, warehouse?.Code, warehouse?.Name,
@@ -164,33 +181,47 @@ public class ShipmentLoadsRefuseService(
             load.UpdatedBy = userName;
 
             await db.SaveChangesAsync();
+
+            // Por último, imediatamente antes do commit (como o faturamento): os esboços das notas de crédito, um por
+            // devolução. Recusa do SAP em qualquer um desfaz a recusa inteira, e os já criados são apagados no catch.
+            if (draftsInErp)
+            {
+                foreach (var returned in returns)
+                    await erpDraft!.CreateAsync(returned, userName);
+            }
+
             await db.CommitAsync();
         }
         catch (Exception e)
         {
+            // Antes do rollback: os esboços criados nesta recusa (o SAP não desfaz com o rollback) são apagados.
+            // Melhor esforço, nunca lança; o que não sair fica registrado para a limpeza de órfãos.
+            if (draftsInErp)
+            {
+                foreach (var returned in returns)
+                    await erpDraft!.CompensateAsync(returned, userName);
+            }
+
             await db.RollbackAsync();
             logger.LogError(e, "Erro ao registrar a recusa da carga {Code}", load.Code);
             throw;
         }
 
-        return new RefusalResult(load, null);
+        return new RefusalResult(load, refusal?.Key);
     }
 
     /// <summary>
-    /// Primeiro tempo da recusa na filial que emite NF-e pelo Siagro (spec 2026-10-09 §5.1): grava a recusa
-    /// Pendente e uma devolução Pendente com NF-e própria por documento. Não confirma, não mexe no saldo, não cria
-    /// romaneio nem transbordo — isso é da conclusão (<c>ShipmentLoadRefusalCompleteService</c>), quando a última
-    /// NF-e for autorizada.
+    /// Monta, sem gravar, a devolução marcada para nota de cada documento (<see cref="SalesInvoiceNfeReturnBuilder"/>:
+    /// natureza de devolução, referência à NF-e da origem), na ordem de <paramref name="lines"/>. A origem sem NF-e
+    /// autorizada é recusada aqui, com a mensagem de sempre — só alcançável no STANDALONE: em SAPB1 a NF-e autorizada
+    /// faz parte da <see cref="RefusalTaxDocumentRule"/>, e a origem sem ela segue a devolução síncrona sem marca.
     /// </summary>
-    private async Task<Guid> RegisterDeferredAsync(
-        ShipmentLoad load, RefusalRequest request, WarehouseTarget? warehouse,
-        IReadOnlyList<ResolvedLine> lines, string userName)
+    private async Task<IReadOnlyList<SalesInvoice>> BuildTrackedReturnsAsync(
+        ShipmentLoad load, RefusalRequest request, IReadOnlyList<ResolvedLine> lines, string userName)
     {
         var builder = nfeReturnBuilder
                       ?? throw new InvalidOperationException("SalesInvoiceNfeReturnBuilder não registrado.");
 
-        // Antes de qualquer escrita: cada origem com NF-e autorizada e a devolução montável (natureza de
-        // devolução, numeração de itens). Montar aqui, fora da transação, é o que valida.
         var built = new List<SalesInvoice>();
 
         foreach (var line in lines)
@@ -208,9 +239,22 @@ public class ShipmentLoadsRefuseService(
                 line.QuantitiesByOriginItemKey,
                 $"Recusa da carga {load.Code}. {SalesInvoiceNfeReturnBuilder.ReferenceText(line.Invoice)} " +
                 $"Motivo: {request.Reason.Trim()}",
-                userName));
+                userName,
+                issuedThroughSap: taxDocumentRule!.IssuesThroughSap));
         }
 
+        return built;
+    }
+
+    /// <summary>
+    /// Grava a recusa já <see cref="ShipmentLoadRefusalStatus.Completed"/>, com os mesmos campos que a conclusão em dois
+    /// tempos (<c>ShipmentLoadRefusalCompleteService</c>, legado) grava: para a reabertura pelo cancelamento da NF-e
+    /// (<c>ShipmentLoadRefusalReopenService</c>) ela é igual a uma concluída pela autorização.
+    /// </summary>
+    private async Task<ShipmentLoadRefusal> RegisterCompletedRefusalAsync(
+        ShipmentLoad load, RefusalRequest request, WarehouseTarget? warehouse, string userName)
+    {
+        var now = DateTime.Now;
         var refusal = new ShipmentLoadRefusal
         {
             ShipmentLoadKey = load.Key,
@@ -220,54 +264,41 @@ public class ShipmentLoadsRefuseService(
             Reason = request.Reason.Trim(),
             // O tipo da quebra só vale para o próprio destino; nos outros nada é guardado.
             TransitLossReason = request.Destination == RefusalDestination.TransitLoss ? request.TransitLossReason : null,
+            Status = ShipmentLoadRefusalStatus.Completed,
+            CreatedAt = now,
             CreatedBy = userName,
+            // Antes dos efeitos, como na conclusão: a reabertura acha o transbordo da recusa a partir daqui.
+            CompletedAt = now,
+            CompletedBy = userName,
         };
 
-        try
-        {
-            await db.BeginTransactionAsync();
+        db.Context.ShipmentLoadRefusals.Add(refusal);
+        await db.SaveChangesAsync();
 
-            db.Context.ShipmentLoadRefusals.Add(refusal);
-            await db.SaveChangesAsync();
+        return refusal;
+    }
 
-            foreach (var returnInvoice in built)
-            {
-                await createService.ExecuteAsync(returnInvoice, userName, CommitMode.Deferred, nfeReturn: true);
+    /// <summary>
+    /// Cria a devolução marcada para nota, liga-a à recusa e a CONFIRMA antes da nota
+    /// (<see cref="SalesInvoicesConfirmService.ExecuteAsync"/>), tudo diferido. Em SAPB1 o esboço da nota de crédito
+    /// não nasce aqui: a confirmação diferida não fala com o SAP, e <see cref="ExecuteAsync"/> cria os esboços de todas
+    /// as devoluções no fim, imediatamente antes do commit.
+    /// </summary>
+    private async Task<SalesInvoice> ReturnTrackedAsync(SalesInvoice returnInvoice, ShipmentLoadRefusal refusal, string userName)
+    {
+        await createService.ExecuteAsync(returnInvoice, userName, CommitMode.Deferred, nfeReturn: true);
 
-                // DEPOIS da criação: ela zera o vínculo vindo do corpo (SalesInvoiceNfeLock.ResetIssuanceFields).
-                returnInvoice.ShipmentLoadRefusalKey = refusal.Key;
-                await db.SaveChangesAsync();
-            }
+        // DEPOIS da criação: ela zera o vínculo vindo do corpo (SalesInvoiceNfeLock.ResetIssuanceFields).
+        returnInvoice.ShipmentLoadRefusalKey = refusal.Key;
 
-            var totalQuantity = decimal.Round(lines.Sum(l => l.Quantity), 3, MidpointRounding.ToEven);
+        // A nota precisa EXISTIR no banco antes do confirm: ele a busca por chave.
+        await db.SaveChangesAsync();
 
-            movementLog.Register(
-                load.Key,
-                ShipmentLoadMovementType.Refused,
-                decimal.Zero,
-                load.AvailableQuantity,
-                $"Recusa registrada em {lines.Count} documento(s) de saída, aguardando NF-e de entrada: " +
-                $"{totalQuantity:N3}. Documentos: {string.Join(", ", lines.Select(l => l.Invoice.InvoiceNumber))}.",
-                userName,
-                movementContext: ShipmentLoadMovementContext.FromInvoice(lines[0].Invoice, request.Reason));
+        await confirmService.ExecuteAsync(returnInvoice.Key, userName, CommitMode.Deferred);
 
-            await db.SaveChangesAsync();
+        await db.SaveChangesAsync();
 
-            await ShipmentLoadsRecalculateInvoicedService.RecalculateAsync(db.Context, load.Key, excludedInvoiceKeys: null);
-            load.UpdatedAt = DateTime.Now;
-            load.UpdatedBy = userName;
-
-            await db.SaveChangesAsync();
-            await db.CommitAsync();
-        }
-        catch (Exception e)
-        {
-            await db.RollbackAsync();
-            logger.LogError(e, "Erro ao registrar a recusa da carga {Code}", load.Code);
-            throw;
-        }
-
-        return refusal.Key!.Value;
+        return returnInvoice;
     }
 
     /// <summary>
@@ -298,17 +329,20 @@ public class ShipmentLoadsRefuseService(
     }
 
     /// <summary>
-    /// Na filial com a regra ativa, decide o modo pelos documentos recusados: todos NF-e → dois tempos; todos de
-    /// outro tipo → síncrono. A mistura não tem um modo só (metade esperaria NF-e, metade confirmaria já) e é recusada.
+    /// <see cref="RefusalTaxDocumentRule"/> por documento: todos marcados para nota ou nenhum. A mistura é recusada —
+    /// uma recusa é um registro só, com ou sem acompanhamento de nota.
     /// </summary>
-    private static bool IsNfeRefusal(IReadOnlyList<ResolvedLine> lines)
+    private async Task<bool> TracksTaxDocumentAsync(IReadOnlyList<ResolvedLine> lines)
     {
-        var nfeCount = lines.Count(l => l.Invoice.TaxDocumentKind == TaxDocumentKind.Nfe);
+        var tracked = 0;
+        foreach (var line in lines)
+            if (await taxDocumentRule!.TracksTaxDocumentAsync(line.Invoice))
+                tracked++;
 
-        if (nfeCount > 0 && nfeCount < lines.Count)
-            throw new DefaultException("Recuse separadamente os documentos com NF-e e os documentos de outro tipo.");
+        if (tracked > 0 && tracked < lines.Count)
+            throw new DefaultException(RefusalTaxDocumentRule.MixedMessage);
 
-        return nfeCount == lines.Count;
+        return tracked == lines.Count;
     }
 
     private static void Validate(ShipmentLoad load, RefusalRequest request, bool completedByTransfer)
@@ -438,7 +472,7 @@ public class ShipmentLoadsRefuseService(
                     $"O documento de saída {invoice.InvoiceNumber} está em situação " +
                     $"{invoice.InvoiceStatus} — só documentos confirmados podem ser recusados.");
 
-            // GAC-1226 parte B: esboço no SAP sem nota ainda — antes de qualquer escrita, nos dois tempos.
+            // GAC-1226 parte B: esboço no SAP sem nota ainda — antes de qualquer escrita, com ou sem nota a acompanhar.
             SalesInvoiceNfeLock.EnsureNoUntransmittedSapDraft(invoice);
 
             var (quantities, remainingAfterRefusal) = await ResolveItemQuantitiesAsync(invoice, line.Quantity);

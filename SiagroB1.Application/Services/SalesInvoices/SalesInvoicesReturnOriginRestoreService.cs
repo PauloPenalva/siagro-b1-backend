@@ -39,12 +39,14 @@ public static class SalesInvoicesReturnOriginRestoreService
         if (origin?.SapDocEntry is not { } sapDocEntry || origin.InvoiceStatus != InvoiceStatus.Returned)
             return;
 
-        // Mesmo filtro do índice: status não nulo, nem Cancelado nem Retornado.
+        // Mesmo filtro do índice: status não nulo, nem Cancelado nem Retornado, e o universo da origem (a venda guarda
+        // a nota de saída; a devolução marcada, a nota de crédito, que o SAP numera à parte — revisão final B-I1).
         var holder = await context.SalesInvoices.AsNoTracking()
             .Where(x => x.Key != origin.Key && x.Key != returnInvoice.Key && x.SapDocEntry == sapDocEntry
                         && x.InvoiceStatus != null
                         && x.InvoiceStatus != InvoiceStatus.Cancelled
-                        && x.InvoiceStatus != InvoiceStatus.Returned)
+                        && x.InvoiceStatus != InvoiceStatus.Returned
+                        && x.IsNfeReturn == origin.IsNfeReturn)
             .Select(x => new { x.InvoiceNumber })
             .FirstOrDefaultAsync();
 

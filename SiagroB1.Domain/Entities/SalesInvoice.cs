@@ -160,6 +160,15 @@ public class SalesInvoice : DocumentEntity, INfeDocument, IAccountingAssignment
     public bool IsNfeReturn { get; set; }
 
     /// <summary>
+    /// Nota da devolução emitida pelo CLIENTE e apenas informada aqui (GAC-1226). Verdadeiro = há nota informada
+    /// (chave, série e número já gravados nos campos da NF-e) e a NF-e própria não se transmite.
+    /// </summary>
+    public bool TaxDocumentIssuedByThirdParty { get; set; }
+
+    /// <summary>Data de emissão da nota informada pelo cliente. Nula quando a nota é emitida pela empresa.</summary>
+    public DateTime? TaxDocumentIssueDate { get; set; }
+
+    /// <summary>
     /// Recusa de carga que gerou esta devolução (spec 2026-10-09). Só a recusa em dois tempos grava; a criação
     /// pela API zera e o PATCH restaura (<c>SalesInvoiceNfeLock</c>). Sem navegação de propósito: não expõe a
     /// recusa no EDM do documento.

@@ -145,8 +145,11 @@ internal sealed class SalesFirmReceivableSeed
         salesNoContract: salesNoContract,
         accounting: accounting);
 
+    /// <param name="transaction">Unidade de trabalho do próprio cancelamento (ex.: a que desfaz de verdade no rollback);
+    /// padrão, <see cref="Db"/>.</param>
     public SalesInvoicesCancelService Cancel(FinancialDocumentsSalesNoContractService? salesNoContract = null,
-        SiagroB1.Application.Services.Accounting.Postings.IAccountingPostingService? accounting = null) => new(Db,
+        SiagroB1.Application.Services.Accounting.Postings.IAccountingPostingService? accounting = null,
+        IUnitOfWork? transaction = null) => new(transaction ?? Db,
         new SalesShipmentReleasesRecalculateShippedService(Context),
         new SalesContractsAllocationDeleteForInvoiceService(Db),
         new ShipmentLoadsBalanceHookService(Context, new ShipmentLoadsMovementLogService(Context)),

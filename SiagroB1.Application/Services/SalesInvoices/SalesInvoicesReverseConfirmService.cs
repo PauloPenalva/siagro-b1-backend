@@ -1,4 +1,4 @@
-﻿using SiagroB1.Application.Services.StorageInvoices;
+using SiagroB1.Application.Services.StorageInvoices;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
 using SiagroB1.Application.Services.PurchaseContracts;
@@ -53,13 +53,8 @@ public class SalesInvoicesReverseConfirmService(
 
         await StorageDepositRules.EnsureRemittanceHasNoReturnAsync(db.Context, key);
 
-        // Devolução própria autorizada só sai pelo cancelamento da NF-e (spec §9.4): sem carga nem
-        // ReturnInvoiceKey ela cairia no ramo legado e carimbaria um romaneio alheio como faturado.
         if (invoice.IsNfeReturn)
-        {
-            throw new DefaultException(
-                "A devolução com NF-e não pode ser estornada: ela só sai pelo cancelamento da NF-e (botão Cancelar do documento).");
-        }
+            EnsureOwnReturnReversible(invoice);
 
         // GAC-1226 parte B: a nota emitida pelo Siagro já existe no SAP — em qualquer NfeStatus o caminho é cancelar
         // no SAP. Antes da trava da NF-e, para a mensagem apontar o SAP também com a NF-e autorizada.
@@ -175,7 +170,9 @@ public class SalesInvoicesReverseConfirmService(
                         invoice,
                         userName);
                 }
-                else
+                // Devolução marcada para nota do "Devolver" (venda sem carga e sem romaneio) não entra: a confirmação
+                // não tocou romaneio nenhum, e o ramo legado sequestraria romaneios soltos do mesmo cliente e produto.
+                else if (!invoice.IsNfeReturn)
                 {
                     await ReverseLegacyReturnAsync(
                         invoice,
@@ -251,6 +248,33 @@ public class SalesInvoicesReverseConfirmService(
         {
             _cancelledReturnEntryKeys.Clear();
         }
+    }
+
+    public const string OwnReturnEmittedMessage =
+        "A devolução com NF-e não pode ser estornada: ela só sai pelo cancelamento da NF-e (botão Cancelar do documento).";
+
+    public const string InformedNoteMessage = "Remova a nota informada antes de estornar a devolução.";
+
+    public const string RefusalReturnPendingMessage =
+        "A devolução da recusa de carga com a nota pendente não pode ser estornada.";
+
+    /// <summary>
+    /// Devolução marcada para nota (GAC-1226, spec 2026-11-30 §6.5). Com a nota pendente (sem NF-e autorizada ou em
+    /// processamento) o estorno segue as regras da devolução: volta a Pendente e desfaz o que a confirmação moveu. Com a
+    /// NF-e emitida, só pelo cancelamento da NF-e (spec §9.4). A da recusa de carga não estorna: a recusa já foi
+    /// concluída com ela, e desfazê-la é a reabertura da recusa.
+    /// </summary>
+    private static void EnsureOwnReturnReversible(SalesInvoice invoice)
+    {
+        if (invoice.NfeStatus is NfeStatus.Processing or NfeStatus.Authorized or NfeStatus.Cancelled)
+            throw new DefaultException(OwnReturnEmittedMessage);
+
+        // Nota informada (emitida pelo cliente): remover a nota primeiro (GAC-1226 §6.4).
+        if (invoice.TaxDocumentIssuedByThirdParty)
+            throw new DefaultException(InformedNoteMessage);
+
+        if (invoice.ShipmentLoadRefusalKey is not null || invoice.ShipmentLoadKey is not null)
+            throw new DefaultException(RefusalReturnPendingMessage);
     }
 
     /// <summary>

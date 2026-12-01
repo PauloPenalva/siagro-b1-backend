@@ -14,6 +14,39 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
     public List<int> ConvertedDrafts { get; } = [];
     public List<int> CancelledInvoices { get; } = [];
 
+    // ---- Nota de crédito (GAC-1226): a mesma programação, separada da nota de saída ----
+
+    /// <summary>Notas de crédito canceladas.</summary>
+    public List<int> CancelledCreditMemos { get; } = [];
+
+    /// <summary>Nota de crédito achada pela referência (<see cref="FindDocumentByReferenceAsync"/>).</summary>
+    public SapDocumentResult? CreditMemoByReference { get; set; }
+
+    /// <summary>Esboço de nota de crédito aberto achado pela referência.</summary>
+    public SapDocumentResult? CreditMemoDraftByReference { get; set; }
+
+    /// <summary>Nota de crédito que passa a ser achada depois de efetivar um esboço CRIADO como nota de crédito.</summary>
+    public SapDocumentResult? CreditMemoAfterConvert { get; set; }
+
+    public Exception? FailCancelCreditMemoWith { get; set; }
+    public Exception? FailFindCreditMemoWith { get; set; }
+    public Exception? FailFindCreditMemoDraftWith { get; set; }
+
+    /// <summary>Buscas de nota de crédito pela referência, inclusive as que falharam.</summary>
+    public int CreditMemoLookups { get; private set; }
+
+    /// <summary>Esboços criados como nota de crédito (pedido completo), em ordem.</summary>
+    public IEnumerable<SapDraftRequest> CreatedCreditMemoDrafts =>
+        CreatedDrafts.Where(d => IsCreditMemo(d.DocObjectCode));
+
+    /// <summary>Tipo de cada esboço criado, na mesma ordem de <see cref="CreatedDrafts"/>.</summary>
+    public List<SapMarketingDocument> CreatedDraftDocuments { get; } = [];
+
+    private readonly HashSet<int> _creditMemoDraftEntries = [];
+
+    private static bool IsCreditMemo(string docObjectCode) =>
+        SapMarketingDocumentInfo.FromDocObjectCode(docObjectCode) == SapMarketingDocument.CreditMemo;
+
     /// <summary>Documento devolvido por <see cref="CreateDraftAsync"/>.</summary>
     public SapDocumentResult? NextDraft { get; set; }
     public SapDocumentResult? InvoiceByReference { get; set; }
@@ -73,21 +106,49 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
     /// </summary>
     public void SeedOpenDraft(int draftEntry) => _createdEntries.Add(draftEntry);
 
+    /// <summary>
+    /// Como <see cref="SeedOpenDraft"/>, para o esboço de NOTA DE CRÉDITO da devolução confirmada: efetivado, passa a
+    /// valer <see cref="CreditMemoAfterConvert"/>.
+    /// </summary>
+    public void SeedOpenCreditMemoDraft(int draftEntry)
+    {
+        _createdEntries.Add(draftEntry);
+        _creditMemoDraftEntries.Add(draftEntry);
+    }
+
+    /// <summary>
+    /// Documento devolvido por <see cref="CreateDraftAsync"/> montado a partir do pedido (ex.: um DocEntry por esboço);
+    /// tem precedência sobre <see cref="NextDraft"/>.
+    /// </summary>
+    public Func<SapDraftRequest, SapDocumentResult>? DraftFactory { get; set; }
+
+    /// <summary>Com <see cref="FailCreateWith"/>: só a tentativa de número N (1, 2, ...) falha. Nulo = todas.</summary>
+    public int? FailCreateOnAttempt { get; set; }
+
     public Task<SapDocumentResult> CreateDraftAsync(SapDraftRequest draft, CancellationToken ct = default)
     {
         CreateAttempts++;
-        if (FailCreateWith is not null) throw FailCreateWith;
+        if (FailCreateWith is not null && (FailCreateOnAttempt is null || FailCreateOnAttempt == CreateAttempts))
+            throw FailCreateWith;
 
+        var kind = SapMarketingDocumentInfo.FromDocObjectCode(draft.DocObjectCode);
         CreatedDrafts.Add(draft);
-        var created = NextDraft
+        CreatedDraftDocuments.Add(kind);
+        var created = DraftFactory?.Invoke(draft) ?? NextDraft
             ?? throw new InvalidOperationException("Programe FakeSapServiceLayerClient.NextDraft antes de criar o esboço.");
         _createdEntries.Add(created.DocEntry);
+        if (kind == SapMarketingDocument.CreditMemo) _creditMemoDraftEntries.Add(created.DocEntry);
         return Task.FromResult(created);
     }
+
+    /// <summary>Esboços cuja exclusão o SAP recusa (os demais são apagados normalmente).</summary>
+    public HashSet<int> FailDeleteEntries { get; } = [];
 
     public Task DeleteDraftAsync(int draftEntry, CancellationToken ct = default)
     {
         if (FailDeleteWith is not null) throw FailDeleteWith;
+        if (FailDeleteEntries.Contains(draftEntry))
+            throw new InvalidOperationException($"SAP recusou a exclusão do esboço {draftEntry}.");
 
         DeletedDrafts.Add(draftEntry);
         AfterDelete?.Invoke();
@@ -103,7 +164,15 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
         ConvertedDrafts.Add(draftEntry);
         // O esboço efetivado deixa de estar aberto (o SAP real o fecha).
         if (DraftByReference?.DocEntry == draftEntry) DraftByReference = null;
-        if (InvoiceAfterConvert is not null) InvoiceByReference = InvoiceAfterConvert;
+        if (CreditMemoDraftByReference?.DocEntry == draftEntry) CreditMemoDraftByReference = null;
+        if (_creditMemoDraftEntries.Contains(draftEntry))
+        {
+            if (CreditMemoAfterConvert is not null) CreditMemoByReference = CreditMemoAfterConvert;
+        }
+        else if (InvoiceAfterConvert is not null)
+        {
+            InvoiceByReference = InvoiceAfterConvert;
+        }
         if (ConvertThenFailWith is not null) throw ConvertThenFailWith;
         return Task.CompletedTask;
     }
@@ -114,6 +183,32 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
 
         CancelledInvoices.Add(docEntry);
         return Task.CompletedTask;
+    }
+
+    public Task CancelDocumentAsync(SapMarketingDocument document, int docEntry, CancellationToken ct = default)
+    {
+        if (document == SapMarketingDocument.Invoice) return CancelInvoiceAsync(docEntry, ct);
+        if (FailCancelCreditMemoWith is not null) throw FailCancelCreditMemoWith;
+
+        CancelledCreditMemos.Add(docEntry);
+        return Task.CompletedTask;
+    }
+
+    public Task<SapDocumentResult?> FindDraftByReferenceAsync(
+        string reference, string? cardCode, SapMarketingDocument document, CancellationToken ct = default)
+    {
+        if (document == SapMarketingDocument.Invoice) return FindDraftByReferenceAsync(reference, cardCode, ct);
+        return FailFindCreditMemoDraftWith is not null
+            ? throw FailFindCreditMemoDraftWith
+            : Task.FromResult(CreditMemoDraftByReference);
+    }
+
+    public Task<SapDocumentResult?> FindDocumentByReferenceAsync(
+        SapMarketingDocument document, string reference, string? cardCode, CancellationToken ct = default)
+    {
+        if (document == SapMarketingDocument.Invoice) return FindInvoiceByReferenceAsync(reference, cardCode, ct);
+        CreditMemoLookups++;
+        return FailFindCreditMemoWith is not null ? throw FailFindCreditMemoWith : Task.FromResult(CreditMemoByReference);
     }
 
     public Task<SapDocumentResult?> FindDraftByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default) =>
@@ -134,6 +229,7 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
         if (ConvertedDrafts.Contains(draftEntry)) return Task.FromResult(SapDraftState.Closed);
         if (DeletedDrafts.Contains(draftEntry)) return Task.FromResult(SapDraftState.NotFound);
         return Task.FromResult(_createdEntries.Contains(draftEntry) || DraftByReference?.DocEntry == draftEntry
+            || CreditMemoDraftByReference?.DocEntry == draftEntry
             ? SapDraftState.Open
             : SapDraftState.NotFound);
     }

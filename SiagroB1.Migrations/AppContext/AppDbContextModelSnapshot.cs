@@ -7734,6 +7734,12 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<string>("TaxComments")
                         .HasColumnType("VARCHAR(500) DEFAULT ''");
 
+                    b.Property<DateTime?>("TaxDocumentIssueDate")
+                        .HasColumnType("datetime2");
+
+                    b.Property<bool>("TaxDocumentIssuedByThirdParty")
+                        .HasColumnType("bit");
+
                     b.Property<int>("TaxDocumentKind")
                         .HasColumnType("int");
 
@@ -7788,10 +7794,6 @@ namespace SiagroB1.Migrations.AppContext
 
                     b.HasIndex("SalesInvoiceOriginKey");
 
-                    b.HasIndex("SapDocEntry")
-                        .IsUnique()
-                        .HasFilter("[SapDocEntry] IS NOT NULL AND [InvoiceStatus] <> 2 AND [InvoiceStatus] <> 3");
-
                     b.HasIndex("ShipmentLoadKey");
 
                     b.HasIndex("ShipmentLoadRefusalKey");
@@ -7799,6 +7801,14 @@ namespace SiagroB1.Migrations.AppContext
                     b.HasIndex("ShipmentReleaseKey");
 
                     b.HasIndex("StorageInvoiceKey");
+
+                    b.HasIndex(new[] { "SapDocEntry" }, "IX_SALES_INVOICES_SapDocEntry")
+                        .IsUnique()
+                        .HasFilter("[SapDocEntry] IS NOT NULL AND [InvoiceStatus] <> 2 AND [InvoiceStatus] <> 3 AND [IsNfeReturn] = 0");
+
+                    b.HasIndex(new[] { "SapDocEntry" }, "IX_SALES_INVOICES_SapDocEntry_Return")
+                        .IsUnique()
+                        .HasFilter("[SapDocEntry] IS NOT NULL AND [InvoiceStatus] <> 2 AND [InvoiceStatus] <> 3 AND [IsNfeReturn] = 1");
 
                     b.ToTable("SALES_INVOICES");
                 });

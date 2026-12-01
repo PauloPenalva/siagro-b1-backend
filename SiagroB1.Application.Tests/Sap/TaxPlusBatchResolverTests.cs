@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Tests.Support;
+using SiagroB1.Domain.Dtos.Sap;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra.Sap;
 
@@ -263,5 +264,45 @@ public class TaxPlusBatchResolverTests
 
         Assert.Equal(["313310028", "9313310028"], api.Queried);
         Assert.Equal("9313310028", result!.Value.BatchId);
+    }
+
+    // ---------- GAC-1226 fatia 2: nota de crédito da devolução (lote tipo 14) ----------
+
+    private static TaxPlusInvoiceProbe CreditMemoProbe(string? serial = "123", string? key = null) =>
+        new(18785, 1, "C001", serial, key, BranchTaxId, SapMarketingDocument.CreditMemo);
+
+    [Fact]
+    public async Task Credit_memo_is_asked_with_batch_type_14_and_never_13()
+    {
+        var api = TwoIssuers();
+        api.Documents["931418785"] = Doc("931418785", docEntry: 18785);
+        // A nota de saída com o mesmo DocEntry nunca é perguntada.
+        api.Documents["931318785"] = Doc("931318785", docEntry: 18785);
+
+        var result = await new TaxPlusBatchResolver().ResolveAsync(api, CreditMemoProbe());
+
+        Assert.Equal("931418785", result!.Value.BatchId);
+        Assert.Equal(["31418785", "931418785"], api.Queried);
+    }
+
+    [Fact]
+    public async Task Credit_memo_confirming_in_more_than_one_issuer_returns_null()
+    {
+        var api = new FakeApi();
+        api.Issuers.Add(new TaxPlusIssuer("3", BranchTaxId, "Produção"));
+        api.Issuers.Add(new TaxPlusIssuer("93", BranchTaxId, "Teste"));
+        api.Documents["31418785"] = Doc("31418785", docEntry: 18785);
+        api.Documents["931418785"] = Doc("931418785", docEntry: 18785);
+
+        Assert.Null(await new TaxPlusBatchResolver().ResolveAsync(api, CreditMemoProbe()));
+    }
+
+    [Fact]
+    public async Task Credit_memo_with_known_keys_that_differ_does_not_confirm()
+    {
+        var api = TwoIssuers();
+        api.Documents["931418785"] = Doc("931418785", docEntry: 18785, number: "123", key: new string('2', 44));
+
+        Assert.Null(await new TaxPlusBatchResolver().ResolveAsync(api, CreditMemoProbe(key: new string('1', 44))));
     }
 }

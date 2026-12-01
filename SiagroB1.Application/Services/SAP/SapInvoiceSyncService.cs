@@ -62,6 +62,12 @@ public class SapInvoiceStatus
 /// própria); inexistente = sumiu (pendência de estornar); aberto = o texto do <c>Comments</c> mudou, nada a fazer.
 /// Conferido no SAP real em 27/11/2026: o esboço efetivado fica <c>bost_Close</c> e a nota guarda o draftKey.
 /// </para>
+/// <para>
+/// GAC-1226 fatia 2: a devolução marcada nasce como NOTA DE CRÉDITO (<see cref="SapDocumentRequestLog.DocumentKindOf(SalesInvoice)"/>).
+/// Os mesmos ramos valem para ela, escolhidos pelo tipo: CreditNotes/ORIN em vez de Invoices/OINV, pedidos do tipo
+/// <c>SalesReturn</c>. A nota de crédito da nota do CLIENTE (esboço externo, referência "X") nunca segue os ramos da NF-e
+/// própria: não é adotada pela sincronização, não consulta o add-on e não gera pendência de esboço.
+/// </para>
 /// </remarks>
 public class SapInvoiceSyncService(
     AppDbContext context,
@@ -96,6 +102,23 @@ public class SapInvoiceSyncService(
     public const string VanishedDraftMessage =
         "O esboço deste documento não existe mais no SAP: estorne a confirmação e confirme de novo.";
 
+    /// <summary>
+    /// Pendência do esboço da NOTA DE CRÉDITO que não existe mais no SAP (devolução, GAC-1226 fatia 2). Não manda estornar
+    /// nem recriar a recusa: o "Transmitir NF-e" recria o esboço (revisão final D1), ou a nota do cliente é informada (mesma
+    /// família do texto do "Transmitir", <see cref="SapSalesInvoiceIssueService.ReturnNoDraftMessage"/>).
+    /// </summary>
+    public const string ReturnVanishedDraftMessage =
+        "O esboço da nota de crédito desta devolução não existe mais no SAP: use Transmitir NF-e (o Siagro recria o " +
+        "esboço) ou informe a nota do cliente.";
+
+    /// <summary>
+    /// Pendência da nota do CLIENTE lançada no SAP (nota de crédito do esboço externo, referência "X") sem a nota gravada no
+    /// Siagro: o "Informar Nota Fiscal" parou entre a efetivação e a gravação. A sincronização não completa o Siagro sozinha
+    /// (não sabe se o que o usuário digitou foi salvo); o próximo "Informar" com os mesmos dados conclui sem lançar de novo.
+    /// </summary>
+    public const string IncompleteCustomerNoteMessage =
+        "A nota do cliente foi lançada no SAP, mas não foi concluída no Siagro: informe a nota novamente com os mesmos dados.";
+
     /// <summary>Pendência do esboço FECHADO no SAP sem nota achada pela referência (efetivado/fechado fora do Siagro).</summary>
     public const string DraftClosedOutsideMessage =
         "O esboço deste documento foi fechado no SAP fora do Siagro: localize a nota no SAP.";
@@ -104,7 +127,14 @@ public class SapInvoiceSyncService(
     /// Pendências do esboço não efetivado (sumiu / fechado fora do Siagro): saem quando a situação se resolve (esboço
     /// achado aberto, nota adotada, esboço apagado pelo estorno). Comparação pelo texto exato: outra pendência fica.
     /// </summary>
-    public static bool IsDraftPendency(string? reason) => reason is VanishedDraftMessage or DraftClosedOutsideMessage;
+    public static bool IsDraftPendency(string? reason) =>
+        reason is VanishedDraftMessage or ReturnVanishedDraftMessage or LegacyReturnVanishedDraftMessage
+            or DraftClosedOutsideMessage;
+
+    /// <summary>Texto anterior de <see cref="ReturnVanishedDraftMessage"/> (até a rodada residual R4), ainda gravado em bancos de teste.</summary>
+    private const string LegacyReturnVanishedDraftMessage =
+        "O esboço da nota de crédito desta devolução não existe mais no SAP: cancele a devolução e registre a recusa de " +
+        "novo, ou informe a nota do cliente.";
 
     /// <summary>Motivo gravado na autorização quando o add-on não informa um (texto do cStat 100 da SEFAZ).</summary>
     public const string AuthorizedReason = "Autorizado o uso da NF-e.";
@@ -155,10 +185,29 @@ public class SapInvoiceSyncService(
     /// <param name="PendingReason">Motivo da pendência <c>SapCancelPending</c>, quando marcada.</param>
     /// <param name="NfeAuthorizedAt">Autorização da NF-e (janela da fonte por nota, documento emitido).</param>
     /// <param name="InvoiceDate">Data do documento (janela da fonte por nota, vínculo manual antigo).</param>
+    /// <param name="Kind">Documento do SAP em que o documento nasce (<see cref="SapDocumentRequestLog.DocumentKindOf(SalesInvoiceType, bool)"/>):
+    /// nota de saída (OINV) ou, para a devolução marcada, nota de crédito (ORIN). O DocEntry de cada um é sequência própria.</param>
+    /// <param name="CustomerNoteInformed">Devolução com a nota do cliente informada (<c>TaxDocumentIssuedByThirdParty</c>).</param>
     private sealed record LinkedInvoice(Guid Key, int DocEntry, InvoiceStatus Status, string? AccessKey, string? BranchCode,
         int? DraftEntry = null, NfeStatus NfeStatus = NfeStatus.None, string? TaxDocumentNumber = null,
         string? TaxDocumentSeries = null, string? PendingReason = null, DateTime? NfeAuthorizedAt = null,
-        DateTime? InvoiceDate = null);
+        DateTime? InvoiceDate = null, SapMarketingDocument Kind = SapMarketingDocument.Invoice,
+        bool CustomerNoteInformed = false)
+    {
+        public SapDocKey DocKey => new(Kind, DocEntry);
+
+        /// <summary>
+        /// Devolução cuja nota de crédito é a nota do CLIENTE (sequência externa, sem NF-e nossa): informada, ou ainda sem
+        /// situação de NF-e — a nota de crédito da NF-e própria só entra no documento pela adoção, que já a põe em
+        /// processamento (<c>AdoptFoundInvoice</c>); a do cliente nunca recebe situação de NF-e (Task 12). Nunca consulta a
+        /// fonte fiscal nem segue os ramos de NF-e própria.
+        /// </summary>
+        public bool IsCustomerNote =>
+            Kind == SapMarketingDocument.CreditMemo && (CustomerNoteInformed || NfeStatus == NfeStatus.None);
+    }
+
+    /// <summary>Documento do SAP pelo tipo e DocEntry: OINV e ORIN repetem DocEntry, nunca se misturam.</summary>
+    private readonly record struct SapDocKey(SapMarketingDocument Kind, int DocEntry);
 
     /// <summary>
     /// Leitura do SAP e do add-on: <paramref name="Infos"/> (linha única, a de sempre) para o vínculo antigo e
@@ -167,12 +216,12 @@ public class SapInvoiceSyncService(
     /// entidade não resolvida) ficam de fora.
     /// </summary>
     private sealed record SapRead(
-        Dictionary<int, SapInvoiceStatus> Rows,
-        Dictionary<int, SapFiscalDocumentInfo> Infos,
-        Dictionary<int, IReadOnlyList<SapFiscalDocumentInfo>> AllInfos);
+        Dictionary<SapDocKey, SapInvoiceStatus> Rows,
+        Dictionary<SapDocKey, SapFiscalDocumentInfo> Infos,
+        Dictionary<SapDocKey, IReadOnlyList<SapFiscalDocumentInfo>> AllInfos);
 
     /// <summary>Documento emitido pelo Siagro com esboço ainda não efetivado em nota.</summary>
-    private sealed record DraftOnlyInvoice(Guid Key, int DraftEntry);
+    private sealed record DraftOnlyInvoice(Guid Key, int DraftEntry, SapMarketingDocument Kind = SapMarketingDocument.Invoice);
 
     /// <param name="ct">Cancelamento.</param>
     /// <param name="force">"Sincronizar agora": ignora o liga/desliga e o intervalo.</param>
@@ -385,48 +434,66 @@ public class SapInvoiceSyncService(
     private async Task<SapRead> ReadSapAsync(IReadOnlyCollection<LinkedInvoice> linked, CancellationToken ct,
         bool applyWindow = true)
     {
-        var sapRows = new Dictionary<int, SapInvoiceStatus>();
-        var infos = new Dictionary<int, SapFiscalDocumentInfo>();
-        var allInfos = new Dictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>();
-        var queried = new HashSet<int>();
+        var sapRows = new Dictionary<SapDocKey, SapInvoiceStatus>();
+        var infos = new Dictionary<SapDocKey, SapFiscalDocumentInfo>();
+        var allInfos = new Dictionary<SapDocKey, IReadOnlyList<SapFiscalDocumentInfo>>();
+        var queried = new HashSet<SapDocKey>();
 
-        foreach (var chunk in linked.Select(x => x.DocEntry).Distinct().Chunk(ChunkSize))
-            foreach (var row in await ReadSapChunkAsync(chunk, ct))
-                sapRows[row.DocEntry] = row;
+        // Cada tipo na sua tabela (OINV / ORIN). Sem devolução na rodada, o ORIN nem é lido.
+        foreach (var group in linked.GroupBy(x => x.Kind))
+            foreach (var chunk in group.Select(x => x.DocEntry).Distinct().Chunk(ChunkSize))
+                foreach (var row in group.Key == SapMarketingDocument.CreditMemo
+                             ? await ReadSapCreditMemoChunkAsync(chunk, ct)
+                             : await ReadSapChunkAsync(chunk, ct))
+                    sapRows[new SapDocKey(group.Key, row.DocEntry)] = row;
 
         // Fonte por nota (uma chamada HTTP por invoice): só as que ainda podem mudar no add-on. Fora dela, todas, como
         // sempre (inclusive com o add-on indisponível: o comportamento de antes fica igual).
         if (applyWindow && fiscal.QueriesPerDocument)
         {
             var windowStart = clock.GetLocalNow().DateTime.AddDays(-PerDocumentAuthorizedWindowDays);
-            queried.UnionWith(linked.Where(x => NeedsFiscalQuery(x, windowStart)).Select(x => x.DocEntry));
+            queried.UnionWith(linked.Where(x => NeedsFiscalQuery(x, windowStart)).Select(x => x.DocKey));
             queried.IntersectWith(sapRows.Keys);
         }
         else
             queried.UnionWith(sapRows.Keys);
 
+        // A nota do cliente não tem NF-e nossa: o add-on nunca é perguntado por ela (nem pela janela, nem no "Atualizar").
+        queried.ExceptWith(linked.Where(x => x.IsCustomerNote).Select(x => x.DocKey));
+
         if (fiscal.IsAvailable)
         {
-            var issued = linked.Where(x => x.DraftEntry is not null).Select(x => x.DocEntry).ToHashSet();
+            var issued = linked.Where(x => x.DraftEntry is not null).Select(x => x.DocKey).ToHashSet();
+            bool Asked(SapDocKey key, SapMarketingDocument kind, bool issuedBySiagro) =>
+                key.Kind == kind && queried.Contains(key) && issued.Contains(key) == issuedBySiagro;
 
-            // Vínculo antigo: a linha única de sempre.
-            foreach (var chunk in sapRows.Values.Where(r => queried.Contains(r.DocEntry) && !issued.Contains(r.DocEntry))
-                         .Chunk(ChunkSize))
+            // Vínculo antigo: a linha única de sempre (só nota de saída: a devolução nasce sempre com esboço).
+            foreach (var chunk in sapRows.Where(r => Asked(r.Key, SapMarketingDocument.Invoice, false)).Chunk(ChunkSize))
             {
                 var found = await fiscal.GetForInvoicesAsync(
-                    chunk.Select(r => new SapInvoiceRef(r.DocEntry, r.BranchId)).ToList(), ct);
+                    chunk.Select(r => new SapInvoiceRef(r.Key.DocEntry, r.Value.BranchId)).ToList(), ct);
                 foreach (var (docEntry, info) in found)
-                    infos[docEntry] = info;
+                    infos[new SapDocKey(SapMarketingDocument.Invoice, docEntry)] = info;
             }
 
             // Emitido pelo Siagro: todas as linhas; a escolha é pela chave da nota (R16).
-            foreach (var chunk in sapRows.Values.Where(r => queried.Contains(r.DocEntry) && issued.Contains(r.DocEntry))
-                         .Chunk(ChunkSize))
+            foreach (var chunk in sapRows.Where(r => Asked(r.Key, SapMarketingDocument.Invoice, true)).Chunk(ChunkSize))
             {
                 var found = await fiscal.GetAllForInvoicesAsync(
-                    chunk.Select(r => new SapInvoiceRef(r.DocEntry, r.BranchId)).ToList(), ct);
+                    chunk.Select(r => new SapInvoiceRef(r.Key.DocEntry, r.Value.BranchId)).ToList(), ct);
                 foreach (var (docEntry, rows) in found)
-                    allInfos[docEntry] = rows;
+                    allInfos[new SapDocKey(SapMarketingDocument.Invoice, docEntry)] = rows;
+            }
+
+            // Nota de crédito da NF-e própria da devolução: a fonte de nota de crédito (TaxPlus tipo 14, InvOne DocType
+            // 14), nunca a de nota de saída — o DocEntry de ORIN é outra sequência. A linha devolvida entra como a única
+            // linha da nota; a escolha pela chave (BelongsToDocument) continua valendo.
+            foreach (var chunk in sapRows.Where(r => Asked(r.Key, SapMarketingDocument.CreditMemo, true)).Chunk(ChunkSize))
+            {
+                var found = await fiscal.GetForCreditMemosAsync(
+                    chunk.Select(r => new SapInvoiceRef(r.Key.DocEntry, r.Value.BranchId)).ToList(), ct);
+                foreach (var (docEntry, info) in found)
+                    allInfos[new SapDocKey(SapMarketingDocument.CreditMemo, docEntry)] = [info];
             }
         }
 
@@ -458,6 +525,19 @@ public class SapInvoiceSyncService(
             })
             .ToListAsync(ct);
 
+    /// <summary>
+    /// O mesmo para as notas de crédito das devoluções (ORIN), pelo DocEntry delas. O estorno (<c>CANCELED = 'C'</c>) tem
+    /// DocEntry próprio e nunca é o da devolução: só a linha da nota adotada é lida.
+    /// </summary>
+    protected virtual Task<List<SapInvoiceStatus>> ReadSapCreditMemoChunkAsync(int[] docEntries, CancellationToken ct) =>
+        sap.SapCreditMemos.AsNoTracking()
+            .Where(i => docEntries.Contains(i.DocEntry))
+            .Select(i => new SapInvoiceStatus
+            {
+                DocEntry = i.DocEntry, BranchId = i.BPLId, Canceled = i.Canceled, Serial = i.Serial, SeriesStr = i.SeriesStr,
+            })
+            .ToListAsync(ct);
+
     private static bool IsDue(SapIntegrationSettings? settings, DateTime now)
     {
         // Sem linha valem os padrões da entidade.
@@ -481,25 +561,30 @@ public class SapInvoiceSyncService(
             {
                 x.Key, DocEntry = x.SapDocEntry!.Value, x.InvoiceStatus, x.ChaveNFe, x.BranchCode, x.SapDraftEntry,
                 x.NfeStatus, x.TaxDocumentNumber, x.TaxDocumentSeries, x.SapCancelPending, x.SapCancelPendingReason,
-                x.NfeAuthorizedAt, x.InvoiceDate,
+                x.NfeAuthorizedAt, x.InvoiceDate, x.InvoiceType, x.IsNfeReturn, x.TaxDocumentIssuedByThirdParty,
             })
             .ToListAsync(ct);
 
         return rows.Select(x => new LinkedInvoice(x.Key, x.DocEntry, x.InvoiceStatus!.Value, x.ChaveNFe, x.BranchCode,
             x.SapDraftEntry, x.NfeStatus, x.TaxDocumentNumber, x.TaxDocumentSeries,
-            x.SapCancelPending ? x.SapCancelPendingReason : null, x.NfeAuthorizedAt, x.InvoiceDate)).ToList();
+            x.SapCancelPending ? x.SapCancelPendingReason : null, x.NfeAuthorizedAt, x.InvoiceDate,
+            SapDocumentRequestLog.DocumentKindOf(x.InvoiceType, x.IsNfeReturn), x.TaxDocumentIssuedByThirdParty)).ToList();
     }
 
-    /// <summary>Documentos emitidos pelo Siagro ainda sem nota no SAP: Confirmados, com esboço e sem SapDocEntry.</summary>
+    /// <summary>
+    /// Documentos emitidos pelo Siagro ainda sem nota no SAP: Confirmados, com esboço e sem SapDocEntry. A devolução marcada
+    /// entra com o tipo dela: esboço de nota de crédito, procurado em CreditNotes/ORIN (GAC-1226 fatia 2, spec §7.4).
+    /// </summary>
     private async Task<List<DraftOnlyInvoice>> LoadDraftOnlyInvoicesAsync(CancellationToken ct)
     {
         var rows = await context.SalesInvoices.AsNoTracking()
             .Where(x => x.SapDraftEntry != null && x.SapDocEntry == null && x.InvoiceStatus == InvoiceStatus.Confirmed)
             .OrderBy(x => x.SapDraftEntry)
-            .Select(x => new { x.Key, DraftEntry = x.SapDraftEntry!.Value })
+            .Select(x => new { x.Key, DraftEntry = x.SapDraftEntry!.Value, x.InvoiceType, x.IsNfeReturn })
             .ToListAsync(ct);
 
-        return rows.Select(x => new DraftOnlyInvoice(x.Key, x.DraftEntry)).ToList();
+        return rows.Select(x => new DraftOnlyInvoice(x.Key, x.DraftEntry,
+            SapDocumentRequestLog.DocumentKindOf(x.InvoiceType, x.IsNfeReturn))).ToList();
     }
 
     private async Task SyncOneAsync(
@@ -511,7 +596,7 @@ public class SapInvoiceSyncService(
         var infos = read.Infos;
 
         // Invoice ausente do SAP NÃO é cancelamento (base errada, filtro de empresa...): só avisa.
-        if (!sapRows.TryGetValue(item.DocEntry, out var row))
+        if (!sapRows.TryGetValue(item.DocKey, out var row))
         {
             logger.LogWarning("Invoice {DocEntry} do documento de saída {Key} não foi encontrada no SAP.",
                 item.DocEntry, item.Key);
@@ -531,12 +616,21 @@ public class SapInvoiceSyncService(
         // GAC-1226 parte B: documento emitido pelo Siagro segue os ramos próprios.
         if (item.DraftEntry is not null)
         {
-            await SyncIssuedAsync(item, row, read.AllInfos.GetValueOrDefault(item.DocEntry) ?? [],
-                read.AllInfos.ContainsKey(item.DocEntry), ct);
+            await SyncIssuedAsync(item, row, read.AllInfos.GetValueOrDefault(item.DocKey) ?? [],
+                read.AllInfos.ContainsKey(item.DocKey), ct);
             return;
         }
 
-        infos.TryGetValue(item.DocEntry, out var info);
+        // A devolução marcada nasce sempre com esboço (Task 10): nota de crédito sem esboço não segue o vínculo antigo,
+        // que é de nota de saída. Só avisa.
+        if (item.Kind == SapMarketingDocument.CreditMemo)
+        {
+            logger.LogWarning("Nota de crédito {DocEntry} do documento {Key} sem esboço do Siagro; não sincronizada.",
+                item.DocEntry, item.Key);
+            return;
+        }
+
+        infos.TryGetValue(item.DocKey, out var info);
 
         if (row.Canceled == "Y" || info?.Cancelled == true)
         {
@@ -700,12 +794,14 @@ public class SapInvoiceSyncService(
 
             if (document is not null && document.InvoiceStatus is InvoiceStatus.Pending or InvoiceStatus.Confirmed)
             {
+                var kind = SapDocumentRequestLog.DocumentKindOf(document.InvoiceType, document.IsNfeReturn);
                 if (document.SapDocEntry is { } docEntry)
                 {
                     var item = new LinkedInvoice(document.Key, docEntry, document.InvoiceStatus.Value,
                         document.ChaveNFe, document.BranchCode, draftEntry, document.NfeStatus,
                         document.TaxDocumentNumber, document.TaxDocumentSeries,
-                        document.SapCancelPending ? document.SapCancelPendingReason : null);
+                        document.SapCancelPending ? document.SapCancelPendingReason : null,
+                        Kind: kind, CustomerNoteInformed: document.TaxDocumentIssuedByThirdParty);
 
                     SapRead read;
                     try
@@ -719,7 +815,7 @@ public class SapInvoiceSyncService(
                     }
 
                     await SyncOneAsync(item, read, ct);
-                    await ReconcileDuplicateInvoicesAsync(document.Key, draftEntry, interactive: true, ct);
+                    await ReconcileDuplicateInvoicesAsync(document.Key, draftEntry, kind, interactive: true, ct);
                 }
                 else if (document.InvoiceStatus == InvoiceStatus.Confirmed)
                 {
@@ -734,7 +830,7 @@ public class SapInvoiceSyncService(
                         throw new DefaultException(SapUnavailableMessage);
                     }
 
-                    await SyncDraftAsync(new DraftOnlyInvoice(document.Key, draftEntry), interactive: true, ct);
+                    await SyncDraftAsync(new DraftOnlyInvoice(document.Key, draftEntry, kind), interactive: true, ct);
                 }
             }
         }
@@ -746,14 +842,15 @@ public class SapInvoiceSyncService(
     /// <summary>Documento do "Atualizar situação", sem rastreio (relido depois de continuar o pedido do Siagro).</summary>
     private sealed record RefreshDocument(Guid Key, int? SapDocEntry, int? SapDraftEntry, InvoiceStatus? InvoiceStatus,
         string? ChaveNFe, string? BranchCode, NfeStatus NfeStatus, string? TaxDocumentNumber, string? TaxDocumentSeries,
-        bool SapCancelPending, string? SapCancelPendingReason);
+        bool SapCancelPending, string? SapCancelPendingReason, SalesInvoiceType InvoiceType, bool IsNfeReturn,
+        bool TaxDocumentIssuedByThirdParty);
 
     private Task<RefreshDocument?> LoadRefreshDocumentAsync(Guid invoiceKey, CancellationToken ct) =>
         context.SalesInvoices.AsNoTracking()
             .Where(x => x.Key == invoiceKey)
             .Select(x => new RefreshDocument(x.Key, x.SapDocEntry, x.SapDraftEntry, x.InvoiceStatus, x.ChaveNFe,
                 x.BranchCode, x.NfeStatus, x.TaxDocumentNumber, x.TaxDocumentSeries, x.SapCancelPending,
-                x.SapCancelPendingReason))
+                x.SapCancelPendingReason, x.InvoiceType, x.IsNfeReturn, x.TaxDocumentIssuedByThirdParty))
             .FirstOrDefaultAsync(ct);
 
     /// <summary>
@@ -768,7 +865,8 @@ public class SapInvoiceSyncService(
     /// </list>
     /// Banco do SAP fora do ar: mensagem de negócio no "Atualizar situação"; na rodada, só log.
     /// </summary>
-    private async Task ReconcileDuplicateInvoicesAsync(Guid key, int draftEntry, bool interactive, CancellationToken ct)
+    private async Task ReconcileDuplicateInvoicesAsync(Guid key, int draftEntry, SapMarketingDocument kind, bool interactive,
+        CancellationToken ct)
     {
         if (draftKeyLookup is null)
             return;
@@ -776,7 +874,7 @@ public class SapInvoiceSyncService(
         SapDraftKeyMatch? match;
         try
         {
-            match = await draftKeyLookup.FindInvoicesByDraftKeyAsync(draftEntry, ct);
+            match = await draftKeyLookup.FindAllByDraftKeyAsync(kind, draftEntry, ct);
         }
         catch (Exception e) when (!ct.IsCancellationRequested)
         {
@@ -843,7 +941,7 @@ public class SapInvoiceSyncService(
         SapDraftKeyMatch? match;
         try
         {
-            match = await draftKeyLookup.FindInvoicesByDraftKeyAsync(draftEntry, ct);
+            match = await draftKeyLookup.FindAllByDraftKeyAsync(item.Kind, draftEntry, ct);
         }
         catch (Exception e) when (!ct.IsCancellationRequested)
         {
@@ -908,14 +1006,24 @@ public class SapInvoiceSyncService(
             if (sibling == SiblingCheck.NoLiveSibling && SapInvoicePendencies.IsDuplicateFamily(item.PendingReason))
                 await RunInCompanyScopeAsync(sp => ClearDuplicateFamilyPendencyAsync(sp, item.Key, ct));
 
-            await FollowIssuedCancellationAsync(item, ct);
+            if (item.Kind == SapMarketingDocument.CreditMemo)
+                await FollowCreditMemoCancellationAsync(item, ct);
+            else
+                await FollowIssuedCancellationAsync(item, ct);
             return;
         }
 
         // Rodada periódica: a duplicidade só é conferida de novo para quem já tem a pendência (pode ter sido resolvida).
         // O "Atualizar situação" confere sempre, depois daqui.
         if (SapInvoicePendencies.IsDuplicateInvoices(item.PendingReason))
-            await ReconcileDuplicateInvoicesAsync(item.Key, item.DraftEntry!.Value, interactive: false, ct);
+            await ReconcileDuplicateInvoicesAsync(item.Key, item.DraftEntry!.Value, item.Kind, interactive: false, ct);
+
+        // Nota do cliente (devolução): nada de NF-e própria — sem situação do add-on, sem "cancelada só no add-on".
+        if (item.IsCustomerNote)
+        {
+            await SyncCustomerNoteAsync(item, ct);
+            return;
+        }
 
         var mine = infos.Where(i => BelongsToDocument(i, item, row)).ToList();
 
@@ -1074,21 +1182,13 @@ public class SapInvoiceSyncService(
             {
                 // A trava do documento (a do Transmitir e do cancelamento pelo Siagro): cancelar por dois caminhos ao
                 // mesmo tempo devolveria o saldo duas vezes. Ocupada: fica para a próxima rodada.
-                var emission = sp.GetService<NfeNumberReservationService>();
-                IAsyncDisposable? emissionLock = null;
-                if (emission is not null)
+                var (acquired, emissionLock) = await TryLockDocumentAsync(sp, item.Key);
+                if (!acquired)
                 {
-                    try
-                    {
-                        emissionLock = await emission.AcquireEmissionLockAsync(item.Key);
-                    }
-                    catch (DefaultException)
-                    {
-                        logger.LogInformation(
-                            "Nota do documento de saída {Key} cancelada no SAP, mas o documento está em uso por outra operação; fica para a próxima rodada.",
-                            item.Key);
-                        return;
-                    }
+                    logger.LogInformation(
+                        "Nota do documento de saída {Key} cancelada no SAP, mas o documento está em uso por outra operação; fica para a próxima rodada.",
+                        item.Key);
+                    return;
                 }
 
                 await using var _ = emissionLock;
@@ -1115,6 +1215,128 @@ public class SapInvoiceSyncService(
     }
 
     /// <summary>
+    /// Nota de crédito da devolução cancelada no SAP (<c>ORIN.CANCELED = 'Y'</c> da nota adotada; o estorno 'C' tem DocEntry
+    /// próprio e nunca é lido como a nota da devolução). NF-e própria em processamento, autorizada ou já marcada cancelada:
+    /// exatamente o caminho da venda (<see cref="FollowIssuedCancellationAsync"/>; o cancelamento pós-NF-e reabre a recusa).
+    /// Nota pendente (sem NF-e autorizada, rejeitada, denegada) ou nota do cliente: o caminho do "Cancelar" da devolução com
+    /// a nota pendente, pela entrada própria da sincronização (<c>CancelForSapCancelledCreditMemoAsync</c>), que tira a nota
+    /// informada junto. Recusa de regra de negócio vira pendência e o documento fica intacto, como na venda.
+    /// </summary>
+    private async Task FollowCreditMemoCancellationAsync(LinkedInvoice item, CancellationToken ct)
+    {
+        if (!item.IsCustomerNote && item.NfeStatus is NfeStatus.Processing or NfeStatus.Authorized or NfeStatus.Cancelled)
+        {
+            await FollowIssuedCancellationAsync(item, ct);
+            return;
+        }
+
+        try
+        {
+            await RunInCompanyScopeAsync(async sp =>
+            {
+                // A trava do documento (Transmitir, Informar, cancelamento pelo Siagro): ocupada, fica para a próxima rodada.
+                var (acquired, emissionLock) = await TryLockDocumentAsync(sp, item.Key);
+                if (!acquired)
+                {
+                    logger.LogInformation(
+                        "Nota de crédito da devolução {Key} cancelada no SAP, mas o documento está em uso por outra operação; fica para a próxima rodada.",
+                        item.Key);
+                    return;
+                }
+
+                await using var _ = emissionLock;
+
+                await sp.GetRequiredService<SalesInvoicesCancelService>()
+                    .CancelForSapCancelledCreditMemoAsync(item.Key, item.DocEntry, SyncUser);
+            });
+        }
+        catch (Exception e) when (e is DefaultException or BusinessException or ApplicationException)
+        {
+            // O contexto do cancelamento está sujo: a pendência vai por escopo novo.
+            await MarkCancelPendingAsync(item.Key, e.Message, ct);
+        }
+    }
+
+    /// <summary>
+    /// Devolução com a nota de crédito da nota do CLIENTE (spec §7.3). Informada: nada a acompanhar — só sai a pendência da
+    /// nota não concluída, que o "Informar" de novo resolveu. Sem a nota gravada no Siagro (o "Informar" parou depois de
+    /// gravar a nota de crédito): pendência para informar de novo, só quando o esboço é comprovadamente o externo (pedido
+    /// com a referência "X"); sem essa prova, nada.
+    /// </summary>
+    private async Task SyncCustomerNoteAsync(LinkedInvoice item, CancellationToken ct)
+    {
+        if (item.CustomerNoteInformed)
+        {
+            if (item.PendingReason == IncompleteCustomerNoteMessage)
+                await RunInCompanyScopeAsync(sp => ClearPendencyAsync(sp, item.Key, IncompleteCustomerNoteMessage, ct));
+            return;
+        }
+
+        var reference = requests is null
+            ? null
+            : await requests.FindDraftReferenceAsync(item.Key, item.DraftEntry!.Value, SapRequestDocumentType.SalesReturn);
+        if (!SapDocumentRequestLog.IsExternalReference(reference))
+        {
+            logger.LogWarning(
+                "Nota de crédito {DocEntry} da devolução {Key} sem situação de NF-e e sem esboço externo comprovado; nada feito.",
+                item.DocEntry, item.Key);
+            return;
+        }
+
+        if (item.PendingReason == IncompleteCustomerNoteMessage)
+            return;
+
+        // Com a trava do documento (revisão final B-M2): um "Informar" em andamento a segura e pode estar gravando a nota
+        // agora. Ocupada: fica para a próxima rodada. Sob a trava, a devolução é relida: já informada (ou com outra nota
+        // de crédito), nada a marcar.
+        await RunInCompanyScopeAsync(async sp =>
+        {
+            var (acquired, emissionLock) = await TryLockDocumentAsync(sp, item.Key);
+            if (!acquired)
+            {
+                logger.LogInformation(
+                    "Nota do cliente da devolução {Key} lançada no SAP sem a nota no Siagro, mas o documento está em uso por outra operação; fica para a próxima rodada.",
+                    item.Key);
+                return;
+            }
+
+            await using var _ = emissionLock;
+
+            var db = sp.GetRequiredService<AppDbContext>();
+            var current = await db.SalesInvoices.AsNoTracking()
+                .Where(x => x.Key == item.Key)
+                .Select(x => new { x.TaxDocumentIssuedByThirdParty, x.SapDocEntry })
+                .FirstOrDefaultAsync(ct);
+            if (current is null || current.TaxDocumentIssuedByThirdParty || current.SapDocEntry != item.DocEntry)
+                return;
+
+            await MarkCancelPendingAsync(db, item.Key, IncompleteCustomerNoteMessage, ct);
+        });
+    }
+
+    /// <summary>
+    /// A trava do documento (a mesma do Transmitir, do Informar e do cancelamento pelo Siagro) para a sincronização.
+    /// Ocupada: <c>Acquired = false</c>, e quem chama deixa o documento para a próxima rodada. Sem o serviço de trava no
+    /// escopo (testes antigos), segue sem ela.
+    /// </summary>
+    private static async Task<(bool Acquired, IAsyncDisposable? Lock)> TryLockDocumentAsync(IServiceProvider sp, Guid key)
+    {
+        var emission = sp.GetService<NfeNumberReservationService>();
+        if (emission is null)
+            return (true, null);
+
+        try
+        {
+            return (true, await emission.AcquireEmissionLockAsync(key));
+        }
+        catch (DefaultException)
+        {
+            // A trava devolve DefaultException só quando já está tomada por outra requisição.
+            return (false, null);
+        }
+    }
+
+    /// <summary>
     /// Documento com esboço ainda não efetivado (nunca transmitido, ou transmitido com resultado incerto). Pergunta à
     /// Service Layer pela referência do pedido que criou o esboço e, sem nota por ela, ao SAP pelo <c>OINV.draftKey</c>:
     /// virou nota → adota como o "Transmitir" faria; esboço aberto → nada; nenhum dos dois → pendência. Service Layer (ou
@@ -1126,32 +1348,29 @@ public class SapInvoiceSyncService(
     {
         Exception? unreachable = null;
 
-        var reference = await requests!.FindDraftReferenceAsync(item.Key, item.DraftEntry);
-        if (reference is null && draftKeyLookup is null)
+        var reference = await requests!.FindDraftReferenceAsync(item.Key, item.DraftEntry, SapDocumentRequestLog.TypeOf(item.Kind));
+        // Devolução: sem o pedido de criação não se sabe se o esboço é o da NF-e própria ou o da nota do cliente, e adotar
+        // a nota do cliente como NF-e própria a poria em processamento à espera de um add-on que não a transmite.
+        if (reference is null && (draftKeyLookup is null || item.Kind == SapMarketingDocument.CreditMemo))
         {
             logger.LogWarning("Esboço {DraftEntry} do documento de saída {Key} sem pedido de criação registrado; não conferido.",
                 item.DraftEntry, item.Key);
             return null;
         }
 
+        // Esboço da nota do CLIENTE ("Informar Nota Fiscal", referência "X"): só se procura a nota de crédito dele.
+        var external = SapDocumentRequestLog.IsExternalReference(reference);
+
         await RunInCompanyScopeAsync(async sp =>
         {
             // A trava de emissão do "Transmitir": durante a efetivação o esboço já fechou e a nota ainda não é achada
             // pela referência — sem a trava, isso seria lido como "esboço sumiu". Ocupada: fica para a próxima rodada.
-            var emission = sp.GetService<NfeNumberReservationService>();
-            IAsyncDisposable? emissionLock = null;
-            if (emission is not null)
+            var (acquired, emissionLock) = await TryLockDocumentAsync(sp, item.Key);
+            if (!acquired)
             {
-                try
-                {
-                    emissionLock = await emission.AcquireEmissionLockAsync(item.Key);
-                }
-                catch (DefaultException)
-                {
-                    if (interactive)
-                        throw new DefaultException(SapSalesInvoiceDraftService.TransmittingMessage);
-                    return;
-                }
+                if (interactive)
+                    throw new DefaultException(SapSalesInvoiceDraftService.TransmittingMessage);
+                return;
             }
 
             await using var _ = emissionLock;
@@ -1171,7 +1390,7 @@ public class SapInvoiceSyncService(
             try
             {
                 if (reference is not null)
-                    found = await serviceLayer!.FindInvoiceByReferenceAsync(reference, invoice.CardCode, ct);
+                    found = await FindDocumentByReferenceAsync(item.Kind, reference, invoice.CardCode, ct);
 
                 // Segunda fonte (R24): o draftKey que o SAP grava na nota, mesmo com o Comments editado no SAP. Também
                 // com a nota achada pela referência: a adoção confere se há mais de uma nota viva do esboço.
@@ -1180,7 +1399,7 @@ public class SapInvoiceSyncService(
                     // Nota já achada pela referência: a busca só confere duplicidade; falha dela não impede a adoção.
                     try
                     {
-                        match = await draftKeyLookup.FindInvoicesByDraftKeyAsync(item.DraftEntry, ct);
+                        match = await draftKeyLookup.FindAllByDraftKeyAsync(item.Kind, item.DraftEntry, ct);
                     }
                     catch (Exception e) when (!ct.IsCancellationRequested)
                     {
@@ -1190,7 +1409,7 @@ public class SapInvoiceSyncService(
                 }
                 else if (draftKeyLookup is not null)
                 {
-                    match = await draftKeyLookup.FindInvoicesByDraftKeyAsync(item.DraftEntry, ct);
+                    match = await draftKeyLookup.FindAllByDraftKeyAsync(item.Kind, item.DraftEntry, ct);
                     if (match is not null)
                     {
                         found = match.Invoice;
@@ -1198,21 +1417,26 @@ public class SapInvoiceSyncService(
                     }
                 }
 
-                if (found is null && reference is null)
+                // Nota do cliente: a nota de crédito existe (efetivada) ou não; o estado do esboço não importa — ele não
+                // é da NF-e própria, e nem "fechado fora" nem "sumiu" valem para ele.
+                if (!external)
                 {
-                    // Sem o pedido de criação não há referência para perguntar pelo esboço: nada mais a conferir.
-                    logger.LogWarning(
-                        "Esboço {DraftEntry} do documento de saída {Key} sem pedido de criação registrado e sem nota pelo draftKey; não conferido.",
-                        item.DraftEntry, item.Key);
-                    return;
+                    if (found is null && reference is null)
+                    {
+                        // Sem o pedido de criação não há referência para perguntar pelo esboço: nada mais a conferir.
+                        logger.LogWarning(
+                            "Esboço {DraftEntry} do documento de saída {Key} sem pedido de criação registrado e sem nota pelo draftKey; não conferido.",
+                            item.DraftEntry, item.Key);
+                        return;
+                    }
+
+                    if (found is null)
+                        openDraft = await FindDraftByReferenceAsync(item.Kind, reference!, invoice.CardCode, ct);
+
+                    // Nem nota nem esboço aberto pela referência: o DocEntry decide (R19) — o texto pode ter sido editado.
+                    if (found is null && openDraft?.DocEntry != item.DraftEntry)
+                        state = await serviceLayer!.GetDraftStateAsync(item.DraftEntry, ct);
                 }
-
-                if (found is null)
-                    openDraft = await serviceLayer!.FindDraftByReferenceAsync(reference!, invoice.CardCode, ct);
-
-                // Nem nota nem esboço aberto pela referência: o DocEntry decide (R19) — o texto pode ter sido editado.
-                if (found is null && openDraft?.DocEntry != item.DraftEntry)
-                    state = await serviceLayer!.GetDraftStateAsync(item.DraftEntry, ct);
             }
             catch (Exception e) when (!ct.IsCancellationRequested)
             {
@@ -1233,6 +1457,22 @@ public class SapInvoiceSyncService(
                 else
                     logger.LogWarning(e, "Esboço {DraftEntry} do documento de saída {Key} não conferido nesta rodada.",
                         item.DraftEntry, item.Key);
+                return;
+            }
+
+            if (external)
+            {
+                // A nota do cliente já está no SAP e o Siagro não a gravou: nada é adotado aqui (a nota informada nunca
+                // passa pelo caminho da NF-e própria); o usuário informa de novo e o "Informar" conclui sem lançar outra.
+                if (found is not null)
+                {
+                    logger.LogWarning(
+                        "Nota de crédito {DocEntry} da nota do cliente da devolução {Key} lançada no SAP sem a nota no Siagro ({FoundBy}).",
+                        found.DocEntry, item.Key, foundBy);
+                    if (invoice.SapCancelPendingReason != IncompleteCustomerNoteMessage)
+                        await MarkCancelPendingAsync(db, item.Key, IncompleteCustomerNoteMessage, ct);
+                }
+
                 return;
             }
 
@@ -1263,11 +1503,30 @@ public class SapInvoiceSyncService(
 
             // O documento continua como está (Confirmado, com o esboço): quem resolve é o usuário.
             await MarkCancelPendingAsync(db, item.Key,
-                state == SapDraftState.Closed ? DraftClosedOutsideMessage : VanishedDraftMessage, ct);
+                state == SapDraftState.Closed ? DraftClosedOutsideMessage
+                : item.Kind == SapMarketingDocument.CreditMemo ? ReturnVanishedDraftMessage
+                : VanishedDraftMessage, ct);
         });
 
         return unreachable;
     }
+
+    /// <summary>
+    /// Nota pela referência na entidade do tipo: a nota de saída pela chamada de sempre (<c>Invoices</c>), a nota de
+    /// crédito em <c>CreditNotes</c>. Nunca o documento de cancelamento.
+    /// </summary>
+    private Task<SapDocumentResult?> FindDocumentByReferenceAsync(SapMarketingDocument kind, string reference,
+        string? cardCode, CancellationToken ct) =>
+        kind == SapMarketingDocument.Invoice
+            ? serviceLayer!.FindInvoiceByReferenceAsync(reference, cardCode, ct)
+            : serviceLayer!.FindDocumentByReferenceAsync(kind, reference, cardCode, ct);
+
+    /// <summary>Esboço aberto pela referência, só entre os do tipo (<c>DocObjectCode</c>).</summary>
+    private Task<SapDocumentResult?> FindDraftByReferenceAsync(SapMarketingDocument kind, string reference,
+        string? cardCode, CancellationToken ct) =>
+        kind == SapMarketingDocument.Invoice
+            ? serviceLayer!.FindDraftByReferenceAsync(reference, cardCode, ct)
+            : serviceLayer!.FindDraftByReferenceAsync(reference, cardCode, kind, ct);
 
     /// <summary>
     /// A pendência do esboço (sumido ou fechado fora do Siagro) some quando o esboço volta a ser achado aberto ou a nota
@@ -1289,7 +1548,8 @@ public class SapInvoiceSyncService(
     {
         try
         {
-            var last = await requests!.LastAsync(item.Key, SapRequestOperation.ConvertDraft);
+            var last = await requests!.LastAsync(item.Key, SapRequestOperation.ConvertDraft,
+                SapDocumentRequestLog.TypeOf(item.Kind));
             if (last is not null && last.Status != SapRequestStatus.Succeeded)
                 await requests.CloseAsync(last.Key, SapRequestStatus.Succeeded, item.DraftEntry, docEntry);
         }

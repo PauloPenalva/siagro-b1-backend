@@ -235,4 +235,68 @@ public class TaxPlusApiFiscalDocumentSourceTests
         Assert.Equal(5, api.Queried.Count);
         Assert.Equal([310033], all.Keys);
     }
+
+    // ---------- GAC-1226 fatia 2: nota de crédito da devolução (lote tipo 14) ----------
+
+    /// <summary>Fonte com notas de crédito no ORIN (DocEntry próprio) e a filial 7 (Pilar).</summary>
+    private static async Task<TaxPlusApiFiscalDocumentSource> CreateCreditMemoSource(FakeApi api,
+        params (int DocEntry, int Serial)[] creditMemos)
+    {
+        var sap = SapLookupTestContext.Create();
+        foreach (var (docEntry, serial) in creditMemos)
+            sap.SapCreditMemos.Add(new SapCreditMemo { DocEntry = docEntry, CardCode = "C004587", Serial = serial, BPLId = 7 });
+        await sap.SaveChangesAsync();
+        var app = new AppDbContext(TestDb.Options($"src-{Guid.NewGuid()}"));
+        app.Branchs.Add(new Branch { Code = "7", BranchName = "Pilar", TaxId = TaxId });
+        await app.SaveChangesAsync();
+        return NewSource(api, sap, app);
+    }
+
+    /// <summary>
+    /// Retorno real (30/11/2026, base de teste) da nota de crédito própria 18785 transmitida pelo add-on: tipo 14, situação
+    /// 5, rejeição 267 porque a nota de saída base nunca foi autorizada.
+    /// </summary>
+    [Fact]
+    public async Task Map_rejected_credit_memo_carries_the_267_reason()
+    {
+        var document = await RealDocument("consultar-rejected-credit-memo.json");
+
+        var info = TaxPlusApiFiscalDocumentSource.Map(document);
+
+        Assert.Equal(18785, info.DocEntry);
+        Assert.True(info.Rejected);
+        Assert.False(info.Authorized);
+        Assert.False(info.Cancelled);
+        Assert.Equal("Cód. 267 - Rejeição: Chave de Acesso referenciada inexistente [nRef: 1]", info.StatusReason);
+        Assert.Equal("35261111735975000265550010001982401540468919", info.AccessKey);
+    }
+
+    [Fact]
+    public async Task GetForCreditMemos_asks_the_type_14_batch_with_the_orin_data()
+    {
+        var api = new FakeApi();
+        api.Documents["931418785"] = await RealDocument("consultar-rejected-credit-memo.json");
+        var source = await CreateCreditMemoSource(api, (18785, 198240));
+
+        var result = await source.GetForCreditMemosAsync([new SapInvoiceRef(18785, 7)]);
+
+        Assert.Equal(["931418785"], api.Queried);
+        Assert.True(result[18785].Rejected);
+        Assert.StartsWith("Cód. 267", result[18785].StatusReason);
+    }
+
+    [Fact]
+    public async Task GetForCreditMemos_three_transient_failures_in_a_row_stop_asking_the_rest()
+    {
+        var api = new FakeApi();
+        var memos = Enumerable.Range(18781, 5).Select(d => (d, 198240 + d - 18781)).ToArray();
+        foreach (var (docEntry, _) in memos)
+            api.Failures[$"9314{docEntry}"] = new TaxPlusApiException("TaxPlus indisponível, tente novamente.", transient: true);
+        var source = await CreateCreditMemoSource(api, memos);
+
+        var result = await source.GetForCreditMemosAsync(memos.Select(m => new SapInvoiceRef(m.Item1, 7)).ToList());
+
+        Assert.Empty(result);
+        Assert.Equal(["931418781", "931418782", "931418783"], api.Queried);
+    }
 }

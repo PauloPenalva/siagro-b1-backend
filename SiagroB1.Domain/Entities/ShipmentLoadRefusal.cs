@@ -5,7 +5,9 @@ using SiagroB1.Domain.Enums;
 namespace SiagroB1.Domain.Entities;
 
 /// <summary>
-/// Recusa de carga registrada na filial que emite NF-e pelo Siagro (spec 2026-10-09). Guarda o destino escolhido
+/// Recusa de carga registrada na filial que emite NF-e pelo Siagro (spec 2026-10-09). Desde GAC-1226 fatia 2 nasce já
+/// <see cref="ShipmentLoadRefusalStatus.Completed"/>, com as devoluções confirmadas e a nota pendente; a Pendente é só
+/// do legado, gravada antes do deploy. Na Pendente, guarda o destino escolhido
 /// até a última NF-e de entrada ser autorizada — é a confirmação dessa devolução que aplica os efeitos.
 /// </summary>
 /// <remarks>

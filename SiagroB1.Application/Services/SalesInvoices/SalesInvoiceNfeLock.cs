@@ -121,12 +121,16 @@ public static class SalesInvoiceNfeLock
     /// <summary>
     /// Confirmar e depois transmitir (spec 2026-10-06): com a regra da NF-e ativa, o documento Normal GRAVADO como
     /// Confirmado já baixou o contrato e é dele que a NF-e sai — até a transmissão, o que vai para o XML só muda
-    /// estornando a confirmação. A devolução própria fica Pendente até autorizar, então nunca cai aqui.
+    /// estornando a confirmação. A devolução marcada para nota (GAC-1226, <paramref name="storedNfeReturn"/>) também:
+    /// confirmada, ela já movimentou carga, contrato e a quantidade devolvida da venda, e a nota sai dela depois — editar
+    /// descasaria os saldos. A devolução sem marca segue editável como sempre.
     /// <paramref name="gateActive"/> é a regra da filial gravada: false na MH Agro e, em SAPB1, nas filiais desligadas do
     /// envio da nota ao SAP (GAC-1226 parte B), que seguem editando o confirmado como antes; true nas filiais ligadas.
     /// </summary>
-    public static bool IsConfirmedFrozen(InvoiceStatus? storedStatus, SalesInvoiceType storedType, bool gateActive) =>
-        gateActive && storedStatus == InvoiceStatus.Confirmed && storedType == SalesInvoiceType.Normal;
+    public static bool IsConfirmedFrozen(
+        InvoiceStatus? storedStatus, SalesInvoiceType storedType, bool gateActive, bool storedNfeReturn) =>
+        gateActive && storedStatus == InvoiceStatus.Confirmed &&
+        (storedType == SalesInvoiceType.Normal || (storedType == SalesInvoiceType.Return && storedNfeReturn));
 
     /// <summary>Chamado DEPOIS do SetValues: compara o gravado com o que chegou.</summary>
     /// <param name="confirmedFrozen">Ver <see cref="IsConfirmedFrozen"/>.</param>
@@ -162,9 +166,12 @@ public static class SalesInvoiceNfeLock
     /// <summary>O PATCH/PUT não escreve situação, protocolo, retorno — nem número/série/chave depois de emitir.</summary>
     public static void RestoreIssuanceFields(EntityEntry<SalesInvoice> entry)
     {
-        // Emitido OU com número reservado (cNF gravado): o número já pertence à emissão.
+        // Emitido OU com número reservado (cNF gravado): o número já pertence à emissão. Devolução marcada para nota
+        // (revisão final A-I1): número, série e chave são da NF-e própria ou do Informar Nota Fiscal (que confere dígito,
+        // CNPJ e duplicidade) — nunca do corpo, nem com a nota informada nem com ela pendente.
         var emitted = (NfeStatus)entry.OriginalValues[nameof(SalesInvoice.NfeStatus)]! != NfeStatus.None
-                      || entry.OriginalValues[nameof(SalesInvoice.NfeRandomCode)] is not null;
+                      || entry.OriginalValues[nameof(SalesInvoice.NfeRandomCode)] is not null
+                      || entry.OriginalValues[nameof(SalesInvoice.IsNfeReturn)] is true;
         var fields = emitted ? IssuanceFields.Concat(TaxDocumentFields) : IssuanceFields;
 
         NfeLockRules.Restore(entry, fields);
@@ -177,6 +184,12 @@ public static class SalesInvoiceNfeLock
 
         // A marca da devolução própria nasce no Devolver e nunca muda pela API.
         entry.Property(nameof(SalesInvoice.IsNfeReturn)).CurrentValue = entry.OriginalValues[nameof(SalesInvoice.IsNfeReturn)];
+
+        // A nota informada do cliente só muda pelas ações Informar/Remover nota (GAC-1226 §6.4), nunca pelo corpo.
+        entry.Property(nameof(SalesInvoice.TaxDocumentIssuedByThirdParty)).CurrentValue =
+            entry.OriginalValues[nameof(SalesInvoice.TaxDocumentIssuedByThirdParty)];
+        entry.Property(nameof(SalesInvoice.TaxDocumentIssueDate)).CurrentValue =
+            entry.OriginalValues[nameof(SalesInvoice.TaxDocumentIssueDate)];
 
         // O vínculo com a recusa de carga nasce na recusa e nunca muda pela API.
         entry.Property(nameof(SalesInvoice.ShipmentLoadRefusalKey)).CurrentValue =
@@ -204,6 +217,8 @@ public static class SalesInvoiceNfeLock
         invoice.NfeCancelledAt = null;
         invoice.NfeCancellationReason = null;
         invoice.NfeCancellationError = null;
+        invoice.TaxDocumentIssuedByThirdParty = false;
+        invoice.TaxDocumentIssueDate = null;
         invoice.ShipmentLoadRefusalKey = null;
         invoice.RefusalStorageTransactionKey = null;
         invoice.SapDocEntry = null;
@@ -328,7 +343,8 @@ public static class SalesInvoiceNfeLock
             throw new DefaultException(SapLinkedTaxDocumentMessage);
 
         if (invoice.IsNfeReturn)
-            throw new DefaultException("Número, série e chave da devolução vêm da emissão da NF-e pelo Siagro.");
+            throw new DefaultException(
+                "Número, série e chave da devolução vêm da emissão da NF-e pelo Siagro ou do Informar Nota Fiscal.");
 
         // O complemento de ICMS (spec 2026-10-18) também só existe como NF-e emitida pelo Siagro.
         if (invoice.InvoiceType == SalesInvoiceType.IcmsComplement)

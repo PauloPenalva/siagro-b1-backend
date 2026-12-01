@@ -279,9 +279,12 @@ public class SapLinkableInvoicesService(
 
             var found = await context.SalesInvoices
                 .AsNoTracking()
+                // Universo da nota de saída (OINV): a devolução marcada guarda o DocEntry da nota de crédito (ORIN), que
+                // o SAP numera à parte — mesmo predicado do índice único (revisão final B-I1).
                 .Where(s => s.SapDocEntry != null && ids.Contains(s.SapDocEntry)
                             && s.InvoiceStatus != InvoiceStatus.Cancelled
-                            && s.InvoiceStatus != InvoiceStatus.Returned)
+                            && s.InvoiceStatus != InvoiceStatus.Returned
+                            && !s.IsNfeReturn)
                 .Select(s => s.SapDocEntry!.Value)
                 .ToListAsync(ct);
 

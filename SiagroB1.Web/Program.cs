@@ -158,9 +158,9 @@ switch (erp.ToUpper().Trim())
         builder.Services.AddScoped<SiagroB1.Application.Services.SalesInvoices.ISalesInvoiceErpDraft,
             SiagroB1.Application.Services.SAP.SapSalesInvoiceDraftService>();
 
-        // "Transmitir NF-e" em SAPB1: efetiva o esboço em nota no SAP; o add-on fiscal do SAP transmite à SEFAZ.
-        builder.Services.AddScoped<SiagroB1.Application.Services.Nfe.ISalesInvoiceNfeIssuer,
-            SiagroB1.Application.Services.SAP.SapSalesInvoiceIssueService>();
+        // "Transmitir NF-e" em SAPB1: efetiva o esboço em nota no SAP; o add-on fiscal do SAP transmite à SEFAZ. E o
+        // "Informar Nota Fiscal" da devolução: a nota do cliente vira nota de crédito no SAP pelo mesmo núcleo.
+        builder.Services.AddSapSalesReturnTaxDocument();
 
         // Add-on fiscal do cliente (chave de acesso e status da NF-e das invoices do SAP): TaxPlusApi, InvOne ou nenhum.
         builder.Services.AddSapFiscalAddon(builder.Configuration);

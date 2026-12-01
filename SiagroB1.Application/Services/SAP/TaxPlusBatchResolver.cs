@@ -1,16 +1,18 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using SiagroB1.Domain.Dtos.Sap;
 using SiagroB1.Domain.Interfaces;
 
 namespace SiagroB1.Application.Services.SAP;
 
 /// <summary>
 /// Dados da nota no SAP usados para confirmar a entidade emissora. <c>BranchTaxId</c> é o CNPJ da filial;
-/// vazio, o CNPJ sai da chave de acesso (posições 7 a 20).
+/// vazio, o CNPJ sai da chave de acesso (posições 7 a 20). <c>Document</c> é o tipo do documento no SAP (nota de saída
+/// ou nota de crédito, GAC-1226 fatia 2): decide o tipo no lote (13 × 14) e a tabela de onde vieram os dados.
 /// </summary>
 public record TaxPlusInvoiceProbe(int DocEntry, int? BranchId, string? CardCode, string? Serial, string? AccessKey,
-    string? BranchTaxId);
+    string? BranchTaxId, SapMarketingDocument Document = SapMarketingDocument.Invoice);
 
 /// <summary>
 /// Descobre a entidade emissora do TaxPlus de uma nota (uma entidade por filial, achada pelo CNPJ) e monta o
@@ -19,8 +21,6 @@ public record TaxPlusInvoiceProbe(int DocEntry, int? BranchId, string? CardCode,
 /// </summary>
 public class TaxPlusBatchResolver(ILogger<TaxPlusBatchResolver>? logger = null)
 {
-    public const int SalesInvoiceDocType = 13;
-
     private readonly ILogger _logger = logger ?? NullLogger<TaxPlusBatchResolver>.Instance;
 
     private readonly ConcurrentDictionary<int, string> _issuerByBranch = new();
@@ -72,7 +72,7 @@ public class TaxPlusBatchResolver(ILogger<TaxPlusBatchResolver>? logger = null)
     private static async Task<(string BatchId, TaxPlusDocument Document)?> TryConfirmAsync(ITaxPlusApiClient api,
         string issuerId, TaxPlusInvoiceProbe invoice, CancellationToken ct)
     {
-        var batchId = BatchId(issuerId, SalesInvoiceDocType, invoice.DocEntry);
+        var batchId = BatchId(issuerId, SapMarketingDocumentInfo.TaxPlusDocType(invoice.Document), invoice.DocEntry);
         var document = await api.GetDocumentAsync(batchId, ct);
         return document != null && Matches(document, invoice) ? (batchId, document) : null;
     }

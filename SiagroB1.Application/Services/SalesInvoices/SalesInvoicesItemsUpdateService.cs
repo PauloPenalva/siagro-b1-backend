@@ -138,7 +138,8 @@ public class SalesInvoicesItemsUpdateService(
                 .FirstOrDefaultAsync();
             var confirmedFrozen = stored is not null && SalesInvoiceNfeLock.IsConfirmedFrozen(
                 stored.InvoiceStatus, stored.InvoiceType, await taxApply.IsNfeFlowActiveAsync(
-                    stored.BranchCode, stored.ShipmentLoadKey, stored.InvoiceType, stored.TaxDocumentKind, stored.IsNfeReturn));
+                    stored.BranchCode, stored.ShipmentLoadKey, stored.InvoiceType, stored.TaxDocumentKind, stored.IsNfeReturn),
+                    stored.IsNfeReturn);
             SalesInvoiceNfeLock.EnsureItemEditable(
                 stored?.NfeStatus ?? NfeStatus.None, db.Context.Entry(existingEntity), confirmedFrozen,
                 sapLinked: stored?.SapDocEntry is not null,

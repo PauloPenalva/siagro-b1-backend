@@ -8,8 +8,9 @@ using SiagroB1.Domain.Enums;
 namespace SiagroB1.Application.Tests.ShipmentLoads;
 
 /// <summary>
-/// Quebra de trajeto (GAC-1213) na recusa em dois tempos: a recusa fica Pendente guardando o tipo da quebra e o
-/// romaneio 18 só nasce quando a última NF-e de entrada é autorizada (spec §4.4).
+/// Quebra de trajeto (GAC-1213) na recusa em dois tempos — LEGADO desde GAC-1226 fatia 2: a recusa nova conclui na
+/// hora (<see cref="ShipmentLoadsRefuseConfirmFirstTests"/>); a Pendente que já existe no banco segue guardando o tipo
+/// da quebra e o romaneio 18 só nasce quando a última NF-e de entrada é autorizada (spec 2026-10-09 §4.4).
 /// </summary>
 public class ShipmentLoadsDeferredTransitLossTests
 {
@@ -18,10 +19,10 @@ public class ShipmentLoadsDeferredTransitLossTests
         RefusalDestination destination = RefusalDestination.TransitLoss)
     {
         var s = await NfeLoadRefusalTestSeed.SeedAsync(documents);
-        await NfeLoadRefusalTestSeed.RefuseService(s.Db).ExecuteAsync(
+        await NfeLoadRefusalTestSeed.RegisterLegacyPendingRefusalAsync(
+            s.Db,
             new RefusalRequest(s.Load.Key, s.SaleKeys.Select(k => new RefusalLine(k, quantity)).ToList(),
-                destination, null, "Carga tombou na BR-116", reason),
-            "tester");
+                destination, null, "Carga tombou na BR-116", reason));
 
         var returns = await s.Db.Context.SalesInvoices.AsNoTracking()
             .Where(i => i.InvoiceType == SalesInvoiceType.Return)
@@ -58,7 +59,7 @@ public class ShipmentLoadsDeferredTransitLossTests
     }
 
     [Fact]
-    public async Task Registration_keeps_the_refusal_pending_with_the_reason_and_creates_no_entry()
+    public async Task Legacy_pending_refusal_keeps_the_reason_and_has_no_entry_until_completed()
     {
         var (s, _) = await RefuseAsync(2, 10_000m);
 
@@ -71,12 +72,19 @@ public class ShipmentLoadsDeferredTransitLossTests
         Assert.Empty(await TransitLossEntriesAsync(s));
     }
 
+    /// <summary>A recusa gravada pela recusa nova (já concluída) também só guarda o tipo da quebra no próprio destino.</summary>
     [Fact]
     public async Task Reason_is_not_stored_for_other_destinations()
     {
-        var (s, _) = await RefuseAsync(1, 10_000m, TransitLossReason.Theft, RefusalDestination.Rebilling);
+        var s = await NfeLoadRefusalTestSeed.SeedAsync();
+        await NfeLoadRefusalTestSeed.RefuseService(s.Db).ExecuteAsync(
+            new RefusalRequest(s.Load.Key, [new RefusalLine(s.SaleKeys[0], 10_000m)],
+                RefusalDestination.Rebilling, null, "Carga tombou na BR-116", TransitLossReason.Theft),
+            "tester");
 
-        Assert.Null((await RefusalAsync(s)).TransitLossReason);
+        var refusal = await RefusalAsync(s);
+        Assert.Equal(ShipmentLoadRefusalStatus.Completed, refusal.Status);
+        Assert.Null(refusal.TransitLossReason);
     }
 
     [Fact]

@@ -37,7 +37,7 @@ public class SalesInvoicesNfeReturnLockTests
             new SalesInvoicesSetDocumentNumberService(s.Sale.Db, new SalesInvoicesChangeLogService(s.Sale.Db.Context))
                 .ExecuteAsync(created.Key, "000000010", "1", null, "tester"));
 
-        Assert.Equal("Número, série e chave da devolução vêm da emissão da NF-e pelo Siagro.", ex.Message);
+        Assert.Equal("Número, série e chave da devolução vêm da emissão da NF-e pelo Siagro ou do Informar Nota Fiscal.", ex.Message);
     }
 
     [Fact]

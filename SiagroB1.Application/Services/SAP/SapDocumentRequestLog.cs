@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using SiagroB1.Domain.Dtos.Sap;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Infra.Companies;
@@ -23,12 +24,80 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
     /// <summary>Referência gravada no <c>Comments</c> do documento do SAP: 12 caracteres [0-9A-F], aleatórios.</summary>
     public static string NewReference() => Convert.ToHexString(RandomNumberGenerator.GetBytes(6));
 
-    public Task<Guid> OpenAsync(Guid documentKey, SapRequestOperation operation, string reference, string userName) =>
+    /// <summary>Primeiro caractere da referência do esboço EXTERNO (fora de [0-9A-F]: nunca sai de <see cref="NewReference"/>).</summary>
+    private const char ExternalMarker = 'X';
+
+    /// <summary>
+    /// Referência do esboço externo da devolução (nota do CLIENTE, "Informar Nota Fiscal" em SAPB1): "X" + 11 caracteres
+    /// [0-9A-F]. A marca fica no próprio pedido, sem coluna nova: é por ela que o "Transmitir" recusa efetivar a nota do
+    /// cliente como NF-e própria e que o "Informar" reconhece o esboço deixado por uma tentativa anterior.
+    /// </summary>
+    public static string NewExternalReference() => ExternalMarker + NewReference()[..11];
+
+    public static bool IsExternalReference(string? reference) =>
+        reference is { Length: > 0 } && reference[0] == ExternalMarker;
+
+    /// <summary>Primeiro caractere da referência do esboço baseado DATADO (fora de [0-9A-F] e diferente da marca externa).</summary>
+    private const char DatedMarker = 'T';
+
+    /// <summary>
+    /// Referência do esboço baseado da devolução recriado pelo "Transmitir NF-e" com a data de hoje (GAC-1226, revisão
+    /// final D1): "T" + <c>yyMMdd</c> (o <c>DocDate</c> que o esboço leva) + 5 caracteres [0-9A-F]. A data fica no próprio
+    /// pedido, sem coluna nova: é por ela que o próximo "Transmitir" sabe se o esboço já é de hoje ou precisa ser trocado.
+    /// </summary>
+    public static string NewDatedReference(DateOnly documentDate) =>
+        DatedMarker + documentDate.ToString("yyMMdd", System.Globalization.CultureInfo.InvariantCulture)
+                    + NewReference()[..5];
+
+    /// <summary>Data do esboço baseado datado (<see cref="NewDatedReference"/>); nula para qualquer outra referência.</summary>
+    public static DateOnly? DateOfReference(string? reference) =>
+        reference is { Length: 12 } && reference[0] == DatedMarker
+        && DateOnly.TryParseExact(reference.AsSpan(1, 6), "yyMMdd", System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.None, out var date)
+            ? date
+            : null;
+
+    /// <summary>
+    /// Tipo do pedido de um documento de saída: a devolução marcada para nota vira nota de crédito no SAP
+    /// (<see cref="SapRequestDocumentType.SalesReturn"/>); o resto, nota de saída.
+    /// </summary>
+    public static SapRequestDocumentType DocumentTypeOf(SalesInvoice invoice) =>
+        DocumentTypeOf(invoice.InvoiceType, invoice.IsNfeReturn);
+
+    private static SapRequestDocumentType DocumentTypeOf(SalesInvoiceType invoiceType, bool isNfeReturn) =>
+        invoiceType == SalesInvoiceType.Return && isNfeReturn
+            ? SapRequestDocumentType.SalesReturn
+            : SapRequestDocumentType.SalesInvoice;
+
+    /// <summary>
+    /// Documento do SAP em que o documento de saída nasce (nota de crédito para a devolução marcada). Um lugar só para o
+    /// esboço (<see cref="SapSalesInvoiceDraftService"/>) e o "Transmitir" (<see cref="SapSalesInvoiceIssueService"/>)
+    /// nunca discordarem.
+    /// </summary>
+    public static SapMarketingDocument DocumentKindOf(SalesInvoice invoice) => KindOf(DocumentTypeOf(invoice));
+
+    /// <summary>
+    /// <see cref="DocumentKindOf(SalesInvoice)"/> pelos dois campos que decidem, para quem lê o documento por projeção
+    /// (a sincronização) sem carregar a entidade.
+    /// </summary>
+    public static SapMarketingDocument DocumentKindOf(SalesInvoiceType invoiceType, bool isNfeReturn) =>
+        KindOf(DocumentTypeOf(invoiceType, isNfeReturn));
+
+    public static SapMarketingDocument KindOf(SapRequestDocumentType type) =>
+        type == SapRequestDocumentType.SalesReturn ? SapMarketingDocument.CreditMemo : SapMarketingDocument.Invoice;
+
+    public static SapRequestDocumentType TypeOf(SapMarketingDocument kind) =>
+        kind == SapMarketingDocument.CreditMemo ? SapRequestDocumentType.SalesReturn : SapRequestDocumentType.SalesInvoice;
+
+    /// <param name="documentType">Em que entidade do SAP o documento nasce. As consultas por documento abaixo filtram
+    /// pelo mesmo tipo: quem procura o pedido da nota de saída nunca acha o da nota de crédito, e vice-versa.</param>
+    public Task<Guid> OpenAsync(Guid documentKey, SapRequestOperation operation, string reference, string userName,
+        SapRequestDocumentType documentType = SapRequestDocumentType.SalesInvoice) =>
         RunAsync(async db =>
         {
             var request = new SapDocumentRequest
             {
-                DocumentType = SapRequestDocumentType.SalesInvoice,
+                DocumentType = documentType,
                 DocumentKey = documentKey,
                 Operation = operation,
                 Reference = reference,
@@ -60,17 +129,19 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
         });
 
     /// <summary>Referência do pedido que criou o esboço <paramref name="draftEntry"/> do documento.</summary>
-    public Task<string?> FindDraftReferenceAsync(Guid documentKey, int draftEntry) =>
+    public Task<string?> FindDraftReferenceAsync(Guid documentKey, int draftEntry,
+        SapRequestDocumentType documentType = SapRequestDocumentType.SalesInvoice) =>
         RunAsync(db => db.SapDocumentRequests.AsNoTracking()
-            .Where(r => r.DocumentType == SapRequestDocumentType.SalesInvoice && r.DocumentKey == documentKey
+            .Where(r => r.DocumentType == documentType && r.DocumentKey == documentKey
                 && r.Operation == SapRequestOperation.CreateDraft && r.SapDraftEntry == draftEntry)
             .OrderByDescending(r => r.CreatedAt)
             .Select(r => r.Reference)
             .FirstOrDefaultAsync());
 
-    public Task<SapDocumentRequest?> LastAsync(Guid documentKey, SapRequestOperation operation) =>
+    public Task<SapDocumentRequest?> LastAsync(Guid documentKey, SapRequestOperation operation,
+        SapRequestDocumentType documentType = SapRequestDocumentType.SalesInvoice) =>
         RunAsync(db => db.SapDocumentRequests.AsNoTracking()
-            .Where(r => r.DocumentType == SapRequestDocumentType.SalesInvoice && r.DocumentKey == documentKey
+            .Where(r => r.DocumentType == documentType && r.DocumentKey == documentKey
                 && r.Operation == operation)
             .OrderByDescending(r => r.CreatedAt)
             .FirstOrDefaultAsync());
@@ -84,23 +155,44 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
     /// Erro a mostrar no documento: o do pedido MAIS RECENTE (de qualquer operação), se ele recusou ou ficou incerto.
     /// Pedido bem-sucedido ou pendente depois de um erro apaga a faixa: vazio.
     /// </summary>
-    public Task<string> LastErrorAsync(Guid documentKey) =>
+    public Task<string> LastErrorAsync(Guid documentKey,
+        SapRequestDocumentType documentType = SapRequestDocumentType.SalesInvoice) =>
+        RunAsync(db => LastErrorAsync(db, documentKey, documentType));
+
+    /// <summary>
+    /// <see cref="LastErrorAsync(Guid, SapRequestDocumentType)"/> com o tipo tirado do próprio documento
+    /// (<see cref="DocumentTypeOf"/>): a faixa da devolução mostra os pedidos da nota de crédito. Documento inexistente
+    /// lê os pedidos da venda (como antes).
+    /// </summary>
+    public Task<string> LastErrorOfDocumentAsync(Guid documentKey) =>
         RunAsync(async db =>
         {
-            var last = await db.SapDocumentRequests.AsNoTracking()
-                .Where(r => r.DocumentType == SapRequestDocumentType.SalesInvoice && r.DocumentKey == documentKey)
-                .OrderByDescending(r => r.CreatedAt)
-                .Select(r => new { r.Status, r.LastError })
+            var document = await db.SalesInvoices.AsNoTracking()
+                .Where(i => i.Key == documentKey)
+                .Select(i => new { i.InvoiceType, i.IsNfeReturn })
                 .FirstOrDefaultAsync();
-
-            if (last is null || last.Status is not (SapRequestStatus.Failed or SapRequestStatus.Unknown))
-                return string.Empty;
-
-            if (!string.IsNullOrWhiteSpace(last.LastError))
-                return last.LastError;
-
-            return last.Status == SapRequestStatus.Unknown ? UnknownWithoutErrorMessage : FailedWithoutErrorMessage;
+            var type = document is null
+                ? SapRequestDocumentType.SalesInvoice
+                : DocumentTypeOf(document.InvoiceType, document.IsNfeReturn);
+            return await LastErrorAsync(db, documentKey, type);
         });
+
+    private static async Task<string> LastErrorAsync(AppDbContext db, Guid documentKey, SapRequestDocumentType documentType)
+    {
+        var last = await db.SapDocumentRequests.AsNoTracking()
+            .Where(r => r.DocumentType == documentType && r.DocumentKey == documentKey)
+            .OrderByDescending(r => r.CreatedAt)
+            .Select(r => new { r.Status, r.LastError })
+            .FirstOrDefaultAsync();
+
+        if (last is null || last.Status is not (SapRequestStatus.Failed or SapRequestStatus.Unknown))
+            return string.Empty;
+
+        if (!string.IsNullOrWhiteSpace(last.LastError))
+            return last.LastError;
+
+        return last.Status == SapRequestStatus.Unknown ? UnknownWithoutErrorMessage : FailedWithoutErrorMessage;
+    }
 
     private async Task<T> RunAsync<T>(Func<AppDbContext, Task<T>> work)
     {

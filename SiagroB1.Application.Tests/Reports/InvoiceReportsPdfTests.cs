@@ -160,6 +160,36 @@ public class InvoiceReportsPdfTests : IDisposable
         Keep("SalesReturns", erp, pdf);
     }
 
+    [Theory]
+    [InlineData("STANDALONE")]
+    [InlineData("SAPB1")]
+    public async Task SalesReturnsPendingTaxDocument_ProducesAPdf(string erp)
+    {
+        var db = TestDb.CreateUnitOfWork();
+        foreach (var (number, branch) in new[] { ("101", "01"), ("102", "01"), ("103", "02") })
+        {
+            var item = SaleItem(quantity: 2m);
+            var invoice = Sale(number, type: SalesInvoiceType.Return, branchCode: branch, items: [item]);
+            invoice.IsNfeReturn = true;
+            if (number == "103")
+            {
+                invoice.NfeStatus = NfeStatus.Authorized;
+                invoice.NfeAuthorizedAt = new DateTime(2026, 7, 20);
+            }
+            db.Context.SalesInvoices.Add(invoice);
+        }
+        await db.Context.SaveChangesAsync();
+        db.Context.ChangeTracker.Clear();
+
+        var configuration = Configuration(erp);
+        var pdf = await new SalesReturnsPendingTaxDocumentReportService(db, FastReport(configuration), configuration,
+                new SalesReturnsPendingTaxDocumentReportTests.FixedClock(new DateTime(2026, 7, 31)))
+            .ExecuteAsync(new SalesReturnsPendingTaxDocumentRequest { DateFrom = Jul01, DateTo = Jul31, IncludeResolved = true });
+
+        Keep("SalesReturnsPendingTaxDocument", erp, pdf);
+        Assert.StartsWith("%PDF", System.Text.Encoding.ASCII.GetString(pdf, 0, 4));
+    }
+
     // Valores grandes: exercitam a largura dos campos numéricos (ver InvoiceReportsLayoutTests).
     [Fact]
     public async Task SalesInvoicesByPeriod_LargeValuesProduceAPdf()

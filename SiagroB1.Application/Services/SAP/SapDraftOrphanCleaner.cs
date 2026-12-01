@@ -21,7 +21,7 @@ namespace SiagroB1.Application.Services.SAP;
 /// <list type="bullet">
 /// <item>o esboço de um faturamento em andamento: só pedidos com mais de <see cref="MinimumAge"/>;</item>
 /// <item>o esboço atual de qualquer documento (<c>SalesInvoice.SapDraftEntry</c>);</item>
-/// <item>um esboço que virou nota (achada pela referência ou pelo <c>OINV.draftKey</c>, R24): fica para uma pessoa
+/// <item>um esboço que virou nota (achada pela referência ou pelo <c>draftKey</c> do OINV/ORIN, R24): fica para uma pessoa
 /// olhar.</item>
 /// </list>
 /// <para>
@@ -41,6 +41,10 @@ namespace SiagroB1.Application.Services.SAP;
 /// <para>
 /// O cliente do documento estreita a busca pela referência; sem documento (faturamento desfeito) a busca é só pela
 /// referência, que é aleatória e única por pedido.
+/// </para>
+/// <para>
+/// O pedido da devolução (<see cref="SapRequestDocumentType.SalesReturn"/>, GAC-1226 fatia 2) é de nota de crédito: o
+/// esboço é procurado entre os esboços de nota de crédito e a nota em <c>CreditNotes</c>, nunca em <c>Invoices</c>.
 /// </para>
 /// </remarks>
 public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient serviceLayer, SapDocumentRequestLog requests,
@@ -64,7 +68,8 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
         var cutoff = clock.GetLocalNow().DateTime - MinimumAge;
 
         var candidates = await context.SapDocumentRequests.AsNoTracking()
-            .Where(r => r.DocumentType == SapRequestDocumentType.SalesInvoice
+            .Where(r => (r.DocumentType == SapRequestDocumentType.SalesInvoice
+                         || r.DocumentType == SapRequestDocumentType.SalesReturn)
                         && r.Operation == SapRequestOperation.CreateDraft
                         && r.CreatedAt <= cutoff
                         && r.SapDocEntry == null
@@ -115,7 +120,14 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
             .FirstOrDefaultAsync(ct);
         var cardCode = string.IsNullOrWhiteSpace(document?.CardCode) ? null : document.CardCode;
 
-        var invoice = await serviceLayer.FindInvoiceByReferenceAsync(request.Reference, cardCode, ct);
+        // Devolução (GAC-1226 fatia 2): o esboço é de nota de crédito, e é em CreditNotes que ele vira nota.
+        var kind = request.DocumentType == SapRequestDocumentType.SalesReturn
+            ? SapMarketingDocument.CreditMemo
+            : SapMarketingDocument.Invoice;
+
+        var invoice = kind == SapMarketingDocument.Invoice
+            ? await serviceLayer.FindInvoiceByReferenceAsync(request.Reference, cardCode, ct)
+            : await serviceLayer.FindDocumentByReferenceAsync(kind, request.Reference, cardCode, ct);
         if (invoice is not null)
         {
             if (document is null)
@@ -126,7 +138,9 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
             return;
         }
 
-        var draft = await serviceLayer.FindDraftByReferenceAsync(request.Reference, cardCode, ct);
+        var draft = kind == SapMarketingDocument.Invoice
+            ? await serviceLayer.FindDraftByReferenceAsync(request.Reference, cardCode, ct)
+            : await serviceLayer.FindDraftByReferenceAsync(request.Reference, cardCode, kind, ct);
         if (draft is null)
         {
             // Nada a apagar. O status fica: um pedido Succeeded criou mesmo o esboço (apagado depois por outro caminho).
@@ -143,9 +157,10 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
         }
 
         // O texto do Comments da nota pode ter sido editado no SAP: o draftKey ainda liga a nota ao esboço. Nota achada
-        // → nunca apaga (o SAP apagaria até o esboço efetivado); fica para conferência.
+        // → nunca apaga (o SAP apagaria até o esboço efetivado); fica para conferência. A leitura é da tabela do tipo:
+        // OINV para o esboço de nota de saída, ORIN para o de nota de crédito da devolução.
         if (draftKeyLookup is not null
-            && await draftKeyLookup.FindInvoiceByDraftKeyAsync(draft.DocEntry, ct) is { } converted)
+            && await draftKeyLookup.FindByDraftKeyAsync(kind, draft.DocEntry, ct) is { } converted)
         {
             logger.LogError(
                 "Esboço órfão {DraftEntry} do pedido {RequestKey} (referência {Reference}) já virou a nota {DocEntry}/{DocNum} no SAP (draftKey): precisa de conferência.",
@@ -183,7 +198,7 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
         // segunda NF. Nunca se grava esboço no pedido daqui.
         var own = documentDocEntry == invoice.DocEntry;
         if (!own && documentDocEntry is null && documentDraftEntry is { } current)
-            own = await requests.FindDraftReferenceAsync(request.DocumentKey, current) is { } currentReference
+            own = await requests.FindDraftReferenceAsync(request.DocumentKey, current, request.DocumentType) is { } currentReference
                   && currentReference == request.Reference;
 
         if (own)
@@ -202,7 +217,7 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
     private async Task DeleteAsync(SapDocumentRequest request, int draftEntry, CancellationToken ct)
     {
         var deletion = await requests.OpenAsync(request.DocumentKey, SapRequestOperation.DeleteDraft, request.Reference,
-            CleanerUser);
+            CleanerUser, request.DocumentType);
 
         try
         {

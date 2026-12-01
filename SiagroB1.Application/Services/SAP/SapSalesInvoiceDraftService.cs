@@ -9,6 +9,7 @@ using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra;
+using SiagroB1.Infra.Context;
 
 namespace SiagroB1.Application.Services.SAP;
 
@@ -36,11 +37,19 @@ namespace SiagroB1.Application.Services.SAP;
 /// 27/11/2026: o esboço efetivado fica <c>bost_Close</c>, a nota guarda o draftKey, e o <c>DELETE</c> de um esboço
 /// fechado responde 204 e o apaga — o SAP não protege a nota; quem protege é esta conferência.
 /// </para>
+/// <para>
+/// Devolução marcada para nota (GAC-1226 fatia 2, spec §7.1) cuja venda foi emitida pelo Siagro no SAP: o esboço é de
+/// NOTA DE CRÉDITO (<see cref="SapSalesReturnDraftBuilder.BuildBased"/>), baseado nas linhas da nota de saída da venda
+/// (<c>INV1</c>, achadas pelo item). O pedido é registrado como <see cref="SapRequestDocumentType.SalesReturn"/> e toda
+/// busca por referência olha <c>CreditNotes</c> (e os esboços de nota de crédito), nunca <c>Invoices</c>. A busca pelo
+/// <c>draftKey</c> (R24) lê a tabela do tipo: <c>ORIN</c> para a devolução, antes e depois de toda exclusão, como a
+/// venda com <c>OINV</c>.
+/// </para>
 /// </remarks>
 public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, ISapServiceLayerClient sap,
     SapDocumentRequestLog log, ILogger<SapSalesInvoiceDraftService> logger,
     NfeNumberReservationService? emissionLock = null, TimeProvider? clock = null,
-    SapInvoiceDraftKeyLookup? draftKeyLookup = null) : ISalesInvoiceErpDraft
+    SapInvoiceDraftKeyLookup? draftKeyLookup = null, SapErpDbContext? sapErp = null) : ISalesInvoiceErpDraft
 {
     /// <summary>Diferença aceita entre o total do SAP e o do documento (arredondamento de linha).</summary>
     public const decimal TotalTolerance = 0.01m;
@@ -48,30 +57,121 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
     public const string TimeoutMessage =
         "O SAP não respondeu a tempo e nenhum esboço foi criado. Tente faturar de novo.";
 
-    /// <summary>Esboços criados nesta operação e ainda não confirmados pelo commit, por documento.</summary>
-    private readonly Dictionary<Guid, (Guid RequestKey, int DraftEntry)> _created = [];
+    /// <summary>
+    /// Sem resposta ao criar o esboço da nota de crédito: ele ainda pode aparecer no SAP. Mesmo conselho da tentativa
+    /// seguinte (<see cref="SapSalesInvoiceIssueService.ReturnCreateUnconfirmedMessage"/>): aguardar e tentar de novo.
+    /// </summary>
+    /// <summary>
+    /// Sem resposta ao criar o esboço da nota de crédito NA CONFIRMAÇÃO (recusa de carga, confirmação da devolução) e sem o
+    /// esboço achado pela referência: a operação é desfeita e ninguém procura o esboço depois (rodada residual 2, Q4).
+    /// </summary>
+    public const string ReturnConfirmTimeoutMessage =
+        "O SAP não respondeu a tempo ao criar o esboço da nota de crédito e a operação foi desfeita: confira no SAP se ficou " +
+        "um esboço e registre a recusa (ou confirme a devolução) de novo.";
 
-    public async Task CreateAsync(SalesInvoice invoice, string userName)
+    public const string ReturnTimeoutMessage =
+        "O SAP não respondeu a tempo ao criar o esboço da nota de crédito. Aguarde alguns minutos e tente de novo: o " +
+        "Siagro procura o esboço antes de criar outro.";
+
+    public const string SapReadFailedMessage =
+        "Não foi possível consultar as notas fiscais no SAP. Tente novamente em instantes.";
+
+    /// <summary>Esboços criados nesta operação e ainda não confirmados pelo commit, por documento.</summary>
+    private readonly Dictionary<Guid, (Guid RequestKey, int DraftEntry, SapMarketingDocument Kind)> _created = [];
+
+    /// <summary>Documento do SAP em que o documento de saída nasce: nota de crédito para a devolução marcada.</summary>
+    private static SapMarketingDocument KindOf(SalesInvoice invoice) => SapDocumentRequestLog.DocumentKindOf(invoice);
+
+    private static SapRequestDocumentType TypeOf(SapMarketingDocument kind) => SapDocumentRequestLog.TypeOf(kind);
+
+    public Task CreateAsync(SalesInvoice invoice, string userName) => CreateCoreAsync(invoice, userName, null);
+
+    /// <summary>
+    /// Esboço já montado (payload e referência), antes de qualquer gravação no SAP: tudo o que pode recusar sem o SAP
+    /// (filial, linhas da nota de origem no INV1, linha ambígua, natureza) já recusou.
+    /// </summary>
+    internal sealed record PreparedDraft(SapDraftRequest Draft, string Reference, SapMarketingDocument Kind,
+        DateOnly? ReturnDocumentDate);
+
+    /// <summary>
+    /// Monta o esboço baseado da devolução com <c>DocDate</c>/<c>TaxDate</c>/<c>DocDueDate</c> = <paramref name="documentDate"/>
+    /// (hoje), pedido pelo "Transmitir NF-e" da devolução (revisão final D1) quando o esboço atual é de outro dia, é o da
+    /// nota do cliente ou sumiu. A referência é datada (<see cref="SapDocumentRequestLog.NewDatedReference"/>). Só leitura:
+    /// o "Transmitir" monta ANTES de apagar o esboço antigo (rodada residual R1), e qualquer recusa daqui o deixa intacto.
+    /// Fora de escopo (sem venda emitida pelo Siagro, filial desligada, nota digitada): nulo.
+    /// </summary>
+    internal async Task<PreparedDraft?> PrepareDatedReturnDraftAsync(SalesInvoice invoice, DateOnly documentDate)
     {
-        if (invoice.SapDraftEntry is not null || !gate.IsSapB1 || !await gate.IsActiveForDocumentAsync(invoice))
+        if (KindOf(invoice) != SapMarketingDocument.CreditMemo)
+            throw new InvalidOperationException("Esboço datado só existe para a devolução marcada para nota.");
+
+        return await PrepareAsync(invoice, documentDate);
+    }
+
+    /// <summary>
+    /// Cria no SAP o esboço montado por <see cref="PrepareDatedReturnDraftAsync"/>, na devolução já sem esboço. Fora da
+    /// transação de negócio: o ponteiro é gravado numa gravação própria e nada fica para compensar.
+    /// </summary>
+    internal async Task CreatePreparedReturnDraftAsync(SalesInvoice invoice, PreparedDraft prepared, string userName)
+    {
+        if (invoice.SapDraftEntry is not null)
+            throw new InvalidOperationException("A devolução ainda tem esboço: apague-o antes de criar outro.");
+
+        await SendAsync(invoice, prepared, userName);
+        _created.Remove(invoice.Key);
+    }
+
+    private async Task CreateCoreAsync(SalesInvoice invoice, string userName, DateOnly? returnDocumentDate)
+    {
+        if (invoice.SapDraftEntry is not null)
             return;
+
+        if (await PrepareAsync(invoice, returnDocumentDate) is { } prepared)
+            await SendAsync(invoice, prepared, userName);
+    }
+
+    /// <summary>Leituras e montagem do esboço, sem gravar nada no SAP. Fora de escopo: nulo.</summary>
+    private async Task<PreparedDraft?> PrepareAsync(SalesInvoice invoice, DateOnly? returnDocumentDate)
+    {
+        if (!gate.IsSapB1 || !await gate.IsActiveForDocumentAsync(invoice))
+            return null;
 
         // R18: nota informada à mão — o documento já tem a nota dele; um esboço viraria uma segunda nota no "Transmitir".
         if (HasManualTaxDocument(invoice))
-            return;
+            return null;
 
-        SapSalesInvoiceDraftBuilder.EnsureSupported(invoice, await ContractCurrencyAsync(invoice));
+        var kind = KindOf(invoice);
+
+        // Devolução: só com a venda emitida pelo Siagro no SAP (esboço e nota) há nota de saída onde se basear.
+        var origin = kind == SapMarketingDocument.CreditMemo ? await IssuedOriginAsync(invoice) : null;
+        if (kind == SapMarketingDocument.CreditMemo && origin is null)
+            return null;
+
+        if (kind == SapMarketingDocument.Invoice)
+            SapSalesInvoiceDraftBuilder.EnsureSupported(invoice, await ContractCurrencyAsync(invoice));
 
         // Leituras ANTES da chamada: entre a resposta do SAP e o commit só cabe gravar o esboço no documento.
         var branch = await db.Context.Branchs.AsNoTracking().FirstAsync(b => b.Code == invoice.BranchCode);
-        var vehicleState = await VehicleStateAsync(invoice.TruckCode);
         var loadCode = await db.Context.ShipmentLoads.AsNoTracking()
             .Where(l => l.Key == invoice.ShipmentLoadKey).Select(l => l.Code).FirstOrDefaultAsync();
+        var vehicleState = await VehicleStateAsync(invoice.TruckCode);
 
-        var reference = SapDocumentRequestLog.NewReference();
-        var draft = SapSalesInvoiceDraftBuilder.Build(invoice, branch, vehicleState, reference, loadCode);
+        var reference = returnDocumentDate is { } dated
+            ? SapDocumentRequestLog.NewDatedReference(dated)
+            : SapDocumentRequestLog.NewReference();
+        var draft = kind == SapMarketingDocument.CreditMemo
+            ? SapSalesReturnDraftBuilder.BuildBased(invoice, origin!, branch,
+                await OriginLinesAsync(origin!.SapDocEntry!.Value), reference, loadCode, returnDocumentDate, vehicleState)
+            : SapSalesInvoiceDraftBuilder.Build(invoice, branch, vehicleState, reference, loadCode);
 
-        var requestKey = await log.OpenAsync(invoice.Key, SapRequestOperation.CreateDraft, reference, userName);
+        return new PreparedDraft(draft, reference, kind, returnDocumentDate);
+    }
+
+    private async Task SendAsync(SalesInvoice invoice, PreparedDraft prepared, string userName)
+    {
+        var (draft, reference, kind, returnDocumentDate) = prepared;
+
+        var requestKey = await log.OpenAsync(invoice.Key, SapRequestOperation.CreateDraft, reference, userName, TypeOf(kind));
 
         SapDocumentResult result;
         try
@@ -81,7 +181,7 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         catch (SapResultUnknownException e)
         {
             logger.LogWarning(e, "Resultado desconhecido ao criar o esboço {Reference}; procurando pela referência.", reference);
-            result = await FindByReferenceAsync(requestKey, reference, draft.CardCode);
+            result = await FindByReferenceAsync(requestKey, reference, draft.CardCode, kind, returnDocumentDate is not null);
         }
         catch (Exception e)
         {
@@ -91,20 +191,33 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         }
 
         // Daqui em diante existe um esboço no SAP: se a transação falhar, ele precisa ser apagado.
-        _created[invoice.Key] = (requestKey, result.DocEntry);
+        _created[invoice.Key] = (requestKey, result.DocEntry, kind);
 
         if (Math.Abs(result.DocTotal - invoice.GrandTotal) > TotalTolerance)
         {
             _created.Remove(invoice.Key);
-            var message = $"O total calculado pelo SAP ({result.DocTotal:C2}) difere do total do documento ({invoice.GrandTotal:C2}). Faturamento não realizado.";
+            var outcome = returnDocumentDate is not null ? "NF-e não transmitida."
+                : kind == SapMarketingDocument.CreditMemo ? "Devolução não confirmada." : "Faturamento não realizado.";
+            var message = $"O total calculado pelo SAP ({result.DocTotal:C2}) difere do total do documento ({invoice.GrandTotal:C2}). {outcome}";
             await DeleteRefusedDraftAsync(requestKey, result.DocEntry, message);
             throw new DefaultException(message);
         }
 
         invoice.SapDraftEntry = result.DocEntry;
-        var cfop = result.DocumentLines.FirstOrDefault()?.CFOPCode;
-        if (!string.IsNullOrWhiteSpace(cfop))
-            invoice.Items.Single().Cfop = cfop;
+        if (kind == SapMarketingDocument.Invoice)
+        {
+            var cfop = result.DocumentLines.FirstOrDefault()?.CFOPCode;
+            if (!string.IsNullOrWhiteSpace(cfop))
+                invoice.Items.Single().Cfop = cfop;
+        }
+        else
+        {
+            // Uma linha do esboço por linha da devolução, na mesma ordem (SapSalesReturnDraftBuilder).
+            var items = invoice.Items.ToList();
+            for (var i = 0; i < Math.Min(items.Count, result.DocumentLines.Count); i++)
+                if (!string.IsNullOrWhiteSpace(result.DocumentLines[i].CFOPCode))
+                    items[i].Cfop = result.DocumentLines[i].CFOPCode;
+        }
 
         await db.SaveChangesAsync();
 
@@ -128,15 +241,17 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         if (storedDocEntry is not null)
             throw new DefaultException(SalesInvoiceNfeLock.SapIssuedInvoiceMessage);
 
-        // Em todo caso (esboço aberto, fechado ou inexistente): nota nascida deste esboço = nada se apaga.
-        await EnsureNoInvoiceByDraftKeyAsync(invoice, draftEntry);
+        var kind = KindOf(invoice);
 
-        var draftReference = await log.FindDraftReferenceAsync(invoice.Key, draftEntry);
-        var ambiguous = await EnsureNoAmbiguousConversionAsync(invoice, draftEntry, draftReference);
-        await EnsureDraftNotClosedOutsideAsync(invoice, draftEntry, draftReference);
+        // Em todo caso (esboço aberto, fechado ou inexistente): nota nascida deste esboço = nada se apaga.
+        await EnsureNoInvoiceByDraftKeyAsync(invoice, draftEntry, kind);
+
+        var draftReference = await log.FindDraftReferenceAsync(invoice.Key, draftEntry, TypeOf(kind));
+        var ambiguous = await EnsureNoAmbiguousConversionAsync(invoice, draftEntry, draftReference, kind);
+        await EnsureDraftNotClosedOutsideAsync(invoice, draftEntry, draftReference, kind);
 
         var reference = draftReference ?? SapDocumentRequestLog.NewReference();
-        var requestKey = await log.OpenAsync(invoice.Key, SapRequestOperation.DeleteDraft, reference, userName);
+        var requestKey = await log.OpenAsync(invoice.Key, SapRequestOperation.DeleteDraft, reference, userName, TypeOf(kind));
 
         try
         {
@@ -158,12 +273,12 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         }
 
         if (ambiguous is { } conversion)
-            await EnsureNotConvertedMeanwhileAsync(invoice, requestKey, draftEntry, conversion.Reference);
+            await EnsureNotConvertedMeanwhileAsync(invoice, requestKey, draftEntry, conversion.Reference, kind);
 
         // Depois de TODA exclusão: a efetivação pode ter terminado no SAP entre a conferência e o DELETE (que apaga até
         // esboço já efetivado, 204). Achou nota pelo draftKey → recusa; o rollback do chamador mantém o esboço no
         // documento e a sincronização adota a nota pelo draftKey.
-        await EnsureNoInvoiceAfterDeleteAsync(invoice, requestKey, draftEntry);
+        await EnsureNoInvoiceAfterDeleteAsync(invoice, requestKey, draftEntry, kind);
 
         invoice.SapDraftEntry = null;
 
@@ -203,10 +318,11 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
     public const string DeleteUnknownMessage = "O SAP não respondeu ao apagar o esboço. Use Atualizar situação e tente de novo.";
 
     /// <summary>
-    /// R24: a nota nascida do esboço, pelo <c>OINV.draftKey</c> (banco da própria empresa, sem Service Layer). Achou →
-    /// "já existe no SAP"; a leitura falhou → nada se apaga. Sem a leitura (STANDALONE, testes antigos), não confere.
+    /// R24: a nota nascida do esboço, pelo <c>draftKey</c> da tabela do tipo (<c>OINV</c>; <c>ORIN</c> para a nota de crédito
+    /// da devolução), no banco da própria empresa, sem Service Layer. Achou → "já existe no SAP"; a leitura falhou → nada se
+    /// apaga. Sem a leitura (STANDALONE, testes antigos), não confere.
     /// </summary>
-    private async Task EnsureNoInvoiceByDraftKeyAsync(SalesInvoice invoice, int draftEntry)
+    private async Task EnsureNoInvoiceByDraftKeyAsync(SalesInvoice invoice, int draftEntry, SapMarketingDocument kind)
     {
         if (draftKeyLookup is null)
             return;
@@ -214,7 +330,7 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         SapDocumentResult? converted;
         try
         {
-            converted = await draftKeyLookup.FindInvoiceByDraftKeyAsync(draftEntry);
+            converted = await draftKeyLookup.FindByDraftKeyAsync(kind, draftEntry);
         }
         catch (Exception e)
         {
@@ -231,7 +347,8 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         throw new DefaultException(ConvertedInvoiceExistsMessage);
     }
 
-    private async Task EnsureNoInvoiceAfterDeleteAsync(SalesInvoice invoice, Guid deleteRequestKey, int draftEntry)
+    private async Task EnsureNoInvoiceAfterDeleteAsync(SalesInvoice invoice, Guid deleteRequestKey, int draftEntry,
+        SapMarketingDocument kind)
     {
         if (draftKeyLookup is null)
             return;
@@ -239,7 +356,7 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         SapDocumentResult? converted;
         try
         {
-            converted = await draftKeyLookup.FindInvoiceByDraftKeyAsync(draftEntry);
+            converted = await draftKeyLookup.FindByDraftKeyAsync(kind, draftEntry);
         }
         catch (Exception e)
         {
@@ -269,7 +386,8 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
     /// Siagro — apagar devolveria o documento a Pendente sem saber o que houve no SAP. Inexistente (404) ou aberto: a
     /// exclusão segue como sempre. Sem resposta do SAP, nada se apaga.
     /// </summary>
-    private async Task EnsureDraftNotClosedOutsideAsync(SalesInvoice invoice, int draftEntry, string? draftReference)
+    private async Task EnsureDraftNotClosedOutsideAsync(SalesInvoice invoice, int draftEntry, string? draftReference,
+        SapMarketingDocument kind)
     {
         SapDraftState state;
         try
@@ -290,7 +408,7 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         {
             try
             {
-                converted = await sap.FindInvoiceByReferenceAsync(draftReference, invoice.CardCode!);
+                converted = await FindDocumentAsync(kind, draftReference, invoice.CardCode!);
             }
             catch (Exception e)
             {
@@ -360,9 +478,9 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
     /// </list>
     /// </summary>
     private async Task<SapDocumentRequest?> EnsureNoAmbiguousConversionAsync(SalesInvoice invoice, int draftEntry,
-        string? draftReference)
+        string? draftReference, SapMarketingDocument kind)
     {
-        var last = await log.LastAsync(invoice.Key, SapRequestOperation.ConvertDraft);
+        var last = await log.LastAsync(invoice.Key, SapRequestOperation.ConvertDraft, TypeOf(kind));
         if (last is null || last.Status is not (SapRequestStatus.Pending or SapRequestStatus.Unknown))
             return null;
 
@@ -372,7 +490,7 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         try
         {
             // A referência do próprio pedido incerto: é a que o SAP copiou para a nota, se ela existir.
-            converted = await sap.FindInvoiceByReferenceAsync(last.Reference, invoice.CardCode!);
+            converted = await FindDocumentAsync(kind, last.Reference, invoice.CardCode!);
         }
         catch (Exception e)
         {
@@ -403,12 +521,12 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
     /// situação" e a sincronização adotarem a nota.
     /// </summary>
     private async Task EnsureNotConvertedMeanwhileAsync(SalesInvoice invoice, Guid deleteRequestKey, int draftEntry,
-        string conversionReference)
+        string conversionReference, SapMarketingDocument kind)
     {
         SapDocumentResult? converted;
         try
         {
-            converted = await sap.FindInvoiceByReferenceAsync(conversionReference, invoice.CardCode!);
+            converted = await FindDocumentAsync(kind, conversionReference, invoice.CardCode!);
         }
         catch (Exception e)
         {
@@ -442,40 +560,92 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         {
             // Esboço sem documento no Siagro: o pedido fica Succeeded com o esboço, que é o que a limpeza de
             // órfãos da sincronização procura.
-            logger.LogError(e, "Faturamento desfeito, mas o esboço {DraftEntry} do documento {Key} não foi apagado no SAP.",
-                created.DraftEntry, invoice.Key);
+            logger.LogError(e, "{Undone}, mas o esboço {DraftEntry} do documento {Key} não foi apagado no SAP.",
+                Undone(created.Kind), created.DraftEntry, invoice.Key);
             await CloseQuietlyAsync(created.RequestKey, SapRequestStatus.Succeeded, created.DraftEntry,
-                $"Faturamento desfeito, mas o esboço {created.DraftEntry} não foi apagado no SAP: {e.Message}");
+                $"{Undone(created.Kind)}, mas o esboço {created.DraftEntry} não foi apagado no SAP: {e.Message}");
             return;
         }
 
         invoice.SapDraftEntry = null;
-        logger.LogWarning("Faturamento desfeito: esboço {DraftEntry} do documento {Key} apagado no SAP.", created.DraftEntry, invoice.Key);
+        logger.LogWarning("{Undone}: esboço {DraftEntry} do documento {Key} apagado no SAP.", Undone(created.Kind),
+            created.DraftEntry, invoice.Key);
         await CloseQuietlyAsync(created.RequestKey, SapRequestStatus.Failed, created.DraftEntry,
-            $"Faturamento desfeito: esboço {created.DraftEntry} apagado no SAP.");
+            $"{Undone(created.Kind)}: esboço {created.DraftEntry} apagado no SAP.");
+    }
+
+    private static string Undone(SapMarketingDocument kind) =>
+        kind == SapMarketingDocument.CreditMemo ? "Confirmação da devolução desfeita" : "Faturamento desfeito";
+
+    /// <summary>
+    /// Nota (de saída ou de crédito) pela referência. A nota de saída segue pelo método de sempre do cliente (os
+    /// clientes de teste antigos só implementam esse).
+    /// </summary>
+    private Task<SapDocumentResult?> FindDocumentAsync(SapMarketingDocument kind, string reference, string? cardCode) =>
+        kind == SapMarketingDocument.Invoice
+            ? sap.FindInvoiceByReferenceAsync(reference, cardCode)
+            : sap.FindDocumentByReferenceAsync(kind, reference, cardCode);
+
+    /// <summary>
+    /// Venda de origem da devolução, só quando emitida pelo Siagro no SAP (esboço e nota): é a nota de saída em que a
+    /// nota de crédito se baseia. Fora disso, nula (a devolução fica sem esboço).
+    /// </summary>
+    private async Task<SalesInvoice?> IssuedOriginAsync(SalesInvoice returnInvoice)
+    {
+        if (returnInvoice.SalesInvoiceOriginKey is not { } originKey)
+            return null;
+
+        var origin = await db.Context.SalesInvoices.AsNoTracking().FirstOrDefaultAsync(i => i.Key == originKey);
+        return origin is { SapDraftEntry: not null, SapDocEntry: not null } ? origin : null;
+    }
+
+    /// <summary>Linhas da nota de saída no SAP (INV1): o <c>BaseLine</c> de cada linha da nota de crédito.</summary>
+    private async Task<IReadOnlyList<SapInvoiceLineRef>> OriginLinesAsync(int docEntry)
+    {
+        var sapContext = sapErp ?? throw new InvalidOperationException("SapErpDbContext não registrado (modo SAPB1).");
+        try
+        {
+            return await sapContext.SapInvoiceLines.AsNoTracking()
+                .Where(l => l.DocEntry == docEntry)
+                .OrderBy(l => l.LineNum)
+                .Select(l => new SapInvoiceLineRef(l.LineNum, l.ItemCode, l.Quantity))
+                .ToListAsync();
+        }
+        catch (Exception e) when (e is System.Data.Common.DbException or TimeoutException)
+        {
+            logger.LogError(e, "Falha ao ler as linhas da nota {DocEntry} no SAP.", docEntry);
+            throw new DefaultException(SapReadFailedMessage);
+        }
     }
 
     /// <summary>Timeout na criação: adota o esboço achado pela referência; sem ele, recusa sem repetir a criação.</summary>
-    private async Task<SapDocumentResult> FindByReferenceAsync(Guid requestKey, string reference, string cardCode)
+    /// <param name="laterLookup">O esboço será procurado de novo pela próxima tentativa (o "Transmitir" da devolução):
+    /// texto de aguardar. Na confirmação, nada procura depois: texto de conferir no SAP e refazer.</param>
+    private async Task<SapDocumentResult> FindByReferenceAsync(Guid requestKey, string reference, string cardCode,
+        SapMarketingDocument kind, bool laterLookup)
     {
+        var timeout = kind != SapMarketingDocument.CreditMemo ? TimeoutMessage
+            : laterLookup ? ReturnTimeoutMessage : ReturnConfirmTimeoutMessage;
         SapDocumentResult? found;
         try
         {
-            found = await sap.FindDraftByReferenceAsync(reference, cardCode);
+            found = kind == SapMarketingDocument.Invoice
+                ? await sap.FindDraftByReferenceAsync(reference, cardCode)
+                : await sap.FindDraftByReferenceAsync(reference, cardCode, kind);
         }
         catch (Exception e)
         {
             logger.LogError(e, "Falha ao procurar o esboço {Reference} no SAP.", reference);
             await CloseQuietlyAsync(requestKey, SapRequestStatus.Unknown,
-                error: $"{TimeoutMessage} A busca pela referência também falhou: {e.Message}");
-            throw new DefaultException(TimeoutMessage);
+                error: $"{timeout} A busca pela referência também falhou: {e.Message}");
+            throw new DefaultException(timeout);
         }
 
         if (found is null)
         {
             // Unknown, não Failed: um POST lento ainda pode criar o esboço depois desta busca.
-            await CloseQuietlyAsync(requestKey, SapRequestStatus.Unknown, error: TimeoutMessage);
-            throw new DefaultException(TimeoutMessage);
+            await CloseQuietlyAsync(requestKey, SapRequestStatus.Unknown, error: timeout);
+            throw new DefaultException(timeout);
         }
 
         logger.LogInformation("Esboço {DraftEntry} adotado pela referência {Reference} após timeout.", found.DocEntry, reference);

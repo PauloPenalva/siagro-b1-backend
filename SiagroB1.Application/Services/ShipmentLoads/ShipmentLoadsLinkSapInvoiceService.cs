@@ -362,9 +362,12 @@ public class ShipmentLoadsLinkSapInvoiceService(
 
     private Task<SalesInvoice?> FindActiveLinkAsync(int sapDocEntry, IReadOnlyCollection<Guid> exceptKeys) =>
         db.Context.SalesInvoices.AsNoTracking()
+            // Universo da nota de saída (OINV), o mesmo do índice único: a nota de crédito de uma devolução marcada
+            // (IsNfeReturn) com o mesmo DocEntry não é vínculo desta NF (revisão final B-I1).
             .Where(s => s.SapDocEntry == sapDocEntry
                         && s.InvoiceStatus != InvoiceStatus.Cancelled
                         && s.InvoiceStatus != InvoiceStatus.Returned
+                        && !s.IsNfeReturn
                         && !exceptKeys.Contains(s.Key))
             .FirstOrDefaultAsync();
 

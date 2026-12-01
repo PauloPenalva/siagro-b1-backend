@@ -62,7 +62,7 @@ public static class SapSalesInvoiceDraftBuilder
     }
 
     /// <summary>Campo opcional do SAP: vazio ou só espaços vira nulo (nunca string vazia no JSON).</summary>
-    private static string? NullIfBlank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+    internal static string? NullIfBlank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
     public static SapDraftRequest Build(
         SalesInvoice invoice, Branch branch, string? vehicleState, string reference, string? loadCode)

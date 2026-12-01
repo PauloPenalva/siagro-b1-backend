@@ -924,4 +924,22 @@ public class SapSalesInvoiceIssueServiceTests : IDisposable
         Assert.False(saved.SapCancelPending);
         await sap.DisposeAsync();
     }
+
+    /// <summary>GAC-1226 §6.4: devolução com a nota do cliente informada não transmite; o SAP nem é chamado.</summary>
+    [Fact]
+    public async Task Return_with_the_customer_note_informed_is_refused_before_any_sap_call()
+    {
+        var invoice = await ConfirmedAsync(adjust: i =>
+        {
+            i.InvoiceType = SalesInvoiceType.Return;
+            i.IsNfeReturn = true;
+            i.TaxDocumentIssuedByThirdParty = true;
+        });
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => Service().IssueAsync(invoice.Key, "tester", null));
+
+        Assert.Equal("Esta devolução já tem a nota do cliente informada.", ex.Message);
+        Assert.Empty(_s.Sap.ConvertedDrafts);
+        Assert.Empty(await ConversionsAsync());
+    }
 }
