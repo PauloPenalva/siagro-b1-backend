@@ -79,6 +79,8 @@ public class SapSalesReturnTaxDocumentService(IUnitOfWork db, ISapServiceLayerCl
             // Nota de crédito já gravada na devolução: só pode ser a desta nota do cliente, efetivada numa tentativa
             // anterior cujo fim (gravar a nota no Siagro) falhou. Nada a lançar; o chamador grava a nota.
             await EnsureOwnCreditMemoAsync(returnInvoice, request, docEntry);
+            // A pendência "informe de novo" sai junto com a nota que o chamador grava agora.
+            ClearCustomerNotePendency(returnInvoice);
             return;
         }
 
@@ -450,6 +452,7 @@ public class SapSalesReturnTaxDocumentService(IUnitOfWork db, ISapServiceLayerCl
             invoice.SapCancelPendingReason = null;
             invoice.SapCancelDetectedAt = null;
         }
+        ClearCustomerNotePendency(invoice);
         invoice.UpdatedBy = userName;
         invoice.UpdatedAt = DateTime.Now;
 
@@ -469,6 +472,22 @@ public class SapSalesReturnTaxDocumentService(IUnitOfWork db, ISapServiceLayerCl
         }
 
         await CloseQuietlyAsync(requestKey, SapRequestStatus.Succeeded, draftEntry, found.DocEntry);
+    }
+
+    /// <summary>
+    /// A nota do cliente informada de novo resolve a pendência "lançada no SAP, mas não concluída no Siagro" que a
+    /// sincronização marca (<see cref="SapInvoiceSyncService.IncompleteCustomerNoteMessage"/>): ela sai aqui, sem esperar a
+    /// próxima rodada. Só altera a entidade; quem grava é quem chama.
+    /// </summary>
+    private static void ClearCustomerNotePendency(SalesInvoice invoice)
+    {
+        if (!invoice.SapCancelPending
+            || invoice.SapCancelPendingReason != SapInvoiceSyncService.IncompleteCustomerNoteMessage)
+            return;
+
+        invoice.SapCancelPending = false;
+        invoice.SapCancelPendingReason = null;
+        invoice.SapCancelDetectedAt = null;
     }
 
     /// <summary>Venda de origem emitida pelo Siagro no SAP (esboço e nota): a única que tem nota a acompanhar em SAPB1.</summary>

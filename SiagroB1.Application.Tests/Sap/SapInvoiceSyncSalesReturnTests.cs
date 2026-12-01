@@ -719,6 +719,19 @@ public sealed class SapInvoiceSyncSalesReturnTests : IDisposable
         Assert.True(saved.TaxDocumentIssuedByThirdParty);
     }
 
+    /// <summary>Task 14 (sobra da revisão da Task 13): a entrada estreita da sincronização não é alcançável por controller.</summary>
+    [Fact]
+    public void Sync_only_credit_memo_cancel_entry_is_not_public()
+    {
+        var method = typeof(SalesInvoicesCancelService).GetMethod(
+            nameof(SalesInvoicesCancelService.CancelForSapCancelledCreditMemoAsync),
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public |
+            System.Reflection.BindingFlags.NonPublic);
+
+        Assert.NotNull(method);
+        Assert.True(method!.IsAssembly);
+    }
+
     [Fact]
     public async Task Cancelled_credit_memo_with_another_live_credit_memo_of_the_same_draft_is_held_with_a_pendency()
     {

@@ -55,8 +55,9 @@ public class SalesInvoicesCancelService(
     /// andou, com esboço próprio em SAPB1). Só ela passa pela trava da nota no SAP — a nota de crédito não existe mais — e
     /// pela da nota informada: a nota do cliente era essa nota de crédito, e os campos dela saem junto com o cancelamento.
     /// NF-e própria em processamento, autorizada ou já cancelada não entra aqui (é o cancelamento pós-NF-e).
+    /// <c>internal</c>: só a sincronização (mesmo assembly) a chama; nenhum controller a alcança.
     /// </summary>
-    public Task CancelForSapCancelledCreditMemoAsync(Guid key, int creditMemoDocEntry, string userName) =>
+    internal Task CancelForSapCancelledCreditMemoAsync(Guid key, int creditMemoDocEntry, string userName) =>
         CancelAsync(key, userName, afterNfe: false, sapCancelledCreditMemo: creditMemoDocEntry);
 
     /// <summary>Cancelamento pelo "Desvincular NFs do SAP" (GAC-1226), na transação de quem chama.</summary>

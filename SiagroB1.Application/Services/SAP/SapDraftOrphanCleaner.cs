@@ -21,7 +21,7 @@ namespace SiagroB1.Application.Services.SAP;
 /// <list type="bullet">
 /// <item>o esboço de um faturamento em andamento: só pedidos com mais de <see cref="MinimumAge"/>;</item>
 /// <item>o esboço atual de qualquer documento (<c>SalesInvoice.SapDraftEntry</c>);</item>
-/// <item>um esboço que virou nota (achada pela referência ou pelo <c>OINV.draftKey</c>, R24): fica para uma pessoa
+/// <item>um esboço que virou nota (achada pela referência ou pelo <c>draftKey</c> do OINV/ORIN, R24): fica para uma pessoa
 /// olhar.</item>
 /// </list>
 /// <para>
@@ -157,10 +157,10 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
         }
 
         // O texto do Comments da nota pode ter sido editado no SAP: o draftKey ainda liga a nota ao esboço. Nota achada
-        // → nunca apaga (o SAP apagaria até o esboço efetivado); fica para conferência. A leitura é do OINV: não vale
-        // para o esboço de nota de crédito (achado acima entre os esboços ABERTOS, ainda não efetivado).
-        if (kind == SapMarketingDocument.Invoice && draftKeyLookup is not null
-            && await draftKeyLookup.FindInvoiceByDraftKeyAsync(draft.DocEntry, ct) is { } converted)
+        // → nunca apaga (o SAP apagaria até o esboço efetivado); fica para conferência. A leitura é da tabela do tipo:
+        // OINV para o esboço de nota de saída, ORIN para o de nota de crédito da devolução.
+        if (draftKeyLookup is not null
+            && await draftKeyLookup.FindByDraftKeyAsync(kind, draft.DocEntry, ct) is { } converted)
         {
             logger.LogError(
                 "Esboço órfão {DraftEntry} do pedido {RequestKey} (referência {Reference}) já virou a nota {DocEntry}/{DocNum} no SAP (draftKey): precisa de conferência.",

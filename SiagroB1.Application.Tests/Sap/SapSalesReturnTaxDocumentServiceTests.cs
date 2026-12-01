@@ -788,6 +788,69 @@ public sealed class SapSalesReturnTaxDocumentServiceTests : IDisposable
         Assert.True(done.TaxDocumentIssuedByThirdParty);
     }
 
+    /// <summary>A pendência "informe de novo" que a sincronização marca na devolução interrompida (Task 13).</summary>
+    private async Task FlagIncompleteCustomerNoteAsync(Guid key)
+    {
+        // Contexto novo: o da tentativa interrompida ainda rastreia a nota que não foi gravada.
+        _s.Db.Context.ChangeTracker.Clear();
+        await using var db = new AppDbContext(TestDb.Options(_s.DatabaseName));
+        var stored = await db.SalesInvoices.SingleAsync(i => i.Key == key);
+        stored.SapCancelPending = true;
+        stored.SapCancelPendingReason = SapInvoiceSyncService.IncompleteCustomerNoteMessage;
+        stored.SapCancelDetectedAt = new DateTime(2026, 10, 5, 12, 0, 0);
+        await db.SaveChangesAsync();
+    }
+
+    [Fact]
+    public async Task Informing_again_after_the_credit_memo_was_not_stored_clears_the_inform_again_pendency()
+    {
+        var ret = await ConfirmedReturnAsync();
+        _sap.CreditMemoAfterConvert = CustomerCreditMemo();
+        await AssertRefusedAsync(ret.Key, SapSalesReturnTaxDocumentService.SaveFailedMessage,
+            db: new FailingSaveUnitOfWork(_s.Db, SavingCreditMemo));
+        await FlagIncompleteCustomerNoteAsync(ret.Key);
+
+        await Inform().InformAsync(Request(ret.Key), "tester");
+
+        var done = await ReloadAsync(ret.Key);
+        Assert.True(done.TaxDocumentIssuedByThirdParty);
+        Assert.False(done.SapCancelPending);
+        Assert.Null(done.SapCancelPendingReason);
+        Assert.Null(done.SapCancelDetectedAt);
+    }
+
+    [Fact]
+    public async Task Informing_again_after_the_note_was_not_saved_clears_the_inform_again_pendency()
+    {
+        var ret = await ConfirmedReturnAsync();
+        _sap.CreditMemoAfterConvert = CustomerCreditMemo();
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            Inform(new FailingSaveUnitOfWork(_s.Db, SavingInformedNote)).InformAsync(Request(ret.Key), "tester"));
+        await FlagIncompleteCustomerNoteAsync(ret.Key);
+
+        await Inform().InformAsync(Request(ret.Key), "tester");
+
+        var done = await ReloadAsync(ret.Key);
+        Assert.True(done.TaxDocumentIssuedByThirdParty);
+        Assert.False(done.SapCancelPending);
+        Assert.Null(done.SapCancelPendingReason);
+    }
+
+    [Fact]
+    public async Task Refused_inform_again_keeps_the_inform_again_pendency()
+    {
+        var ret = await ConfirmedReturnAsync();
+        _sap.CreditMemoAfterConvert = CustomerCreditMemo();
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            Inform(new FailingSaveUnitOfWork(_s.Db, SavingInformedNote)).InformAsync(Request(ret.Key), "tester"));
+        await FlagIncompleteCustomerNoteAsync(ret.Key);
+
+        await AssertRefusedAsync(ret.Key, string.Format(SapSalesReturnTaxDocumentService.CreditMemoMismatchMessage, 175245, "7"),
+            Request(ret.Key, number: "175246"));
+
+        Assert.Equal(SapInvoiceSyncService.IncompleteCustomerNoteMessage, (await ReloadAsync(ret.Key)).SapCancelPendingReason);
+    }
+
     // ---------------------------------------------------------------- Transmitir × Informar
 
     [Fact]

@@ -45,10 +45,11 @@ public sealed class SapDraftOrphanCleanerSalesReturnTests : IDisposable
             TimeZoneInfo.CreateCustomTimeZone("test-local", TimeSpan.FromHours(-3), "test-local", "test-local");
     }
 
-    private SapDraftOrphanCleaner Cleaner() =>
+    private SapDraftOrphanCleaner Cleaner(SapInvoiceDraftKeyLookup? draftKeyLookup = null) =>
         new(new AppDbContext(TestDb.Options(_dbName)), _sap, _log, new LocalClock(),
             NullLogger<SapDraftOrphanCleaner>.Instance,
-            new SapServiceLayerOptions("https://sap:50000/b1s/v1/", "SBO_TEST", "manager", "secret", false, "SBO_TEST"));
+            new SapServiceLayerOptions("https://sap:50000/b1s/v1/", "SBO_TEST", "manager", "secret", false, "SBO_TEST"),
+            draftKeyLookup);
 
     private async Task<SapDocumentRequest> AddRequestAsync(SapRequestDocumentType type)
     {
@@ -115,6 +116,42 @@ public sealed class SapDraftOrphanCleanerSalesReturnTests : IDisposable
 
         Assert.Empty(_sap.DeletedDrafts);
         Assert.StartsWith(SapDraftOrphanCleaner.ResolvedPrefix, Assert.Single(await RequestsAsync()).LastError);
+    }
+
+    /// <summary>
+    /// Task 14 (sobra da revisão da Task 13): o Comments da nota de crédito editado no SAP esconde a referência, mas o
+    /// <c>ORIN.draftKey</c> ainda liga a nota ao esboço — o SAP apagaria até o esboço efetivado, então nada se apaga.
+    /// </summary>
+    [Fact]
+    public async Task Credit_memo_draft_already_converted_by_orin_draft_key_is_never_deleted()
+    {
+        var request = await AddRequestAsync(SapRequestDocumentType.SalesReturn);
+        _sap.CreditMemoDraftByReference = Document(DraftEntry);
+        using var sapDb = SapDraftKeyTestSupport.CreateSapDb();
+        await SapDraftKeyTestSupport.AddCreditMemoAsync(sapDb, 18785, DraftEntry, 1, 100m);
+        // Nota de SAÍDA com o mesmo draftKey: não é a nota de crédito e não decide nada aqui.
+        await SapDraftKeyTestSupport.AddInvoiceAsync(sapDb, 310026, DraftEntry + 1, 1, 100m);
+
+        await Cleaner(new SapInvoiceDraftKeyLookup(sapDb)).ExecuteAsync(CancellationToken.None);
+
+        Assert.Empty(_sap.DeletedDrafts);
+        var row = Assert.Single(await RequestsAsync());
+        Assert.Equal(request.Key, row.Key);
+        Assert.Equal(18785, row.SapDocEntry);
+        Assert.StartsWith(SapDraftOrphanCleaner.ResolvedPrefix, row.LastError);
+    }
+
+    [Fact]
+    public async Task Credit_memo_draft_is_deleted_when_only_an_invoice_has_its_draft_key()
+    {
+        await AddRequestAsync(SapRequestDocumentType.SalesReturn);
+        _sap.CreditMemoDraftByReference = Document(DraftEntry);
+        using var sapDb = SapDraftKeyTestSupport.CreateSapDb();
+        await SapDraftKeyTestSupport.AddInvoiceAsync(sapDb, 310026, DraftEntry, 1, 100m);
+
+        await Cleaner(new SapInvoiceDraftKeyLookup(sapDb)).ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal([DraftEntry], _sap.DeletedDrafts);
     }
 
     [Fact]
