@@ -118,7 +118,11 @@ public sealed class SapSalesReturnTaxDocumentServiceTests : IDisposable
 
     private SapSalesInvoiceIssueService IssueService(IUnitOfWork? db = null) =>
         new(db ?? _s.Db, TaxTestServices.IssuanceGate(_s.Db, "SAPB1"), _sap, _log, _clock,
-            NullLogger<SapSalesInvoiceIssueService>.Instance, _lock);
+            NullLogger<SapSalesInvoiceIssueService>.Instance, _lock,
+            _withDraftKey ? new SapInvoiceDraftKeyLookup(_sapErp) : null);
+
+    /// <summary>Com a busca pelo <c>ORIN.draftKey</c> (banco do SAP de mentira), como no container de SAPB1.</summary>
+    private bool _withDraftKey;
 
     private SapSalesReturnTaxDocumentService TaxDocument(IUnitOfWork? db = null) =>
         new(db ?? _s.Db, _sap, _log, _options, IssueService(db), DraftService(db), _clock,
@@ -575,6 +579,53 @@ public sealed class SapSalesReturnTaxDocumentServiceTests : IDisposable
         Assert.Equal(SapRequestStatus.Failed, Assert.Single(requests, r => r.Operation == SapRequestOperation.DeleteDraft).Status);
         Assert.Equal(SapRequestStatus.Unknown, requests.Single(r => r.Key == convert).Status);
         Assert.DoesNotContain(requests, r => SapDocumentRequestLog.IsExternalReference(r.Reference));
+    }
+
+    /// <summary>
+    /// GAC-1226 Task 13 (hand-off 4b): a busca pelo draftKey roda depois de TODA exclusão, como na venda
+    /// (<c>EnsureNoInvoiceAfterDeleteAsync</c>), não só depois de uma efetivação incerta superada.
+    /// </summary>
+    [Fact]
+    public async Task Credit_memo_of_the_based_draft_appearing_by_draft_key_right_after_the_delete_refuses_without_creating()
+    {
+        var ret = await ConfirmedReturnAsync();
+        _withDraftKey = true;
+        _sap.AfterDelete = () =>
+        {
+            _sapErp.SapCreditMemos.Add(new SapCreditMemo
+            {
+                DocEntry = 18785, DocNum = 18785, DraftKey = BasedDraftEntry, BPLId = 1, DocTotal = Returned * Price,
+                Serial = 198240, SeriesStr = "1", Canceled = "N",
+            });
+            _sapErp.SaveChanges();
+        };
+
+        var saved = await AssertRefusedAsync(ret.Key, SapSalesInvoiceDraftService.ConvertedInvoiceExistsMessage);
+
+        Assert.Equal([BasedDraftEntry], _sap.DeletedDrafts);
+        Assert.Single(_sap.CreatedDrafts); // nenhum externo
+        Assert.Empty(_sap.ConvertedDrafts);
+        Assert.Equal(BasedDraftEntry, saved.SapDraftEntry);
+        Assert.Null(saved.SapDocEntry);
+        var requests = await RequestsAsync(ret.Key);
+        Assert.Equal(SapRequestStatus.Failed, Assert.Single(requests, r => r.Operation == SapRequestOperation.DeleteDraft).Status);
+        Assert.DoesNotContain(requests, r => SapDocumentRequestLog.IsExternalReference(r.Reference));
+    }
+
+    [Fact]
+    public async Task Nothing_appearing_by_draft_key_after_the_delete_lets_the_swap_proceed()
+    {
+        var ret = await ConfirmedReturnAsync();
+        _withDraftKey = true;
+        _sap.CreditMemoAfterConvert = CustomerCreditMemo();
+
+        await Inform().InformAsync(Request(ret.Key), "tester");
+
+        Assert.Equal([BasedDraftEntry], _sap.DeletedDrafts);
+        Assert.Equal(2, _sap.CreatedDrafts.Count);
+        Assert.Single(_sap.ConvertedDrafts);
+        AssertNeverTwoLiveDrafts();
+        Assert.True((await ReloadAsync(ret.Key)).TaxDocumentIssuedByThirdParty);
     }
 
     [Fact]

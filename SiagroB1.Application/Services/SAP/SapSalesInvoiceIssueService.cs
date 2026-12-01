@@ -162,6 +162,25 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
     }
 
     /// <summary>
+    /// Depois de TODA exclusão do esboço (sem efetivação incerta a conferir): só o <c>draftKey</c> da tabela do tipo, como a
+    /// venda faz depois de todo DELETE (<c>SapSalesInvoiceDraftService.EnsureNoInvoiceAfterDeleteAsync</c>) — a efetivação
+    /// pode ter terminado no SAP entre a sonda e o DELETE. Sem a leitura do banco do SAP, nada. Falha → "não confirmou".
+    /// </summary>
+    internal async Task<SapDocumentResult?> FindByDraftKeyAfterDeleteAsync(SalesInvoice invoice, int draftEntry)
+    {
+        try
+        {
+            return await FindByDraftKeyAsync(invoice, draftEntry);
+        }
+        catch (Exception e)
+        {
+            logger.LogError(e, "Esboço {DraftEntry} apagado, mas a busca da nota pelo draftKey depois da exclusão falhou.",
+                draftEntry);
+            throw new DefaultException(UnconfirmedMessage);
+        }
+    }
+
+    /// <summary>
     /// Núcleo guardado da efetivação (o mesmo do "Transmitir" e do "Informar Nota Fiscal" da devolução em SAPB1). Chamado
     /// com a trava de emissão do documento tomada. Adota a nota de uma tentativa anterior ou achada pelo draftKey/esboço
     /// fechado; senão, com o esboço ABERTO, roda <paramref name="beforeNewConversion"/>, abre o pedido, efetiva e acha a

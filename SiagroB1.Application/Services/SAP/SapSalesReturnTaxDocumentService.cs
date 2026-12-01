@@ -108,22 +108,22 @@ public class SapSalesReturnTaxDocumentService(IUnitOfWork db, ISapServiceLayerCl
             {
                 var deleteKey = await DeleteDraftAsync(returnInvoice, current, currentReference, userName);
 
-                // Efetivação incerta superada só pelo tempo mínimo: ela pode ter terminado entre a sonda e o DELETE (o SAP
-                // apaga até esboço efetivado). Mesmo cuidado de SapSalesInvoiceDraftService.DeleteAsync.
-                if (existing?.SettledUncertain is { } settled)
+                // Depois de TODA exclusão a nota é procurada de novo (o SAP apaga até esboço efetivado): a efetivação pode
+                // ter terminado entre a sonda e o DELETE. Mesmo cuidado de SapSalesInvoiceDraftService.DeleteAsync —
+                // efetivação incerta superada só pelo tempo mínimo: referência e draftKey; senão, o draftKey.
+                var settled = existing?.SettledUncertain;
+                var appeared = await ConvertedMeanwhileAsync(returnInvoice, deleteKey, current, settled);
+                if (appeared is not null)
                 {
-                    var appeared = await ConvertedMeanwhileAsync(returnInvoice, deleteKey, current, settled);
-                    if (appeared is not null)
-                    {
-                        // Externo: é a nota do cliente, adotada pelo próprio pedido incerto. Baseado: recusa (AdoptAsync),
-                        // com o ponteiro no esboço que virou a nota e o pedido incerto para o Transmitir/sincronização.
-                        await AdoptAsync(returnInvoice, request, current, currentReference, settled.Key, appeared, userName);
-                        return;
-                    }
+                    // Externo: é a nota do cliente, adotada pelo próprio pedido incerto (ou por um pedido de adoção).
+                    // Baseado: recusa (AdoptAsync), com o ponteiro no esboço que virou a nota, para o Transmitir/sincronização.
+                    await AdoptAsync(returnInvoice, request, current, currentReference, settled?.Key, appeared, userName);
+                    return;
+                }
 
+                if (settled is not null)
                     await CloseQuietlyAsync(settled.Key, SapRequestStatus.Failed, current,
                         error: $"Esboço {current} apagado no SAP ainda aberto: a efetivação não aconteceu.");
-                }
 
                 await CloseQuietlyAsync(deleteKey, SapRequestStatus.Succeeded, current);
             }
@@ -305,17 +305,20 @@ public class SapSalesReturnTaxDocumentService(IUnitOfWork db, ISapServiceLayerCl
     }
 
     /// <summary>
-    /// Nota da efetivação incerta (<paramref name="settled"/>) aparecida depois do DELETE, pelas fontes da sonda
-    /// (<see cref="SapSalesInvoiceIssueService.FindAfterDeleteAsync"/>). Achou → pedido de exclusão <c>Failed</c> ("já tinha
-    /// virado a nota"); a busca falhou → exclusão <c>Unknown</c> e "não confirmou".
+    /// Nota aparecida depois do DELETE: com efetivação incerta superada (<paramref name="settled"/>), pelas fontes da sonda
+    /// (<see cref="SapSalesInvoiceIssueService.FindAfterDeleteAsync"/>); sem ela, pelo draftKey
+    /// (<see cref="SapSalesInvoiceIssueService.FindByDraftKeyAfterDeleteAsync"/>), como a venda depois de todo DELETE. Achou →
+    /// pedido de exclusão <c>Failed</c> ("já tinha virado a nota"); a busca falhou → exclusão <c>Unknown</c> e "não confirmou".
     /// </summary>
     private async Task<SapDocumentResult?> ConvertedMeanwhileAsync(SalesInvoice invoice, Guid deleteKey, int draftEntry,
-        SapDocumentRequest settled)
+        SapDocumentRequest? settled)
     {
         SapDocumentResult? appeared;
         try
         {
-            appeared = await InformTextAsync(() => issue.FindAfterDeleteAsync(invoice, draftEntry, settled.Reference));
+            appeared = await InformTextAsync(() => settled is not null
+                ? issue.FindAfterDeleteAsync(invoice, draftEntry, settled.Reference)
+                : issue.FindByDraftKeyAfterDeleteAsync(invoice, draftEntry));
         }
         catch (DefaultException e)
         {

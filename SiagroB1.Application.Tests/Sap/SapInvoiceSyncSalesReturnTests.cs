@@ -781,6 +781,56 @@ public sealed class SapInvoiceSyncSalesReturnTests : IDisposable
         Assert.Equal(before.Refusal, after.Refusal);
     }
 
+    // ---------------------------------------------------------------- 4: draftKey do ORIN no cancelar/estornar/excluir
+
+    private async Task<Exception> CancelByUserAsync(Guid key)
+    {
+        using var scope = _provider.CreateScope();
+        var cancel = scope.ServiceProvider.GetRequiredService<SalesInvoicesCancelService>();
+        return await Assert.ThrowsAnyAsync<Exception>(() => cancel.ExecuteAsync(key, "tester"));
+    }
+
+    /// <summary>Hand-off 4a: o esboço que virou nota de crédito fora do Siagro (achada pelo ORIN.draftKey) não se apaga.</summary>
+    [Fact]
+    public async Task Cancelling_a_return_whose_draft_became_a_credit_memo_by_orin_draft_key_is_refused_without_deleting()
+    {
+        var ret = await RefusedReturnAsync();
+        // O esboço continua lido como aberto pela Service Layer; só o draftKey conta a verdade.
+        await SapDraftKeyTestSupport.AddCreditMemoAsync(_sapErp, CreditMemoEntry, BasedDraftEntry, 1, Returned * Price);
+
+        var e = await CancelByUserAsync(ret.Key);
+
+        Assert.Equal(SapSalesInvoiceDraftService.ConvertedInvoiceExistsMessage, e.Message);
+        Assert.Empty(_sap.DeletedDrafts);
+        Assert.DoesNotContain(await RequestsAsync(), r => r.Operation == SapRequestOperation.DeleteDraft);
+        Assert.Equal(BasedDraftEntry, (await ReturnAsync(ret.Key)).SapDraftEntry);
+    }
+
+    /// <summary>Hand-off 4b: a busca pelo ORIN.draftKey roda depois de TODA exclusão do esboço da devolução.</summary>
+    [Fact]
+    public async Task Credit_memo_appearing_by_orin_draft_key_right_after_the_delete_refuses_the_cancel()
+    {
+        var ret = await RefusedReturnAsync();
+        _sap.AfterDelete = () =>
+        {
+            _sapErp.SapCreditMemos.Add(new SapCreditMemo
+            {
+                DocEntry = CreditMemoEntry, DocNum = CreditMemoEntry, DraftKey = BasedDraftEntry, BPLId = 1,
+                DocTotal = Returned * Price, Serial = 198240, SeriesStr = "1", Canceled = "N",
+            });
+            _sapErp.SaveChanges();
+        };
+
+        var e = await CancelByUserAsync(ret.Key);
+
+        Assert.Equal(SapSalesInvoiceDraftService.ConvertedInvoiceExistsMessage, e.Message);
+        Assert.Equal([BasedDraftEntry], _sap.DeletedDrafts);
+        var deletion = Assert.Single(await RequestsAsync(), r => r.Operation == SapRequestOperation.DeleteDraft);
+        Assert.Equal(SapRequestStatus.Failed, deletion.Status);
+        Assert.Equal(SapRequestDocumentType.SalesReturn, deletion.DocumentType);
+        Assert.Contains(CreditMemoEntry.ToString(), deletion.LastError);
+    }
+
     // ---------------------------------------------------------------- "Atualizar situação"
 
     [Fact]

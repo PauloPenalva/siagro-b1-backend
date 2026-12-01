@@ -42,8 +42,8 @@ namespace SiagroB1.Application.Services.SAP;
 /// NOTA DE CRÉDITO (<see cref="SapSalesReturnDraftBuilder.BuildBased"/>), baseado nas linhas da nota de saída da venda
 /// (<c>INV1</c>, achadas pelo item). O pedido é registrado como <see cref="SapRequestDocumentType.SalesReturn"/> e toda
 /// busca por referência olha <c>CreditNotes</c> (e os esboços de nota de crédito), nunca <c>Invoices</c>. A busca pelo
-/// <c>draftKey</c> (R24) só lê <c>OINV</c>: na devolução ela não se aplica (a de <c>ORIN</c> vem com o "Transmitir" da
-/// devolução).
+/// <c>draftKey</c> (R24) lê a tabela do tipo: <c>ORIN</c> para a devolução, antes e depois de toda exclusão, como a
+/// venda com <c>OINV</c>.
 /// </para>
 /// </remarks>
 public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, ISapServiceLayerClient sap,
@@ -247,19 +247,19 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
     public const string DeleteUnknownMessage = "O SAP não respondeu ao apagar o esboço. Use Atualizar situação e tente de novo.";
 
     /// <summary>
-    /// R24: a nota nascida do esboço, pelo <c>OINV.draftKey</c> (banco da própria empresa, sem Service Layer). Achou →
-    /// "já existe no SAP"; a leitura falhou → nada se apaga. Sem a leitura (STANDALONE, testes antigos), não confere.
+    /// R24: a nota nascida do esboço, pelo <c>draftKey</c> da tabela do tipo (<c>OINV</c>; <c>ORIN</c> para a nota de crédito
+    /// da devolução), no banco da própria empresa, sem Service Layer. Achou → "já existe no SAP"; a leitura falhou → nada se
+    /// apaga. Sem a leitura (STANDALONE, testes antigos), não confere.
     /// </summary>
     private async Task EnsureNoInvoiceByDraftKeyAsync(SalesInvoice invoice, int draftEntry, SapMarketingDocument kind)
     {
-        // A leitura é do OINV: o esboço de nota de crédito nunca vira nota de saída.
-        if (draftKeyLookup is null || kind != SapMarketingDocument.Invoice)
+        if (draftKeyLookup is null)
             return;
 
         SapDocumentResult? converted;
         try
         {
-            converted = await draftKeyLookup.FindInvoiceByDraftKeyAsync(draftEntry);
+            converted = await draftKeyLookup.FindByDraftKeyAsync(kind, draftEntry);
         }
         catch (Exception e)
         {
@@ -279,13 +279,13 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
     private async Task EnsureNoInvoiceAfterDeleteAsync(SalesInvoice invoice, Guid deleteRequestKey, int draftEntry,
         SapMarketingDocument kind)
     {
-        if (draftKeyLookup is null || kind != SapMarketingDocument.Invoice)
+        if (draftKeyLookup is null)
             return;
 
         SapDocumentResult? converted;
         try
         {
-            converted = await draftKeyLookup.FindInvoiceByDraftKeyAsync(draftEntry);
+            converted = await draftKeyLookup.FindByDraftKeyAsync(kind, draftEntry);
         }
         catch (Exception e)
         {
