@@ -7,7 +7,7 @@ namespace SiagroB1.Application.Tests.Reports;
 
 /// <summary>
 /// Lê as operações da migration <see cref="AddSalesReturnsPendingTaxDocumentMenu"/> sem tocar no banco: o item
-/// do relatório "Devoluções com nota pendente" (GAC-1226) nasce em Relatórios, ao lado de "Devoluções de Venda",
+/// do relatório "Devoluções com nota pendente" (GAC-1226) nasce em Relatórios, depois do último item (Order 28),
 /// visível nos dois modos e liberado ao ADMIN.
 /// </summary>
 public class SalesReturnsPendingTaxDocumentMenuMigrationTests
@@ -35,7 +35,7 @@ public class SalesReturnsPendingTaxDocumentMenuMigrationTests
         Assert.Equal("Devoluções com nota pendente", Value(item, "Title"));
         Assert.Equal("reports", Value(item, "ParentKey"));
         Assert.Equal("sap-icon://folder-blank", Value(item, "Icon"));
-        Assert.Equal(11, Value(item, "Order"));
+        Assert.Equal(28, Value(item, "Order"));
         Assert.Equal(false, Value(item, "StandaloneOnly"));
     }
 

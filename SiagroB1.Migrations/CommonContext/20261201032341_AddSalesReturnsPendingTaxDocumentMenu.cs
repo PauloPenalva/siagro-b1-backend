@@ -12,13 +12,13 @@ namespace SiagroB1.Migrations.CommonContext
         {
             // A Key PRECISA ser igual ao name da rota no manifest.json do frontend
             // (App.controller.ts navega com navTo(item.getKey())). Sem ROLE_MENUS o item não aparece.
-            // Relatório "Devoluções com nota pendente" (GAC-1226), nos dois modos. Order 11 = a mesma de
-            // "Devoluções de Venda" para ficar ao lado dela: a 12 em diante já está ocupada e a migration não
-            // reordena itens existentes.
+            // Relatório "Devoluções com nota pendente" (GAC-1226), nos dois modos. Order 28: a próxima livre em
+            // Relatórios (a última, 27, veio de MoveFinancialReportsToReportsMenu); a migration não reordena itens
+            // existentes e Order repetida deixaria a ordem entre os dois itens por conta do banco.
             migrationBuilder.InsertData(
                 table: "MENU_ITEMS",
                 columns: ["Key", "Title", "Icon", "Enabled", "Expanded", "Order", "ParentKey", "StandaloneOnly"],
-                values: new object[] { "salesReturnsPendingTaxDocumentReport", "Devoluções com nota pendente", "sap-icon://folder-blank", true, false, 11, "reports", false });
+                values: new object[] { "salesReturnsPendingTaxDocumentReport", "Devoluções com nota pendente", "sap-icon://folder-blank", true, false, 28, "reports", false });
 
             migrationBuilder.InsertData(
                 table: "ROLE_MENUS",
