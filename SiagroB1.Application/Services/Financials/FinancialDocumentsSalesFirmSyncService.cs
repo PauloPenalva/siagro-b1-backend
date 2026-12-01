@@ -80,7 +80,9 @@ public class FinancialDocumentsSalesFirmSyncService(
     /// Só leitura (cancelamento antes da SEFAZ, estorno antes da transação): todo título ativo do documento precisa estar
     /// solto — composto recusa S1, com dação ou encontro de contas recusa S2.
     /// </summary>
-    public async Task EnsureCanUndoAsync(SalesInvoice invoice)
+    /// <param name="exemptReturnAutoNetting">Cancelamento da devolução (rodada residual R2): a compensação automática com o
+    /// firme da venda de origem não prende o título — o cancelamento a desfaz antes de cancelar o título.</param>
+    public async Task EnsureCanUndoAsync(SalesInvoice invoice, bool exemptReturnAutoNetting = false)
     {
         var context = db.Context;
         var lineKeys = (await context.SalesInvoicesItems.AsNoTracking()
@@ -99,8 +101,13 @@ public class FinancialDocumentsSalesFirmSyncService(
                         d.Status != FinancialDocumentStatus.Canceled)
             .ToListAsync();
 
+        var exempt = exemptReturnAutoNetting
+            ? await SalesReturnAutoNetting.AmountsByTitleAsync(context, invoice.Key)
+            : [];
+
         foreach (var title in titles)
-            await EnsureLooseAsync(title, invoice.InvoiceNumber, SalesFirmSyncTrigger.Document);
+            await EnsureLooseAsync(title, invoice.InvoiceNumber, SalesFirmSyncTrigger.Document,
+                exempt.GetValueOrDefault(title.Key));
     }
 
     /// <summary>
@@ -200,7 +207,8 @@ public class FinancialDocumentsSalesFirmSyncService(
             .ToList();
     }
 
-    private async Task EnsureLooseAsync(FinancialDocument title, string? invoiceNumber, SalesFirmSyncTrigger trigger)
+    private async Task EnsureLooseAsync(FinancialDocument title, string? invoiceNumber, SalesFirmSyncTrigger trigger,
+        decimal exemptSettled = 0m)
     {
         var context = db.Context;
         if (PurchaseFirmPayableRules.ProvisionalOf(context, title.Key) is { } provisionalKey)
@@ -212,7 +220,7 @@ public class FinancialDocumentsSalesFirmSyncService(
                 : $"O título {title.Code} do documento de saída {invoiceNumber} já está composto no título {provisionalCode}: desfaça a composição antes de cancelar ou estornar o documento.");
         }
 
-        if (title.SettledAmount != 0m)
+        if (title.SettledAmount - exemptSettled != 0m)
             throw new DefaultException(trigger == SalesFirmSyncTrigger.Reallocation
                 ? $"O título {title.Code} da linha realocada já tem baixa por dação ou encontro de contas: estorne-a antes de realocar."
                 : $"O título {title.Code} do documento de saída {invoiceNumber} já tem baixa por dação ou encontro de contas: estorne-a antes de cancelar ou estornar o documento.");

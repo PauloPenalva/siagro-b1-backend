@@ -258,6 +258,9 @@ public class SalesInvoicesCancelService(
 
             await db.SaveChangesAsync();
 
+            // Rodada residual R2: a compensação automática da devolução sai antes de o título dela ser cancelado.
+            await UndoReturnAutoNettingAsync(existingInvoice, userName);
+
             // Spec 2026-10-15 (ponto 4): documento cancelado — os títulos soltos das linhas são cancelados.
             if (salesFirmSync is not null)
             {
@@ -362,8 +365,11 @@ public class SalesInvoicesCancelService(
         if (FiscalStockPeriodGuard.IsBookable(invoice.InvoiceStatus))
             await _periodGuard.EnsureOpenAsync(invoice);
 
-        // Título baixado (parcial ou integral), por qualquer caminho: primeira recusa, antes da SEFAZ.
-        await InvoiceSettledFinancialGuard.EnsureSalesHasNoSettlementAsync(db.Context, invoice.Key, invoice.InvoiceNumber);
+        // Título baixado (parcial ou integral), por qualquer caminho: primeira recusa, antes da SEFAZ. A compensação
+        // automática do título da devolução contra o firme da venda de origem não conta: o cancelamento a desfaz
+        // (rodada residual R2, UndoReturnAutoNettingAsync).
+        await InvoiceSettledFinancialGuard.EnsureSalesHasNoSettlementAsync(db.Context, invoice.Key, invoice.InvoiceNumber,
+            exemptReturnAutoNetting: true);
 
         // A devolução com NF-e confirmada só sai pelo cancelamento da NF-e — que é justamente o caminho afterNfe.
         if (invoice.InvoiceType == SalesInvoiceType.Return && invoice.InvoiceStatus == InvoiceStatus.Confirmed
@@ -387,9 +393,27 @@ public class SalesInvoicesCancelService(
 
         // Spec 2026-10-15 (ponto 4): roda no ensaio antes da SEFAZ e no cancelamento.
         if (salesFirmSync is not null)
-            await salesFirmSync.EnsureCanUndoAsync(invoice);
+            await salesFirmSync.EnsureCanUndoAsync(invoice, exemptReturnAutoNetting: true);
         if (salesNoContract is not null)
             await salesNoContract.EnsureCanUndoAsync(invoice.Key);
+    }
+
+    public const string ReturnAutoNettingUndoneReason = "Devolução cancelada: compensação automática com a venda desfeita.";
+
+    /// <summary>
+    /// Rodada residual R2: estorna a compensação automática do título da devolução contra o firme da venda de origem
+    /// (o par inteiro, pelo estorno genérico de baixa — linhas negativas espelho, saldos recalculados), DENTRO da transação
+    /// do cancelamento e antes de a sincronização cancelar o título da devolução. Só as pontas ainda vivas: depois de uma
+    /// falha no meio (rollback) ou de um estorno manual anterior, nada é estornado duas vezes.
+    /// </summary>
+    private async Task UndoReturnAutoNettingAsync(SalesInvoice invoice, string userName)
+    {
+        if (invoice.InvoiceType != SalesInvoiceType.Return)
+            return;
+
+        var reverse = new FinancialDocumentsReverseSettlementService(db, accounting);
+        foreach (var line in await SalesReturnAutoNetting.LiveAsync(db.Context, invoice.Key))
+            await reverse.ExecuteAsync(line.SettlementKey, ReturnAutoNettingUndoneReason, userName, CommitMode.Deferred);
     }
 
     private bool HasReturn(SalesInvoice salesInvoice)
