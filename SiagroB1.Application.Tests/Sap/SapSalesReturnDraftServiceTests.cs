@@ -419,6 +419,70 @@ public sealed class SapSalesReturnDraftServiceTests : IDisposable
         Assert.Equal(FirstDraftEntry, Assert.Single(await ReturnsAsync()).SapDraftEntry);
     }
 
+    private SalesInvoicesReverseConfirmService Reverse(Recorder recorder) => new(recorder,
+        new SalesContractsAllocationDeleteForInvoiceService(recorder),
+        new ShipmentReleasesRecalculateShippedService(recorder.Context),
+        new ShipmentLoadsBalanceHookService(recorder.Context, new ShipmentLoadsMovementLogService(recorder.Context)),
+        new ShipmentLoadsClosureHookService(recorder.Context, new ShipmentLoadsChangeLogService(recorder.Context)),
+        new FakeStringLocalizer<Resource>(),
+        erpDraft: DraftService(recorder));
+
+    /// <summary>
+    /// "Devolver" sem carga nem recusa: o estorno é permitido. O esboço nasce com a devolução ainda ligada à carga (o gate
+    /// do SAPB1 exige) e o vínculo é tirado depois, para chegar ao único estorno de devolução marcada que a regra aceita.
+    /// </summary>
+    private async Task<SalesInvoice> ReversibleConfirmedWithDraftAsync()
+    {
+        var returned = await ConfirmedWithDraftAsync();
+        (await _s.Db.Context.SalesInvoices.SingleAsync(i => i.Key == returned.Key)).ShipmentLoadKey = null;
+        await _s.Db.SaveChangesAsync();
+        _s.Db.Context.ChangeTracker.Clear();
+        return returned;
+    }
+
+    [Fact]
+    public async Task Reversing_an_allowed_return_deletes_its_credit_memo_draft()
+    {
+        var returned = await ReversibleConfirmedWithDraftAsync();
+        var recorder = new Recorder(_s.Db);
+
+        await Reverse(recorder).ExecuteAsync(returned.Key, "tester");
+
+        Assert.Equal(["Begin", "Commit"], recorder.Log);
+        Assert.Equal([FirstDraftEntry], _sap.DeletedDrafts);
+        var reversed = Assert.Single(await ReturnsAsync());
+        Assert.Equal(InvoiceStatus.Pending, reversed.InvoiceStatus);
+        Assert.Null(reversed.SapDraftEntry);
+
+        var requests = await RequestsAsync();
+        var deletion = Assert.Single(requests, r => r.Operation == SapRequestOperation.DeleteDraft);
+        Assert.Equal(SapRequestDocumentType.SalesReturn, deletion.DocumentType);
+        Assert.Equal(SapRequestStatus.Succeeded, deletion.Status);
+        Assert.Equal(requests.Single(r => r.Operation == SapRequestOperation.CreateDraft).Reference, deletion.Reference);
+    }
+
+    /// <summary>Como no estorno da venda: o SAP recusa apagar o esboço → o estorno é recusado e desfeito, e o esboço fica.</summary>
+    [Fact]
+    public async Task Sap_refusing_the_delete_refuses_the_reverse_and_keeps_the_draft()
+    {
+        var returned = await ReversibleConfirmedWithDraftAsync();
+        _sap.FailDeleteEntries.Add(FirstDraftEntry);
+        var recorder = new Recorder(_s.Db);
+
+        var e = await Assert.ThrowsAnyAsync<Exception>(() => Reverse(recorder).ExecuteAsync(returned.Key, "tester"));
+
+        Assert.Equal($"SAP recusou a exclusão do esboço {FirstDraftEntry}.", e.Message);
+        Assert.Equal("Rollback", recorder.Log.Last());
+        Assert.DoesNotContain("Commit", recorder.Log);
+        Assert.Empty(_sap.DeletedDrafts);
+        // O InMemory não desfaz o que o estorno salvou antes (a situação); o rollback acima é a prova de atomicidade.
+        // O esboço, que é o que importa aqui, nunca saiu do documento.
+        Assert.Equal(FirstDraftEntry, Assert.Single(await ReturnsAsync()).SapDraftEntry);
+        var deletion = Assert.Single(await RequestsAsync(), r => r.Operation == SapRequestOperation.DeleteDraft);
+        Assert.Equal(SapRequestStatus.Failed, deletion.Status);
+        Assert.Equal(SapRequestDocumentType.SalesReturn, deletion.DocumentType);
+    }
+
     [Fact]
     public async Task Deleting_a_pending_return_with_a_leftover_draft_deletes_it_in_sap()
     {

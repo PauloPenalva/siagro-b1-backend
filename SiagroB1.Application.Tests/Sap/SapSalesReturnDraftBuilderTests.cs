@@ -197,4 +197,20 @@ public class SapSalesReturnDraftBuilderTests
 
         Assert.StartsWith("A devolução do documento 000002388 não tem natureza de operação", e.Message);
     }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(" ")]
+    public void Return_line_without_item_refuses_in_both_shapes(string? itemCode)
+    {
+        var taxDocument = new InformTaxDocumentRequest(Guid.NewGuid(), "1", "1", new string('1', 44), new DateTime(2026, 11, 28));
+
+        var based = Assert.Throws<DefaultException>(() => SapSalesReturnDraftBuilder.BuildBased(
+            Return((itemCode!, 40m, 2.5m, 70)), Origin(), Branch(), OneLine, Reference, null));
+        var external = Assert.Throws<DefaultException>(() => SapSalesReturnDraftBuilder.BuildExternal(
+            Return((itemCode!, 10m, 2.5m, 70)), Origin(), Branch(), taxDocument, Reference));
+
+        Assert.Equal("A devolução do documento 000002388 tem linha sem produto.", based.Message);
+        Assert.Equal(based.Message, external.Message);
+    }
 }

@@ -31,6 +31,8 @@ public static class SapSalesReturnDraftBuilder
     public const string MissingUsageMessage =
         "A devolução do documento {0} não tem natureza de operação: confira a natureza na venda de origem.";
 
+    public const string MissingItemMessage = "A devolução do documento {0} tem linha sem produto.";
+
     /// <summary>Tipo de objeto da nota de saída do SAP (<c>oInvoices</c>), o <c>BaseType</c> das linhas baseadas.</summary>
     private const int InvoiceObjectType = 13;
 
@@ -59,7 +61,7 @@ public static class SapSalesReturnDraftBuilder
         if (origin.SapDocEntry is not { } baseEntry)
             throw new DefaultException($"O documento {origin.InvoiceNumber} não tem nota de saída no SAP para a devolução se basear.");
 
-        var docDate = DocDate(returnInvoice);
+        var docDate = CheckedDocDate(returnInvoice, origin);
         var noteNumber = OriginNoteText(origin);
 
         var lines = new List<SapDraftLine>();
@@ -102,7 +104,7 @@ public static class SapSalesReturnDraftBuilder
         InformTaxDocumentRequest taxDocument, string reference)
     {
         var (branchId, warehouse) = EnsureBranch(branch);
-        var docDate = DocDate(returnInvoice);
+        var docDate = CheckedDocDate(returnInvoice, origin);
 
         if (!int.TryParse(taxDocument.Number?.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var number))
             throw new DefaultException($"O número da nota informada ({taxDocument.Number}) não é numérico.");
@@ -149,10 +151,13 @@ public static class SapSalesReturnDraftBuilder
         return (branchId, branch.SapWarehouseCode);
     }
 
-    private static string DocDate(SalesInvoice returnInvoice)
+    private static string CheckedDocDate(SalesInvoice returnInvoice, SalesInvoice origin)
     {
         if (returnInvoice.Items.Count == 0)
             throw new DefaultException($"A devolução {returnInvoice.InvoiceNumber} não tem itens.");
+
+        if (returnInvoice.Items.Any(i => string.IsNullOrWhiteSpace(i.ItemCode)))
+            throw new DefaultException(string.Format(MissingItemMessage, origin.InvoiceNumber));
 
         return returnInvoice.InvoiceDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
                ?? throw new DefaultException("O documento está sem data.");
