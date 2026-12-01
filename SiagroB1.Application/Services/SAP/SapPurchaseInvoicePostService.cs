@@ -107,6 +107,13 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
     public const string NoteOfAnotherDocumentMessage =
         "A nota de entrada {0} do SAP já está vinculada ao documento {1} do Siagro: confira no SAP antes de confirmar este.";
 
+    /// <summary>
+    /// Só adoção (sincronização, "Atualizar situação") e a sonda não achou nota viva de uma tentativa anterior deste
+    /// documento: nada é lançado — o lançamento novo é do Confirmar do usuário.
+    /// </summary>
+    public const string AdoptOnlyNoLiveNoteMessage =
+        "Nenhuma nota de entrada viva de uma tentativa anterior deste documento foi achada no SAP para adotar: nada foi lançado.";
+
     /// <summary>Outro documento do Siagro com a nota <paramref name="docEntry"/>; estática para o teste de tradução.</summary>
     internal static IQueryable<PurchaseInvoice> LinkedToAnotherDocumentQuery(AppDbContext db, int docEntry, Guid documentKey) =>
         db.PurchaseInvoices.AsNoTracking().Where(p => p.SapDocEntry == docEntry && p.Key != documentKey);
@@ -188,7 +195,8 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         gate.IsSapB1 && PurchaseInvoiceSapTracking.IsTrackedKind(invoice)
                      && await gate.IsThirdPartyEntryActiveAsync(invoice.BranchCode);
 
-    public async Task EnsureCanPostAsync(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> lines)
+    public async Task EnsureCanPostAsync(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> lines,
+        bool adoptOnly = false)
     {
         // Antes de qualquer leitura: sem poder gravar no SAP, nada a conferir.
         if (options.WriteBlockReason is { } blocked)
@@ -199,6 +207,9 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         // A tentativa anterior ANTES da duplicidade: depois de uma gravação do Siagro que falhou, a nota viva do SAP é a
         // DESTE documento (adotada no PostAsync), não uma duplicidade.
         var attempt = await ProbePreviousAttemptAsync(invoice);
+        // Só adoção (sincronização, "Atualizar situação"): sem a nota viva da tentativa anterior, nada a confirmar.
+        if (adoptOnly && attempt?.LiveNote is null)
+            throw new DefaultException(AdoptOnlyNoLiveNoteMessage);
         if (attempt is not null)
             await EnsureAttemptCanContinueAsync(invoice, ordered, attempt);
 
@@ -225,7 +236,8 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         await EnsureNoDuplicateAsync(invoice);
     }
 
-    public async Task PostAsync(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> lines, string userName)
+    public async Task PostAsync(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> lines, string userName,
+        bool adoptOnly = false)
     {
         _posted = null;
         if (options.WriteBlockReason is { } blocked)
@@ -239,7 +251,11 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         var target = TargetOf(invoice);
 
         // A tentativa anterior (resultado incerto ou gravação do Siagro que falhou) decide antes de criar outro esboço.
-        if (await ProbePreviousAttemptAsync(invoice) is { } attempt)
+        var previous = await ProbePreviousAttemptAsync(invoice);
+        // Só adoção (K1): a nota pode ter sumido depois do EnsureCanPostAsync — recusa ANTES de qualquer pedido ou escrita.
+        if (adoptOnly && previous?.LiveNote is null)
+            throw new DefaultException(AdoptOnlyNoLiveNoteMessage);
+        if (previous is { } attempt)
         {
             await EnsureAttemptCanContinueAsync(invoice, ordered, attempt);
             if (attempt.LiveNote is { } live)

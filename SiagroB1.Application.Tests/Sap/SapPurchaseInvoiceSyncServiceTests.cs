@@ -35,7 +35,8 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
     /// Escopos de DI da sincronização: contexto próprio no banco do cenário, a porta SAP do cenário (mesma trava, mesmo
     /// falso da Service Layer, mesmo registro de pedidos) e o Confirmar/Estornar de sempre.
     /// </summary>
-    private static ServiceProvider Provider(PurchaseInvoiceSapScenario s)
+    private static ServiceProvider Provider(PurchaseInvoiceSapScenario s,
+        SiagroB1.Application.Services.Nfe.NfeNumberReservationService? documentLock = null)
     {
         var services = new ServiceCollection();
         services.AddScoped(_ => new AppDbContext(TestDb.Options(s.DatabaseName)));
@@ -47,7 +48,7 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
         {
             var db = sp.GetRequiredService<UnitOfWork>();
             return new SapPurchaseInvoicePostService(db, TaxTestServices.IssuanceGate(db, "SAPB1"), s.Sap, s.Log, s.Options,
-                new SapPurchaseInvoiceReader(s.SapDb), PurchaseNfeTestSeed.Partners(), s.Lock, s.Clock,
+                new SapPurchaseInvoiceReader(s.SapDb), PurchaseNfeTestSeed.Partners(), documentLock ?? s.Lock, s.Clock,
                 NullLogger<SapPurchaseInvoicePostService>.Instance, new SapInvoiceDraftKeyLookup(s.SapDb));
         });
         services.AddScoped(sp => TaxTestServices.PurchaseConfirm(sp.GetRequiredService<UnitOfWork>(), "SAPB1",
@@ -62,9 +63,10 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
         return services.BuildServiceProvider();
     }
 
-    private sealed class Harness(PurchaseInvoiceSapScenario s)
+    private sealed class Harness(PurchaseInvoiceSapScenario s,
+        SiagroB1.Application.Services.Nfe.NfeNumberReservationService? documentLock = null)
     {
-        public ServiceProvider Provider { get; } = SapPurchaseInvoiceSyncServiceTests.Provider(s);
+        public ServiceProvider Provider { get; } = SapPurchaseInvoiceSyncServiceTests.Provider(s, documentLock);
         public InMemorySapInvoiceSyncLock CompanyLock { get; } = new();
         public CountingReader Reader { get; } = new(s.SapDb);
 
@@ -85,6 +87,9 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
         public int Reads { get; private set; }
         public Exception? FailWith { get; set; }
 
+        /// <summary>Roda depois de cada leitura de uma nota por DocEntry (ex.: a nota é cancelada no SAP logo depois).</summary>
+        public Action<SapPurchaseInvoiceRef?>? AfterFindByDocEntry { get; set; }
+
         public override Task<IReadOnlyList<SapPurchaseInvoiceRef>> FindByDocEntriesAsync(IReadOnlyCollection<int> docEntries,
             CancellationToken ct = default)
         {
@@ -92,10 +97,14 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
             return FailWith is not null ? throw FailWith : base.FindByDocEntriesAsync(docEntries, ct);
         }
 
-        public override Task<SapPurchaseInvoiceRef?> FindByDocEntryAsync(int docEntry, CancellationToken ct = default)
+        public override async Task<SapPurchaseInvoiceRef?> FindByDocEntryAsync(int docEntry, CancellationToken ct = default)
         {
             Reads++;
-            return FailWith is not null ? throw FailWith : base.FindByDocEntryAsync(docEntry, ct);
+            if (FailWith is not null)
+                throw FailWith;
+            var note = await base.FindByDocEntryAsync(docEntry, ct);
+            AfterFindByDocEntry?.Invoke(note);
+            return note;
         }
     }
 
@@ -139,7 +148,8 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
     /// Tentativa anterior com a nota lançada e a gravação do Siagro que falhou (o que o Confirmar da Task 7 deixa): criação
     /// Succeeded com o esboço, efetivação Unknown com a nota e o motivo, a nota viva em OPCH pelo draftKey.
     /// </summary>
-    private static async Task SeedPostedButNotSavedAsync(PurchaseInvoiceSapScenario s, TimeSpan age)
+    private static async Task SeedPostedButNotSavedAsync(PurchaseInvoiceSapScenario s, TimeSpan age,
+        int? draftKey = DraftEntry)
     {
         var at = DateTime.Now - age;
         s.Db.Context.SapDocumentRequests.AddRange(
@@ -159,7 +169,7 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
         await s.Db.Context.SaveChangesAsync();
         s.Db.Context.ChangeTracker.Clear();
 
-        s.AddNote(DocEntry, DocNum, draftKey: DraftEntry);
+        s.AddNote(DocEntry, DocNum, draftKey: draftKey);
         s.AddLine(DocEntry, 0, "TRIGO", 1500m);
         await s.SapDb.SaveChangesAsync();
     }
@@ -716,5 +726,287 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
 
         Assert.Equal(new SiagroB1.Domain.Dtos.Sap.PurchaseInvoiceSapStatusDto("Confirmed", DocEntry, DocNum, null), dto);
         Assert.Empty(s.Sap.ConvertedDrafts);
+    }
+
+    // ---------- rodada de correção 1 ----------
+
+    /// <summary>Trava livre que, na primeira vez que é tomada, roda antes o que outra operação fez nesse instante.</summary>
+    private sealed class LockThatRunsOnceFirst(Func<Task> once)
+        : SiagroB1.Application.Services.Nfe.NfeNumberReservationService(null!, null!)
+    {
+        private bool _ran;
+
+        public override async Task<IAsyncDisposable> AcquireEmissionLockAsync(Guid invoiceKey)
+        {
+            if (!_ran)
+            {
+                _ran = true;
+                await once();
+            }
+
+            return new Release();
+        }
+
+        private sealed class Release : IAsyncDisposable
+        {
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
+    }
+
+    private static (int Creates, int Converts, int Deletes) Postings(PurchaseInvoiceSapScenario s) =>
+        (s.Sap.CreateAttempts, s.Sap.ConvertedDrafts.Count, s.Sap.DeletedDrafts.Count);
+
+    /// <summary>K1: a nota é cancelada no SAP entre a leitura da sincronização e o Confirmar — só adoção, nada lançado.</summary>
+    [Fact]
+    public async Task K1_sync_never_posts_when_the_note_is_cancelled_between_its_read_and_the_confirm()
+    {
+        var s = await PendingAsync();
+        var h = new Harness(s);
+        await SeedPostedButNotSavedAsync(s, TimeSpan.FromMinutes(20));
+        h.Reader.AfterFindByDocEntry = note =>
+        {
+            if (note is not { DocEntry: DocEntry, IsLive: true })
+                return;
+            s.SapDb.SapPurchaseInvoices.Single(n => n.DocEntry == DocEntry).Canceled = "Y";
+            s.SapDb.SaveChanges();
+        };
+        var requestsBefore = (await s.RequestsAsync()).Count;
+
+        await h.SyncAsync();
+
+        var saved = await s.LoadAsync();
+        Assert.Equal((InvoiceStatus.Pending, (int?)null), (saved.InvoiceStatus, saved.SapDocEntry));
+        // A nota já não está viva: nenhum aviso de "nota viva" (o aviso seria falso).
+        Assert.Null(saved.SapPendingReason);
+        Assert.Equal((0, 0, 0), Postings(s));
+        Assert.Equal(requestsBefore, (await s.RequestsAsync()).Count);
+    }
+
+    /// <summary>K1: a nota só é achável pelo DocEntry do pedido (sem draftKey, sem referência): a sonda do Confirmar não a acha e nada é lançado.</summary>
+    [Fact]
+    public async Task K1_sync_never_posts_when_the_confirm_probe_does_not_find_the_note_the_sync_found()
+    {
+        var s = await PendingAsync();
+        await SeedPostedButNotSavedAsync(s, TimeSpan.FromMinutes(20), draftKey: null);
+        var requestsBefore = (await s.RequestsAsync()).Count;
+
+        await new Harness(s).SyncAsync();
+
+        var saved = await s.LoadAsync();
+        Assert.Equal((InvoiceStatus.Pending, (int?)null), (saved.InvoiceStatus, saved.SapDocEntry));
+        Assert.StartsWith(
+            $"Há uma nota de entrada lançada no SAP para este documento (nota {DocNum}), mas a confirmação não foi concluída: ",
+            saved.SapPendingReason);
+        Assert.Contains(SapPurchaseInvoicePostService.AdoptOnlyNoLiveNoteMessage, saved.SapPendingReason);
+        Assert.Equal((0, 0, 0), Postings(s));
+        Assert.Equal(requestsBefore, (await s.RequestsAsync()).Count);
+    }
+
+    /// <summary>K1: o modo só adoção do Confirmar recusa sem tentativa anterior, antes de qualquer pedido ou transação.</summary>
+    [Fact]
+    public async Task K1_adopt_only_confirm_without_a_previous_attempt_refuses_before_any_sap_write()
+    {
+        var s = await PendingAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            TaxTestServices.PurchaseConfirm(s.Db, "SAPB1", PurchaseNfeTestSeed.Partners(), erpDocument: s.Service(),
+                confirmDb: s.Counting).ExecuteAsync(s.Key, SapInvoiceSyncService.SyncUser, adoptOnly: true));
+
+        Assert.Equal(SapPurchaseInvoicePostService.AdoptOnlyNoLiveNoteMessage, e.Message);
+        Assert.Equal((0, 0, 0), Postings(s));
+        Assert.Empty(await s.RequestsAsync());
+        Assert.Equal(0, s.Counting.Begins);
+        await s.AssertNothingPostedInSiagroAsync();
+    }
+
+    /// <summary>K1: a guarda também está no PostAsync (a nota pode sumir depois do EnsureCanPostAsync).</summary>
+    [Fact]
+    public async Task K1_adopt_only_post_without_a_live_note_refuses_before_opening_any_request()
+    {
+        var s = await PendingAsync();
+        var document = await s.LoadAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            s.Service().PostAsync(document, document.Items.ToList(), SapInvoiceSyncService.SyncUser, adoptOnly: true));
+
+        Assert.Equal(SapPurchaseInvoicePostService.AdoptOnlyNoLiveNoteMessage, e.Message);
+        Assert.Equal((0, 0, 0), Postings(s));
+        Assert.Empty(await s.RequestsAsync());
+    }
+
+    /// <summary>K2: o ciclo é lido ANTES do estorno; um ciclo novo aberto nesse meio tempo não é fechado com a nota velha.</summary>
+    [Fact]
+    public async Task K2_cycle_opened_during_the_reversal_is_not_closed_by_the_sync()
+    {
+        var s = await PurchaseInvoicesReverseSapTests.ConfirmedAsync();
+        var oldReference = (await s.RequestsAsync()).Single(r => r.Operation == SapRequestOperation.CreateDraft).Reference;
+        CancelInSap(s, DocEntry, CancelledOn);
+        var newCreate = Guid.Empty;
+        var hook = new LockThatRunsOnceFirst(async () => newCreate = await s.Log.OpenAsync(s.Key,
+            SapRequestOperation.CreateDraft, "FEDCBA987654", "tester", SapRequestDocumentType.PurchaseInvoice));
+
+        await new Harness(s, hook).SyncAsync();
+
+        Assert.Equal(InvoiceStatus.Pending, (await s.LoadAsync()).InvoiceStatus);
+        var cancel = Assert.Single(await s.RequestsAsync(), r => r.Operation == SapRequestOperation.CancelInvoice);
+        Assert.Equal((oldReference, (int?)DocEntry), (cancel.Reference, cancel.SapDocEntry));
+        Assert.Equal(newCreate, (await s.Log.LastOpenCreateAsync(s.Key, SapRequestDocumentType.PurchaseInvoice))?.Key);
+    }
+
+    /// <summary>K4: a linha de OPCH com o DocEntry do documento é de OUTRO fornecedor: não é a nota dele.</summary>
+    [Fact]
+    public async Task K4_note_of_another_supplier_is_treated_as_not_found_and_never_reversed()
+    {
+        var s = await PurchaseInvoicesReverseSapTests.ConfirmedAsync();
+        var note = s.SapDb.SapPurchaseInvoices.Single(n => n.DocEntry == DocEntry);
+        (note.CardCode, note.Canceled, note.UpdateDate) = ("F-OUTRO", "Y", CancelledOn);
+        await s.SapDb.SaveChangesAsync();
+
+        await new Harness(s).SyncAsync();
+
+        await PurchaseInvoicesReverseSapTests.AssertStillConfirmedAsync(s);
+        Assert.Equal(string.Format(SapPurchaseInvoiceSyncService.NoteNotFoundMessage, DocNum),
+            (await s.LoadAsync()).SapPendingReason);
+        Assert.DoesNotContain(await s.RequestsAsync(), r => r.Operation == SapRequestOperation.CancelInvoice);
+    }
+
+    /// <summary>K4: a linha de estorno ('C') no DocEntry do documento também não é a nota dele.</summary>
+    [Fact]
+    public async Task K4_reversal_row_on_the_document_doc_entry_is_treated_as_not_found()
+    {
+        var s = await PurchaseInvoicesReverseSapTests.ConfirmedAsync();
+        s.SapDb.SapPurchaseInvoices.Single(n => n.DocEntry == DocEntry).Canceled = "C";
+        await s.SapDb.SaveChangesAsync();
+
+        await new Harness(s).SyncAsync();
+
+        await PurchaseInvoicesReverseSapTests.AssertStillConfirmedAsync(s);
+        Assert.Equal(string.Format(SapPurchaseInvoiceSyncService.NoteNotFoundMessage, DocNum),
+            (await s.LoadAsync()).SapPendingReason);
+    }
+
+    /// <summary>K5: Pendente com nota viva e a filial desligada depois: aviso visível, nada confirmado nem lançado.</summary>
+    [Fact]
+    public async Task K5_pending_with_live_note_and_branch_switched_off_gets_a_visible_warning()
+    {
+        var s = await PendingAsync();
+        var h = new Harness(s);
+        await SeedPostedButNotSavedAsync(s, TimeSpan.FromMinutes(20));
+        var branch = await s.Db.Context.Branchs.SingleAsync(b => b.Code == "01");
+        branch.SapWarehouseCode = "";
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+
+        await h.SyncAsync();
+
+        var first = await s.LoadAsync();
+        Assert.Equal((InvoiceStatus.Pending, (int?)null), (first.InvoiceStatus, first.SapDocEntry));
+        Assert.Equal(string.Format(SapPurchaseInvoiceSyncService.BranchOffWithLiveNoteMessage, DocNum), first.SapPendingReason);
+        Assert.Equal((0, 0, 0), Postings(s));
+
+        await h.SyncAsync();
+        var second = await s.LoadAsync();
+        Assert.Equal((first.SapPendingReason, first.SapPendingAt), (second.SapPendingReason, second.SapPendingAt));
+    }
+
+    /// <summary>K6: o aviso "não localizada" já gravado não pede a trava de novo a cada rodada.</summary>
+    [Fact]
+    public async Task K6_repeated_note_not_found_takes_no_lock()
+    {
+        var s = await PurchaseInvoicesReverseSapTests.ConfirmedAsync();
+        var h = new Harness(s);
+        s.SapDb.SapPurchaseInvoices.Remove(s.SapDb.SapPurchaseInvoices.Single(n => n.DocEntry == DocEntry));
+        await s.SapDb.SaveChangesAsync();
+        await h.SyncAsync();
+        var locks = s.Lock.LockAttempts;
+
+        await h.SyncAsync();
+
+        Assert.Equal(locks, s.Lock.LockAttempts);
+    }
+
+    /// <summary>K6: "continua Confirmado" repetido só toma a trava do estorno tentado de novo, não a do aviso.</summary>
+    [Fact]
+    public async Task K6_repeated_kept_confirmed_takes_only_the_reversal_lock()
+    {
+        var s = await PurchaseInvoicesReverseSapTests.ConfirmedAsync();
+        var h = new Harness(s);
+        await s.UpdateAsync(d => d.Items.Single().MovesFiscalInventory = true);
+        s.Db.Context.FiscalStockPeriods.Add(new FiscalStockPeriod
+            { BranchCode = "01", Year = 2026, Month = 11, Status = FiscalStockPeriodStatus.Closed });
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+        CancelInSap(s, DocEntry, CancelledOn);
+        await h.SyncAsync();
+        var locks = s.Lock.LockAttempts;
+
+        await h.SyncAsync();
+
+        Assert.Equal(locks + 1, s.Lock.LockAttempts);
+        Assert.StartsWith(KeptPrefix(CancelledOn.Date), (await s.LoadAsync()).SapPendingReason);
+    }
+
+    /// <summary>K6: a Service Layer fora do ar no ramo B para os demais candidatos daquela rodada.</summary>
+    [Fact]
+    public async Task K6_service_layer_down_stops_the_pending_branch_for_the_round()
+    {
+        var s = await PendingAsync();
+        await SeedPostedButNotSavedAsync(s, TimeSpan.FromMinutes(20));
+        var other = new PurchaseInvoice
+        {
+            Key = Guid.NewGuid(), BranchCode = "01", CardCode = PurchaseNfeTestSeed.Supplier, CardName = "PRODUTOR RURAL TESTE",
+            InvoiceNumber = "DE000125", IssuerType = DocumentIssuerType.ThirdParty, InvoiceType = PurchaseInvoiceType.Normal,
+            TaxDocumentKind = TaxDocumentKind.Nfe, InvoiceStatus = InvoiceStatus.Pending, TaxDocumentNumber = "992300",
+            TaxDocumentSeries = Series, ChaveNFe = SapPurchaseInvoiceTestData.Key(SupplierTaxId, Series, "992300"),
+            IssueDate = new DateTime(2026, 11, 28), PostingDate = new DateTime(2026, 11, 30),
+        };
+        var at = DateTime.Now.AddMinutes(-20);
+        s.Db.Context.PurchaseInvoices.Add(other);
+        s.Db.Context.SapDocumentRequests.Add(new SapDocumentRequest
+        {
+            DocumentType = SapRequestDocumentType.PurchaseInvoice, DocumentKey = other.Key,
+            Operation = SapRequestOperation.CreateDraft, Reference = "0123456789AB", Status = SapRequestStatus.Unknown,
+            CreatedBy = "tester", CreatedAt = at, UpdatedAt = at,
+        });
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+        s.Sap.FailFindPurchaseInvoiceWith = new HttpRequestException("sem rede");
+
+        await new Harness(s).SyncAsync();
+
+        // Uma tentativa só: a primeira falha de conectividade encerra o ramo B nesta rodada.
+        Assert.Equal(1, s.Sap.PurchaseInvoiceLookups);
+        Assert.Equal(InvoiceStatus.Pending, (await s.LoadAsync()).InvoiceStatus);
+        Assert.Equal((0, 0, 0), Postings(s));
+    }
+
+    /// <summary>K7: no "Atualizar situação", a Service Layer fora do ar é "SAP indisponível".</summary>
+    [Fact]
+    public async Task K7_refresh_of_a_pending_document_with_the_service_layer_down_says_sap_unavailable()
+    {
+        var s = await PendingAsync();
+        await SeedPostedButNotSavedAsync(s, TimeSpan.FromMinutes(20));
+        s.Sap.FailFindPurchaseInvoiceWith = new HttpRequestException("sem rede");
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => new Harness(s).Service().RefreshOneAsync(s.Key));
+
+        Assert.Equal(SapInvoiceSyncService.SapUnavailableMessage, e.Message);
+    }
+
+    /// <summary>K7: falha do próprio Siagro (aqui, o escopo de DI) não é disfarçada de "SAP indisponível", nos dois caminhos.</summary>
+    [Fact]
+    public async Task K7_refresh_does_not_disguise_a_siagro_failure_as_sap_unavailable()
+    {
+        var pending = await PendingAsync();
+        await SeedPostedButNotSavedAsync(pending, TimeSpan.FromMinutes(20));
+        var h = new Harness(pending);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            h.Service(new FlakyScopeFactory(h.Provider.GetRequiredService<IServiceScopeFactory>())).RefreshOneAsync(pending.Key));
+
+        var confirmed = await PurchaseInvoicesReverseSapTests.ConfirmedAsync();
+        CancelInSap(confirmed, DocEntry, CancelledOn);
+        var hc = new Harness(confirmed);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            hc.Service(new FlakyScopeFactory(hc.Provider.GetRequiredService<IServiceScopeFactory>())).RefreshOneAsync(confirmed.Key));
     }
 }

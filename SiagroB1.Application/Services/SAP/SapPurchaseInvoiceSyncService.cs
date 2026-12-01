@@ -64,6 +64,10 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
     public const string LiveNoteNotConfirmedMessage =
         "Há uma nota de entrada lançada no SAP para este documento (nota {0}), mas a confirmação não foi concluída: {1} Confirme o documento ou cancele a nota no SAP.";
 
+    /// <summary>Pendente com nota viva de uma tentativa anterior e a filial desligada depois. {0} = número da nota.</summary>
+    public const string BranchOffWithLiveNoteMessage =
+        "Este documento tem a nota de entrada {0} lançada no SAP e a filial não lança mais pelo Siagro: cancele a nota no SAP ou religue o lançamento.";
+
     public const string NotPostedBySiagroMessage =
         "Este documento não foi lançado pelo Siagro no SAP: não há situação a atualizar.";
 
@@ -77,7 +81,9 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
 
     /// <summary>Confirmado com nota no SAP, como a rodada o lê.</summary>
     /// <param name="MissingTax">Alguma linha sem o código de imposto do SAP (a leitura de volta falhou na confirmação).</param>
-    internal sealed record ConfirmedRow(Guid Key, int DocEntry, int? SapDocNum, string? SapPendingReason, bool MissingTax);
+    /// <param name="CardCode">Fornecedor do documento: a linha de OPCH só é a nota dele com o mesmo fornecedor (K4).</param>
+    internal sealed record ConfirmedRow(Guid Key, int DocEntry, int? SapDocNum, string? SapPendingReason, bool MissingTax,
+        string? CardCode = null, DateTime? SapPendingAt = null);
 
     /// <summary>
     /// Confirmados do tipo acompanhado com nota no SAP (<paramref name="key"/> = só um); estática para o teste de tradução.
@@ -91,7 +97,8 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
                         && (key == null || p.Key == key))
             .OrderBy(p => p.SapDocEntry)
             .Select(p => new ConfirmedRow(p.Key, p.SapDocEntry!.Value, p.SapDocNum, p.SapPendingReason,
-                db.PurchaseInvoicesItems.Any(l => l.PurchaseInvoiceKey == p.Key && l.SapTaxCode == null)));
+                db.PurchaseInvoicesItems.Any(l => l.PurchaseInvoiceKey == p.Key && l.SapTaxCode == null), p.CardCode,
+                p.SapPendingAt));
 
     /// <summary>
     /// Pendentes do tipo acompanhado, sem nota, com um pedido de criação/efetivação de nota de entrada incerto (Pending,
@@ -170,27 +177,27 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
     private async Task SyncConfirmedOneAsync(ConfirmedRow row, SapPurchaseInvoiceRef? note, bool interactive,
         CancellationToken ct)
     {
-        if (note is null)
+        if (!IsNoteOf(row, note))
         {
-            // Nota ausente NÃO é cancelamento (base errada, DocEntry trocado): só avisa.
-            var docNum = row.SapDocNum ?? row.DocEntry;
-            logger.LogWarning("Nota de entrada {DocEntry} do documento {Key} não foi encontrada no SAP.", row.DocEntry, row.Key);
+            // Nota ausente, de outro fornecedor ou a linha de estorno ('C') de outra nota: NÃO é a nota do documento e NÃO é
+            // cancelamento (base errada, DocEntry trocado). Só avisa; nada é estornado nem limpo.
+            var text = Cut(string.Format(NoteNotFoundMessage, row.SapDocNum ?? row.DocEntry));
+            if (row.SapPendingReason == text)
+            {
+                logger.LogDebug("Documento de entrada {Key}: aviso mantido — {Reason}", row.Key, text);
+                return;
+            }
+
+            logger.LogWarning("Nota de entrada {DocEntry} do documento {Key} não foi encontrada no SAP (achada: {Found}).",
+                row.DocEntry, row.Key, note is null ? "nada" : $"fornecedor {note.CardCode}, CANCELED = '{note.Canceled}'");
             await WarnAsync(row.Key, i => i.InvoiceStatus == InvoiceStatus.Confirmed && i.SapDocEntry == row.DocEntry,
-                _ => string.Format(NoteNotFoundMessage, docNum), interactive, ct);
+                _ => text, interactive, ct);
             return;
         }
 
-        if (note.Canceled == "Y")
+        if (note!.Canceled == "Y")
         {
             await FollowCancellationAsync(row, note, interactive, ct);
-            return;
-        }
-
-        if (!note.IsLive)
-        {
-            // 'C' é a linha de estorno de OUTRA nota: nunca a do documento. Dado inconsistente: só registra.
-            logger.LogWarning("Documento de entrada {Key} aponta a linha {DocEntry} do SAP com CANCELED = '{Canceled}'; ignorado.",
-                row.Key, row.DocEntry, note.Canceled);
             return;
         }
 
@@ -252,6 +259,8 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
     private async Task FollowCancellationAsync(ConfirmedRow row, SapPurchaseInvoiceRef note, bool interactive,
         CancellationToken ct)
     {
+        // K2: o ciclo é lido ANTES do estorno — um Confirmar novo logo depois dele abriria outro ciclo, que não é desta nota.
+        var cycleReference = await OpenCycleReferenceAsync(row.Key);
         try
         {
             await RunInCompanyScopeAsync(sp => sp.GetRequiredService<PurchaseInvoicesReverseConfirmService>()
@@ -271,50 +280,79 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
         }
         catch (Exception e) when (e is DefaultException or BusinessException or ApplicationException)
         {
-            // Regra do Siagro recusou (mês fechado, título baixado...): continua Confirmado, com a data e o motivo; repetido a
-            // cada rodada até resolver (o texto igual não regrava).
+            // Regra do Siagro recusou (mês fechado, título baixado...): continua Confirmado, com a data e o motivo; tentado de
+            // novo a cada rodada até resolver. O mesmo texto não regrava nem pede a trava; o alerta no log só quando muda.
+            var kept = Cut(string.Format(CultureInfo.InvariantCulture, CancelledButKeptMessage,
+                CancellationDate(note, row.SapPendingReason, row.SapPendingAt), e.Message));
+            if (row.SapPendingReason == kept)
+            {
+                logger.LogDebug("Documento de entrada {Key}: aviso mantido — {Reason}", row.Key, kept);
+                return;
+            }
+
             logger.LogWarning("Nota de entrada {DocEntry} cancelada no SAP; o documento {Key} continua Confirmado: {Reason}",
                 row.DocEntry, row.Key, e.Message);
             await WarnAsync(row.Key, i => i.InvoiceStatus == InvoiceStatus.Confirmed && i.SapDocEntry == row.DocEntry,
                 invoice => string.Format(CultureInfo.InvariantCulture, CancelledButKeptMessage,
-                    CancellationDate(note, invoice), e.Message), interactive, ct);
+                    CancellationDate(note, invoice.SapPendingReason, invoice.SapPendingAt), e.Message), interactive, ct);
             return;
         }
 
         logger.LogWarning("Nota de entrada {DocEntry} cancelada no SAP: documento de entrada {Key} de volta a Pendente.",
             row.DocEntry, row.Key);
-        await CloseCycleAsync(row.Key, row.DocEntry);
+        await CloseCycleAsync(row.Key, row.DocEntry, cycleReference);
         await WarnAsync(row.Key, i => i.InvoiceStatus == InvoiceStatus.Pending && i.SapDocEntry == null,
-            invoice => string.Format(CultureInfo.InvariantCulture, CancelledInSapMessage, CancellationDate(note, invoice)),
+            invoice => string.Format(CultureInfo.InvariantCulture, CancelledInSapMessage,
+                CancellationDate(note, invoice.SapPendingReason, invoice.SapPendingAt)),
             interactive, ct);
+    }
+
+    /// <summary>A linha de OPCH é a nota do documento: existe, não é linha de estorno e é do mesmo fornecedor (K4).</summary>
+    private static bool IsNoteOf(ConfirmedRow row, SapPurchaseInvoiceRef? note) =>
+        note is { Canceled: null or "N" or "Y" }
+        && string.Equals(note.CardCode?.Trim(), row.CardCode?.Trim(), StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Referência do ciclo aberto do documento (nulo: nenhum, ou o registro não pôde ser lido — só log).</summary>
+    private async Task<string?> OpenCycleReferenceAsync(Guid key)
+    {
+        if (requests is null)
+            return null;
+
+        try
+        {
+            return (await requests.LastOpenCreateAsync(key, RequestType))?.Reference;
+        }
+        catch (Exception e)
+        {
+            logger.LogError(e, "Ciclo do lançamento do documento de entrada {Key} não lido no registro de pedidos.", key);
+            return null;
+        }
     }
 
     /// <summary>
     /// <c>OPCH.UpdateDate</c> da nota; nula → o dia em que o aviso de cancelamento já gravado foi detectado ou, sem ele, hoje
     /// (o texto não muda a cada dia).
     /// </summary>
-    private DateTime CancellationDate(SapPurchaseInvoiceRef note, PurchaseInvoice invoice) =>
+    private DateTime CancellationDate(SapPurchaseInvoiceRef note, string? currentReason, DateTime? currentSince) =>
         note.UpdateDate?.Date
-        ?? (IsCancelledWarning(invoice.SapPendingReason) ? invoice.SapPendingAt?.Date : null)
+        ?? (IsCancelledWarning(currentReason) ? currentSince?.Date : null)
         ?? clock.GetLocalNow().Date;
 
     /// <summary>
     /// Fecha o ciclo do lançamento para a sonda do Confirmar (<see cref="SapDocumentRequestLog.LastOpenCreateAsync"/>): pedido
-    /// <c>CancelInvoice</c> Succeeded com a referência do ciclo, como o Estornar pelo Siagro grava. Sem ele, o próximo Confirmar
-    /// sondaria a nota cancelada (nunca a adota, mas pode esperar o tempo mínimo). Sem ciclo aberto (o Estornar já o fechou e a
-    /// gravação do Siagro falhou), nada. Falha só vai para o log: o documento já está Pendente.
+    /// <c>CancelInvoice</c> Succeeded com a referência do ciclo LIDA ANTES do estorno (<paramref name="reference"/>), como o
+    /// Estornar pelo Siagro grava. Sem ele, o próximo Confirmar sondaria a nota cancelada (nunca a adota, mas pode esperar o
+    /// tempo mínimo). Sem ciclo aberto (o Estornar já o fechou e a gravação do Siagro falhou), nada. Falha só vai para o log:
+    /// o documento já está Pendente.
     /// </summary>
-    private async Task CloseCycleAsync(Guid key, int docEntry)
+    private async Task CloseCycleAsync(Guid key, int docEntry, string? reference)
     {
-        if (requests is null)
+        if (requests is null || reference is null)
             return;
 
         try
         {
-            if (await requests.LastOpenCreateAsync(key, RequestType) is not { } create)
-                return;
-
-            var requestKey = await requests.OpenAsync(key, SapRequestOperation.CancelInvoice, create.Reference,
+            var requestKey = await requests.OpenAsync(key, SapRequestOperation.CancelInvoice, reference,
                 SapInvoiceSyncService.SyncUser, RequestType);
             await requests.CloseAsync(requestKey, SapRequestStatus.Succeeded, docEntry: docEntry, error: CancelledOutsideNote);
         }
@@ -333,16 +371,24 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
 
         var cutoff = clock.GetLocalNow().DateTime - SapSalesInvoiceDraftService.ConversionSettleTime;
         var keys = await PendingCandidatesQuery(context, cutoff).ToListAsync(ct);
-        foreach (var key in keys)
+        for (var i = 0; i < keys.Count; i++)
         {
             ct.ThrowIfCancellationRequested();
             try
             {
-                await SyncPendingOneAsync(key, interactive: false, ct);
+                await SyncPendingOneAsync(keys[i], interactive: false, ct);
+            }
+            catch (Exception e) when (e is not OperationCanceledException && SapServiceLayerError.StopsTheRound(e))
+            {
+                // Conectividade (Service Layer ou SAP sem resposta): um log só, os demais ficam para a próxima rodada.
+                logger.LogWarning(e,
+                    "SAP indisponível: {Count} documento(s) de entrada com tentativa anterior ficam para a próxima rodada.",
+                    keys.Count - i);
+                break;
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
-                logger.LogError(e, "Falha ao procurar a nota de entrada da tentativa anterior do documento {Key}.", key);
+                logger.LogError(e, "Falha ao procurar a nota de entrada da tentativa anterior do documento {Key}.", keys[i]);
             }
         }
     }
@@ -351,48 +397,43 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
     {
         SapPurchaseInvoiceRef? live = null;
         var posts = false;
-        var staleWarning = false;
+        string? currentReason = null;
+        var pending = false;
         await RunInCompanyScopeAsync(async sp =>
         {
             var invoice = await sp.GetRequiredService<AppDbContext>().PurchaseInvoices.AsNoTracking()
                 .FirstOrDefaultAsync(i => i.Key == key, ct);
             if (invoice is not { InvoiceStatus: InvoiceStatus.Pending, SapDocEntry: null })
                 return;
-            staleWarning = IsLiveNoteWarning(invoice.SapPendingReason);
-
-            // Filial desligada depois da tentativa: o Confirmar não lançaria nem adotaria — confirmaria sem a nota.
+            pending = true;
+            currentReason = invoice.SapPendingReason;
             posts = await sp.GetRequiredService<IPurchaseInvoiceErpDocument>().PostsOnConfirmAsync(invoice);
-            if (posts)
-                live = await FindLiveNoteAsync(sp, invoice, ct);
+            live = await FindLiveNoteAsync(sp, invoice, ct);
         });
 
-        if (!posts)
+        if (!pending)
             return;
 
         if (live is null)
         {
-            // Nada a adotar (a nota foi cancelada no SAP, ou nunca existiu): o aviso de nota viva, se houver, perdeu a razão.
-            // Sem ele, nada a gravar: nem a trava é pedida.
-            if (!staleWarning)
-                return;
-            await UnderDocumentLockAsync(key, interactive, async db =>
-            {
-                var invoice = await db.PurchaseInvoices.FirstOrDefaultAsync(i => i.Key == key, ct);
-                if (invoice is { InvoiceStatus: InvoiceStatus.Pending } && IsLiveNoteWarning(invoice.SapPendingReason))
-                {
-                    PurchaseInvoiceSapTracking.ClearPending(invoice);
-                    await db.SaveChangesAsync(ct);
-                }
-            });
+            await ClearLiveNoteWarningAsync(key, currentReason, interactive, ct);
+            return;
+        }
+
+        if (!posts)
+        {
+            // K5: filial desligada depois da tentativa — o Confirmar não adotaria (confirmaria sem a nota). Aviso visível.
+            await WarnOnceAsync(key, currentReason, string.Format(BranchOffWithLiveNoteMessage, live.DocNum), interactive, ct);
             return;
         }
 
         try
         {
-            // O Confirmar toma a trava do documento ele mesmo e adota a nota com as conferências das Tasks 7/8 (linha a linha,
-            // fornecedor, chave, não vinculada a outro documento, nunca a cancelada). Fluxo do sistema: sem a amarração contábil.
+            // O Confirmar toma a trava do documento ele mesmo e, em modo SÓ ADOÇÃO (K1), adota a nota com as conferências das
+            // Tasks 7/8 (linha a linha, fornecedor, chave, não vinculada a outro documento, nunca a cancelada) ou recusa: a
+            // sincronização nunca lança uma nota nova. Fluxo do sistema: sem a amarração contábil.
             await RunInCompanyScopeAsync(sp => sp.GetRequiredService<PurchaseInvoicesConfirmService>()
-                .ExecuteAsync(key, SapInvoiceSyncService.SyncUser));
+                .ExecuteAsync(key, SapInvoiceSyncService.SyncUser, adoptOnly: true));
             logger.LogWarning("Nota de entrada {DocEntry} da tentativa anterior adotada pela sincronização no documento {Key}.",
                 live.DocEntry, key);
         }
@@ -408,12 +449,66 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
         }
         catch (Exception e) when (e is DefaultException or BusinessException or ApplicationException)
         {
+            // Aviso coerente: a nota pode ter deixado de estar viva entre a leitura e o Confirmar (cancelada no SAP) — então
+            // não há nota viva a anunciar.
+            if (!await IsStillLiveAsync(live.DocEntry, ct))
+            {
+                await ClearLiveNoteWarningAsync(key, currentReason, interactive, ct);
+                return;
+            }
+
             // Continua Pendente com o aviso; a próxima rodada tenta de novo (a recusa vem antes de qualquer pedido ao SAP).
-            logger.LogWarning("Nota de entrada {DocEntry} viva no SAP; o documento {Key} não foi confirmado: {Reason}",
-                live.DocEntry, key, e.Message);
-            await WarnAsync(key, i => i.InvoiceStatus == InvoiceStatus.Pending && i.SapDocEntry == null,
-                _ => string.Format(LiveNoteNotConfirmedMessage, live.DocNum, e.Message), interactive, ct);
+            await WarnOnceAsync(key, currentReason, string.Format(LiveNoteNotConfirmedMessage, live.DocNum, e.Message),
+                interactive, ct);
         }
+    }
+
+    /// <summary>A nota ainda está viva em OPCH? Leitura que falha: considera viva (o aviso é o lado seguro).</summary>
+    private async Task<bool> IsStillLiveAsync(int docEntry, CancellationToken ct)
+    {
+        try
+        {
+            return await reader.FindByDocEntryAsync(docEntry, ct) is { IsLive: true };
+        }
+        catch (Exception e) when (e is DbException or TimeoutException)
+        {
+            logger.LogWarning(e, "Nota de entrada {DocEntry} não relida depois da recusa da adoção.", docEntry);
+            return true;
+        }
+    }
+
+    /// <summary>Sem nota viva a anunciar: os avisos de nota viva (confirmação recusada, filial desligada) saem. Sem eles, nem a trava.</summary>
+    private async Task ClearLiveNoteWarningAsync(Guid key, string? currentReason, bool interactive, CancellationToken ct)
+    {
+        if (!IsLiveNoteWarning(currentReason))
+            return;
+
+        await UnderDocumentLockAsync(key, interactive, async db =>
+        {
+            var invoice = await db.PurchaseInvoices.FirstOrDefaultAsync(i => i.Key == key, ct);
+            if (invoice is { InvoiceStatus: InvoiceStatus.Pending } && IsLiveNoteWarning(invoice.SapPendingReason))
+            {
+                PurchaseInvoiceSapTracking.ClearPending(invoice);
+                await db.SaveChangesAsync(ct);
+            }
+        });
+    }
+
+    /// <summary>
+    /// Aviso do ramo B no Pendente: o mesmo texto já gravado não pede a trava nem alerta no log (K6); texto novo → alerta e
+    /// grava sob a trava.
+    /// </summary>
+    private async Task WarnOnceAsync(Guid key, string? currentReason, string reason, bool interactive, CancellationToken ct)
+    {
+        var text = Cut(reason);
+        if (currentReason == text)
+        {
+            logger.LogDebug("Documento de entrada {Key}: aviso mantido — {Reason}", key, text);
+            return;
+        }
+
+        logger.LogWarning("Documento de entrada {Key}: {Reason}", key, text);
+        await WarnAsync(key, i => i.InvoiceStatus == InvoiceStatus.Pending && i.SapDocEntry == null, _ => text, interactive, ct);
     }
 
     /// <summary>
@@ -491,13 +586,21 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
                 {
                     note = await reader.FindByDocEntryAsync(row.DocEntry, ct);
                 }
-                catch (Exception e) when (e is DbException or TimeoutException)
+                catch (Exception e) when (IsSapUnavailable(e))
                 {
                     logger.LogWarning(e, "Atualizar situação do documento de entrada {Key}: SAP indisponível.", purchaseInvoiceKey);
                     throw new DefaultException(SapInvoiceSyncService.SapUnavailableMessage);
                 }
 
-                await SyncConfirmedOneAsync(row, note, interactive: true, ct);
+                try
+                {
+                    await SyncConfirmedOneAsync(row, note, interactive: true, ct);
+                }
+                catch (Exception e) when (IsSapUnavailable(e))
+                {
+                    logger.LogWarning(e, "Atualizar situação do documento de entrada {Key}: SAP indisponível.", purchaseInvoiceKey);
+                    throw new DefaultException(SapInvoiceSyncService.SapUnavailableMessage);
+                }
             }
             else if (document is { Status: InvoiceStatus.Pending, SapDocEntry: null })
             {
@@ -505,7 +608,7 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
                 {
                     await SyncPendingOneAsync(purchaseInvoiceKey, interactive: true, ct);
                 }
-                catch (Exception e) when (e is not (DefaultException or OperationCanceledException))
+                catch (Exception e) when (IsSapUnavailable(e))
                 {
                     logger.LogWarning(e, "Atualizar situação do documento de entrada {Key}: SAP indisponível.", purchaseInvoiceKey);
                     throw new DefaultException(SapInvoiceSyncService.SapUnavailableMessage);
@@ -584,13 +687,22 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
                 await work(sp.GetRequiredService<AppDbContext>());
         });
 
+    /// <summary>
+    /// Falha de leitura do SAP ou da Service Layer (banco, tempo, conexão, a marca de indisponível do cliente): no "Atualizar
+    /// situação" vira <see cref="SapInvoiceSyncService.SapUnavailableMessage"/>. Erro do próprio Siagro sobe como é (K7).
+    /// </summary>
+    private static bool IsSapUnavailable(Exception e) =>
+        e is not OperationCanceledException && (e is DbException || SapServiceLayerError.StopsTheRound(e));
+
     /// <summary>Aviso deste ramo A que sai com a nota viva: nota não achada e nota cancelada (as duas versões).</summary>
     private static bool IsOwnConfirmedWarning(string? reason) =>
         MatchesTemplate(reason, NoteNotFoundMessage) || IsCancelledWarning(reason);
 
     private static bool IsCancelledWarning(string? reason) => StartsLike(reason, CancelledInSapMessage);
 
-    private static bool IsLiveNoteWarning(string? reason) => StartsLike(reason, LiveNoteNotConfirmedMessage);
+    /// <summary>Avisos de nota viva de tentativa anterior no Pendente (confirmação recusada, filial desligada).</summary>
+    private static bool IsLiveNoteWarning(string? reason) =>
+        StartsLike(reason, LiveNoteNotConfirmedMessage) || MatchesTemplate(reason, BranchOffWithLiveNoteMessage);
 
     /// <summary>O texto começa como o modelo até o primeiro marcador (<c>{0...}</c>).</summary>
     private static bool StartsLike(string? reason, string template) =>

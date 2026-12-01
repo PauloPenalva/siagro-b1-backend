@@ -43,7 +43,11 @@ public class PurchaseInvoicesConfirmService(
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
-    public async Task ExecuteAsync(Guid key, string userName, bool enforceAccountingAssignment = false)
+    /// <param name="adoptOnly">Só adoção (GAC-1226 fatia 3: sincronização e "Atualizar situação"): confirma apenas
+    /// adotando a nota viva de uma tentativa anterior no ERP; sem ela, recusa sem lançar nada. O Confirmar do usuário não
+    /// usa.</param>
+    public async Task ExecuteAsync(Guid key, string userName, bool enforceAccountingAssignment = false,
+        bool adoptOnly = false)
     {
         // GAC-1226 fatia 3: a trava do documento (nfe:{Key}) ANTES de ler — a segunda requisição de um duplo clique leria o
         // documento ainda Pendente e lançaria a nota de novo no SAP. Sem ERP (STANDALONE), nenhuma trava.
@@ -107,6 +111,9 @@ public class PurchaseInvoicesConfirmService(
         // SAP DEPOIS das validações do Siagro e ANTES de qualquer efeito; a transação só existe para ele (o resto confirma
         // como sempre, num SaveChanges só).
         var posts = erp is not null && await erp.PostsOnConfirmAsync(invoice);
+        // Só adoção sem lançamento no ERP (filial desligada, STANDALONE): confirmar sem a nota não é adotar.
+        if (adoptOnly && !posts)
+            throw new DefaultException(SapPurchaseInvoicePostService.AdoptOnlyNoLiveNoteMessage);
         if (!posts)
         {
             await ApplyEffectsAsync(invoice, lines, userName);
@@ -114,7 +121,7 @@ public class PurchaseInvoicesConfirmService(
             return;
         }
 
-        await erp!.EnsureCanPostAsync(invoice, lines);
+        await erp!.EnsureCanPostAsync(invoice, lines, adoptOnly);
 
         await db.BeginTransactionAsync();
         try
@@ -122,7 +129,7 @@ public class PurchaseInvoicesConfirmService(
             await ApplyEffectsAsync(invoice, lines, userName);
 
             // Por último: o SAP não desfaz a nota com o rollback do Siagro — nada do Siagro pode recusar depois dela.
-            await erp.PostAsync(invoice, lines, userName);
+            await erp.PostAsync(invoice, lines, userName, adoptOnly);
 
             await db.SaveChangesAsync();
             await db.CommitAsync();

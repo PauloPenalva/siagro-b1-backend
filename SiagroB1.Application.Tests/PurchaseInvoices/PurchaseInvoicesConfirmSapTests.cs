@@ -598,12 +598,13 @@ public class PurchaseInvoicesConfirmSapTests
         public Task<bool> PostsOnConfirmAsync(Domain.Entities.PurchaseInvoice invoice) => inner.PostsOnConfirmAsync(invoice);
 
         public Task EnsureCanPostAsync(Domain.Entities.PurchaseInvoice invoice,
-            IReadOnlyList<Domain.Entities.PurchaseInvoiceItem> lines) => inner.EnsureCanPostAsync(invoice, lines);
+            IReadOnlyList<Domain.Entities.PurchaseInvoiceItem> lines, bool adoptOnly = false) =>
+            inner.EnsureCanPostAsync(invoice, lines, adoptOnly);
 
         public async Task PostAsync(Domain.Entities.PurchaseInvoice invoice,
-            IReadOnlyList<Domain.Entities.PurchaseInvoiceItem> lines, string userName)
+            IReadOnlyList<Domain.Entities.PurchaseInvoiceItem> lines, string userName, bool adoptOnly = false)
         {
-            await inner.PostAsync(invoice, lines, userName);
+            await inner.PostAsync(invoice, lines, userName, adoptOnly);
             throw new InvalidOperationException("queda antes do commit");
         }
 

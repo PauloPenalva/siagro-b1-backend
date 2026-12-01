@@ -24,10 +24,14 @@ public interface IPurchaseInvoiceErpDocument
     /// Só leitura, antes de qualquer efeito do Siagro: regras do lançamento e duplicidade no ERP. Recusa com
     /// <c>DefaultException</c>.
     /// </summary>
-    Task EnsureCanPostAsync(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> lines);
+    /// <param name="adoptOnly">Só adoção (sincronização, "Atualizar situação"): sem nota viva de uma tentativa anterior do
+    /// documento, recusa — nunca lança uma nota nova.</param>
+    Task EnsureCanPostAsync(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> lines, bool adoptOnly = false);
 
     /// <summary>Último passo antes de gravar: cria, confere, efetiva e lê de volta. Altera invoice e lines; não grava.</summary>
-    Task PostAsync(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> lines, string userName);
+    /// <param name="adoptOnly">Só adoção: sem nota viva de uma tentativa anterior do documento, recusa ANTES de abrir pedido
+    /// ou escrever na Service Layer.</param>
+    Task PostAsync(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> lines, string userName, bool adoptOnly = false);
 
     /// <summary>A gravação do Siagro deu certo depois de <see cref="PostAsync"/>. Nunca lança.</summary>
     Task PostSavedAsync(PurchaseInvoice invoice);
@@ -68,10 +72,11 @@ public sealed class NullPurchaseInvoiceErpDocument : IPurchaseInvoiceErpDocument
 
     public Task<bool> PostsOnConfirmAsync(PurchaseInvoice invoice) => Task.FromResult(false);
 
-    public Task EnsureCanPostAsync(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> lines) => Task.CompletedTask;
-
-    public Task PostAsync(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> lines, string userName) =>
+    public Task EnsureCanPostAsync(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> lines, bool adoptOnly = false) =>
         Task.CompletedTask;
+
+    public Task PostAsync(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> lines, string userName,
+        bool adoptOnly = false) => Task.CompletedTask;
 
     public Task PostSavedAsync(PurchaseInvoice invoice) => Task.CompletedTask;
 

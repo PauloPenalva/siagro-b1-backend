@@ -324,6 +324,8 @@ public class SapInvoiceSyncService(
         {
             // Como a leitura do SAP: sem carimbar a última execução, o próximo minuto tenta de novo.
             logger.LogWarning(e, "Sincronização das invoices do SAP adiada: pedidos de cancelamento do Siagro indisponíveis.");
+            // O ramo do Documento de Entrada não depende disso (K3): roda assim mesmo; a rodada segue sem carimbo, como sempre.
+            await SyncPurchaseInvoicesAsync(ct);
             return;
         }
 
@@ -339,6 +341,8 @@ public class SapInvoiceSyncService(
         {
             // Sem carimbar a última execução: o próximo minuto tenta de novo.
             logger.LogWarning(e, "Sincronização das invoices do SAP adiada: SAP ou add-on fiscal indisponível.");
+            // O ramo do Documento de Entrada não depende da leitura da venda (K3): roda assim mesmo, sem carimbo.
+            await SyncPurchaseInvoicesAsync(ct);
             return;
         }
 

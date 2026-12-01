@@ -909,13 +909,14 @@ public class SapPurchaseInvoicePostUncertainTests
         public Task<IAsyncDisposable?> LockAsync(Guid key) => inner.LockAsync(key);
         public Task<bool> PostsOnConfirmAsync(PurchaseInvoice invoice) => inner.PostsOnConfirmAsync(invoice);
 
-        public Task EnsureCanPostAsync(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> lines) =>
-            inner.EnsureCanPostAsync(invoice, lines);
+        public Task EnsureCanPostAsync(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> lines,
+            bool adoptOnly = false) => inner.EnsureCanPostAsync(invoice, lines, adoptOnly);
 
-        public async Task PostAsync(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> lines, string userName)
+        public async Task PostAsync(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> lines, string userName,
+            bool adoptOnly = false)
         {
             await before();
-            await inner.PostAsync(invoice, lines, userName);
+            await inner.PostAsync(invoice, lines, userName, adoptOnly);
         }
 
         public Task PostSavedAsync(PurchaseInvoice invoice) => inner.PostSavedAsync(invoice);
