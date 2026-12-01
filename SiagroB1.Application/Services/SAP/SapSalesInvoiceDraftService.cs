@@ -71,7 +71,25 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
 
     private static SapRequestDocumentType TypeOf(SapMarketingDocument kind) => SapDocumentRequestLog.TypeOf(kind);
 
-    public async Task CreateAsync(SalesInvoice invoice, string userName)
+    public Task CreateAsync(SalesInvoice invoice, string userName) => CreateCoreAsync(invoice, userName, null);
+
+    /// <summary>
+    /// Esboço baseado da devolução com <c>DocDate</c>/<c>TaxDate</c>/<c>DocDueDate</c> = <paramref name="documentDate"/>
+    /// (hoje), pedido pelo "Transmitir NF-e" da devolução (revisão final D1) quando o esboço atual é de outro dia, é o da
+    /// nota do cliente ou sumiu. A referência é datada (<see cref="SapDocumentRequestLog.NewDatedReference"/>). Fora da
+    /// transação de negócio: o ponteiro é gravado numa gravação própria e nada fica para compensar. Fora de escopo (sem
+    /// venda emitida pelo Siagro, filial desligada, nota digitada): nada é criado e o ponteiro continua vazio.
+    /// </summary>
+    internal async Task CreateDatedReturnDraftAsync(SalesInvoice invoice, string userName, DateOnly documentDate)
+    {
+        if (KindOf(invoice) != SapMarketingDocument.CreditMemo)
+            throw new InvalidOperationException("Esboço datado só existe para a devolução marcada para nota.");
+
+        await CreateCoreAsync(invoice, userName, documentDate);
+        _created.Remove(invoice.Key);
+    }
+
+    private async Task CreateCoreAsync(SalesInvoice invoice, string userName, DateOnly? returnDocumentDate)
     {
         if (invoice.SapDraftEntry is not null || !gate.IsSapB1 || !await gate.IsActiveForDocumentAsync(invoice))
             return;
@@ -95,10 +113,12 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         var loadCode = await db.Context.ShipmentLoads.AsNoTracking()
             .Where(l => l.Key == invoice.ShipmentLoadKey).Select(l => l.Code).FirstOrDefaultAsync();
 
-        var reference = SapDocumentRequestLog.NewReference();
+        var reference = returnDocumentDate is { } dated
+            ? SapDocumentRequestLog.NewDatedReference(dated)
+            : SapDocumentRequestLog.NewReference();
         var draft = kind == SapMarketingDocument.CreditMemo
             ? SapSalesReturnDraftBuilder.BuildBased(invoice, origin!, branch,
-                await OriginLinesAsync(origin!.SapDocEntry!.Value), reference, loadCode)
+                await OriginLinesAsync(origin!.SapDocEntry!.Value), reference, loadCode, returnDocumentDate)
             : SapSalesInvoiceDraftBuilder.Build(invoice, branch, await VehicleStateAsync(invoice.TruckCode), reference, loadCode);
 
         var requestKey = await log.OpenAsync(invoice.Key, SapRequestOperation.CreateDraft, reference, userName, TypeOf(kind));
@@ -126,7 +146,8 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         if (Math.Abs(result.DocTotal - invoice.GrandTotal) > TotalTolerance)
         {
             _created.Remove(invoice.Key);
-            var outcome = kind == SapMarketingDocument.CreditMemo ? "Devolução não confirmada." : "Faturamento não realizado.";
+            var outcome = returnDocumentDate is not null ? "NF-e não transmitida."
+                : kind == SapMarketingDocument.CreditMemo ? "Devolução não confirmada." : "Faturamento não realizado.";
             var message = $"O total calculado pelo SAP ({result.DocTotal:C2}) difere do total do documento ({invoice.GrandTotal:C2}). {outcome}";
             await DeleteRefusedDraftAsync(requestKey, result.DocEntry, message);
             throw new DefaultException(message);

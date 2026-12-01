@@ -51,8 +51,11 @@ public static class SapSalesReturnDraftBuilder
     /// Esboço baseado (nota própria). <paramref name="originLines"/>: linhas da nota de saída no SAP. Cada linha da
     /// devolução casa com a linha da nota de mesmo item; nenhuma ou mais de uma recusa, e nada é montado.
     /// </summary>
+    /// <param name="documentDate">Esboço recriado pelo "Transmitir NF-e" (revisão final D1): <c>DocDate</c>,
+    /// <c>TaxDate</c> e <c>DocDueDate</c> = esta data (hoje). Nula (confirmação da devolução): <c>DocDate</c> = data da
+    /// devolução, sem as outras duas.</param>
     public static SapDraftRequest BuildBased(SalesInvoice returnInvoice, SalesInvoice origin, Branch branch,
-        IReadOnlyList<SapInvoiceLineRef> originLines, string reference, string? loadCode)
+        IReadOnlyList<SapInvoiceLineRef> originLines, string reference, string? loadCode, DateOnly? documentDate = null)
     {
         var (branchId, warehouse) = EnsureBranch(branch);
         var sequence = branch.SapNfSequenceCode
@@ -62,6 +65,7 @@ public static class SapSalesReturnDraftBuilder
             throw new DefaultException($"O documento {origin.InvoiceNumber} não tem nota de saída no SAP para a devolução se basear.");
 
         var docDate = CheckedDocDate(returnInvoice, origin);
+        var dated = documentDate is { } date ? Iso(date) : null;
         var noteNumber = OriginNoteText(origin);
 
         var lines = new List<SapDraftLine>();
@@ -87,24 +91,29 @@ public static class SapSalesReturnDraftBuilder
             DocObjectCode: CreditNotes,
             CardCode: returnInvoice.CardCode,
             BPL_IDAssignedToInvoice: branchId,
-            DocDate: docDate,
+            DocDate: dated ?? docDate,
             SequenceCode: sequence,
             PaymentGroupCode: null,
             Comments: comments,
             ClosingRemarks: null,
             TaxExtension: null,
-            DocumentLines: lines);
+            DocumentLines: lines,
+            TaxDate: dated,
+            DocDueDate: dated);
     }
 
     /// <summary>
     /// Esboço externo (nota do cliente, "Informar Nota Fiscal" em SAPB1). Número e série vão como o SAP os guarda: o
     /// número inteiro (sem zeros à esquerda) e a série sem zeros à esquerda ("007" → "7").
     /// </summary>
+    /// <param name="postingDate">Data do lançamento no SAP (<c>DocDate</c>): hoje (revisão final D1). A data de emissão
+    /// da nota do cliente vai no <c>TaxDate</c> — como no exemplo real do SAP, as duas datas diferem.</param>
     public static SapDraftRequest BuildExternal(SalesInvoice returnInvoice, SalesInvoice origin, Branch branch,
-        InformTaxDocumentRequest taxDocument, string reference)
+        InformTaxDocumentRequest taxDocument, string reference, DateOnly postingDate)
     {
         var (branchId, warehouse) = EnsureBranch(branch);
-        var docDate = CheckedDocDate(returnInvoice, origin);
+        CheckedDocDate(returnInvoice, origin);
+        var docDate = Iso(postingDate);
 
         if (!int.TryParse(taxDocument.Number?.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var number))
             throw new DefaultException($"O número da nota informada ({taxDocument.Number}) não é numérico.");
@@ -162,6 +171,8 @@ public static class SapSalesReturnDraftBuilder
         return returnInvoice.InvoiceDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
                ?? throw new DefaultException("O documento está sem data.");
     }
+
+    private static string Iso(DateOnly date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
     private static int Usage(SalesInvoiceItem item, SalesInvoice origin) =>
         item.UsageCode ?? throw new DefaultException(string.Format(MissingUsageMessage, origin.InvoiceNumber));

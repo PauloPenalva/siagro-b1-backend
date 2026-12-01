@@ -23,7 +23,7 @@ namespace SiagroB1.Application.Tests.Sap;
 /// efetivado na hora, e só então a nota é gravada no Siagro. Em todo teste: nunca dois esboços vivos no SAP, nunca nota
 /// no Siagro sem nota de crédito efetivada, nunca uma segunda efetivação.
 /// </summary>
-public sealed class SapSalesReturnTaxDocumentServiceTests : IDisposable
+public sealed partial class SapSalesReturnTaxDocumentServiceTests : IDisposable
 {
     private const int BasedDraftEntry = 131500;
     private const int SaleDocEntry = 500;
@@ -119,7 +119,7 @@ public sealed class SapSalesReturnTaxDocumentServiceTests : IDisposable
     private SapSalesInvoiceIssueService IssueService(IUnitOfWork? db = null) =>
         new(db ?? _s.Db, TaxTestServices.IssuanceGate(_s.Db, "SAPB1"), _sap, _log, _clock,
             NullLogger<SapSalesInvoiceIssueService>.Instance, _lock,
-            _withDraftKey ? new SapInvoiceDraftKeyLookup(_sapErp) : null);
+            _withDraftKey ? new SapInvoiceDraftKeyLookup(_sapErp) : null, DraftService(db));
 
     /// <summary>Com a busca pelo <c>ORIN.draftKey</c> (banco do SAP de mentira), como no container de SAPB1.</summary>
     private bool _withDraftKey;
@@ -869,25 +869,6 @@ public sealed class SapSalesReturnTaxDocumentServiceTests : IDisposable
         Assert.Equal(lookups, _sap.CreditMemoLookups);
         var saved = await ReloadAsync(ret.Key);
         Assert.Equal(NfeStatus.None, saved.NfeStatus);
-        AssertNeverTwoLiveDrafts();
-    }
-
-    [Fact]
-    public async Task Transmit_with_an_external_draft_left_by_an_interrupted_inform_is_refused_without_converting()
-    {
-        var ret = await ConfirmedReturnAsync();
-        _sap.FailConvertWith = new DefaultException("O SAP recusou: período contábil fechado.");
-        await AssertRefusedAsync(ret.Key, "O SAP recusou: período contábil fechado.");
-        _sap.FailConvertWith = null;
-        _s.Db.Context.ChangeTracker.Clear();
-
-        var e = await Assert.ThrowsAsync<DefaultException>(() => IssueService().IssueAsync(ret.Key, "tester", null));
-
-        Assert.Equal(SapSalesInvoiceIssueService.ExternalDraftMessage, e.Message);
-        Assert.Empty(_sap.ConvertedDrafts);
-        var saved = await ReloadAsync(ret.Key);
-        Assert.Equal(NfeStatus.None, saved.NfeStatus);
-        Assert.Null(saved.SapDocEntry);
         AssertNeverTwoLiveDrafts();
     }
 

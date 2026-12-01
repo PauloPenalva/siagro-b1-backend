@@ -18,7 +18,7 @@ namespace SiagroB1.Application.Tests.Sap;
 /// <c>CreditNotes</c>/<c>ORIN</c> — nunca em <c>Invoices</c>/<c>OINV</c>. O SAP NÃO recusa efetivar esboço já efetivado:
 /// uma efetivação a mais é uma segunda nota fiscal real.
 /// </summary>
-public class SapSalesReturnIssueServiceTests : IDisposable
+public partial class SapSalesReturnIssueServiceTests : IDisposable
 {
     private const int ReturnDraftEntry = 131500;
     private const int CreditMemoEntry = 9001;
@@ -28,6 +28,13 @@ public class SapSalesReturnIssueServiceTests : IDisposable
     private const string NoDraft =
         "Esta devolução não tem esboço da nota de crédito no SAP: cancele a devolução e registre a recusa de novo, ou informe a nota do cliente.";
     private const string AlreadyIssued = "A nota fiscal deste documento já existe no SAP.";
+
+    /// <summary>
+    /// Revisão final D1: o "Transmitir" da devolução troca/recria o esboço baseado em vez de mandar cancelar — sem a venda
+    /// de origem emitida pelo Siagro no SAP (este cenário) não há base para o esboço, e nada é apagado.
+    /// </summary>
+    private const string OriginNotIssued =
+        "A venda de origem desta devolução não foi emitida pelo Siagro no SAP: lance a nota de crédito direto no SAP.";
 
     /// <summary>Agora: 27/11/2026 10h em Brasília. O documento é gravado no mesmo fuso (o do relógio).</summary>
     private static readonly DateTime Today = new(2026, 11, 27, 9, 30, 0);
@@ -54,9 +61,11 @@ public class SapSalesReturnIssueServiceTests : IDisposable
     /// Devolução marcada para nota, Confirmada hoje, com o esboço de nota de crédito 131500 aberto no SAP e o pedido
     /// <c>CreateDraft</c> do tipo <see cref="SapRequestDocumentType.SalesReturn"/> que o criou (Task 10).
     /// </summary>
-    private async Task<SalesInvoice> ConfirmedReturnAsync(Action<SalesInvoice>? adjust = null, bool withDraftRequest = true)
+    private async Task<SalesInvoice> ConfirmedReturnAsync(Action<SalesInvoice>? adjust = null, bool withDraftRequest = true,
+        bool seed = true)
     {
-        await _s.SeedAsync();
+        if (seed)
+            await _s.SeedAsync();
         var invoice = _s.Invoice();
         invoice.InvoiceType = SalesInvoiceType.Return;
         invoice.IsNfeReturn = true;
@@ -275,7 +284,7 @@ public class SapSalesReturnIssueServiceTests : IDisposable
 
         var e = await Assert.ThrowsAsync<DefaultException>(() => Service().IssueAsync(invoice.Key, "tester", null));
 
-        Assert.Equal(NoDraft, e.Message);
+        Assert.Equal(OriginNotIssued, e.Message);
         Assert.Empty(_s.Sap.ConvertedDrafts);
         Assert.Empty(await ConversionsAsync());
         var saved = await ReloadAsync(invoice.Key);
@@ -321,7 +330,7 @@ public class SapSalesReturnIssueServiceTests : IDisposable
 
         var e = await Assert.ThrowsAsync<DefaultException>(() => Service().IssueAsync(invoice.Key, "tester", null));
 
-        Assert.Equal(NoDraft, e.Message);
+        Assert.Equal(OriginNotIssued, e.Message);
         Assert.Empty(_s.Sap.ConvertedDrafts);
     }
 
@@ -332,7 +341,7 @@ public class SapSalesReturnIssueServiceTests : IDisposable
 
         var e = await Assert.ThrowsAsync<DefaultException>(() => Service().IssueAsync(invoice.Key, "tester", null));
 
-        Assert.Equal(NoDraft, e.Message);
+        Assert.Equal(OriginNotIssued, e.Message);
         Assert.Empty(_s.Sap.ConvertedDrafts);
         Assert.Equal(0, _s.Sap.DraftStateLookups);
     }

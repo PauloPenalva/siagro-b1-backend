@@ -37,6 +37,26 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
     public static bool IsExternalReference(string? reference) =>
         reference is { Length: > 0 } && reference[0] == ExternalMarker;
 
+    /// <summary>Primeiro caractere da referência do esboço baseado DATADO (fora de [0-9A-F] e diferente da marca externa).</summary>
+    private const char DatedMarker = 'T';
+
+    /// <summary>
+    /// Referência do esboço baseado da devolução recriado pelo "Transmitir NF-e" com a data de hoje (GAC-1226, revisão
+    /// final D1): "T" + <c>yyMMdd</c> (o <c>DocDate</c> que o esboço leva) + 5 caracteres [0-9A-F]. A data fica no próprio
+    /// pedido, sem coluna nova: é por ela que o próximo "Transmitir" sabe se o esboço já é de hoje ou precisa ser trocado.
+    /// </summary>
+    public static string NewDatedReference(DateOnly documentDate) =>
+        DatedMarker + documentDate.ToString("yyMMdd", System.Globalization.CultureInfo.InvariantCulture)
+                    + NewReference()[..5];
+
+    /// <summary>Data do esboço baseado datado (<see cref="NewDatedReference"/>); nula para qualquer outra referência.</summary>
+    public static DateOnly? DateOfReference(string? reference) =>
+        reference is { Length: 12 } && reference[0] == DatedMarker
+        && DateOnly.TryParseExact(reference.AsSpan(1, 6), "yyMMdd", System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.None, out var date)
+            ? date
+            : null;
+
     /// <summary>
     /// Tipo do pedido de um documento de saída: a devolução marcada para nota vira nota de crédito no SAP
     /// (<see cref="SapRequestDocumentType.SalesReturn"/>); o resto, nota de saída.

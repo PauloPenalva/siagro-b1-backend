@@ -18,6 +18,9 @@ public class SapSalesReturnDraftBuilderTests
     private const string Reference = "A1B2C3D4E5F6";
     private const int OriginDocEntry = 310026;
 
+    /// <summary>Dia do lançamento no SAP (hoje), posterior ao da devolução (30/11).</summary>
+    private static readonly DateOnly Today = new(2026, 12, 1);
+
     private static SalesInvoice Origin() => new()
     {
         Key = Guid.NewGuid(), CardCode = "C004587", InvoiceNumber = "000002388", InvoiceType = SalesInvoiceType.Normal,
@@ -63,6 +66,34 @@ public class SapSalesReturnDraftBuilderTests
              "Comments":"SIAGRO A1B2C3D4E5F6 DOC 000002390 CARGA CG000001 Recusa da carga CG000001. Devolução da NF-e 198051 série 1 (doc.saída 000002388). Motivo: umidade",
              "DocumentLines":[{"BaseType":13,"BaseEntry":310026,"BaseLine":0,"Quantity":40,"Usage":70,"WarehouseCode":"02"}]}
             """, draft);
+    }
+
+    [Fact]
+    public void Based_draft_rebuilt_by_transmit_carries_today_in_the_three_dates()
+    {
+        // Revisão final D1: a devolução foi confirmada em 30/11 e é transmitida em 01/12.
+        var draft = SapSalesReturnDraftBuilder.BuildBased(
+            Return(("P026031", 40m, 2.5m, 70)), Origin(), Branch(), OneLine, Reference, "CG000001", Today);
+
+        AssertSameJson("""
+            {"DocObjectCode":"oCreditNotes","CardCode":"C004587","BPL_IDAssignedToInvoice":3,"DocDate":"2026-12-01",
+             "TaxDate":"2026-12-01","DocDueDate":"2026-12-01","SequenceCode":44,
+             "Comments":"SIAGRO A1B2C3D4E5F6 DOC 000002390 CARGA CG000001 Recusa da carga CG000001. Devolução da NF-e 198051 série 1 (doc.saída 000002388). Motivo: umidade",
+             "DocumentLines":[{"BaseType":13,"BaseEntry":310026,"BaseLine":0,"Quantity":40,"Usage":70,"WarehouseCode":"02"}]}
+            """, draft);
+    }
+
+    [Fact]
+    public void Dated_reference_carries_the_draft_date_and_is_neither_hex_nor_external()
+    {
+        var reference = SapDocumentRequestLog.NewDatedReference(Today);
+
+        Assert.Matches("^T261201[0-9A-F]{5}$", reference);
+        Assert.Equal(Today, SapDocumentRequestLog.DateOfReference(reference));
+        Assert.False(SapDocumentRequestLog.IsExternalReference(reference));
+        Assert.Null(SapDocumentRequestLog.DateOfReference(Reference));
+        Assert.Null(SapDocumentRequestLog.DateOfReference(SapDocumentRequestLog.NewExternalReference()));
+        Assert.Null(SapDocumentRequestLog.DateOfReference(null));
     }
 
     [Fact]
@@ -156,10 +187,10 @@ public class SapSalesReturnDraftBuilderTests
         var taxDocument = new InformTaxDocumentRequest(Guid.NewGuid(), "000198238", "007", key, new DateTime(2026, 11, 28));
 
         var draft = SapSalesReturnDraftBuilder.BuildExternal(
-            Return(("P026031", 10m, 2.5m, 70)), Origin(), Branch(), taxDocument, Reference);
+            Return(("P026031", 10m, 2.5m, 70)), Origin(), Branch(), taxDocument, Reference, Today);
 
         AssertSameJson($$"""
-            {"DocObjectCode":"oCreditNotes","CardCode":"C004587","BPL_IDAssignedToInvoice":3,"DocDate":"2026-11-30",
+            {"DocObjectCode":"oCreditNotes","CardCode":"C004587","BPL_IDAssignedToInvoice":3,"DocDate":"2026-12-01",
              "TaxDate":"2026-11-28","SequenceCode":-2,"SequenceSerial":198238,"SeriesString":"7","SequenceModel":"39",
              "U_ChaveAcesso":"{{key}}","Comments":"SIAGRO A1B2C3D4E5F6 DOC 000002390 DEV REF NF 198051.",
              "DocumentLines":[{"ItemCode":"P026031","Quantity":10,"UnitPrice":2.5,"Usage":70,"WarehouseCode":"02"}]}
@@ -172,7 +203,7 @@ public class SapSalesReturnDraftBuilderTests
         var taxDocument = new InformTaxDocumentRequest(Guid.NewGuid(), "1", "000", new string('1', 44), new DateTime(2026, 11, 28));
 
         var draft = SapSalesReturnDraftBuilder.BuildExternal(
-            Return(("P026031", 10m, 2.5m, 70)), Origin(), Branch(), taxDocument, Reference);
+            Return(("P026031", 10m, 2.5m, 70)), Origin(), Branch(), taxDocument, Reference, Today);
 
         Assert.Equal("0", draft.SeriesString);
         Assert.Equal(1, draft.SequenceSerial);
@@ -184,7 +215,7 @@ public class SapSalesReturnDraftBuilderTests
         var taxDocument = new InformTaxDocumentRequest(Guid.NewGuid(), "12A", "1", new string('1', 44), new DateTime(2026, 11, 28));
 
         Assert.Throws<DefaultException>(() => SapSalesReturnDraftBuilder.BuildExternal(
-            Return(("P026031", 10m, 2.5m, 70)), Origin(), Branch(), taxDocument, Reference));
+            Return(("P026031", 10m, 2.5m, 70)), Origin(), Branch(), taxDocument, Reference, Today));
     }
 
     [Fact]
@@ -193,7 +224,7 @@ public class SapSalesReturnDraftBuilderTests
         var taxDocument = new InformTaxDocumentRequest(Guid.NewGuid(), "1", "1", new string('1', 44), new DateTime(2026, 11, 28));
 
         var e = Assert.Throws<DefaultException>(() => SapSalesReturnDraftBuilder.BuildExternal(
-            Return(("P026031", 10m, 2.5m, null)), Origin(), Branch(), taxDocument, Reference));
+            Return(("P026031", 10m, 2.5m, null)), Origin(), Branch(), taxDocument, Reference, Today));
 
         Assert.StartsWith("A devolução do documento 000002388 não tem natureza de operação", e.Message);
     }
@@ -208,7 +239,7 @@ public class SapSalesReturnDraftBuilderTests
         var based = Assert.Throws<DefaultException>(() => SapSalesReturnDraftBuilder.BuildBased(
             Return((itemCode!, 40m, 2.5m, 70)), Origin(), Branch(), OneLine, Reference, null));
         var external = Assert.Throws<DefaultException>(() => SapSalesReturnDraftBuilder.BuildExternal(
-            Return((itemCode!, 10m, 2.5m, 70)), Origin(), Branch(), taxDocument, Reference));
+            Return((itemCode!, 10m, 2.5m, 70)), Origin(), Branch(), taxDocument, Reference, Today));
 
         Assert.Equal("A devolução do documento 000002388 tem linha sem produto.", based.Message);
         Assert.Equal(based.Message, external.Message);
