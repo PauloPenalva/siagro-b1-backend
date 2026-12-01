@@ -164,6 +164,14 @@ como situação da NF-e "Nota pendente" no documento, na lista e na seção de d
   (Cancelar, pós-NF-e, cancelamento pelo Siagro em SAPB1 e o acompanhamento vindo do SAP) o cancelamento a estorna (o par
   inteiro) e cancela o título da devolução, devolvendo o saldo ao firme da venda, na mesma transação. Baixa de verdade
   (recebimento, compensação com outro título) continua barrando. "Estornar" continua recusando com a compensação viva.
+- O firme da venda (a outra ponta da compensação) — decisão do usuário em 01/12/2026: **composto** num provisório →
+  recusa "O título <firme> da venda está composto no título <provisório>: desfaça a composição antes de cancelar a
+  devolução <código>."; com **baixa financeira** real viva, parcial ou total (recebimento, dação, compensação com outro
+  título; não conta a compensação com títulos de devolução da mesma venda nem baixa já estornada) → recusa "O título
+  <firme> da venda possui baixa financeira: estorne a baixa antes de cancelar a devolução <código>.". As duas recusas
+  acontecem no ensaio de todo caminho, antes da SEFAZ, do TaxPlus e do SAP, e de novo no passo final. Vindo do SAP pela
+  sincronização (a nota de crédito já cancelada lá), a recusa vira pendência no documento com o mesmo texto, repetida a
+  cada rodada, sem estornar nada.
 - Data: a devolução no Siagro guarda a data da confirmação; a nota (NF-e própria ou nota de crédito do SAP) sai com a
   data do dia em que sai, e é essa a data fiscal (livros, SPED, estoque fiscal).
 
@@ -286,7 +294,7 @@ TaxPlus (13 × 14), ramos da sincronização. `SapDocEntry` da devolução guard
 
 ## 10. Em aberto
 
-- Devolução própria autorizada de ponta a ponta e o cancelamento dela (seção 4.1: só vista a rejeição 267).
+- ~~Devolução própria autorizada de ponta a ponta e o cancelamento dela~~ — verificados no SAP real em 01/12/2026 (§11).
 - CEAGUI: o Fiscal precisa concordar com devolução confirmada sem nota fora dos livros até a nota existir.
 - Ordem de entrega: a Parte A pode ir sozinha para a CEAGUI antes da Parte B.
 
@@ -298,6 +306,10 @@ TaxPlus (13 × 14), ramos da sincronização. `SapDocEntry` da devolução guard
 - Devolução própria em dia posterior, 000002444: a troca do esboço funcionou — DELETE do 131425, novo 131426 → ORIN 18789,
   NF 198243, dhEmi 01/12.
 - Nota do cliente, 000002445: esboço externo 131428 → ORIN 18790.
+- Terceira execução (cancelamento e pesos): a devolução 000002443 foi cancelada pelo Siagro — cancelamento da NF-e
+  autorizado (protocolo 135260011096860), ORIN 18788 cancelada no SAP, títulos FN000280 (firme da venda) e FN000281 (devolução)
+  com a compensação estornada e o título da devolução cancelado; pesos da própria devolução provados na NF 198244 (ORIN
+  18792); relatório "Devoluções com nota pendente" conferido.
 - Pendências achadas e tratadas na rodada residual: o cancelamento da devolução de recusa com NF-e própria autorizada era
   barrado pela compensação automática do título (R2, ver 6.5); a NF-e de devolução saía com os pesos da venda inteira (R3,
   ver 7.1).
