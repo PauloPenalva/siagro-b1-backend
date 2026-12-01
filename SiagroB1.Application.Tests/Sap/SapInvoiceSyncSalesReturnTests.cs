@@ -579,6 +579,208 @@ public sealed class SapInvoiceSyncSalesReturnTests : IDisposable
         Assert.Empty(fiscal.AskedInvoices);
     }
 
+    // ---------------------------------------------------------------- 3: nota de crédito cancelada no SAP
+
+    /// <summary>Só a carga: a devolução cancelada pelo SAP devolve a carga ao saldo de logo depois da venda.</summary>
+    private static object LoadOf(Snapshot s) => (s.LoadStatus, s.Invoiced, s.ReturnedToWarehouse, s.Transshipped, s.Available);
+
+    private async Task CancelCreditMemoInSapAsync(int docEntry)
+    {
+        var row = await _sapErp.SapCreditMemos.SingleAsync(c => c.DocEntry == docEntry);
+        row.Canceled = "Y";
+        // O estorno nasce com DocEntry próprio, CANCELED 'C' e sem draftKey: nunca é o documento da devolução.
+        _sapErp.SapCreditMemos.Add(new SapCreditMemo
+        {
+            DocEntry = docEntry + 2, DocNum = docEntry + 2, BPLId = 1, Canceled = "C", Serial = row.Serial,
+            SeriesStr = row.SeriesStr, DocTotal = row.DocTotal,
+        });
+        await _sapErp.SaveChangesAsync();
+    }
+
+    /// <summary>A devolução saiu pelo caminho do "Cancelar" (reabertura da recusa de refaturamento: tudo desfeito).</summary>
+    private async Task AssertCancelledAndRefusalUndoneAsync(Guid key)
+    {
+        var saved = await ReturnAsync(key);
+        Assert.Equal(InvoiceStatus.Cancelled, saved.InvoiceStatus);
+        Assert.Equal(SapInvoiceSyncService.SyncUser, saved.CanceledBy);
+        Assert.False(saved.SapCancelPending);
+        var after = await SnapshotAsync();
+        Assert.Equal(LoadOf(_afterSale), LoadOf(after));
+        Assert.Equal(0, after.LiveReturns);
+        Assert.Equal(ShipmentLoadRefusalStatus.Cancelled, after.Refusal);
+        // Nada é gravado no SAP: a nota de crédito já está cancelada lá e o esboço virou a nota.
+        Assert.Empty(_sap.CancelledCreditMemos);
+        Assert.Empty(_sap.DeletedDrafts.Where(d => d != BasedDraftEntry));
+        Assert.Single(_sap.CreatedDrafts);
+    }
+
+    [Fact]
+    public async Task Credit_memo_cancelled_in_sap_cancels_a_return_with_the_note_pending_through_the_cancel_route()
+    {
+        var ret = await RefusedReturnAsync();
+        await LinkOwnCreditMemoAsync(ret.Key, NfeStatus.Rejected);
+        await CancelCreditMemoInSapAsync(CreditMemoEntry);
+
+        await Sync().ExecuteAsync(CancellationToken.None);
+
+        await AssertCancelledAndRefusalUndoneAsync(ret.Key);
+        // Sem NF-e autorizada não há NF-e a dar por cancelada.
+        Assert.Equal(NfeStatus.Rejected, (await ReturnAsync(ret.Key)).NfeStatus);
+    }
+
+    [Fact]
+    public async Task Credit_memo_of_an_authorized_return_cancelled_in_sap_cancels_the_nfe_and_the_return_like_the_sale()
+    {
+        var ret = await RefusedReturnAsync();
+        await LinkOwnCreditMemoAsync(ret.Key, NfeStatus.Authorized, new DateTime(2026, 10, 4));
+        await CancelCreditMemoInSapAsync(CreditMemoEntry);
+
+        await Sync().ExecuteAsync(CancellationToken.None);
+
+        await AssertCancelledAndRefusalUndoneAsync(ret.Key);
+        var saved = await ReturnAsync(ret.Key);
+        Assert.Equal(NfeStatus.Cancelled, saved.NfeStatus);
+        Assert.Equal(SapInvoiceSyncService.CancelledInSapReason, saved.NfeCancellationReason);
+    }
+
+    [Fact]
+    public async Task Customer_note_credit_memo_cancelled_in_sap_clears_the_informed_note_and_cancels_the_return()
+    {
+        var ret = await RefusedReturnAsync();
+        await LinkCustomerNoteAsync(ret.Key, informed: true);
+        await CancelCreditMemoInSapAsync(CustomerCreditMemoEntry);
+
+        await Sync().ExecuteAsync(CancellationToken.None);
+
+        await AssertCancelledAndRefusalUndoneAsync(ret.Key);
+        var saved = await ReturnAsync(ret.Key);
+        Assert.False(saved.TaxDocumentIssuedByThirdParty);
+        Assert.Null(saved.ChaveNFe);
+        Assert.Null(saved.TaxDocumentNumber);
+        Assert.Null(saved.TaxDocumentSeries);
+        Assert.Null(saved.TaxDocumentIssueDate);
+    }
+
+    [Fact]
+    public async Task Business_rule_refusal_of_the_cancellation_becomes_a_pendency_and_leaves_the_return_untouched()
+    {
+        var ret = await RefusedReturnAsync();
+        await LinkCustomerNoteAsync(ret.Key, informed: true);
+        // Mês de outubro (data da nota do cliente) fechado no estoque fiscal da filial da devolução.
+        await using (var db = new AppDbContext(TestDb.Options(_s.DatabaseName)))
+        {
+            db.FiscalStockPeriods.Add(new FiscalStockPeriod
+            {
+                BranchCode = "1", Year = 2026, Month = 10, Status = FiscalStockPeriodStatus.Closed,
+            });
+            foreach (var item in await db.SalesInvoicesItems.Where(i => i.SalesInvoiceKey == ret.Key).ToListAsync())
+                item.MovesFiscalInventory = true;
+            await db.SaveChangesAsync();
+        }
+
+        await CancelCreditMemoInSapAsync(CustomerCreditMemoEntry);
+        var before = await SnapshotAsync();
+
+        await Sync().ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReturnAsync(ret.Key);
+        Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
+        Assert.True(saved.SapCancelPending);
+        Assert.Contains("está fechado", saved.SapCancelPendingReason);
+        Assert.True(saved.TaxDocumentIssuedByThirdParty);
+        Assert.NotNull(saved.ChaveNFe);
+        Assert.Equal(before, await SnapshotAsync());
+    }
+
+    /// <summary>A entrada da sincronização é estreita: só a devolução cuja nota adotada é a nota de crédito cancelada.</summary>
+    [Fact]
+    public async Task Sync_cancel_entry_refuses_a_credit_memo_that_is_not_the_return_note_and_the_user_cancel_stays_blocked()
+    {
+        var ret = await RefusedReturnAsync();
+        await LinkCustomerNoteAsync(ret.Key, informed: true);
+
+        using (var scope = _provider.CreateScope())
+        {
+            var cancel = scope.ServiceProvider.GetRequiredService<SalesInvoicesCancelService>();
+            var wrong = await Assert.ThrowsAsync<Domain.Exceptions.DefaultException>(() =>
+                cancel.CancelForSapCancelledCreditMemoAsync(ret.Key, CustomerCreditMemoEntry + 1, "tester"));
+            Assert.Equal(SalesInvoicesCancelService.NotSapCancelledCreditMemoMessage, wrong.Message);
+        }
+
+        using (var scope = _provider.CreateScope())
+        {
+            // O "Cancelar" do usuário continua barrado com a nota de crédito no SAP.
+            var cancel = scope.ServiceProvider.GetRequiredService<SalesInvoicesCancelService>();
+            await Assert.ThrowsAsync<Domain.Exceptions.DefaultException>(() => cancel.ExecuteAsync(ret.Key, "tester"));
+        }
+
+        var saved = await ReturnAsync(ret.Key);
+        Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
+        Assert.True(saved.TaxDocumentIssuedByThirdParty);
+    }
+
+    [Fact]
+    public async Task Cancelled_credit_memo_with_another_live_credit_memo_of_the_same_draft_is_held_with_a_pendency()
+    {
+        var ret = await RefusedReturnAsync();
+        await LinkOwnCreditMemoAsync(ret.Key, NfeStatus.Rejected);
+        await CancelCreditMemoInSapAsync(CreditMemoEntry);
+        await SapDraftKeyTestSupport.AddCreditMemoAsync(_sapErp, 18790, BasedDraftEntry, 1, Returned * Price, serial: 198241);
+        var before = await SnapshotAsync();
+
+        await Sync().ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReturnAsync(ret.Key);
+        Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
+        Assert.StartsWith("A nota adotada (NF 000198240)", saved.SapCancelPendingReason);
+        Assert.Contains("NF 000198241", saved.SapCancelPendingReason);
+        Assert.Equal(before, await SnapshotAsync());
+    }
+
+    [Fact]
+    public async Task Live_credit_memo_next_to_a_reversal_row_keeps_the_return_alive()
+    {
+        var ret = await RefusedReturnAsync();
+        await LinkOwnCreditMemoAsync(ret.Key, NfeStatus.Rejected);
+        _sapErp.SapCreditMemos.Add(new SapCreditMemo
+        {
+            DocEntry = 18787, DocNum = 18787, BPLId = 1, Canceled = "C", Serial = 198240, SeriesStr = "1",
+        });
+        await _sapErp.SaveChangesAsync();
+        var before = await SnapshotAsync();
+
+        await Sync().ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal(InvoiceStatus.Confirmed, (await ReturnAsync(ret.Key)).InvoiceStatus);
+        Assert.Equal(before, await SnapshotAsync());
+    }
+
+    [Fact]
+    public async Task Credit_memo_cancelled_with_the_physical_already_moved_replaces_the_return_with_its_own_draft()
+    {
+        var ret = await RefusedReturnAsync(RefusalDestination.Transshipment);
+        await LinkOwnCreditMemoAsync(ret.Key, NfeStatus.Rejected);
+        await CancelCreditMemoInSapAsync(CreditMemoEntry);
+        var before = await SnapshotAsync();
+
+        await Sync().ExecuteAsync(CancellationToken.None);
+
+        await using var db = new AppDbContext(TestDb.Options(_s.DatabaseName));
+        var returns = await db.SalesInvoices.AsNoTracking().Where(i => i.InvoiceType == SalesInvoiceType.Return).ToListAsync();
+        Assert.Equal(InvoiceStatus.Cancelled, returns.Single(r => r.Key == ret.Key).InvoiceStatus);
+        var replacement = returns.Single(r => r.Key != ret.Key);
+        Assert.Equal(InvoiceStatus.Confirmed, replacement.InvoiceStatus);
+        Assert.Equal(BasedDraftEntry + 1, replacement.SapDraftEntry);
+        Assert.Null(replacement.SapDocEntry);
+        Assert.Equal(2, _sap.CreatedCreditMemoDrafts.Count());
+        Assert.Empty(_sap.CancelledCreditMemos);
+        // Efeitos mantidos: a carga fica como estava, com uma devolução viva (a substituta) e a recusa de pé.
+        var after = await SnapshotAsync();
+        Assert.Equal(LoadOf(before), LoadOf(after));
+        Assert.Equal(before.LiveReturns, after.LiveReturns);
+        Assert.Equal(before.Refusal, after.Refusal);
+    }
+
     // ---------------------------------------------------------------- "Atualizar situação"
 
     [Fact]

@@ -1216,12 +1216,55 @@ public class SapInvoiceSyncService(
         }
     }
 
-    /// <summary>Nota de crédito da devolução cancelada no SAP (ORIN.CANCELED = 'Y'). Ainda não tratada: só avisa.</summary>
-    private Task FollowCreditMemoCancellationAsync(LinkedInvoice item, CancellationToken ct)
+    /// <summary>
+    /// Nota de crédito da devolução cancelada no SAP (<c>ORIN.CANCELED = 'Y'</c> da nota adotada; o estorno 'C' tem DocEntry
+    /// próprio e nunca é lido como a nota da devolução). NF-e própria em processamento, autorizada ou já marcada cancelada:
+    /// exatamente o caminho da venda (<see cref="FollowIssuedCancellationAsync"/>; o cancelamento pós-NF-e reabre a recusa).
+    /// Nota pendente (sem NF-e autorizada, rejeitada, denegada) ou nota do cliente: o caminho do "Cancelar" da devolução com
+    /// a nota pendente, pela entrada própria da sincronização (<c>CancelForSapCancelledCreditMemoAsync</c>), que tira a nota
+    /// informada junto. Recusa de regra de negócio vira pendência e o documento fica intacto, como na venda.
+    /// </summary>
+    private async Task FollowCreditMemoCancellationAsync(LinkedInvoice item, CancellationToken ct)
     {
-        logger.LogWarning("Nota de crédito {DocEntry} da devolução {Key} cancelada no SAP; devolução não cancelada.",
-            item.DocEntry, item.Key);
-        return Task.CompletedTask;
+        if (!item.IsCustomerNote && item.NfeStatus is NfeStatus.Processing or NfeStatus.Authorized or NfeStatus.Cancelled)
+        {
+            await FollowIssuedCancellationAsync(item, ct);
+            return;
+        }
+
+        try
+        {
+            await RunInCompanyScopeAsync(async sp =>
+            {
+                // A trava do documento (Transmitir, Informar, cancelamento pelo Siagro): ocupada, fica para a próxima rodada.
+                var emission = sp.GetService<NfeNumberReservationService>();
+                IAsyncDisposable? emissionLock = null;
+                if (emission is not null)
+                {
+                    try
+                    {
+                        emissionLock = await emission.AcquireEmissionLockAsync(item.Key);
+                    }
+                    catch (DefaultException)
+                    {
+                        logger.LogInformation(
+                            "Nota de crédito da devolução {Key} cancelada no SAP, mas o documento está em uso por outra operação; fica para a próxima rodada.",
+                            item.Key);
+                        return;
+                    }
+                }
+
+                await using var _ = emissionLock;
+
+                await sp.GetRequiredService<SalesInvoicesCancelService>()
+                    .CancelForSapCancelledCreditMemoAsync(item.Key, item.DocEntry, SyncUser);
+            });
+        }
+        catch (Exception e) when (e is DefaultException or BusinessException or ApplicationException)
+        {
+            // O contexto do cancelamento está sujo: a pendência vai por escopo novo.
+            await MarkCancelPendingAsync(item.Key, e.Message, ct);
+        }
     }
 
     /// <summary>

@@ -45,6 +45,20 @@ public class SalesInvoicesCancelService(
     public Task CancelForRefusalAsync(Guid key, string userName) =>
         CancelAsync(key, userName, afterNfe: false, CommitMode.Deferred, fromRefusal: true);
 
+    public const string NotSapCancelledCreditMemoMessage =
+        "Este documento não é a devolução da nota de crédito cancelada no SAP.";
+
+    /// <summary>
+    /// GAC-1226 §7.4: a nota de crédito <paramref name="creditMemoDocEntry"/> da devolução foi cancelada no SAP
+    /// (<c>ORIN.CANCELED = 'Y'</c>, lido pela sincronização). Entrada própria e estreita da sincronização, pelo mesmo
+    /// caminho do "Cancelar" da devolução com a nota pendente (reabertura da recusa; substituta quando o físico já
+    /// andou, com esboço próprio em SAPB1). Só ela passa pela trava da nota no SAP — a nota de crédito não existe mais — e
+    /// pela da nota informada: a nota do cliente era essa nota de crédito, e os campos dela saem junto com o cancelamento.
+    /// NF-e própria em processamento, autorizada ou já cancelada não entra aqui (é o cancelamento pós-NF-e).
+    /// </summary>
+    public Task CancelForSapCancelledCreditMemoAsync(Guid key, int creditMemoDocEntry, string userName) =>
+        CancelAsync(key, userName, afterNfe: false, sapCancelledCreditMemo: creditMemoDocEntry);
+
     /// <summary>Cancelamento pelo "Desvincular NFs do SAP" (GAC-1226), na transação de quem chama.</summary>
     public Task CancelForUnlinkAsync(Guid key, string userName) =>
         CancelAsync(key, userName, afterNfe: false, CommitMode.Deferred,
@@ -75,7 +89,7 @@ public class SalesInvoicesCancelService(
 
     private async Task CancelAsync(Guid key, string userName, bool afterNfe,
         CommitMode commitMode = CommitMode.Auto, bool fromRefusal = false,
-        string divergenceVoidReason = SalesInvoiceDivergenceRules.CancelledReason)
+        string divergenceVoidReason = SalesInvoiceDivergenceRules.CancelledReason, int? sapCancelledCreditMemo = null)
     {
         var existingInvoice = await db.Context.SalesInvoices
                                   .Include(e => e.SalesTransactions)
@@ -89,6 +103,16 @@ public class SalesInvoicesCancelService(
         {
             if (existingInvoice.NfeStatus != NfeStatus.Cancelled)
                 throw new DefaultException("A NF-e deste documento não está cancelada na SEFAZ.");
+        }
+        else if (sapCancelledCreditMemo is { } creditMemo)
+        {
+            // Só a devolução marcada cuja nota adotada é exatamente a nota de crédito cancelada no SAP.
+            if (existingInvoice.InvoiceType != SalesInvoiceType.Return || !existingInvoice.IsNfeReturn
+                || existingInvoice.SapDraftEntry is null || existingInvoice.SapDocEntry != creditMemo)
+                throw new DefaultException(NotSapCancelledCreditMemoMessage);
+
+            // NF-e própria em processamento/autorizada/cancelada: o cancelamento pós-NF-e, não este.
+            SalesInvoiceNfeLock.EnsureCancellable(existingInvoice);
         }
         else
         {
@@ -120,9 +144,12 @@ public class SalesInvoicesCancelService(
         // A recusa concluída se desfaz pela reabertura, dentro da transação abaixo, em dois casos: o cancelamento da NF-e
         // (afterNfe) e — GAC-1226 §6.5 — o "Cancelar" da devolução Confirmada com a nota pendente (sem nota, NF-e
         // rejeitada ou denegada), que não tem NF-e a cancelar. Por qualquer outro caminho o cancelamento é barrado.
+        // A nota de crédito cancelada no SAP deixa a devolução sem nota (nota pendente, ou a do cliente que era essa nota de
+        // crédito): mesmo caminho do "Cancelar" da nota pendente.
         var reopensRefusal = refusalReopen is not null &&
                              (afterNfe || (!fromRefusal && commitMode == CommitMode.Auto &&
-                                           SalesReturnTaxDocument.IsPending(existingInvoice)));
+                                           (sapCancelledCreditMemo is not null
+                                            || SalesReturnTaxDocument.IsPending(existingInvoice))));
         if (!fromRefusal && !reopensRefusal)
             await SalesInvoicesRefusalLink.EnsureNotInCompletedRefusalAsync(db.Context, existingInvoice);
 
@@ -182,6 +209,17 @@ public class SalesInvoicesCancelService(
                     postingLines, Accounting.Postings.SalesInvoicePostingContext.UndoEvent, DateTime.Today, afterNfe);
                 await accounting.PostReversalAsync("630", itemsCtx, Accounting.Postings.SalesInvoicePostingContext.ConfirmEvent, userName);
                 await accounting.PostReversalAsync("635", documentCtx, Accounting.Postings.SalesInvoicePostingContext.ConfirmEvent, userName);
+            }
+
+            // A nota do cliente informada era a nota de crédito cancelada no SAP: sai junto, depois das conferências (mês
+            // fechado pela data dela) e do estorno do lançamento feito com ela.
+            if (sapCancelledCreditMemo is not null && existingInvoice.TaxDocumentIssuedByThirdParty)
+            {
+                existingInvoice.TaxDocumentNumber = null;
+                existingInvoice.TaxDocumentSeries = null;
+                existingInvoice.ChaveNFe = null;
+                existingInvoice.TaxDocumentIssueDate = null;
+                existingInvoice.TaxDocumentIssuedByThirdParty = false;
             }
 
             existingInvoice.InvoiceStatus = InvoiceStatus.Cancelled;
