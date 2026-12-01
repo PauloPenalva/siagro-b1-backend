@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using SiagroB1.Application.Services.FiscalStock;
 using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.SalesInvoices;
 using SiagroB1.Application.Services.Taxes;
 using SiagroB1.Application.Tests.Nfe;
 using SiagroB1.Application.Tests.Support;
@@ -118,6 +119,48 @@ public class SalesReturnFiscalPeriodTests
         var period = await new FiscalStockPeriodsService(db).CloseAsync("01", 2026, 9, "paulo");
 
         Assert.Equal(FiscalStockPeriodStatus.Closed, period.Status);
+    }
+
+    // ---- nota informada ----
+
+    private sealed class FixedClock(DateTime today) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => new(today.Date.AddHours(15), TimeSpan.Zero);
+        public override TimeZoneInfo LocalTimeZone => TimeZoneInfo.Utc;
+    }
+
+    private const string InformedKey = "35261111735975000265550010001982381138560012";
+
+    private static SalesReturnInformTaxDocumentService Inform(UnitOfWork db) =>
+        new(db, new NullSalesReturnErpTaxDocument(), new FakeBusinessPartnerService(), new FixedClock(new DateTime(2026, 11, 20)));
+
+    [Fact]
+    public async Task Informing_a_note_issued_in_a_closed_month_is_refused()
+    {
+        var (db, ret) = await SeedReturnAsync(_ => { });
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => Inform(db).InformAsync(
+            new InformTaxDocumentRequest(ret.Key, "198238", "1", InformedKey, new DateTime(2026, 9, 30)), "tester"));
+
+        Assert.Equal(ClosedMessage("09/2026", "01/10/2026"), ex.Message);
+        await Inform(db).InformAsync(new InformTaxDocumentRequest(ret.Key, "198238", "1", InformedKey, new DateTime(2026, 10, 1)), "tester");
+    }
+
+    [Fact]
+    public async Task Removing_a_note_informed_in_a_closed_month_is_refused()
+    {
+        var (db, ret) = await SeedReturnAsync(r =>
+        {
+            r.TaxDocumentIssuedByThirdParty = true;
+            r.TaxDocumentIssueDate = new DateTime(2026, 9, 30);
+            r.ChaveNFe = InformedKey;
+            r.TaxDocumentNumber = "198238";
+            r.TaxDocumentSeries = "1";
+        });
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => Inform(db).RemoveAsync(ret.Key, "tester"));
+
+        Assert.Equal(ClosedMessage("09/2026", "01/10/2026"), ex.Message);
     }
 
     // ---- transmissão (relógio dos testes: 02/10/2026) ----
