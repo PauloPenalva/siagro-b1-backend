@@ -6,8 +6,10 @@ namespace SiagroB1.Domain.Dtos.Sap;
 // sem política de nomes. Campo opcional nulo é omitido no JSON (nunca string vazia).
 
 /// <summary>
-/// Esboço de documento enviado em <c>POST /Drafts</c> (GAC-1226 parte B): nota de saída (<c>oInvoices</c>) ou nota de
-/// crédito (<c>oCreditNotes</c>). Os opcionais depois de <paramref name="DocumentLines"/> só existem na nota de crédito.
+/// Esboço de documento enviado em <c>POST /Drafts</c> (GAC-1226 parte B): nota de saída (<c>oInvoices</c>), nota de
+/// crédito (<c>oCreditNotes</c>) ou nota de entrada de terceiro (<c>oPurchaseInvoices</c>, fatia 3). Os opcionais depois de
+/// <paramref name="DocumentLines"/> só existem na nota de crédito e na nota de entrada (a nota do fornecedor, como a
+/// nota do cliente da devolução externa: <c>SequenceCode = -2</c>, número, série, modelo "39" e <c>U_ChaveAcesso</c>).
 /// </summary>
 /// <param name="PaymentGroupCode">Só a nota de saída; a de crédito não envia.</param>
 /// <param name="TaxExtension">Transporte e pesos: a nota de saída e a nota de crédito BASEADA (com os da devolução);
@@ -120,5 +122,6 @@ public record SapDocumentResult(
     IReadOnlyList<SapDocumentLineResult> DocumentLines,
     bool TotalUnknown = false);
 
-/// <summary>Imposto e CFOP que o SAP decidiu para a linha.</summary>
-public record SapDocumentLineResult(string? TaxCode, string? CFOPCode);
+/// <summary>Imposto, CFOP e total que o SAP decidiu para a linha.</summary>
+/// <param name="LineTotal">Total da linha (<c>LineTotal</c> da Service Layer); nulo quando a resposta não o traz.</param>
+public record SapDocumentLineResult(string? TaxCode, string? CFOPCode, decimal? LineTotal = null);

@@ -83,11 +83,23 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
     public static SapMarketingDocument DocumentKindOf(SalesInvoiceType invoiceType, bool isNfeReturn) =>
         KindOf(DocumentTypeOf(invoiceType, isNfeReturn));
 
-    public static SapMarketingDocument KindOf(SapRequestDocumentType type) =>
-        type == SapRequestDocumentType.SalesReturn ? SapMarketingDocument.CreditMemo : SapMarketingDocument.Invoice;
+    /// <summary>Documento do SAP de cada tipo de pedido; valor desconhecido é erro de programação.</summary>
+    public static SapMarketingDocument KindOf(SapRequestDocumentType type) => type switch
+    {
+        SapRequestDocumentType.SalesInvoice => SapMarketingDocument.Invoice,
+        SapRequestDocumentType.SalesReturn => SapMarketingDocument.CreditMemo,
+        SapRequestDocumentType.PurchaseInvoice => SapMarketingDocument.PurchaseInvoice,
+        _ => throw new ArgumentOutOfRangeException(nameof(type), type, null),
+    };
 
-    public static SapRequestDocumentType TypeOf(SapMarketingDocument kind) =>
-        kind == SapMarketingDocument.CreditMemo ? SapRequestDocumentType.SalesReturn : SapRequestDocumentType.SalesInvoice;
+    /// <summary>Inverso de <see cref="KindOf"/>.</summary>
+    public static SapRequestDocumentType TypeOf(SapMarketingDocument kind) => kind switch
+    {
+        SapMarketingDocument.Invoice => SapRequestDocumentType.SalesInvoice,
+        SapMarketingDocument.CreditMemo => SapRequestDocumentType.SalesReturn,
+        SapMarketingDocument.PurchaseInvoice => SapRequestDocumentType.PurchaseInvoice,
+        _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
+    };
 
     /// <param name="documentType">Em que entidade do SAP o documento nasce. As consultas por documento abaixo filtram
     /// pelo mesmo tipo: quem procura o pedido da nota de saída nunca acha o da nota de crédito, e vice-versa.</param>

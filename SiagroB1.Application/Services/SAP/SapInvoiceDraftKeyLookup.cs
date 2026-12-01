@@ -52,13 +52,20 @@ public class SapInvoiceDraftKeyLookup(SapErpDbContext sap)
 
     /// <summary>
     /// Documentos do esboço na tabela do tipo. A nota de saída passa por <see cref="FindInvoicesByDraftKeyAsync"/> (que os
-    /// testes sobrescrevem para simular falha); a nota de crédito por <see cref="FindCreditMemosByDraftKeyAsync"/>.
+    /// testes sobrescrevem para simular falha); a nota de crédito por <see cref="FindCreditMemosByDraftKeyAsync"/>. A
+    /// nota de entrada de terceiro (OPCH) ainda não é lida aqui.
     /// </summary>
     public Task<SapDraftKeyMatch?> FindAllByDraftKeyAsync(SapMarketingDocument document, int draftEntry,
         CancellationToken ct = default) =>
-        document == SapMarketingDocument.CreditMemo
-            ? FindCreditMemosByDraftKeyAsync(draftEntry, ct)
-            : FindInvoicesByDraftKeyAsync(draftEntry, ct);
+        document switch
+        {
+            SapMarketingDocument.Invoice => FindInvoicesByDraftKeyAsync(draftEntry, ct),
+            SapMarketingDocument.CreditMemo => FindCreditMemosByDraftKeyAsync(draftEntry, ct),
+            // A leitura de OPCH pelo draftKey entra na Task 3 da fatia 3.
+            SapMarketingDocument.PurchaseInvoice => throw new NotSupportedException(
+                "A busca da nota de entrada pelo esboço (OPCH.draftKey) ainda não existe."),
+            _ => throw new ArgumentOutOfRangeException(nameof(document), document, null),
+        };
 
     /// <summary>
     /// Notas do esboço <paramref name="draftEntry"/>, nunca o documento de cancelamento (<c>CANCELED = 'C'</c>). A

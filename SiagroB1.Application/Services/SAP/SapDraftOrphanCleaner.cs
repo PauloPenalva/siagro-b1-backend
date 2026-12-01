@@ -120,10 +120,9 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
             .FirstOrDefaultAsync(ct);
         var cardCode = string.IsNullOrWhiteSpace(document?.CardCode) ? null : document.CardCode;
 
-        // Devolução (GAC-1226 fatia 2): o esboço é de nota de crédito, e é em CreditNotes que ele vira nota.
-        var kind = request.DocumentType == SapRequestDocumentType.SalesReturn
-            ? SapMarketingDocument.CreditMemo
-            : SapMarketingDocument.Invoice;
+        // Devolução (GAC-1226 fatia 2): o esboço é de nota de crédito, e é em CreditNotes que ele vira nota. O mapeamento é
+        // o do registro de pedidos (um lugar só); a nota de entrada (fatia 3) ainda não entra nos candidatos.
+        var kind = SapDocumentRequestLog.KindOf(request.DocumentType);
 
         var invoice = kind == SapMarketingDocument.Invoice
             ? await serviceLayer.FindInvoiceByReferenceAsync(request.Reference, cardCode, ct)

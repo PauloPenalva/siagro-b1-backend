@@ -154,6 +154,62 @@ public class SapMarketingDocumentKindTests
         Assert.Equal("Invoices(12)/Cancel", B1SLayerServiceLayerClient.CancelResource(SapMarketingDocument.Invoice, 12));
     }
 
+    // ---- Terceiro tipo (GAC-1226 fatia 3): nota de entrada de terceiro (OPCH) ----
+
+    public static TheoryData<SapMarketingDocument> AllKinds()
+    {
+        var data = new TheoryData<SapMarketingDocument>();
+        foreach (var kind in Enum.GetValues<SapMarketingDocument>()) data.Add(kind);
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(AllKinds))]
+    public void Every_kind_has_entity_set_and_round_trips_its_doc_object_code(SapMarketingDocument kind)
+    {
+        Assert.False(string.IsNullOrWhiteSpace(SapMarketingDocumentInfo.EntitySet(kind)));
+        var code = SapMarketingDocumentInfo.DocObjectCode(kind);
+        Assert.False(string.IsNullOrWhiteSpace(code));
+        Assert.Equal(kind, SapMarketingDocumentInfo.FromDocObjectCode(code));
+    }
+
+    [Theory]
+    [MemberData(nameof(AllKinds))]
+    public void Every_kind_round_trips_through_the_request_log_type(SapMarketingDocument kind)
+    {
+        Assert.Equal(kind, SiagroB1.Application.Services.SAP.SapDocumentRequestLog.KindOf(
+            SiagroB1.Application.Services.SAP.SapDocumentRequestLog.TypeOf(kind)));
+    }
+
+    [Fact]
+    public void Purchase_invoice_maps_to_the_purchase_invoices_entity()
+    {
+        Assert.Equal("PurchaseInvoices", SapMarketingDocumentInfo.EntitySet(SapMarketingDocument.PurchaseInvoice));
+        Assert.Equal("oPurchaseInvoices", SapMarketingDocumentInfo.DocObjectCode(SapMarketingDocument.PurchaseInvoice));
+        Assert.Equal(SapMarketingDocument.PurchaseInvoice, SapMarketingDocumentInfo.FromDocObjectCode("oPurchaseInvoices"));
+        Assert.Equal(SiagroB1.Domain.Enums.SapRequestDocumentType.PurchaseInvoice,
+            SiagroB1.Application.Services.SAP.SapDocumentRequestLog.TypeOf(SapMarketingDocument.PurchaseInvoice));
+        Assert.Equal(2, (int)SiagroB1.Domain.Enums.SapRequestDocumentType.PurchaseInvoice);
+    }
+
+    [Fact]
+    public void Purchase_invoice_does_not_go_through_tax_plus()
+    {
+        Assert.Throws<NotSupportedException>(() =>
+            SapMarketingDocumentInfo.TaxPlusDocType(SapMarketingDocument.PurchaseInvoice));
+        Assert.Equal(13, SapMarketingDocumentInfo.TaxPlusDocType(SapMarketingDocument.Invoice));
+        Assert.Equal(14, SapMarketingDocumentInfo.TaxPlusDocType(SapMarketingDocument.CreditMemo));
+    }
+
+    [Fact]
+    public void Unknown_request_log_values_are_rejected()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            SiagroB1.Application.Services.SAP.SapDocumentRequestLog.KindOf((SiagroB1.Domain.Enums.SapRequestDocumentType)99));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            SiagroB1.Application.Services.SAP.SapDocumentRequestLog.TypeOf((SapMarketingDocument)99));
+    }
+
     /// <summary>
     /// Revisão final B-M6: nenhum membro da Service Layer tem implementação padrão — a de antes lançava
     /// NotSupportedException para a nota de crédito em qualquer implementação que esquecesse de sobrescrever.

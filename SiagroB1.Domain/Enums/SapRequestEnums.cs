@@ -2,7 +2,8 @@ namespace SiagroB1.Domain.Enums;
 
 /// <summary>
 /// Tipo do documento de origem de uma escrita no SAP (GAC-1226 parte B). Diz em que entidade do SAP o documento nasce:
-/// nota de saída (<c>Invoices</c>/<c>OINV</c>) ou nota de crédito (<c>CreditNotes</c>/<c>ORIN</c>). A coluna é inteira:
+/// nota de saída (<c>Invoices</c>/<c>OINV</c>), nota de crédito (<c>CreditNotes</c>/<c>ORIN</c>) ou nota de entrada de
+/// terceiro (<c>PurchaseInvoices</c>/<c>OPCH</c>). A coluna é inteira:
 /// valor novo não exige migration.
 /// </summary>
 public enum SapRequestDocumentType
@@ -11,6 +12,12 @@ public enum SapRequestDocumentType
 
     /// <summary>Devolução de venda marcada para nota (GAC-1226 fatia 2): o esboço é de nota de crédito.</summary>
     SalesReturn = 1,
+
+    /// <summary>
+    /// Documento de entrada de terceiro confirmado em SAPB1 (GAC-1226 fatia 3): o esboço é de nota de entrada (OPCH).
+    /// <c>DocumentKey</c> é a chave do <c>PurchaseInvoice</c>, não do <c>SalesInvoice</c>.
+    /// </summary>
+    PurchaseInvoice = 2,
 }
 
 /// <summary>
@@ -26,7 +33,10 @@ public enum SapRequestOperation
     /// <summary>Pedido de cancelamento da NF-e à API do TaxPlus.</summary>
     CancelNfe = 3,
 
-    /// <summary>Cancelamento da nota no SAP (<c>Invoices(DocEntry)/Cancel</c>).</summary>
+    /// <summary>
+    /// Cancelamento da nota no SAP (<c>Invoices(DocEntry)/Cancel</c>, <c>CreditNotes(DocEntry)/Cancel</c> ou
+    /// <c>PurchaseInvoices(DocEntry)/Cancel</c>, conforme o <see cref="SapRequestDocumentType"/> do pedido).
+    /// </summary>
     CancelInvoice = 4,
 }
 
