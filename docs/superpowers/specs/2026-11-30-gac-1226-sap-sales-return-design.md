@@ -159,6 +159,13 @@ como situação da NF-e "Nota pendente" no documento, na lista e na seção de d
   quando o físico já andou). "Estornar" a confirmação segue as regras atuais da devolução.
 - Devolução com NF-e própria autorizada: cancela-se a NF-e (2b), que cancela o documento, como hoje.
 - Devolução com nota informada: remove-se a nota informada e então cancela.
+- Financeiro (revisão residual R2, 01/12/2026): o título da devolução nasce na confirmação já compensado contra o firme
+  da venda de origem (encontro de contas automático). Essa compensação **não impede** o cancelamento: em todo caminho
+  (Cancelar, pós-NF-e, cancelamento pelo Siagro em SAPB1 e o acompanhamento vindo do SAP) o cancelamento a estorna (o par
+  inteiro) e cancela o título da devolução, devolvendo o saldo ao firme da venda, na mesma transação. Baixa de verdade
+  (recebimento, compensação com outro título) continua barrando. "Estornar" continua recusando com a compensação viva.
+- Data: a devolução no Siagro guarda a data da confirmação; a nota (NF-e própria ou nota de crédito do SAP) sai com a
+  data do dia em que sai, e é essa a data fiscal (livros, SPED, estoque fiscal).
 
 ### 6.6 Fiscal no STANDALONE
 
@@ -191,8 +198,13 @@ Quando a devolução de 6.1 é confirmada em SAPB1, o Siagro cria no SAP o **esb
 `DocObjectCode = oCreditNotes`): cliente e filial da venda, sequência da filial (`Branch.SapNfSequenceCode`),
 linhas **baseadas na nota de saída** (`BaseType 13`, `BaseEntry` = `SapDocEntry` da origem, `BaseLine` = linha da
 nota achada pelo item), quantidade devolvida, `Usage` = natureza de devolução, depósito da filial, `Comments`
-"SIAGRO <ref> DOC <nº> …" com o texto da recusa. Falha ao criar o esboço desfaz a confirmação (na recusa, desfaz
-a recusa inteira), como no faturamento. Cancelar/estornar/excluir a devolução apaga o esboço.
+"SIAGRO <ref> DOC <nº> …" com o texto da recusa, e o transporte e os **pesos da própria devolução** no `TaxExtension`
+(os mesmos campos da venda; sem eles o SAP herdava os pesos da nota de origem — revisão residual R3). O `DocDate` desse
+esboço é a data da devolução. Falha ao criar o esboço desfaz a confirmação (na recusa, desfaz a recusa inteira), como no
+faturamento. Cancelar/estornar/excluir a devolução apaga o esboço.
+
+O índice único de `SapDocEntry` é separado (migration `SplitSalesInvoiceSapDocEntryUniqueIndex`): a devolução marcada
+(`IsNfeReturn = 1`) guarda o DocEntry da nota de crédito (ORIN), que o SAP numera à parte da nota de saída (OINV).
 
 ### 7.2 "Transmitir NF-e"
 
@@ -200,14 +212,30 @@ Efetiva o esboço; a devolução fica "Aguardando autorização do SAP"; a sincr
 referência e por `ORIN.draftKey`), lê número e série e consulta a situação pela fonte fiscal de nota de crédito
 (API do TaxPlus com o tipo 14, ou InvOne). Autorizada → grava a NF-e. Rejeitada → nota pendente com o motivo.
 
+**A nota de crédito leva a data do dia em que sai** (revisão final D1). O "Transmitir" garante, sob a trava do documento
+e com a mesma troca de esboço do "Informar", um esboço BASEADO de hoje antes de efetivar: baseado de hoje efetiva; de
+outro dia, o externo de um "Informar" que falhou, ou aberto sem referência é apagado (com a nota procurada de novo
+depois do DELETE) e trocado por um baseado com `DocDate`/`TaxDate`/`DocDueDate` = hoje; sem esboço, cria o de hoje.
+Esboço que já virou nota de crédito é adotado (baseado) ou recusado (externo: conclui-se pelo "Informar"), nunca apagado
+e recriado. Tudo o que pode recusar sem o SAP (venda de origem emitida, período do estoque fiscal na data de hoje,
+linhas do INV1, montagem do esboço) vem antes do DELETE. O esboço recriado leva referência datada
+(`"T" + yyMMdd + 5 hex`): é por ela que o próximo "Transmitir" sabe que o esboço já é de hoje; o da confirmação vale pela
+data da devolução. A data da devolução no Siagro não muda. A regra "data do documento = hoje" continua só para a venda.
+
 ### 7.3 "Informar Nota Fiscal"
 
 Depois de validar (6.4): apaga o esboço baseado, cria outro de **sequência externa** (`SequenceCode -2`,
-`SequenceSerial` = número, `SeriesString` = série, `SequenceModel "39"`, `TaxDate` = data de emissão,
+`SequenceSerial` = número, `SeriesString` = série, `SequenceModel "39"`, `DocDate` = hoje (o lançamento no SAP),
+`TaxDate` = data de emissão da nota do cliente (as duas diferem, como no exemplo real do SAP),
 `U_ChaveAcesso` = chave, linhas sem base, mesma `Usage`, depósito e quantidades, `Comments` "SIAGRO <ref> … DEV
 REF NF <nº da venda>.") e **efetiva na hora**. Só então grava a nota no documento. Falha em qualquer passo deixa
-a devolução com nota pendente, o erro visível e no máximo um esboço. "Remover nota informada" não existe em
-SAPB1 depois de efetivada: cancela-se a nota de crédito no SAP e o monitor trata.
+a devolução com nota pendente, o erro visível e no máximo um esboço — e o "Transmitir" continua possível (troca o
+externo ou recria o baseado). "Remover nota informada" não existe em SAPB1 depois de efetivada: cancela-se a nota de
+crédito no SAP e o monitor trata.
+
+Nos dois modos o "Informar" recusa a devolução cuja NF-e própria rejeitada guarda o número reservado da série própria
+(cNF gravado, ou rejeitada com o número no documento): cancela-se a devolução, inutiliza-se a numeração e registra-se
+outra devolução. Número e série informados são gravados no formato da NF-e própria (9 dígitos; série sem zeros).
 
 ### 7.4 Sincronização e monitor
 
@@ -261,3 +289,15 @@ TaxPlus (13 × 14), ramos da sincronização. `SapDocEntry` da devolução guard
 - Devolução própria autorizada de ponta a ponta e o cancelamento dela (seção 4.1: só vista a rejeição 267).
 - CEAGUI: o Fiscal precisa concordar com devolução confirmada sem nota fora dos livros até a nota existir.
 - Ordem de entrega: a Parte A pode ir sozinha para a CEAGUI antes da Parte B.
+
+## 11. Verificado no SAP real em 01/12/2026 (base de teste)
+
+- Venda 000002442: esboço 131423 → nota de saída OINV 310035, NF 198241.
+- Devolução própria no mesmo dia, 000002443: esboço 131424 → nota de crédito ORIN 18788, NF 198242 autorizada (CFOP 1504,
+  finNFe 4).
+- Devolução própria em dia posterior, 000002444: a troca do esboço funcionou — DELETE do 131425, novo 131426 → ORIN 18789,
+  NF 198243, dhEmi 01/12.
+- Nota do cliente, 000002445: esboço externo 131428 → ORIN 18790.
+- Pendências achadas e tratadas na rodada residual: o cancelamento da devolução de recusa com NF-e própria autorizada era
+  barrado pela compensação automática do título (R2, ver 6.5); a NF-e de devolução saía com os pesos da venda inteira (R3,
+  ver 7.1).
