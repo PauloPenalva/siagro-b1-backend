@@ -39,6 +39,16 @@ public class SalesReturnInformTaxDocumentService(
     public const string NumberSeriesMessage = "O número e a série informados não conferem com a chave de acesso.";
     public const string IssuerMessage = "A chave de acesso não é de uma nota emitida pelo cliente desta devolução.";
     public const string IssueDateMessage = "Data de emissão inválida.";
+    public const string NumberLengthMessage = "O número da nota deve ter até 9 dígitos.";
+    public const string SeriesLengthMessage = "A série da nota deve ter até 3 dígitos.";
+
+    /// <summary>
+    /// Revisão final A-I2: a NF-e própria rejeitada guarda no documento o número reservado da série própria, e a
+    /// inutilização é por documento (Cancelado + Rejeitado + número). Informar por cima apagaria o número de todo documento.
+    /// </summary>
+    public const string ReservedNumberMessage =
+        "Esta devolução tem uma NF-e própria rejeitada com número reservado: cancele a devolução, inutilize a numeração " +
+        "e registre outra devolução para informar a nota do cliente.";
     public const string RemovalNotAllowedMessage = "A nota informada não pode ser removida: cancele a nota de crédito no SAP.";
     public const string NothingToRemoveMessage = "Esta devolução não tem nota informada.";
 
@@ -68,8 +78,9 @@ public class SalesReturnInformTaxDocumentService(
         if (NfeAccessKey.Model(accessKey) != "55")
             throw new DefaultException(ModelMessage);
 
-        if (!int.TryParse(request.Number?.Trim(), out var number) || !int.TryParse(request.Series?.Trim(), out var series)
-            || number != NfeAccessKey.Number(accessKey) || series != NfeAccessKey.Series(accessKey))
+        var number = DigitsValue(request.Number, 9, NumberLengthMessage);
+        var series = DigitsValue(request.Series, 3, SeriesLengthMessage);
+        if (number != NfeAccessKey.Number(accessKey) || series != NfeAccessKey.Series(accessKey))
             throw new DefaultException(NumberSeriesMessage);
 
         await EnsureIssuerIsCustomerAsync(invoice, accessKey);
@@ -80,7 +91,14 @@ public class SalesReturnInformTaxDocumentService(
         if (await _periodGuard.SalesMovesStockAsync(invoice.Key))
             await _periodGuard.EnsureOpenIfDatedAsync(invoice.BranchCode, request.IssueDate);
 
-        var normalized = request with { Number = request.Number!.Trim(), Series = request.Series!.Trim(), AccessKey = accessKey };
+        // Gravados no formato da NF-e própria (número com 9 dígitos, série sem zeros à esquerda): listas, relatórios e
+        // buscas não divergem entre a nota emitida e a informada (revisão final A-M1).
+        var normalized = request with
+        {
+            Number = number.ToString("D9", System.Globalization.CultureInfo.InvariantCulture),
+            Series = series.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            AccessKey = accessKey,
+        };
 
         // Antes de gravar: se o ERP recusar, nada muda no Siagro.
         await erp.RegisterAsync(invoice, normalized, userName);
@@ -172,6 +190,30 @@ public class SalesReturnInformTaxDocumentService(
         // pela chave gravada) e o documento fica fora dos livros. A nota do cliente vai numa devolução nova.
         if (invoice.NfeStatus is NfeStatus.Denied or NfeStatus.Cancelled or NfeStatus.Voided)
             throw new DefaultException(VoidNfeMessage);
+
+        // Número da série própria reservado pela emissão (cNF gravado, ou rejeitada com o número no documento; a rejeição
+        // 539 solta a reserva e limpa os dois, e aí informar segue permitido). Em SAPB1 o número vem da nota de crédito
+        // do SAP (SapDocEntry), que a sequência do SAP controla: o caminho de lá decide.
+        if (invoice.SapDocEntry is null
+            && (invoice.NfeRandomCode is not null
+                || (invoice.NfeStatus == NfeStatus.Rejected && !string.IsNullOrWhiteSpace(invoice.TaxDocumentNumber))))
+            throw new DefaultException(ReservedNumberMessage);
+    }
+
+    /// <summary>
+    /// Número/série digitados: só dígitos (senão não conferem com a chave); zeros à esquerda não contam e o que sobra
+    /// tem no máximo <paramref name="maxDigits"/> dígitos.
+    /// </summary>
+    private static int DigitsValue(string? typed, int maxDigits, string tooLongMessage)
+    {
+        var text = typed?.Trim() ?? string.Empty;
+        if (text.Length == 0 || !text.All(char.IsAsciiDigit))
+            throw new DefaultException(NumberSeriesMessage);
+
+        var significant = text.TrimStart('0');
+        if (significant.Length > maxDigits)
+            throw new DefaultException(tooLongMessage);
+        return significant.Length == 0 ? 0 : int.Parse(significant, System.Globalization.CultureInfo.InvariantCulture);
     }
 
     /// <summary>

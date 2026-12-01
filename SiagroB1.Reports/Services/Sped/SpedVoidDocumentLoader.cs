@@ -10,11 +10,8 @@ namespace SiagroB1.Reports.Services.Sped;
 public static class SpedVoidDocumentLoader
 {
     /// <summary>
-    /// NF-e própria do mês com situação cancelada (02), denegada (04) ou inutilizada (05). Não filtra
-    /// pela situação do documento: a NF-e cancelada costuma ter o documento cancelado também.
-    /// </summary>
-    /// <summary>
-    /// Documentos de saída com NF-e própria cancelada, denegada ou inutilizada no período. A NF-e da devolução marcada para
+    /// Documentos de saída com NF-e própria cancelada (02), denegada (04) ou inutilizada (05) no período. Não filtra pela
+    /// situação do documento: a NF-e cancelada costuma ter o documento cancelado também. A NF-e da devolução marcada para
     /// nota sai depois da confirmação (GAC-1226 §6.6): fica no mês da NF-e; a denegada não grava data própria e segue
     /// pela data do documento. Dois ramos sem CASE para o filtro de data usar índice.
     /// </summary>

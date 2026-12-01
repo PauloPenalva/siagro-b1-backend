@@ -165,6 +165,26 @@ public class RefusalReturnWithoutTaxDocumentCancelTests
             m => m.MovementType == ShipmentLoadMovementType.RefusalCancelled);
     }
 
+    /// <summary>
+    /// Teste no navegador N1: cancelar a única devolução (sem nota) de uma recusa gravava DUAS linhas "Recusa Cancelada" — a
+    /// da reabertura e a da reavaliação, esta com o texto do fluxo antigo ("NF-e canceladas na SEFAZ"). Uma linha só, a da
+    /// reabertura, que diz o que houve.
+    /// </summary>
+    [Fact]
+    public async Task Cancelling_the_only_return_without_a_note_logs_a_single_refusal_cancelled_movement()
+    {
+        var s = await NfeLoadRefusalTestSeed.SeedAsync();
+        var returns = await RefuseAsync(s, 10_000m, RefusalDestination.Rebilling);
+
+        await CancelAsync(s, returns[0]);
+
+        var cancelled = (await s.Db.Context.ShipmentLoadMovements.AsNoTracking().ToListAsync())
+            .Where(m => m.MovementType == ShipmentLoadMovementType.RefusalCancelled).ToList();
+        var single = Assert.Single(cancelled);
+        Assert.DoesNotContain("NF-e", single.Description);
+        Assert.Contains("desfeita pelo cancelamento", single.Description);
+    }
+
     /// <summary>NF-e rejeitada ou denegada também é nota pendente: o "Cancelar" segue a mesma reabertura.</summary>
     [Theory]
     [InlineData(NfeStatus.Rejected)]

@@ -45,51 +45,51 @@
       <TextObject Name="txtFilters" Top="89" Width="1084" Height="22" Text="[pFilters]" HorzAlign="Center" VertAlign="Top" WordWrap="true" Font="Consolas, 8pt, style=Italic"/>
     </PageHeaderBand>
     <ColumnHeaderBand Name="ColumnHeader1" Top="116.6" Width="1084" Height="17">
-      <TextObject Name="hdrDate" Left="0" Width="55" Height="17" Text="Data" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
-      <TextObject Name="hdrNumber" Left="55" Width="55" Height="17" Text="Devolução" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
-      <TextObject Name="hdrCustomer" Left="110" Width="190" Height="17" Text="Cliente" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
-      <TextObject Name="hdrOriginNumber" Left="300" Width="55" Height="17" Text="NF origem" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
-      <TextObject Name="hdrOriginSeries" Left="355" Width="25" Height="17" Text="Sér." VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
-      <TextObject Name="hdrLoad" Left="380" Width="62" Height="17" Text="Carga" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
-      <TextObject Name="hdrItem" Left="442" Width="120" Height="17" Text="Item" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
-      <TextObject Name="hdrQuantity" Left="562" Width="60" Height="17" Text="Qtd" HorzAlign="Right" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
-      <TextObject Name="hdrValue" Left="622" Width="70" Height="17" Text="Valor" HorzAlign="Right" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
-      <TextObject Name="hdrReason" Left="697" Width="100" Height="17" Text="Motivo" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
-      <TextObject Name="hdrCreatedBy" Left="797" Width="55" Height="17" Text="Usuário" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
-      <TextObject Name="hdrState" Left="852" Width="130" Height="17" Text="Situação da nota" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
-      <TextObject Name="hdrResolvedAt" Left="982" Width="55" Height="17" Text="Resolvida" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
-      <TextObject Name="hdrDaysOpen" Left="1037" Width="40" Height="17" Text="Dias" HorzAlign="Right" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
+      <TextObject Name="hdrDate" Left="0" Width="62" Height="17" Text="Data" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
+      <TextObject Name="hdrNumber" Left="62" Width="55" Height="17" Text="Devolução" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
+      <TextObject Name="hdrCustomer" Left="117" Width="200" Height="17" Text="Cliente" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
+      <TextObject Name="hdrOriginNumber" Left="317" Width="55" Height="17" Text="NF origem" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
+      <TextObject Name="hdrOriginSeries" Left="372" Width="25" Height="17" Text="Sér." VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
+      <TextObject Name="hdrLoad" Left="397" Width="50" Height="17" Text="Carga" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
+      <TextObject Name="hdrItem" Left="447" Width="105" Height="17" Text="Item" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
+      <TextObject Name="hdrQuantity" Left="552" Width="62" Height="17" Text="Qtd" HorzAlign="Right" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
+      <TextObject Name="hdrValue" Left="614" Width="70" Height="17" Text="Valor" HorzAlign="Right" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
+      <TextObject Name="hdrReason" Left="688" Width="150" Height="17" Text="Motivo" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
+      <TextObject Name="hdrCreatedBy" Left="838" Width="50" Height="17" Text="Usuário" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
+      <TextObject Name="hdrState" Left="888" Width="110" Height="17" Text="Situação da nota" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
+      <TextObject Name="hdrResolvedAt" Left="998" Width="62" Height="17" Text="Resolvida" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
+      <TextObject Name="hdrDaysOpen" Left="1060" Width="24" Height="17" Text="Dias" HorzAlign="Right" VertAlign="Bottom" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
     </ColumnHeaderBand>
     <GroupHeaderBand Name="GroupHeader1" SortOrder="None" Top="136.7" Width="1084" Height="20" Condition="[SalesReturnsPendingTaxDocument.BranchName]">
       <TextObject Name="txtGroup" Left="0" Top="2" Width="700" Height="17" Text="Filial: [SalesReturnsPendingTaxDocument.BranchName]" VertAlign="Center" WordWrap="false" Font="Arial, 8pt, style=Bold"/>
       <DataBand Name="Data1" Top="159.75" Width="1084" Height="17" CanGrow="true" EvenStyle="EvenRows" DataSource="SalesReturnsPendingTaxDocument">
-        <TextObject Name="txtDate" Left="0" Width="55" Height="17" Text="[SalesReturnsPendingTaxDocument.InvoiceDate]" Format="Date" Format.Format="d" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
-        <TextObject Name="txtNumber" Left="55" Width="55" Height="17" Text="[SalesReturnsPendingTaxDocument.InvoiceNumber]" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
-        <TextObject Name="txtCustomer" Left="110" Width="190" Height="17" Text="[SalesReturnsPendingTaxDocument.CardName]" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
-        <TextObject Name="txtOriginNumber" Left="300" Width="55" Height="17" Text="[SalesReturnsPendingTaxDocument.OriginTaxDocumentNumber]" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
-        <TextObject Name="txtOriginSeries" Left="355" Width="25" Height="17" Text="[SalesReturnsPendingTaxDocument.OriginTaxDocumentSeries]" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
-        <TextObject Name="txtLoad" Left="380" Width="62" Height="17" Text="[SalesReturnsPendingTaxDocument.ShipmentLoadCode]" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
-        <TextObject Name="txtItem" Left="442" Width="120" Height="17" Text="[SalesReturnsPendingTaxDocument.ItemSummary]" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
-        <TextObject Name="txtQuantity" Left="562" Width="60" Height="17" Text="[SalesReturnsPendingTaxDocument.Quantity]" Format="Number" Format.UseLocale="true" Format.DecimalDigits="3" HorzAlign="Right" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
-        <TextObject Name="txtValue" Left="622" Width="70" Height="17" Text="[SalesReturnsPendingTaxDocument.TotalValue]" Format="Number" Format.UseLocale="true" Format.DecimalDigits="2" HorzAlign="Right" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
-        <TextObject Name="txtReason" Left="697" Width="100" Height="17" Text="[SalesReturnsPendingTaxDocument.Reason]" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
-        <TextObject Name="txtCreatedBy" Left="797" Width="55" Height="17" Text="[SalesReturnsPendingTaxDocument.CreatedBy]" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
-        <TextObject Name="txtState" Left="852" Width="130" Height="17" Text="[SalesReturnsPendingTaxDocument.State]" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
-        <TextObject Name="txtResolvedAt" Left="982" Width="55" Height="17" Text="[SalesReturnsPendingTaxDocument.ResolvedAt]" Format="Date" Format.Format="d" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
-        <TextObject Name="txtDaysOpen" Left="1037" Width="40" Height="17" Text="[SalesReturnsPendingTaxDocument.DaysOpen]" HorzAlign="Right" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
+        <TextObject Name="txtDate" Left="0" Width="62" Height="17" Text="[SalesReturnsPendingTaxDocument.InvoiceDate]" Format="Date" Format.Format="d" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
+        <TextObject Name="txtNumber" Left="62" Width="55" Height="17" Text="[SalesReturnsPendingTaxDocument.InvoiceNumber]" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
+        <TextObject Name="txtCustomer" Left="117" Width="200" Height="17" Text="[SalesReturnsPendingTaxDocument.CardName]" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
+        <TextObject Name="txtOriginNumber" Left="317" Width="55" Height="17" Text="[SalesReturnsPendingTaxDocument.OriginTaxDocumentNumber]" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
+        <TextObject Name="txtOriginSeries" Left="372" Width="25" Height="17" Text="[SalesReturnsPendingTaxDocument.OriginTaxDocumentSeries]" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
+        <TextObject Name="txtLoad" Left="397" Width="50" Height="17" Text="[SalesReturnsPendingTaxDocument.ShipmentLoadCode]" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
+        <TextObject Name="txtItem" Left="447" Width="105" Height="17" Text="[SalesReturnsPendingTaxDocument.ItemSummary]" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
+        <TextObject Name="txtQuantity" Left="552" Width="62" Height="17" Text="[SalesReturnsPendingTaxDocument.Quantity]" Format="Number" Format.UseLocale="true" Format.DecimalDigits="3" HorzAlign="Right" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
+        <TextObject Name="txtValue" Left="614" Width="70" Height="17" Text="[SalesReturnsPendingTaxDocument.TotalValue]" Format="Number" Format.UseLocale="true" Format.DecimalDigits="2" HorzAlign="Right" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
+        <TextObject Name="txtReason" Left="688" Width="150" Height="17" Text="[SalesReturnsPendingTaxDocument.Reason]" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
+        <TextObject Name="txtCreatedBy" Left="838" Width="50" Height="17" Text="[SalesReturnsPendingTaxDocument.CreatedBy]" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
+        <TextObject Name="txtState" Left="888" Width="110" Height="17" Text="[SalesReturnsPendingTaxDocument.State]" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
+        <TextObject Name="txtResolvedAt" Left="998" Width="62" Height="17" Text="[SalesReturnsPendingTaxDocument.ResolvedAt]" Format="Date" Format.Format="d" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
+        <TextObject Name="txtDaysOpen" Left="1060" Width="24" Height="17" Text="[SalesReturnsPendingTaxDocument.DaysOpen]" HorzAlign="Right" Trimming="EllipsisCharacter" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt"/>
       </DataBand>
       <GroupFooterBand Name="GroupFooter1" Top="180" Width="1084" Height="20">
-        <TextObject Name="txtGrpLabel" Left="0" Top="2" Width="442" Height="17" Text="Subtotal da filial:" HorzAlign="Right" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
-        <TextObject Name="txtGrpCount" Left="442" Top="2" Width="120" Height="17" Text="[TotalGrpCount] devolução(ões)" HorzAlign="Right" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
-        <TextObject Name="txtGrpQuantity" Left="562" Top="2" Width="60" Height="17" Text="[TotalGrpQuantity]" Format="Number" Format.UseLocale="true" Format.DecimalDigits="3" HorzAlign="Right" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
-        <TextObject Name="txtGrpValue" Left="622" Top="2" Width="70" Height="17" Text="[TotalGrpValue]" Format="Number" Format.UseLocale="true" Format.DecimalDigits="2" HorzAlign="Right" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
+        <TextObject Name="txtGrpLabel" Left="0" Top="2" Width="447" Height="17" Text="Subtotal da filial:" HorzAlign="Right" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
+        <TextObject Name="txtGrpCount" Left="447" Top="2" Width="105" Height="17" Text="[TotalGrpCount] devolução(ões)" HorzAlign="Right" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
+        <TextObject Name="txtGrpQuantity" Left="552" Top="2" Width="62" Height="17" Text="[TotalGrpQuantity]" Format="Number" Format.UseLocale="true" Format.DecimalDigits="3" HorzAlign="Right" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
+        <TextObject Name="txtGrpValue" Left="614" Top="2" Width="70" Height="17" Text="[TotalGrpValue]" Format="Number" Format.UseLocale="true" Format.DecimalDigits="2" HorzAlign="Right" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt, style=Bold, Italic"/>
       </GroupFooterBand>
     </GroupHeaderBand>
     <ReportSummaryBand Name="ReportSummary1" Top="203" Width="1084" Height="48">
       <TextObject Name="txtSumLabel" Left="0" Top="4" Width="130" Height="17" Text="TOTAL GERAL:" VertAlign="Center" WordWrap="false" Font="Consolas, 8pt, style=Bold"/>
-      <TextObject Name="txtSumCount" Left="442" Top="4" Width="120" Height="17" Text="[TotalCountAll] devolução(ões)" HorzAlign="Right" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt, style=Bold"/>
-      <TextObject Name="txtSumQuantity" Left="562" Top="4" Width="60" Height="17" Text="[TotalSumQuantity]" Format="Number" Format.UseLocale="true" Format.DecimalDigits="3" HorzAlign="Right" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt, style=Bold"/>
-      <TextObject Name="txtSumValue" Left="622" Top="4" Width="70" Height="17" Text="[TotalSumValue]" Format="Number" Format.UseLocale="true" Format.DecimalDigits="2" HorzAlign="Right" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt, style=Bold"/>
+      <TextObject Name="txtSumCount" Left="447" Top="4" Width="105" Height="17" Text="[TotalCountAll] devolução(ões)" HorzAlign="Right" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt, style=Bold"/>
+      <TextObject Name="txtSumQuantity" Left="552" Top="4" Width="62" Height="17" Text="[TotalSumQuantity]" Format="Number" Format.UseLocale="true" Format.DecimalDigits="3" HorzAlign="Right" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt, style=Bold"/>
+      <TextObject Name="txtSumValue" Left="614" Top="4" Width="70" Height="17" Text="[TotalSumValue]" Format="Number" Format.UseLocale="true" Format.DecimalDigits="2" HorzAlign="Right" VertAlign="Center" WordWrap="false" Font="Consolas, 7pt, style=Bold"/>
       <TextObject Name="txtEmpty" Left="0" Top="26" Width="1084" Height="17" Text="[IIf([TotalCountAll] == 0, &quot;Nenhum registro encontrado.&quot;, &quot;&quot;)]" HorzAlign="Center" VertAlign="Center" WordWrap="false" Font="Consolas, 8pt, style=Italic"/>
     </ReportSummaryBand>
     <PageFooterBand Name="PageFooter1" Top="254" Width="1084" Height="26">

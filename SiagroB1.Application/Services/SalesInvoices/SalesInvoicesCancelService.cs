@@ -314,7 +314,9 @@ public class SalesInvoicesCancelService(
             if ((afterNfe || reopensRefusal) && refusalComplete is not null &&
                 existingInvoice.ShipmentLoadRefusalKey is { } refusalKey)
             {
-                await refusalComplete.TryCompleteAsync(refusalKey, userName);
+                // A reabertura (que desfez a recusa) já registrou a linha da movimentação: sem uma segunda.
+                await refusalComplete.TryCompleteAsync(refusalKey, userName,
+                    cancellationLogged: reopenOutcome is { KeepsEffects: false });
                 await db.SaveChangesAsync();
             }
 

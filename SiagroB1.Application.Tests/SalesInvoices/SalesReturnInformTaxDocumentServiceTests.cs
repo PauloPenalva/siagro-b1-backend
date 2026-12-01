@@ -105,7 +105,7 @@ public class SalesReturnInformTaxDocumentServiceTests
 
         Assert.Equal(s.ReturnKey, result.Key);
         var saved = await s.ReloadAsync();
-        Assert.Equal("198238", saved.TaxDocumentNumber);
+        Assert.Equal("000198238", saved.TaxDocumentNumber); // formato da NF-e própria (revisão final A-M1)
         Assert.Equal("1", saved.TaxDocumentSeries);
         Assert.Equal(Key, saved.ChaveNFe);
         Assert.Equal(Issue, saved.TaxDocumentIssueDate);
@@ -126,6 +126,84 @@ public class SalesReturnInformTaxDocumentServiceTests
         await s.Service().InformAsync(s.Request(), "tester");
 
         Assert.True((await s.ReloadAsync()).TaxDocumentIssuedByThirdParty);
+    }
+
+    /// <summary>
+    /// Revisão final A-M1: número e série gravados no formato da NF-e própria (9 dígitos; série sem zeros à esquerda),
+    /// mesmo digitados com zeros a mais pela API — "0000198238" passava no TryParse e estourava o VARCHAR(9) com 500.
+    /// </summary>
+    [Fact]
+    public async Task Number_and_series_are_stored_in_the_own_nfe_format()
+    {
+        var s = new Scenario();
+        await s.SeedAsync();
+
+        await s.Service().InformAsync(s.Request(number: "0000198238", series: "001"), "tester");
+
+        var saved = await s.ReloadAsync();
+        Assert.Equal("000198238", saved.TaxDocumentNumber);
+        Assert.Equal("1", saved.TaxDocumentSeries);
+        Assert.Equal("000198238", Assert.Single(s.Erp.Registered).Number);
+    }
+
+    [Theory]
+    [InlineData("1198238000", "1", SalesReturnInformTaxDocumentService.NumberLengthMessage)]
+    [InlineData("198238", "1001", SalesReturnInformTaxDocumentService.SeriesLengthMessage)]
+    [InlineData("198 238", "1", SalesReturnInformTaxDocumentService.NumberSeriesMessage)]
+    [InlineData("+198238", "1", SalesReturnInformTaxDocumentService.NumberSeriesMessage)]
+    public async Task Number_or_series_too_long_or_not_digits_is_refused(string number, string series, string message)
+    {
+        var s = new Scenario();
+        await s.SeedAsync();
+
+        await AssertRefusedAsync(s, s.Request(number: number, series: series), message);
+    }
+
+    /// <summary>
+    /// Revisão final A-I2 (decisão (a)): NF-e própria rejeitada que guardou o número reservado da série própria (rejeição
+    /// da SEFAZ ou da validação local: número e cNF ficam no documento). Informar por cima sobrescreveria o número e
+    /// nenhum documento o guardaria mais — buraco na numeração que a inutilização (por documento) não alcança.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Rejected_return_holding_its_reserved_number_is_refused(bool withRandomCode)
+    {
+        var s = new Scenario();
+        await s.SeedAsync(r =>
+        {
+            r.NfeStatus = NfeStatus.Rejected;
+            r.TaxDocumentNumber = "000000045";
+            r.TaxDocumentSeries = "1";
+            r.NfeRandomCode = withRandomCode ? "12345678" : null;
+        });
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => s.Service().InformAsync(s.Request(), "tester"));
+
+        Assert.Equal(SalesReturnInformTaxDocumentService.ReservedNumberMessage, ex.Message);
+        var saved = await s.ReloadAsync();
+        Assert.Equal("000000045", saved.TaxDocumentNumber);
+        Assert.False(saved.TaxDocumentIssuedByThirdParty);
+        Assert.Null(saved.ChaveNFe);
+        Assert.Empty(s.Erp.Registered);
+    }
+
+    [Fact]
+    public async Task Return_with_a_reserved_number_not_yet_sent_is_refused()
+    {
+        // cNF gravado sem situação (queda entre a reserva e a assinatura): o número também já é da emissão.
+        var s = new Scenario();
+        await s.SeedAsync(r =>
+        {
+            r.TaxDocumentNumber = "000000046";
+            r.TaxDocumentSeries = "1";
+            r.NfeRandomCode = "87654321";
+        });
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => s.Service().InformAsync(s.Request(), "tester"));
+
+        Assert.Equal(SalesReturnInformTaxDocumentService.ReservedNumberMessage, ex.Message);
+        Assert.Empty(s.Erp.Registered);
     }
 
     /// <summary>

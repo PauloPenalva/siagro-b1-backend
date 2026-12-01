@@ -1,4 +1,3 @@
-using System.Linq.Expressions;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 
@@ -36,12 +35,4 @@ public static class SalesReturnTaxDocument
     public static bool IsPending(SalesInvoice invoice) =>
         invoice.InvoiceStatus == InvoiceStatus.Confirmed
         && StateOf(invoice) is SalesReturnTaxDocumentState.Pending or SalesReturnTaxDocumentState.Rejected;
-
-    /// <summary>Mesmo critério de <see cref="IsPending"/> como expressão traduzível para SQL (relatório e listas).</summary>
-    public static Expression<Func<SalesInvoice, bool>> PendingExpression { get; } = i =>
-        i.IsNfeReturn
-        && i.InvoiceStatus == InvoiceStatus.Confirmed
-        && !i.TaxDocumentIssuedByThirdParty
-        && i.NfeStatus != NfeStatus.Authorized
-        && i.NfeStatus != NfeStatus.Processing;
 }

@@ -277,8 +277,8 @@ public sealed partial class SapSalesReturnTaxDocumentServiceTests : IDisposable
         Assert.Equal(CreditMemoEntry, saved.SapDocEntry);
         Assert.Equal(BasedDraftEntry + 1, saved.SapDraftEntry);
         Assert.True(saved.TaxDocumentIssuedByThirdParty);
-        Assert.Equal(Number, saved.TaxDocumentNumber);
-        Assert.Equal(Series, saved.TaxDocumentSeries);
+        Assert.Equal("000175245", saved.TaxDocumentNumber); // formato da NF-e própria (revisão final A-M1)
+        Assert.Equal("7", saved.TaxDocumentSeries);
         Assert.Equal(AccessKey(), saved.ChaveNFe);
         // Sem NF-e nossa: nada para o add-on autorizar.
         Assert.Equal(NfeStatus.None, saved.NfeStatus);
@@ -479,7 +479,7 @@ public sealed partial class SapSalesReturnTaxDocumentServiceTests : IDisposable
         Assert.Equal(AccessKey(number: "175246"), _sap.CreatedDrafts[2].UserFields!["U_ChaveAcesso"]);
         Assert.Equal([BasedDraftEntry + 2], _sap.ConvertedDrafts);
         AssertNeverTwoLiveDrafts();
-        Assert.Equal("175246", (await ReloadAsync(ret.Key)).TaxDocumentNumber);
+        Assert.Equal("000175246", (await ReloadAsync(ret.Key)).TaxDocumentNumber);
     }
 
     [Fact]

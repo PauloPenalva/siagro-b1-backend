@@ -166,9 +166,12 @@ public static class SalesInvoiceNfeLock
     /// <summary>O PATCH/PUT não escreve situação, protocolo, retorno — nem número/série/chave depois de emitir.</summary>
     public static void RestoreIssuanceFields(EntityEntry<SalesInvoice> entry)
     {
-        // Emitido OU com número reservado (cNF gravado): o número já pertence à emissão.
+        // Emitido OU com número reservado (cNF gravado): o número já pertence à emissão. Devolução marcada para nota
+        // (revisão final A-I1): número, série e chave são da NF-e própria ou do Informar Nota Fiscal (que confere dígito,
+        // CNPJ e duplicidade) — nunca do corpo, nem com a nota informada nem com ela pendente.
         var emitted = (NfeStatus)entry.OriginalValues[nameof(SalesInvoice.NfeStatus)]! != NfeStatus.None
-                      || entry.OriginalValues[nameof(SalesInvoice.NfeRandomCode)] is not null;
+                      || entry.OriginalValues[nameof(SalesInvoice.NfeRandomCode)] is not null
+                      || entry.OriginalValues[nameof(SalesInvoice.IsNfeReturn)] is true;
         var fields = emitted ? IssuanceFields.Concat(TaxDocumentFields) : IssuanceFields;
 
         NfeLockRules.Restore(entry, fields);
@@ -340,7 +343,8 @@ public static class SalesInvoiceNfeLock
             throw new DefaultException(SapLinkedTaxDocumentMessage);
 
         if (invoice.IsNfeReturn)
-            throw new DefaultException("Número, série e chave da devolução vêm da emissão da NF-e pelo Siagro.");
+            throw new DefaultException(
+                "Número, série e chave da devolução vêm da emissão da NF-e pelo Siagro ou do Informar Nota Fiscal.");
 
         // O complemento de ICMS (spec 2026-10-18) também só existe como NF-e emitida pelo Siagro.
         if (invoice.InvoiceType == SalesInvoiceType.IcmsComplement)

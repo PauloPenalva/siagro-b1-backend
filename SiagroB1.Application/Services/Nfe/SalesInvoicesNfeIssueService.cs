@@ -69,8 +69,12 @@ public class SalesInvoicesNfeIssueService(
             throw new DefaultException("Documento do tipo Outro não é transmitido como NF-e.");
     }
 
+    /// <summary>
+    /// Só para quem passa pela conferência da base: a devolução marcada tem a dela (<see cref="EnsureIssuableStatus"/>,
+    /// Pendente ou Confirmada); o complemento de ICMS sai Pendente e o resto, Confirmado.
+    /// </summary>
     protected override InvoiceStatus RequiredStatus(SalesInvoice invoice) =>
-        IssuedPending(invoice) ? InvoiceStatus.Pending : InvoiceStatus.Confirmed;
+        SalesInvoicesTaxApplyService.IsIcmsComplement(invoice) ? InvoiceStatus.Pending : InvoiceStatus.Confirmed;
 
     /// <summary>
     /// Devolução própria: Confirmada (a confirmação já movimentou o saldo; o resultado autorizado não confirma de novo —
@@ -100,7 +104,10 @@ public class SalesInvoicesNfeIssueService(
     protected override bool RequiresTodayDocumentDate(SalesInvoice invoice) =>
         !(invoice.IsNfeReturn && invoice.InvoiceStatus == InvoiceStatus.Confirmed);
 
-    /// <summary>Devolução própria Pendente (a de antes da mudança) e complemento de ICMS: o resultado autorizado os confirma.</summary>
+    /// <summary>
+    /// Documento cuja data se corrige salvando (sem estornar): a devolução própria Pendente (a de antes da mudança; a
+    /// Confirmada transmite com a data de hoje e não chega à dica) e o complemento de ICMS.
+    /// </summary>
     private static bool IssuedPending(SalesInvoice invoice) =>
         invoice.IsNfeReturn || SalesInvoicesTaxApplyService.IsIcmsComplement(invoice);
 

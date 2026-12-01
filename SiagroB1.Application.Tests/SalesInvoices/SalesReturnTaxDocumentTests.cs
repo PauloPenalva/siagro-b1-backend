@@ -68,19 +68,4 @@ public class SalesReturnTaxDocumentTests
         Assert.False(SalesReturnTaxDocument.IsPending(Return(nfe: NfeStatus.Authorized)));
         Assert.False(SalesReturnTaxDocument.IsPending(Return(informed: true)));
     }
-
-    [Fact]
-    public void PendingExpression_matches_IsPending()
-    {
-        var all = new List<SalesInvoice>
-        {
-            Return(), Return(status: InvoiceStatus.Pending), Return(nfe: NfeStatus.Rejected),
-            Return(nfe: NfeStatus.Denied), Return(nfe: NfeStatus.Processing), Return(nfe: NfeStatus.Authorized),
-            Return(informed: true), Return(isNfeReturn: false), Return(status: InvoiceStatus.Cancelled),
-        };
-        var viaExpression = all.AsQueryable().Where(SalesReturnTaxDocument.PendingExpression).Select(i => i.Key).ToList();
-        var viaMethod = all.Where(SalesReturnTaxDocument.IsPending).Select(i => i.Key).ToList();
-        Assert.Equal(viaMethod, viaExpression);
-        Assert.Equal(3, viaMethod.Count);
-    }
 }

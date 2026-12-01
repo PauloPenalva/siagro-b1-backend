@@ -240,6 +240,29 @@ public class ShipmentLoadRefusalCompleteTests
         Assert.Equal(10_000m, load.ReturnedToWarehouseQuantity);
     }
 
+    /// <summary>
+    /// Teste no navegador N1 / A-M5: a reavaliação que cancela a recusa Pendente só fala em "NF-e canceladas na SEFAZ"
+    /// quando alguma devolução dela teve mesmo a NF-e cancelada; sem NF-e, o texto é neutro.
+    /// </summary>
+    [Theory]
+    [InlineData(NfeStatus.Cancelled, "NF-e de entrada")]
+    [InlineData(NfeStatus.None, "Recusa cancelada: a devolução foi cancelada.")]
+    public async Task Cancelling_a_pending_refusal_says_nfe_only_when_an_nfe_was_cancelled(NfeStatus nfe, string expected)
+    {
+        var (s, returns) = await RefuseAsync(1, 10_000m, RefusalDestination.Rebilling);
+        var ret = await s.Db.Context.SalesInvoices.SingleAsync(i => i.Key == returns[0]);
+        ret.InvoiceStatus = InvoiceStatus.Cancelled;
+        ret.NfeStatus = nfe;
+        await s.Db.SaveChangesAsync();
+
+        await NfeLoadRefusalTestSeed.Complete(s.Db).TryCompleteAsync((await RefusalAsync(s)).Key!.Value, "tester");
+
+        var movement = Assert.Single((await s.Db.Context.ShipmentLoadMovements.AsNoTracking().ToListAsync())
+            .Where(m => m.MovementType == ShipmentLoadMovementType.RefusalCancelled));
+        Assert.Contains(expected, movement.Description);
+        Assert.Equal(ShipmentLoadRefusalStatus.Cancelled, (await RefusalAsync(s)).Status);
+    }
+
     [Fact]
     public async Task Nfe_cancellation_of_the_only_return_cancels_the_refusal()
     {
