@@ -548,6 +548,9 @@ public class SapPurchaseInvoicePostUncertainTests
 
         public Task PostSavedAsync(PurchaseInvoice invoice) => inner.PostSavedAsync(invoice);
         public Task<bool> PostNotSavedAsync(PurchaseInvoice invoice, Exception failure) => inner.PostNotSavedAsync(invoice, failure);
+        public Task CancelAsync(PurchaseInvoice invoice, string userName) => inner.CancelAsync(invoice, userName);
+        public Task CancelNotSavedAsync(PurchaseInvoice invoice, Exception failure) => inner.CancelNotSavedAsync(invoice, failure);
+        public Task DeleteLeftoverDraftAsync(PurchaseInvoice invoice, string userName) => inner.DeleteLeftoverDraftAsync(invoice, userName);
     }
 
     /// <summary>Leitor cujas linhas de imposto vêm com LineNum repetido.</summary>

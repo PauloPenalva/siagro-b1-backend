@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.Accounting.Postings;
 using SiagroB1.Application.Services.Financials;
 using SiagroB1.Application.Services.StorageCustody;
@@ -23,7 +24,9 @@ public class PurchaseInvoicesCancelService(
     IUnitOfWork db,
     FinancialDocumentsOtherPurchaseService otherPurchaseTitles,
     FiscalStockPeriodGuard? periodGuard = null,
-    IAccountingPostingService? accounting = null)
+    IAccountingPostingService? accounting = null,
+    IPurchaseInvoiceErpDocument? erp = null,
+    ILogger<PurchaseInvoicesCancelService>? logger = null)
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
@@ -51,6 +54,11 @@ public class PurchaseInvoicesCancelService(
 
     private async Task CancelAsync(Guid key, string userName, bool afterNfe)
     {
+        // GAC-1226 fatia 3: a trava do documento (nfe:{Key}) ANTES de ler, como no Confirmar. A fase 2 do cancelamento da
+        // NF-e própria não a toma: quem chama (o cancelamento da NF-e) já a segura e ela não é reentrante — e documento
+        // com NF-e própria nunca tem nota de entrada no SAP.
+        await using var held = erp is null || afterNfe ? null : await erp.LockAsync(key);
+
         var invoice = await db.Context.PurchaseInvoices.FirstOrDefaultAsync(x => x.Key == key)
                       ?? throw new NotFoundException("Documento de entrada não encontrado.");
 
@@ -70,6 +78,22 @@ public class PurchaseInvoicesCancelService(
         await EnsureBusinessRulesAsync(invoice.Key, invoice.InvoiceStatus, invoice.InvoiceNumber);
         await EnsurePeriodOpenAsync(invoice);
 
+        // GAC-1226 fatia 3 (spec §6.4): o Confirmado com nota no SAP cancela a nota por último, dentro de uma transação. O
+        // Pendente não toca o SAP (resto de esboço fica para a limpeza de órfãos); o resto cancela como sempre.
+        if (erp is null || afterNfe || invoice.InvoiceStatus != InvoiceStatus.Confirmed || invoice.SapDocEntry is null)
+        {
+            await ApplyEffectsAsync(invoice, userName, afterNfe);
+            await db.SaveChangesAsync();
+            return;
+        }
+
+        await PurchaseInvoiceErpCancellation.RunAsync(db, erp, invoice, userName, erpAlreadyCancelled: false,
+            () => ApplyEffectsAsync(invoice, userName, afterNfe), logger);
+    }
+
+    /// <summary>Os efeitos do cancelamento no Siagro (contabilidade, situação, conciliação, DF-e, títulos), sem gravar.</summary>
+    private async Task ApplyEffectsAsync(Domain.Entities.PurchaseInvoice invoice, string userName, bool afterNfe)
+    {
         // Estorno da contabilização (655 itens / 665 total); sem lançamento da confirmação, não faz nada.
         if (accounting is not null)
         {
@@ -88,7 +112,6 @@ public class PurchaseInvoicesCancelService(
         // Cancelada, a chave volta a ficar livre: o DF-e recebido deixa de apontar para o documento.
         await PurchaseInvoiceReceivedDfeLink.ClearAsync(db.Context, invoice);
         otherPurchaseTitles.EnqueueUndo(invoice.Key, userName);
-        await db.SaveChangesAsync();
     }
 
     private async Task EnsureBusinessRulesAsync(Guid key, InvoiceStatus status, string? invoiceNumber)

@@ -611,5 +611,13 @@ public class PurchaseInvoicesConfirmSapTests
 
         public Task<bool> PostNotSavedAsync(Domain.Entities.PurchaseInvoice invoice, Exception failure) =>
             inner.PostNotSavedAsync(invoice, failure);
+
+        public Task CancelAsync(Domain.Entities.PurchaseInvoice invoice, string userName) => inner.CancelAsync(invoice, userName);
+
+        public Task CancelNotSavedAsync(Domain.Entities.PurchaseInvoice invoice, Exception failure) =>
+            inner.CancelNotSavedAsync(invoice, failure);
+
+        public Task DeleteLeftoverDraftAsync(Domain.Entities.PurchaseInvoice invoice, string userName) =>
+            inner.DeleteLeftoverDraftAsync(invoice, userName);
     }
 }

@@ -68,6 +68,33 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
         Assert.NotNull(scope.ServiceProvider.GetRequiredService<PurchaseInvoicesConfirmService>());
     }
 
+    /// <summary>
+    /// Estornar, Cancelar e Excluir (Task 8) recebem a porta pelo DI: em SAPB1 tomam a trava do documento antes de ler
+    /// (prova de que a porta SAP chegou); no STANDALONE, nenhuma trava.
+    /// </summary>
+    [Theory]
+    [InlineData("SAPB1", 3)]
+    [InlineData("STANDALONE", 0)]
+    public async Task Reverse_cancel_and_delete_receive_the_port_of_the_mode(string erp, int expectedLocks)
+    {
+        using var provider = erp == "SAPB1"
+            ? BuildProvider(erp, s => s.AddSapServices().AddSapPurchaseInvoiceDocument())
+            : BuildProvider(erp, s => s.AddStandAloneServices());
+        using var scope = provider.CreateScope();
+        var services = scope.ServiceProvider;
+        var missing = Guid.NewGuid();
+
+        await Assert.ThrowsAsync<Domain.Exceptions.NotFoundException>(() =>
+            services.GetRequiredService<PurchaseInvoicesReverseConfirmService>().ExecuteAsync(missing, "tester"));
+        await Assert.ThrowsAsync<Domain.Exceptions.NotFoundException>(() =>
+            services.GetRequiredService<PurchaseInvoicesCancelService>().ExecuteAsync(missing, "tester"));
+        await Assert.ThrowsAsync<Domain.Exceptions.NotFoundException>(() =>
+            services.GetRequiredService<PurchaseInvoicesDeleteService>().ExecuteAsync(missing, "tester"));
+
+        var locks = (FakeNfeNumberReservationService)services.GetRequiredService<NfeNumberReservationService>();
+        Assert.Equal((expectedLocks, 0), (locks.LockAttempts, locks.LocksHeld));
+    }
+
     [Fact]
     public void Sapb1_registration_does_not_leave_the_null_document()
     {

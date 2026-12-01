@@ -58,6 +58,9 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
     /// <summary>Cancelamento que o SAP FAZ mas cuja resposta se perde: registra o cancelamento e só então lança.</summary>
     public Exception? CancelPurchaseInvoiceThenFailWith { get; set; }
 
+    /// <summary>Gancho depois de o SAP cancelar a nota de entrada (antes de <see cref="CancelPurchaseInvoiceThenFailWith"/>).</summary>
+    public Action<int>? AfterCancelPurchaseInvoice { get; set; }
+
     public Exception? FailFindPurchaseInvoiceWith { get; set; }
     public Exception? FailFindPurchaseInvoiceDraftWith { get; set; }
 
@@ -278,6 +281,7 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
             case SapMarketingDocument.PurchaseInvoice:
                 if (FailCancelPurchaseInvoiceWith is not null) throw FailCancelPurchaseInvoiceWith;
                 CancelledPurchaseInvoices.Add(docEntry);
+                AfterCancelPurchaseInvoice?.Invoke(docEntry);
                 if (CancelPurchaseInvoiceThenFailWith is not null) throw CancelPurchaseInvoiceThenFailWith;
                 return Task.CompletedTask;
             default:

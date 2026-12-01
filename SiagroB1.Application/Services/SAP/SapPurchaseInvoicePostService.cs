@@ -71,6 +71,25 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
     public const string NoteMismatchMessage =
         "A nota de entrada {0} já lançada no SAP para este documento é a NF {1} série {2}, total {3:C2}: ajuste o documento ou cancele a nota no SAP.";
 
+    /// <summary>Cancelamento da nota sem resposta do SAP e a nota relida ainda viva (ou ilegível): nada foi desfeito.</summary>
+    public const string CancelUnconfirmedMessage =
+        "O SAP não confirmou o cancelamento da nota de entrada. Use Atualizar situação e tente de novo.";
+
+    /// <summary>Excluir o documento Pendente com uma nota viva de uma tentativa anterior: recusa.</summary>
+    public const string LiveNoteOnDeleteMessage =
+        "Há uma nota de entrada lançada no SAP para este documento: confirme o documento ou cancele a nota no SAP antes de excluir.";
+
+    /// <summary>
+    /// A nota foi cancelada no SAP e a gravação do Siagro falhou depois: o documento continua Confirmado apontando a nota
+    /// cancelada. É a recusa mostrada ao usuário e o aviso gravado no documento ({0} = DocNum da nota).
+    /// </summary>
+    public const string CancelNotSavedMessage =
+        "A nota de entrada {0} foi cancelada no SAP, mas o Siagro não conseguiu gravar o documento. Estorne ou cancele o documento de novo para concluir: a nota já cancelada no SAP é reconhecida, sem cancelar outra vez.";
+
+    /// <summary>Excluir o documento Pendente: o esboço aberto da tentativa anterior não pôde ser apagado ({0} = motivo).</summary>
+    public const string DraftNotDeletedMessage =
+        "O esboço da nota de entrada deixado no SAP por uma tentativa anterior não pôde ser apagado ({0}). Tente excluir de novo.";
+
     /// <summary>Erro gravado no pedido de criação incerto que o tempo mínimo provou não ter acontecido.</summary>
     private const string CreateDidNotHappenError =
         "A criação do esboço não aconteceu no SAP: nada achado pela referência depois do tempo mínimo.";
@@ -96,6 +115,11 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
     private Posted? _posted;
 
     private sealed record Posted(Guid RequestKey, int? DraftEntry, int DocEntry);
+
+    /// <summary>Pedido e nota do <see cref="CancelAsync"/> desta requisição, até a gravação do Siagro.</summary>
+    private Cancelled? _cancelled;
+
+    private sealed record Cancelled(Guid RequestKey, int DocEntry, int? DocNum);
 
     public async Task<IAsyncDisposable?> LockAsync(Guid purchaseInvoiceKey)
     {
@@ -480,6 +504,173 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         await _core.CloseQuietlyAsync(posted.RequestKey, SapRequestStatus.Unknown, posted.DraftEntry, posted.DocEntry,
             $"{SaveFailedMessage} ({failure.Message})");
         return true;
+    }
+
+    // ---------- estornar, cancelar, excluir (spec §6.3, §6.4) ----------
+
+    /// <summary>
+    /// <c>PurchaseInvoices(n)/Cancel</c> da nota do documento. O pedido <c>CancelInvoice</c> leva a referência do ciclo
+    /// (<see cref="SapDocumentRequestLog.LastOpenCreateAsync"/>, a mesma que a sonda do Confirmar lê): Succeeded, ele
+    /// ENCERRA o ciclo e o próximo Confirmar nunca sonda a nota cancelada. Recusa do SAP (título pago, período fechado):
+    /// Failed com a mensagem do SAP, relança. Sem resposta: relê OPCH — cancelada (<c>'Y'</c>) vale como sucesso; viva ou
+    /// ilegível → Unknown e <see cref="CancelUnconfirmedMessage"/>. A resposta "-5002 já cancelada" o cliente da Service
+    /// Layer só aceita depois de reler <c>Cancelled = tYES</c>; aqui ela chega como sucesso (a próxima tentativa depois de
+    /// uma gravação do Siagro que falhou cai nela).
+    /// </summary>
+    public async Task CancelAsync(PurchaseInvoice invoice, string userName)
+    {
+        _cancelled = null;
+        if (options.WriteBlockReason is { } blocked)
+            throw new DefaultException(blocked);
+
+        var docEntry = invoice.SapDocEntry
+                       ?? throw new InvalidOperationException("Documento de entrada sem nota no SAP para cancelar.");
+
+        // Sem ciclo aberto (ex.: o cancelamento anterior deu certo no SAP e o Siagro não gravou): referência nova.
+        var reference = (await log.LastOpenCreateAsync(invoice.Key, RequestType))?.Reference
+                        ?? SapDocumentRequestLog.NewReference();
+        var requestKey = await log.OpenAsync(invoice.Key, SapRequestOperation.CancelInvoice, reference, userName, RequestType);
+
+        try
+        {
+            await sap.CancelDocumentAsync(SapMarketingDocument.PurchaseInvoice, docEntry);
+        }
+        catch (DefaultException e)
+        {
+            // O SAP avaliou e recusou: a nota continua viva; a mensagem dele fica na faixa do documento.
+            await _core.CloseQuietlyAsync(requestKey, SapRequestStatus.Failed, docEntry: docEntry, error: e.Message);
+            throw;
+        }
+        catch (Exception e)
+        {
+            logger.LogWarning(e, "SAP não confirmou o cancelamento da nota de entrada {DocEntry} do documento {Key}.",
+                docEntry, invoice.Key);
+            if (!await IsCancelledInSapAsync(docEntry))
+            {
+                await _core.CloseQuietlyAsync(requestKey, SapRequestStatus.Unknown, docEntry: docEntry,
+                    error: $"{CancelUnconfirmedMessage} ({e.Message})");
+                throw new DefaultException(CancelUnconfirmedMessage);
+            }
+        }
+
+        // É esta linha que encerra o ciclo para a sonda do Confirmar. Quietly: a nota JÁ está cancelada e o documento tem de
+        // acompanhar; se o registro falhar, o ciclo fica aberto e a sonda relê a nota cancelada (nunca a adota) e cria outra.
+        await _core.CloseQuietlyAsync(requestKey, SapRequestStatus.Succeeded, docEntry: docEntry);
+        _cancelled = new Cancelled(requestKey, docEntry, invoice.SapDocNum);
+        logger.LogWarning("Nota de entrada {DocEntry} do documento {Key} cancelada no SAP.", docEntry, invoice.Key);
+    }
+
+    /// <summary>Releitura de OPCH depois de um cancelamento sem resposta: só <c>'Y'</c> conta; falha da leitura = não.</summary>
+    private async Task<bool> IsCancelledInSapAsync(int docEntry)
+    {
+        try
+        {
+            return (await reader.FindByDocEntryAsync(docEntry))?.Canceled == "Y";
+        }
+        catch (Exception e)
+        {
+            logger.LogError(e, "Falha ao reler a nota de entrada {DocEntry} depois do cancelamento sem resposta.", docEntry);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// A nota foi cancelada no SAP e a gravação do Siagro falhou (o chamador já fez o rollback): o documento continua
+    /// Confirmado apontando a nota cancelada. Rastro em dois lugares: o pedido <c>CancelInvoice</c> (continua Succeeded —
+    /// a nota ESTÁ cancelada — com o motivo no erro) e o aviso no documento, gravado à parte. Se até o aviso falhar, a
+    /// sincronização (nota cancelada no SAP com o documento Confirmado) ou o próximo Estornar/Cancelar concluem.
+    /// </summary>
+    public async Task CancelNotSavedAsync(PurchaseInvoice invoice, Exception failure)
+    {
+        if (_cancelled is not { } cancelled)
+            return;
+
+        _cancelled = null;
+        var message = string.Format(CancelNotSavedMessage, cancelled.DocNum ?? cancelled.DocEntry);
+        logger.LogError(failure, "Nota de entrada {DocEntry} cancelada no SAP, mas o documento {Key} não foi gravado.",
+            cancelled.DocEntry, invoice.Key);
+        await _core.CloseQuietlyAsync(cancelled.RequestKey, SapRequestStatus.Succeeded, docEntry: cancelled.DocEntry,
+            error: $"{message} ({failure.Message})");
+
+        try
+        {
+            // O rollback não desfaz o rastreador: descarta tudo e grava só o aviso, relendo o documento.
+            db.Context.ChangeTracker.Clear();
+            var reloaded = await db.Context.PurchaseInvoices.FirstAsync(i => i.Key == invoice.Key);
+            PurchaseInvoiceSapTracking.SetPending(reloaded, message, clock.GetLocalNow().DateTime);
+            await db.SaveChangesAsync();
+        }
+        catch (Exception e)
+        {
+            logger.LogError(e, "Não foi possível gravar o aviso de nota cancelada no documento {Key}.", invoice.Key);
+        }
+        finally
+        {
+            db.Context.ChangeTracker.Clear();
+        }
+    }
+
+    /// <summary>
+    /// Excluir o documento Pendente: sem ciclo aberto, nada (nenhuma leitura no SAP). Com ciclo: escrita bloqueada recusa;
+    /// a sonda da tentativa anterior decide — nota viva → <see cref="LiveNoteOnDeleteMessage"/>; pedido incerto ainda
+    /// dentro do tempo mínimo → <see cref="UnconfirmedMessage"/>; esboço aberto → apagado pela exclusão guardada (pedido
+    /// <c>DeleteDraft</c> com a referência do ciclo; virou nota antes/depois do DELETE → <see cref="LiveNoteOnDeleteMessage"/>).
+    /// </summary>
+    public async Task DeleteLeftoverDraftAsync(PurchaseInvoice invoice, string userName)
+    {
+        if (await log.LastOpenCreateAsync(invoice.Key, RequestType) is null)
+            return;
+
+        if (options.WriteBlockReason is { } blocked)
+            throw new DefaultException(blocked);
+
+        if (await ProbePreviousAttemptAsync(invoice) is not { } attempt)
+            return;
+        if (attempt.LiveNote is not null)
+            throw new DefaultException(LiveNoteOnDeleteMessage);
+
+        // Efetivação (ou criação sem esboço) incerta e recente: pode estar acontecendo agora; nada é apagado.
+        var conversion = await log.LastOfReferenceAsync(invoice.Key, SapRequestOperation.ConvertDraft, RequestType,
+            attempt.Create.Reference);
+        if (conversion is { Status: SapRequestStatus.Pending or SapRequestStatus.Unknown }
+            && !SapSalesInvoiceDraftService.HasSettled(conversion, clock))
+            throw new DefaultException(UnconfirmedMessage);
+        if (attempt.DraftState != SapDraftState.Open
+            && attempt.Create.Status is SapRequestStatus.Pending or SapRequestStatus.Unknown
+            && !SapSalesInvoiceDraftService.HasSettled(attempt.Create, clock))
+            throw new DefaultException(UnconfirmedMessage);
+
+        if (attempt is not { DraftState: SapDraftState.Open, DraftEntry: { } draftEntry })
+            return;
+
+        var reference = attempt.Create.Reference;
+        var deleteKey = await log.OpenAsync(invoice.Key, SapRequestOperation.DeleteDraft, reference, userName, RequestType);
+        string? notDeleted;
+        try
+        {
+            notDeleted = await DiscardDraftAsync(TargetOf(invoice), draftEntry, reference, userName);
+        }
+        catch (DefaultException e) when (e.Message == UnconfirmedMessage)
+        {
+            // O esboço virou nota (ou não deu para conferir): o ciclo segue aberto; nota viva → a recusa dela.
+            await _core.CloseQuietlyAsync(deleteKey, SapRequestStatus.Unknown, draftEntry, error: UnconfirmedMessage);
+            if (await ProbePreviousAttemptAsync(invoice) is { LiveNote: not null })
+                throw new DefaultException(LiveNoteOnDeleteMessage);
+            throw;
+        }
+        catch
+        {
+            await _core.CloseQuietlyAsync(deleteKey, SapRequestStatus.Unknown, draftEntry, error: UnconfirmedMessage);
+            throw;
+        }
+
+        if (notDeleted is not null)
+        {
+            await _core.CloseQuietlyAsync(deleteKey, SapRequestStatus.Failed, draftEntry, error: notDeleted);
+            throw new DefaultException(string.Format(DraftNotDeletedMessage, notDeleted));
+        }
+
+        await _core.CloseQuietlyAsync(deleteKey, SapRequestStatus.Succeeded, draftEntry);
     }
 
     // ---------- criação, duplicidade, exclusão ----------

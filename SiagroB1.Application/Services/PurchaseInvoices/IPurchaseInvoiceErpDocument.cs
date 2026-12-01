@@ -37,6 +37,22 @@ public interface IPurchaseInvoiceErpDocument
     /// estava lançada no ERP (o Confirmar troca então a exceção crua pela mensagem de "lançada, mas não gravada").
     /// </summary>
     Task<bool> PostNotSavedAsync(PurchaseInvoice invoice, Exception failure);
+
+    /// <summary>
+    /// Cancela a nota de entrada do documento no ERP (invoice.SapDocEntry). Só fala com o ERP: quem limpa o documento é o
+    /// chamador. Estornar e Cancelar chamam por ÚLTIMO, depois de todas as regras do Siagro e dentro da transação: a nota
+    /// cancelada não volta. Recusa com <c>DefaultException</c> (a nota continua viva).
+    /// </summary>
+    Task CancelAsync(PurchaseInvoice invoice, string userName);
+
+    /// <summary>
+    /// A gravação do Siagro falhou DEPOIS de <see cref="CancelAsync"/> ter cancelado a nota (o chamador já fez o rollback).
+    /// Deixa o rastro (pedido e aviso no documento) para a próxima tentativa ou a sincronização concluírem. Nunca lança.
+    /// </summary>
+    Task CancelNotSavedAsync(PurchaseInvoice invoice, Exception failure);
+
+    /// <summary>Exclusão do documento Pendente: apaga o esboço aberto que uma tentativa deixou; nota viva recusa.</summary>
+    Task DeleteLeftoverDraftAsync(PurchaseInvoice invoice, string userName);
 }
 
 /// <summary>Sem ERP (STANDALONE): sem trava, nada lança, nada a fazer.</summary>
@@ -54,4 +70,10 @@ public sealed class NullPurchaseInvoiceErpDocument : IPurchaseInvoiceErpDocument
     public Task PostSavedAsync(PurchaseInvoice invoice) => Task.CompletedTask;
 
     public Task<bool> PostNotSavedAsync(PurchaseInvoice invoice, Exception failure) => Task.FromResult(false);
+
+    public Task CancelAsync(PurchaseInvoice invoice, string userName) => Task.CompletedTask;
+
+    public Task CancelNotSavedAsync(PurchaseInvoice invoice, Exception failure) => Task.CompletedTask;
+
+    public Task DeleteLeftoverDraftAsync(PurchaseInvoice invoice, string userName) => Task.CompletedTask;
 }

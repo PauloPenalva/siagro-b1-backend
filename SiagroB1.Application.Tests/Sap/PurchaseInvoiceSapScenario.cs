@@ -111,8 +111,26 @@ internal sealed class PurchaseInvoiceSapScenario
         await scenario.SapDb.SaveChangesAsync();
 
         scenario.ProgramPosting();
+        scenario.ProgramCancellation();
         return scenario;
     }
+
+    /// <summary>
+    /// O cancelamento no SAP como no SAP de teste (spec §4.1 item 6): a nota passa a <c>CANCELED = 'Y'</c> e nasce outra
+    /// linha em OPCH, o estorno (<c>'C'</c>, draftKey nulo, mesmo número e série).
+    /// </summary>
+    public void ProgramCancellation() => Sap.AfterCancelPurchaseInvoice = docEntry =>
+    {
+        var note = SapDb.SapPurchaseInvoices.Single(n => n.DocEntry == docEntry);
+        note.Canceled = "Y";
+        SapDb.SapPurchaseInvoices.Add(new SapPurchaseInvoice
+        {
+            DocEntry = docEntry + 50000, DocNum = note.DocNum + 50000, DocDate = note.DocDate, CardCode = note.CardCode,
+            Canceled = "C", Serial = note.Serial, SeriesStr = note.SeriesStr, Model = note.Model, DraftKey = null,
+            DocTotal = note.DocTotal,
+        });
+        SapDb.SaveChanges();
+    };
 
     /// <summary>O serviço do lançamento, com o leitor do banco do SAP (ou um de teste).</summary>
     public SapPurchaseInvoicePostService Service(SapPurchaseInvoiceReader? reader = null,
@@ -125,6 +143,51 @@ internal sealed class PurchaseInvoiceSapScenario
     public Task ConfirmAsync(IPurchaseInvoiceErpDocument? erp = null) =>
         TaxTestServices.PurchaseConfirm(Db, Erp, PurchaseNfeTestSeed.Partners(), erpDocument: erp ?? Service(),
             confirmDb: Counting).ExecuteAsync(Key, "tester");
+
+    /// <summary>Estornar pelo serviço de sempre, com a porta do ERP (a SAP por padrão) e a unidade que conta as transações.</summary>
+    public Task ReverseAsync(IPurchaseInvoiceErpDocument? erp = null, bool sapAlreadyCancelled = false,
+        SiagroB1.Application.Services.Accounting.Postings.IAccountingPostingService? accounting = null, IUnitOfWork? db = null)
+    {
+        var unit = db ?? Counting;
+        return new PurchaseInvoicesReverseConfirmService(unit, OtherPurchaseTitles(unit), accounting: accounting,
+            erp: erp ?? Service()).ExecuteAsync(Key, "tester", sapAlreadyCancelled);
+    }
+
+    /// <summary>Cancelar o documento pelo serviço de sempre, com a porta do ERP (a SAP por padrão).</summary>
+    public Task CancelAsync(IPurchaseInvoiceErpDocument? erp = null,
+        SiagroB1.Application.Services.Accounting.Postings.IAccountingPostingService? accounting = null, IUnitOfWork? db = null)
+    {
+        var unit = db ?? Counting;
+        return new PurchaseInvoicesCancelService(unit, OtherPurchaseTitles(unit), accounting: accounting,
+            erp: erp ?? Service()).ExecuteAsync(Key, "tester");
+    }
+
+    /// <summary>Excluir o documento pelo serviço de sempre, com a porta do ERP (a SAP por padrão).</summary>
+    public Task DeleteAsync(IPurchaseInvoiceErpDocument? erp = null) =>
+        new PurchaseInvoicesDeleteService(Counting, erp ?? Service()).ExecuteAsync(Key, "tester");
+
+    private static SiagroB1.Application.Services.Financials.FinancialDocumentsOtherPurchaseService OtherPurchaseTitles(
+        IUnitOfWork db) =>
+        FinancialDocumentTestServices.OtherPurchase(db, null, "SAPB1", new FakeBusinessPartnerService());
+
+    /// <summary>
+    /// A próxima confirmação cria o esboço <paramref name="draftEntry"/>, que vira a nota <paramref name="docEntry"/>
+    /// (número <paramref name="number"/>). A nota da tentativa anterior deixa de ser achada pela referência nova (o SAP
+    /// real filtra pelo <c>Comments</c>).
+    /// </summary>
+    public void ProgramNextPosting(int draftEntry, int docEntry, int docNum, int number = 992115)
+    {
+        Sap.PurchaseInvoiceByReference = null;
+        Sap.NextDraft = new SapDocumentResult(draftEntry, null, 1500m, null, null,
+            [new SapDocumentLineResult("1102-F01", "1102", 1500m)]);
+        Sap.PurchaseInvoiceAfterConvert = new SapDocumentResult(docEntry, docNum, 1500m, number, Series, []);
+        Sap.BeforeConvert = draft =>
+        {
+            AddNote(docEntry, docNum, draftKey: draft, number: number);
+            AddLine(docEntry, 0, "TRIGO", 1500m);
+            SapDb.SaveChanges();
+        };
+    }
 
     public async Task<PurchaseInvoice> LoadAsync()
     {

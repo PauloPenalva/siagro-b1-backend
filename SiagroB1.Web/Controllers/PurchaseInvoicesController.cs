@@ -136,7 +136,7 @@ public class PurchaseInvoicesController(
     {
         try
         {
-            await deleteService.ExecuteAsync(key);
+            await deleteService.ExecuteAsync(key, User.Identity?.Name ?? "Unknown");
         }
         catch (NotFoundException)
         {
