@@ -95,6 +95,9 @@ public static class ServiceCollectionExtensions
         services.AddScoped<IPaymentConditionLookup, Application.Services.PaymentConditions.LocalPaymentConditionLookup>();
         // Sem ERP: o documento de saída não tem esboço de nota em lugar nenhum (GAC-1226 parte B).
         services.AddScoped<Application.Services.SalesInvoices.ISalesInvoiceErpDraft, Application.Services.SalesInvoices.NullSalesInvoiceErpDraft>();
+        // Sem ERP: a nota que o cliente emitiu para a devolução só fica no Siagro (GAC-1226 §6.4).
+        services.AddScoped<Application.Services.SalesInvoices.ISalesReturnErpTaxDocument, Application.Services.SalesInvoices.NullSalesReturnErpTaxDocument>();
+        services.AddScoped<Application.Services.SalesInvoices.SalesReturnInformTaxDocumentService>();
         // "Transmitir NF-e": o Siagro assina e envia à SEFAZ (GAC-1226 parte B; em SAPB1, efetiva o esboço no SAP).
         services.AddScoped<Application.Services.Nfe.ISalesInvoiceNfeIssuer, Application.Services.Nfe.SefazSalesInvoiceNfeIssuer>();
         // "Cancelar NF-e": o Siagro envia o evento à SEFAZ (GAC-1226; em SAPB1, pelo TaxPlus — ver AddSapFiscalAddon).

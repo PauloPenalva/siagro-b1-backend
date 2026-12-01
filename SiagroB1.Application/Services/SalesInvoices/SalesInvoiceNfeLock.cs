@@ -182,6 +182,12 @@ public static class SalesInvoiceNfeLock
         // A marca da devolução própria nasce no Devolver e nunca muda pela API.
         entry.Property(nameof(SalesInvoice.IsNfeReturn)).CurrentValue = entry.OriginalValues[nameof(SalesInvoice.IsNfeReturn)];
 
+        // A nota informada do cliente só muda pelas ações Informar/Remover nota (GAC-1226 §6.4), nunca pelo corpo.
+        entry.Property(nameof(SalesInvoice.TaxDocumentIssuedByThirdParty)).CurrentValue =
+            entry.OriginalValues[nameof(SalesInvoice.TaxDocumentIssuedByThirdParty)];
+        entry.Property(nameof(SalesInvoice.TaxDocumentIssueDate)).CurrentValue =
+            entry.OriginalValues[nameof(SalesInvoice.TaxDocumentIssueDate)];
+
         // O vínculo com a recusa de carga nasce na recusa e nunca muda pela API.
         entry.Property(nameof(SalesInvoice.ShipmentLoadRefusalKey)).CurrentValue =
             entry.OriginalValues[nameof(SalesInvoice.ShipmentLoadRefusalKey)];
@@ -208,6 +214,8 @@ public static class SalesInvoiceNfeLock
         invoice.NfeCancelledAt = null;
         invoice.NfeCancellationReason = null;
         invoice.NfeCancellationError = null;
+        invoice.TaxDocumentIssuedByThirdParty = false;
+        invoice.TaxDocumentIssueDate = null;
         invoice.ShipmentLoadRefusalKey = null;
         invoice.RefusalStorageTransactionKey = null;
         invoice.SapDocEntry = null;

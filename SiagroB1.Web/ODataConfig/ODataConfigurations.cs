@@ -782,6 +782,19 @@ public static class ODataConfigurations
         salesInvoicesCreateNfeReturn.Parameter<string>("Reason");
         salesInvoicesCreateNfeReturn.Returns<Guid>();
 
+        // Informar/remover a nota que o cliente emitiu para a devolução (GAC-1226 §6.4).
+        var salesReturnsInformTaxDocument = modelBuilder.Action("SalesReturnsInformTaxDocument");
+        salesReturnsInformTaxDocument.Parameter<Guid>("Key");
+        salesReturnsInformTaxDocument.Parameter<string>("Number");
+        salesReturnsInformTaxDocument.Parameter<string>("Series");
+        salesReturnsInformTaxDocument.Parameter<string>("AccessKey");
+        salesReturnsInformTaxDocument.Parameter<DateTime>("IssueDate");
+        salesReturnsInformTaxDocument.Returns<NfeIssueOutcomeDto>();
+
+        var salesReturnsRemoveTaxDocument = modelBuilder.Action("SalesReturnsRemoveTaxDocument");
+        salesReturnsRemoveTaxDocument.Parameter<Guid>("Key");
+        salesReturnsRemoveTaxDocument.Returns<NfeIssueOutcomeDto>();
+
         // Complemento de ICMS (spec 2026-10-18 S2): cria o complemento Pendente a partir da venda autorizada.
         // IcmsBases/IcmsValues em double, paralelos a OriginItemKeys, pelo mesmo motivo das Quantities acima.
         var salesInvoicesCreateIcmsComplement = modelBuilder.Action("SalesInvoicesCreateIcmsComplement");

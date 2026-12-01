@@ -398,4 +398,47 @@ public class SalesReturnIssueFromConfirmedTests
         Assert.Equal(InvoiceStatus.Cancelled, (await ReturnAsync(s.Sale.Db, created.Key)).InvoiceStatus);
         Assert.Equal(beforeConfirm, await CancelSnapshotAsync(s, created.Key));
     }
+
+    /// <summary>GAC-1226 §6.4: com a nota do cliente informada a NF-e própria não sai; nada vai à SEFAZ.</summary>
+    [Fact]
+    public async Task Issuing_a_return_with_the_customer_note_informed_is_refused_before_the_sefaz()
+    {
+        var s = await NfeReturnTestSeed.SeedAsync();
+        var created = await NfeReturnTestSeed.CreateReturnAsync(s, 10000m);
+        await NfeLoadRefusalTestSeed.ConfirmService(s.Sale.Db).ExecuteAsync(created.Key, "tester");
+        var invoice = await s.Sale.Db.Context.SalesInvoices.SingleAsync(i => i.Key == created.Key);
+        invoice.TaxDocumentIssuedByThirdParty = true;
+        await s.Sale.Db.SaveChangesAsync();
+        var sefaz = AuthorizingSefaz();
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => Issue(s.Sale.Db, sefaz).ExecuteAsync(created.Key, "tester"));
+
+        Assert.Equal("Esta devolução já tem a nota do cliente informada.", ex.Message);
+        Assert.Equal(NfeStatus.None, (await ReturnAsync(s.Sale.Db, created.Key)).NfeStatus);
+        Assert.Single(sefaz.AuthorizeResponses);
+    }
+
+    /// <summary>GAC-1226 §6.4: estornar a devolução com nota informada exige remover a nota antes.</summary>
+    [Fact]
+    public async Task Reverse_confirm_of_a_return_with_the_customer_note_informed_is_refused()
+    {
+        var s = await NfeReturnTestSeed.SeedAsync();
+        var created = await NfeReturnTestSeed.CreateReturnAsync(s, 10000m);
+        await NfeLoadRefusalTestSeed.ConfirmService(s.Sale.Db).ExecuteAsync(created.Key, "tester");
+        var invoice = await s.Sale.Db.Context.SalesInvoices.SingleAsync(i => i.Key == created.Key);
+        invoice.TaxDocumentIssuedByThirdParty = true;
+        await s.Sale.Db.SaveChangesAsync();
+        var db = s.Sale.Db;
+        var reverse = new SalesInvoicesReverseConfirmService(db,
+            new Services.SalesContracts.SalesContractsAllocationDeleteForInvoiceService(db),
+            new Services.ShipmentReleases.ShipmentReleasesRecalculateShippedService(db.Context),
+            new ShipmentLoadsBalanceHookService(db.Context, new ShipmentLoadsMovementLogService(db.Context)),
+            new ShipmentLoadsClosureHookService(db.Context, new ShipmentLoadsChangeLogService(db.Context)),
+            new FakeStringLocalizer<Commons.Resources.Resource>());
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => reverse.ExecuteAsync(created.Key, "tester"));
+
+        Assert.Equal("Remova a nota informada antes de estornar a devolução.", ex.Message);
+        Assert.Equal(InvoiceStatus.Confirmed, (await ReturnAsync(db, created.Key)).InvoiceStatus);
+    }
 }

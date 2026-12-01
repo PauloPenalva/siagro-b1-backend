@@ -70,6 +70,10 @@ public class SalesInvoicesNfeIssueService(
             return;
         }
 
+        // A devolução tem no máximo uma nota: com a do cliente informada, a NF-e própria não sai (GAC-1226 §6.4).
+        if (invoice.TaxDocumentIssuedByThirdParty)
+            throw new DefaultException(SalesReturnInformTaxDocumentService.AlreadyInformedMessage);
+
         if (invoice.InvoiceStatus is not (InvoiceStatus.Pending or InvoiceStatus.Confirmed))
             throw new DefaultException("Só devolução Pendente ou Confirmada pode ter a NF-e transmitida.");
     }

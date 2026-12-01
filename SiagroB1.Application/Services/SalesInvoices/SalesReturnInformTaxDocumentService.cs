@@ -1,0 +1,158 @@
+using Microsoft.EntityFrameworkCore;
+using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
+using SiagroB1.Domain.Exceptions;
+using SiagroB1.Domain.Interfaces;
+using SiagroB1.Infra;
+
+namespace SiagroB1.Application.Services.SalesInvoices;
+
+/// <summary>
+/// "Informar Nota Fiscal" na devolução de venda (GAC-1226, spec 2026-11-30 §6.4): quando o CLIENTE emite a nota da
+/// devolução, o usuário digita número, série, chave e data. A nota informada não movimenta saldo (a confirmação já
+/// movimentou) e exclui a NF-e própria: uma devolução tem no máximo uma nota.
+/// </summary>
+public class SalesReturnInformTaxDocumentService(
+    IUnitOfWork db, ISalesReturnErpTaxDocument erp, IBusinessPartnerService partners, TimeProvider? clock = null)
+{
+    public const string NotTrackedMessage = "Este documento não é uma devolução com nota a informar.";
+    public const string NotConfirmedMessage = "Confirme a devolução antes de informar a nota.";
+    public const string IssuedMessage = "Esta devolução já tem NF-e emitida.";
+    public const string ProcessingMessage = "A NF-e desta devolução está em processamento.";
+    public const string AlreadyInformedMessage = "Esta devolução já tem a nota do cliente informada.";
+    public const string KeyLengthMessage = "A chave de acesso deve ter 44 dígitos.";
+    public const string CheckDigitMessage = "Chave de acesso inválida: dígito verificador não confere.";
+    public const string ModelMessage = "A chave de acesso não é de uma NF-e (modelo 55).";
+    public const string NumberSeriesMessage = "O número e a série informados não conferem com a chave de acesso.";
+    public const string IssuerMessage = "A chave de acesso não é de uma nota emitida pelo cliente desta devolução.";
+    public const string IssueDateMessage = "Data de emissão inválida.";
+    public const string RemovalNotAllowedMessage = "A nota informada não pode ser removida: cancele a nota de crédito no SAP.";
+    public const string NothingToRemoveMessage = "Esta devolução não tem nota informada.";
+
+    public async Task<SalesInvoice> InformAsync(InformTaxDocumentRequest request, string userName)
+    {
+        var invoice = await db.Context.SalesInvoices.FirstOrDefaultAsync(i => i.Key == request.SalesInvoiceKey)
+            ?? throw new NotFoundException("Documento de saída não encontrado.");
+
+        EnsureCanInform(invoice);
+
+        // Espaços e pontos da chave colada da tela do SEFAZ não contam; qualquer outro caractere não é dígito.
+        var typed = new string((request.AccessKey ?? string.Empty).Where(c => !char.IsWhiteSpace(c) && c != '.').ToArray());
+        if (typed.Length != NfeAccessKey.Length || !typed.All(char.IsAsciiDigit))
+            throw new DefaultException(KeyLengthMessage);
+        var accessKey = typed;
+        if (!NfeAccessKey.HasValidCheckDigit(accessKey))
+            throw new DefaultException(CheckDigitMessage);
+        if (NfeAccessKey.Model(accessKey) != "55")
+            throw new DefaultException(ModelMessage);
+
+        if (!int.TryParse(request.Number?.Trim(), out var number) || !int.TryParse(request.Series?.Trim(), out var series)
+            || number != NfeAccessKey.Number(accessKey) || series != NfeAccessKey.Series(accessKey))
+            throw new DefaultException(NumberSeriesMessage);
+
+        await EnsureIssuerIsCustomerAsync(invoice, accessKey);
+        await EnsureIssueDateAsync(invoice, request.IssueDate);
+        await EnsureKeyNotUsedAsync(invoice, accessKey);
+
+        var normalized = request with { Number = request.Number!.Trim(), Series = request.Series!.Trim(), AccessKey = accessKey };
+
+        // Antes de gravar: se o ERP recusar, nada muda no Siagro.
+        await erp.RegisterAsync(invoice, normalized, userName);
+
+        invoice.TaxDocumentNumber = normalized.Number;
+        invoice.TaxDocumentSeries = normalized.Series;
+        invoice.ChaveNFe = accessKey;
+        invoice.TaxDocumentIssueDate = request.IssueDate;
+        invoice.TaxDocumentIssuedByThirdParty = true;
+        await db.SaveChangesAsync();
+
+        return invoice;
+    }
+
+    public async Task<SalesInvoice> RemoveAsync(Guid salesInvoiceKey, string userName)
+    {
+        var invoice = await db.Context.SalesInvoices.FirstOrDefaultAsync(i => i.Key == salesInvoiceKey)
+            ?? throw new NotFoundException("Documento de saída não encontrado.");
+
+        if (SalesReturnTaxDocument.StateOf(invoice) != SalesReturnTaxDocumentState.Informed)
+            throw new DefaultException(NothingToRemoveMessage);
+
+        if (!erp.AllowsRemoval)
+            throw new DefaultException(RemovalNotAllowedMessage);
+
+        invoice.TaxDocumentNumber = null;
+        invoice.TaxDocumentSeries = null;
+        invoice.ChaveNFe = null;
+        invoice.TaxDocumentIssueDate = null;
+        invoice.TaxDocumentIssuedByThirdParty = false;
+        await db.SaveChangesAsync();
+
+        return invoice;
+    }
+
+    private static void EnsureCanInform(SalesInvoice invoice)
+    {
+        switch (SalesReturnTaxDocument.StateOf(invoice))
+        {
+            case SalesReturnTaxDocumentState.NotTracked:
+                throw new DefaultException(NotTrackedMessage);
+            case SalesReturnTaxDocumentState.Informed:
+                throw new DefaultException(AlreadyInformedMessage);
+            case SalesReturnTaxDocumentState.Issued:
+                throw new DefaultException(IssuedMessage);
+            case SalesReturnTaxDocumentState.Processing:
+                throw new DefaultException(ProcessingMessage);
+        }
+
+        if (invoice.InvoiceStatus != InvoiceStatus.Confirmed)
+            throw new DefaultException(NotConfirmedMessage);
+    }
+
+    /// <summary>
+    /// CNPJ emitente (posições 7-20) igual ao do cliente. O cadastro vem de <see cref="IBusinessPartnerService"/>, que
+    /// serve os dois modos (tabela local ou banco do SAP). Sem CNPJ no cadastro (CPF, vazio, estrangeiro): não confere.
+    /// </summary>
+    private async Task EnsureIssuerIsCustomerAsync(SalesInvoice invoice, string accessKey)
+    {
+        if (string.IsNullOrWhiteSpace(invoice.CardCode)) return;
+
+        var partner = await partners.GetByIdAsync(invoice.CardCode);
+        var taxId = new string((partner?.TaxId ?? string.Empty).Where(char.IsAsciiDigit).ToArray());
+        if (taxId.Length != 14) return;
+
+        if (taxId != NfeAccessKey.IssuerTaxId(accessKey))
+            throw new DefaultException(IssuerMessage);
+    }
+
+    private async Task EnsureIssueDateAsync(SalesInvoice invoice, DateTime issueDate)
+    {
+        var now = (clock ?? TimeProvider.System).GetUtcNow();
+        var today = TimeZoneInfo.ConvertTime(now, NfeIssueInputAssembler.BrasiliaZone).Date;
+        if (issueDate.Date > today)
+            throw new DefaultException(IssueDateMessage);
+
+        if (invoice.SalesInvoiceOriginKey is { } originKey)
+        {
+            var originDate = await db.Context.SalesInvoices.AsNoTracking()
+                .Where(i => i.Key == originKey).Select(i => i.InvoiceDate).FirstOrDefaultAsync();
+            if (originDate is { } sale && issueDate.Date < sale.Date)
+                throw new DefaultException(IssueDateMessage);
+        }
+    }
+
+    private async Task EnsureKeyNotUsedAsync(SalesInvoice invoice, string accessKey)
+    {
+        var sale = await db.Context.SalesInvoices.AsNoTracking()
+            .Where(i => i.ChaveNFe == accessKey && i.Key != invoice.Key && i.InvoiceStatus != InvoiceStatus.Cancelled)
+            .Select(i => new { i.InvoiceNumber }).FirstOrDefaultAsync();
+        if (sale is not null)
+            throw new DefaultException($"Esta chave de acesso já está em outro documento ({sale.InvoiceNumber}).");
+
+        var purchase = await db.Context.PurchaseInvoices.AsNoTracking()
+            .Where(i => i.ChaveNFe == accessKey && i.InvoiceStatus != InvoiceStatus.Cancelled)
+            .Select(i => new { i.InvoiceNumber }).FirstOrDefaultAsync();
+        if (purchase is not null)
+            throw new DefaultException($"Esta chave de acesso já está em outro documento ({purchase.InvoiceNumber}).");
+    }
+}

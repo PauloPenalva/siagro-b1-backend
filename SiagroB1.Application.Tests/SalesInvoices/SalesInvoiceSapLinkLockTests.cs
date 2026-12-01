@@ -154,4 +154,58 @@ public class SalesInvoiceSapLinkLockTests
 
         Assert.Equal(131416, entry.Property(nameof(SalesInvoice.SapDraftEntry)).CurrentValue);
     }
+
+    [Fact]
+    public void Creation_never_keeps_the_informed_customer_note_from_the_body()
+    {
+        var invoice = new SalesInvoice
+        {
+            CardCode = "C1", TaxDocumentIssuedByThirdParty = true, TaxDocumentIssueDate = new DateTime(2026, 11, 10),
+        };
+
+        SalesInvoiceNfeLock.ResetIssuanceFields(invoice);
+
+        Assert.False(invoice.TaxDocumentIssuedByThirdParty);
+        Assert.Null(invoice.TaxDocumentIssueDate);
+    }
+
+    [Fact]
+    public async Task Patch_cannot_change_the_informed_customer_note_fields()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var issued = new DateTime(2026, 11, 10);
+        var invoice = new SalesInvoice
+        {
+            Key = Guid.NewGuid(), CardCode = "C1", BranchCode = "01", InvoiceStatus = InvoiceStatus.Confirmed,
+            IsNfeReturn = true, TaxDocumentIssuedByThirdParty = true, TaxDocumentIssueDate = issued,
+        };
+        db.Context.SalesInvoices.Add(invoice);
+        await db.SaveChangesAsync();
+
+        invoice.TaxDocumentIssuedByThirdParty = false;
+        invoice.TaxDocumentIssueDate = new DateTime(2026, 1, 1);
+        SalesInvoiceNfeLock.RestoreIssuanceFields(db.Context.Entry(invoice));
+
+        Assert.True(invoice.TaxDocumentIssuedByThirdParty);
+        Assert.Equal(issued, invoice.TaxDocumentIssueDate);
+    }
+
+    [Fact]
+    public async Task Patch_cannot_inform_a_note_on_a_return_without_one()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var invoice = new SalesInvoice
+        {
+            Key = Guid.NewGuid(), CardCode = "C1", BranchCode = "01", InvoiceStatus = InvoiceStatus.Confirmed, IsNfeReturn = true,
+        };
+        db.Context.SalesInvoices.Add(invoice);
+        await db.SaveChangesAsync();
+
+        invoice.TaxDocumentIssuedByThirdParty = true;
+        invoice.TaxDocumentIssueDate = new DateTime(2026, 11, 10);
+        SalesInvoiceNfeLock.RestoreIssuanceFields(db.Context.Entry(invoice));
+
+        Assert.False(invoice.TaxDocumentIssuedByThirdParty);
+        Assert.Null(invoice.TaxDocumentIssueDate);
+    }
 }

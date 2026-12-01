@@ -1,4 +1,4 @@
-﻿using SiagroB1.Application.Services.StorageInvoices;
+using SiagroB1.Application.Services.StorageInvoices;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
 using SiagroB1.Application.Services.PurchaseContracts;
@@ -253,6 +253,8 @@ public class SalesInvoicesReverseConfirmService(
     public const string OwnReturnEmittedMessage =
         "A devolução com NF-e não pode ser estornada: ela só sai pelo cancelamento da NF-e (botão Cancelar do documento).";
 
+    public const string InformedNoteMessage = "Remova a nota informada antes de estornar a devolução.";
+
     public const string RefusalReturnPendingMessage =
         "A devolução da recusa de carga com a nota pendente não pode ser estornada.";
 
@@ -267,7 +269,9 @@ public class SalesInvoicesReverseConfirmService(
         if (invoice.NfeStatus is NfeStatus.Processing or NfeStatus.Authorized or NfeStatus.Cancelled)
             throw new DefaultException(OwnReturnEmittedMessage);
 
-        // Nota informada (emitida pelo cliente): a recusa do estorno entra aqui.
+        // Nota informada (emitida pelo cliente): remover a nota primeiro (GAC-1226 §6.4).
+        if (invoice.TaxDocumentIssuedByThirdParty)
+            throw new DefaultException(InformedNoteMessage);
 
         if (invoice.ShipmentLoadRefusalKey is not null || invoice.ShipmentLoadKey is not null)
             throw new DefaultException(RefusalReturnPendingMessage);

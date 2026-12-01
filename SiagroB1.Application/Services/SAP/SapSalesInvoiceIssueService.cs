@@ -163,6 +163,10 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
 
     private async Task EnsurePreconditionsAsync(SalesInvoice invoice)
     {
+        // Devolução com a nota do cliente informada não transmite NF-e própria (GAC-1226 §6.4); antes de qualquer chamada.
+        if (invoice.TaxDocumentIssuedByThirdParty)
+            throw new DefaultException(SiagroB1.Application.Services.SalesInvoices.SalesReturnInformTaxDocumentService.AlreadyInformedMessage);
+
         if (!gate.IsSapB1 || !await gate.IsActiveAsync(invoice.BranchCode))
             throw new DefaultException($"A filial {invoice.BranchCode} não emite NF-e pelo Siagro.");
 
