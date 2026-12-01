@@ -151,6 +151,25 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("ORDER BY", sql);
     }
 
+    /// <summary>
+    /// Task 9: os candidatos da limpeza de órfãos incluem o pedido da nota de entrada, e o "esboço atual de algum
+    /// documento" é conferido na tabela do tipo (PURCHASE_INVOICES para ele, SALES_INVOICES para os de saída).
+    /// </summary>
+    [Fact]
+    public void Orphan_draft_candidates_translate_with_the_current_draft_checked_per_document_table()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapDraftOrphanCleaner.CandidatesQuery(db, new DateTime(2026, 12, 1, 9, 0, 0)).ToQueryString();
+
+        Assert.Contains("[SAP_DOCUMENT_REQUESTS]", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("[PURCHASE_INVOICES]", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("[SALES_INVOICES]", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("[SapDraftEntry]", sql);
+        Assert.Contains("NOT EXISTS", sql);
+        Assert.Contains("ORDER BY", sql);
+    }
+
     [Fact]
     public void Last_request_of_a_reference_translates()
     {
