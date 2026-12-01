@@ -244,3 +244,31 @@ Frontend (Documento de Entrada, só em SAPB1)
   lançar duas vezes.
 - Nota do produtor (contra-nota) e o vínculo "REF. A NF … REF. A VF …" que a Yokotobi escreve no comentário da
   remessa: não reproduzido; o comentário leva só a referência do Siagro.
+
+## 11. O que mudou na execução e o que foi verificado no SAP real (01/12/2026)
+
+Decisões tomadas durante a execução (prevalecem sobre o texto acima onde divergirem):
+- **Esboço que sobrou de tentativa anterior nunca é efetivado** (o §6.2 dizia "achou só o esboço aberto → efetiva"): é sempre apagado com a guarda (procura a nota por referência e por `draftKey` antes e depois do DELETE) e recriado do documento atual, porque o documento é editável enquanto Pendente e a nota no SAP é irreversível.
+- **Nota adotada é conferida** por número, série, fornecedor, chave de acesso e linha a linha (item, quantidade com tolerância de 0,005, total com R$ 0,01), e não pode estar vinculada a outro documento.
+- **A sincronização e o "Atualizar situação" só adotam**, nunca lançam nota nova; a sincronização só estorna se o documento ainda aponta a nota que ela viu cancelada.
+- **Cancelar ou Excluir um documento Pendente com nota viva de tentativa anterior é recusado.**
+- **Com tentativa em aberto** (nota viva, esboço aberto ou pedido incerto recente), emissor, tipo, modelo e filial do documento Pendente não podem ser alterados.
+- **Validador da chave:** o da compra (`SupplierNfeKeyGuard`, aceita CPF de produtor), não o da fatia 2.
+- **CST do ICMS:** o SAP devolve "<origem>.<CST>" ("0.51"); o Siagro grava o CST com dois dígitos e a origem em `GoodsOrigin`, como nos demais fluxos. Texto ou número lido do SAP que não caiba na coluna fica vazio e o documento confirma com aviso.
+- **Natureza da linha em SAPB1:** as telas de Incluir/Editar passaram a oferecer a natureza (utilizações do SAP) para o tipo acompanhado; o Detalhe dá acesso só de leitura aos tributos da linha. O servidor grava o nome da utilização.
+- **Limpeza de esboços órfãos:** toma a trava do documento; apaga, depois de 15 minutos, também o esboço do Siagro cujo comentário ou fornecedor foi editado no SAP, desde que a conferência pelo `draftKey` esteja disponível.
+
+Verificado no navegador contra `SBO_YOKOTOBI_YJ_TST` (evidências em `integracao nfe sap\teste-2026-12-01-entrada-terceiro-sapb1\`):
+- Compra p/ revenda (utilização 47): DE000014 → OPCH 139126; CFOP 1102, CST 51, origem 0, código de imposto 1102-F01.
+- Remessa de compra (56): DE000015 → OPCH 139127, total zero no SAP aceito; CFOP 1117.
+- Estornar (139126 cancelada), editar para 120 KG e confirmar de novo: nota nova 139129, total 150,00; Cancelar documento confirmado (139129 cancelada).
+- Duplicidade: mesma nota já lançada → recusa citando a nota, sem chamada ao SAP.
+- Recusas antes do SAP: dígito verificador, unidade diferente da de estoque, frete na linha.
+- Filial desligada: confirma como antes, sem nota.
+- Adoção: DE000008 e DE000009, que tinham ficado Pendentes com as notas 139124 e 139125 vivas, foram confirmados pela sincronização adotando as notas, sem criar outra.
+- Nota cancelada direto no SAP (139127): a sincronização devolveu o DE000015 a Pendente com o aviso; confirmar de novo criou nota nova (139132), depois estornada.
+- Regressão em STANDALONE (cópia da CEAGUI): nenhum elemento do SAP, textos antigos, nenhuma chamada nova, fluxo de confirmar/estornar/cancelar inalterado.
+
+Não exercitado no SAP real: adoção pelo Confirmar do usuário (a sincronização adotou antes); SAP recusando o cancelamento (título pago, período fechado); SAP sem resposta; nota com várias linhas e nota mista (56 + 47); faixa de erro técnico na tela.
+
+Para a implantação: a chave que liga é a mesma da venda (filial já ligada passa a lançar entrada no primeiro Confirmar depois do deploy); Pendentes cuja nota já foi digitada no SAP ficam inconfirmáveis (confirmar antes do deploy); o Fiscal não pode corrigir cancelando e redigitando a nota no SAP; a rodada da compra só roda com a sincronização ligada. Pendências para as próximas fatias: dividir `SapPurchaseInvoicePostService`; um `ConfirmAfterNfe` sem trava para a entrada própria; janela e índice para o trabalho por rodada da sincronização.
