@@ -331,8 +331,11 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
         }
 
         // RR4: a busca pela referência usa o fornecedor ATUAL e o Comments; trocado um ou outro, o esboço aberto não aparece
-        // por ela. Pelo DocEntry ele ainda está aberto → nunca "nada sobrou": vai para a exclusão guardada.
-        if (draftEntry is { } open && await serviceLayer.GetDraftStateAsync(open, ct) == SapDraftState.Open)
+        // por ela. Pelo DocEntry ele ainda está aberto → nunca "nada sobrou": vai para a exclusão guardada. N2: aqui a busca
+        // pela referência sabidamente falha, então a leitura por draftKey é a ÚNICA conferência da nota antes/depois do
+        // DELETE — sem ela nada é apagado e o ciclo fica aberto (abaixo, sem prova, como P5).
+        if (draftEntry is { } open && draftKeyLookup is not null
+            && await serviceLayer.GetDraftStateAsync(open, ct) == SapDraftState.Open)
         {
             logger.LogWarning("Esboço {DraftEntry} do pedido {RequestKey} aberto no SAP, mas não achado pela referência: apagado.",
                 open, request.Key);
@@ -458,7 +461,9 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
             "Esboço órfão {DraftEntry} do pedido {RequestKey} (referência {Reference}) já tinha virado a nota {DocEntry}/{DocNum} no SAP quando foi apagado: precisa de conferência.",
             draftEntry, request.Key, request.Reference, note.DocEntry, note.DocNum);
         await requests.CloseAsync(deletion, SapRequestStatus.Unknown, draftEntry, note.DocEntry,
-            error: $"{ResolvedPrefix} o esboço {draftEntry} já tinha virado a nota {note.DocNum} (DocEntry {note.DocEntry}) no SAP.");
+            // N1: este pedido é o mais recente do documento — pede conferência para aparecer na faixa (a regra RR2 esconde só o
+            // resolvido). Só a nota de entrada passa por aqui.
+            error: $"{ResolvedPrefix} o esboço {draftEntry} já tinha virado a nota {note.DocNum} (DocEntry {note.DocEntry}) no SAP. Precisa de conferência.");
         await requests.CloseAsync(request.Key, SapRequestStatus.Succeeded, draftEntry, note.DocEntry,
             error: $"{ResolvedPrefix} o esboço {draftEntry} virou a nota {note.DocNum} (DocEntry {note.DocEntry}) no SAP antes da exclusão; nada recriado. Precisa de conferência.");
         return false;

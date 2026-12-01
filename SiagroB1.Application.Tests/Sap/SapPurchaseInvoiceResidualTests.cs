@@ -316,4 +316,84 @@ public class SapPurchaseInvoiceResidualTests
         Assert.Single(live.Select(n => (n.Serial, n.SeriesStr)).Distinct());
         Assert.Equal(2, live.Select(n => n.DocEntry).Distinct().Count());
     }
+
+    // ---------- ajuste final: N1, N2, N4 ----------
+
+    private static SapDraftOrphanCleaner CleanerWithoutDraftKeyLookup(PurchaseInvoiceSapScenario s)
+    {
+        s.Db.Context.ChangeTracker.Clear();
+        return new SapDraftOrphanCleaner(s.Db.Context, s.Sap, s.Log, TimeProvider.System,
+            NullLogger<SapDraftOrphanCleaner>.Instance, s.Options, null, s.Lock);
+    }
+
+    /// <summary>
+    /// N1: a limpeza apagou o esboço e a conferência de depois achou a nota — o pedido de exclusão (o mais recente) pede
+    /// conferência e aparece na faixa do documento de entrada.
+    /// </summary>
+    [Fact]
+    public async Task N1_note_found_after_the_cleanup_delete_shows_on_the_strip_asking_for_a_check()
+    {
+        var s = await CreateAsync();
+        await AddRequestAsync(s, SapRequestOperation.CreateDraft, SapRequestStatus.Succeeded);
+        s.Sap.PurchaseInvoiceDraftByReference = new SapDocumentResult(DraftEntry, null, 1500m, null, null, []);
+        s.Sap.AfterDelete = () =>
+        {
+            s.AddNote(139400, 5300, draftKey: DraftEntry);
+            s.SapDb.SaveChanges();
+        };
+
+        await Cleaner(s).ExecuteAsync(CancellationToken.None);
+
+        var deletion = (await s.RequestsAsync()).Single(r => r.Operation == SapRequestOperation.DeleteDraft);
+        Assert.Equal(SapRequestStatus.Unknown, deletion.Status);
+        var strip = await s.Log.LastErrorAsync(s.Key, SapRequestDocumentType.PurchaseInvoice);
+        Assert.Equal(deletion.LastError, strip);
+        Assert.StartsWith(SapDraftOrphanCleaner.ResolvedPrefix, strip);
+        Assert.Contains("nota 5300", strip);
+        Assert.EndsWith("Precisa de conferência.", strip);
+    }
+
+    /// <summary>
+    /// N2: esboço aberto pelo DocEntry que a busca pela referência não acha — sem a leitura por draftKey não há como
+    /// conferir a nota antes/depois: nada é apagado e o ciclo fica aberto (como P5).
+    /// </summary>
+    [Fact]
+    public async Task N2_open_draft_missed_by_reference_is_not_deleted_without_the_draft_key_lookup()
+    {
+        var s = await CreateAsync();
+        await AddRequestAsync(s, SapRequestOperation.CreateDraft, SapRequestStatus.Succeeded);
+        s.Sap.SeedOpenPurchaseInvoiceDraft(DraftEntry);
+
+        await CleanerWithoutDraftKeyLookup(s).ExecuteAsync(CancellationToken.None);
+
+        Assert.Empty(s.Sap.DeletedDrafts);
+        Assert.DoesNotContain(await s.RequestsAsync(), r => r.Operation == SapRequestOperation.DeleteDraft);
+        Assert.NotNull(await s.Log.LastOpenCreateAsync(s.Key, SapRequestDocumentType.PurchaseInvoice));
+    }
+
+    /// <summary>
+    /// N4 (por que N2 exige o draftKey): depois da exclusão da RR4 a nota só é achável pelo draftKey (outro fornecedor ou
+    /// Comments editado). Nada é dado como resolvido: o ciclo fica aberto para a adoção e o pedido de criação recebe a nota.
+    /// </summary>
+    [Fact]
+    public async Task N4_note_found_only_by_draft_key_after_the_rr4_delete_keeps_the_cycle_open()
+    {
+        var s = await CreateAsync();
+        var create = await AddRequestAsync(s, SapRequestOperation.CreateDraft, SapRequestStatus.Succeeded);
+        s.Sap.SeedOpenPurchaseInvoiceDraft(DraftEntry);
+        s.Sap.AfterDelete = () =>
+        {
+            s.AddNote(139400, 5300, draftKey: DraftEntry, cardCode: "F-OUTRO");
+            s.SapDb.SaveChanges();
+        };
+
+        await Cleaner(s).ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal([DraftEntry], s.Sap.DeletedDrafts);
+        var rows = await s.RequestsAsync();
+        Assert.Equal(SapRequestStatus.Unknown, rows.Single(r => r.Operation == SapRequestOperation.DeleteDraft).Status);
+        var created = rows.Single(r => r.Key == create.Key);
+        Assert.Equal((SapRequestStatus.Succeeded, (int?)139400), (created.Status, created.SapDocEntry));
+        Assert.NotNull(await s.Log.LastOpenCreateAsync(s.Key, SapRequestDocumentType.PurchaseInvoice));
+    }
 }
