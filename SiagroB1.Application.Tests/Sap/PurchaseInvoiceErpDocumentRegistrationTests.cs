@@ -1,0 +1,80 @@
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.PurchaseInvoices;
+using SiagroB1.Application.Services.SAP;
+using SiagroB1.Application.Tests.Support;
+using SiagroB1.Domain.Interfaces;
+using SiagroB1.Infra;
+using SiagroB1.Infra.Companies;
+using SiagroB1.Infra.Context;
+using SiagroB1.Infra.Sap;
+using SiagroB1.Web.Extensions;
+
+namespace SiagroB1.Application.Tests.Sap;
+
+/// <summary>
+/// GAC-1226 fatia 3: a nota do Documento de Entrada no ERP é do modo — nula no STANDALONE, lançada no SAP em SAPB1 — e o
+/// Confirmar resolve nos dois. O provider é montado de verdade (como em <see cref="SapFiscalAddonRegistrationTests"/>),
+/// sem rede nem banco: só a montagem é exercitada.
+/// </summary>
+public class PurchaseInvoiceErpDocumentRegistrationTests
+{
+    private static ServiceProvider BuildProvider(string erp, Action<IServiceCollection> mode)
+    {
+        var dbName = $"purchase-erp-di-{Guid.NewGuid()}";
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddLocalization();
+        // Só para a montagem: nenhuma conexão é aberta.
+        services.AddScoped<System.Data.IDbConnection>(_ => new Microsoft.Data.SqlClient.SqlConnection());
+        services.AddSingleton<IConfiguration>(NfeTestSeed.Config(erp));
+        services.AddScoped<ICompanyContext>(_ => new FakeCompanyContext());
+        services.AddSingleton<ICompanyCatalog>(new FakeCompanyCatalog { DefaultCompanyCode = "0001" });
+        services.AddScoped(_ => new AppDbContext(TestDb.Options(dbName)));
+        services.AddScoped<SapErpDbContext>(_ => SapLookupTestContext.Create());
+        services.AddScoped<UnitOfWork>(sp => new UnitOfWork(sp.GetRequiredService<AppDbContext>()));
+        services.AddScoped<IUnitOfWork>(sp => sp.GetRequiredService<UnitOfWork>());
+        services.AddSingleton<ISapServiceLayerClient>(new FakeSapServiceLayerClient());
+        services.AddSingleton(new SapServiceLayerOptions("http://sl.local:50000/b1s/v2/", "SBO_X", "manager", "senha", false,
+            "SBO_X"));
+        services.AddScoped<SapDocumentRequestLog>();
+        services.AddScoped<SapInvoiceDraftKeyLookup>();
+        mode(services);
+        services.AddApplicationServices();
+        // Depois do registro da aplicação: a trava de verdade abre conexão com o SQL Server.
+        services.AddSingleton<NfeNumberReservationService>(new FakeNfeNumberReservationService());
+        return services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+    }
+
+    [Fact]
+    public void Standalone_resolves_the_null_document()
+    {
+        using var provider = BuildProvider("STANDALONE", s => s.AddStandAloneServices());
+        using var scope = provider.CreateScope();
+
+        Assert.IsType<NullPurchaseInvoiceErpDocument>(scope.ServiceProvider.GetRequiredService<IPurchaseInvoiceErpDocument>());
+        Assert.NotNull(scope.ServiceProvider.GetRequiredService<PurchaseInvoicesConfirmService>());
+    }
+
+    [Fact]
+    public void Sapb1_resolves_the_sap_posting_its_reader_and_the_confirmation()
+    {
+        using var provider = BuildProvider("SAPB1", s => s.AddSapServices().AddSapPurchaseInvoiceDocument());
+        using var scope = provider.CreateScope();
+
+        Assert.IsType<SapPurchaseInvoicePostService>(scope.ServiceProvider.GetRequiredService<IPurchaseInvoiceErpDocument>());
+        Assert.NotNull(scope.ServiceProvider.GetRequiredService<SapPurchaseInvoiceReader>());
+        Assert.NotNull(scope.ServiceProvider.GetRequiredService<PurchaseInvoicesConfirmService>());
+    }
+
+    [Fact]
+    public void Sapb1_registration_does_not_leave_the_null_document()
+    {
+        var services = new ServiceCollection().AddSapServices().AddSapPurchaseInvoiceDocument().AddApplicationServices();
+
+        Assert.Equal(typeof(SapPurchaseInvoicePostService),
+            services.Last(d => d.ServiceType == typeof(IPurchaseInvoiceErpDocument)).ImplementationType);
+        Assert.DoesNotContain(services, d => d.ImplementationType == typeof(NullPurchaseInvoiceErpDocument));
+    }
+}

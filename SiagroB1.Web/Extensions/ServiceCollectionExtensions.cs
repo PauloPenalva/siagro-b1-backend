@@ -95,6 +95,19 @@ public static class ServiceCollectionExtensions
         return services;
     }
 
+    /// <summary>
+    /// SAPB1 (GAC-1226 fatia 3): confirmar o Documento de Entrada acompanhado lança a nota do fornecedor no SAP como nota
+    /// de entrada (A/P invoice), lendo OPCH/PCH1/PCH4 pelo banco da empresa. Depende do <c>SapErpDbContext</c>, da Service
+    /// Layer e do registro de pedidos, registrados no bloco SAPB1 do Program.
+    /// </summary>
+    public static IServiceCollection AddSapPurchaseInvoiceDocument(this IServiceCollection services)
+    {
+        services.AddScoped<Application.Services.SAP.SapPurchaseInvoiceReader>();
+        services.AddScoped<Application.Services.PurchaseInvoices.IPurchaseInvoiceErpDocument,
+            Application.Services.SAP.SapPurchaseInvoicePostService>();
+        return services;
+    }
+
     public static IServiceCollection AddStandAloneServices(this IServiceCollection services)
     {
         services.AddScoped<IBusinessPartnerService, Application.Services.BusinessPartnerService>();
@@ -112,6 +125,8 @@ public static class ServiceCollectionExtensions
         services.AddScoped<Application.Services.SalesInvoices.ISalesInvoiceErpDraft, Application.Services.SalesInvoices.NullSalesInvoiceErpDraft>();
         // Sem ERP: a nota que o cliente emitiu para a devolução só fica no Siagro (GAC-1226 §6.4).
         services.AddScoped<Application.Services.SalesInvoices.ISalesReturnErpTaxDocument, Application.Services.SalesInvoices.NullSalesReturnErpTaxDocument>();
+        // Sem ERP: confirmar o Documento de Entrada não lança nota em lugar nenhum (GAC-1226 fatia 3).
+        services.AddScoped<Application.Services.PurchaseInvoices.IPurchaseInvoiceErpDocument, Application.Services.PurchaseInvoices.NullPurchaseInvoiceErpDocument>();
         // "Transmitir NF-e": o Siagro assina e envia à SEFAZ (GAC-1226 parte B; em SAPB1, efetiva o esboço no SAP).
         services.AddScoped<Application.Services.Nfe.ISalesInvoiceNfeIssuer, Application.Services.Nfe.SefazSalesInvoiceNfeIssuer>();
         // "Cancelar NF-e": o Siagro envia o evento à SEFAZ (GAC-1226; em SAPB1, pelo TaxPlus — ver AddSapFiscalAddon).

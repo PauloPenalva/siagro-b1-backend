@@ -24,7 +24,7 @@ public static class SapPurchaseInvoicePostingRules
         "Linha {0} ({1}): a unidade {2} é diferente da unidade de estoque do item no SAP ({3}). Ajuste a quantidade e o preço para {3}.";
 
     /// <summary>Como a unidade em branco aparece na mensagem (da linha ou do cadastro do SAP).</summary>
-    private const string BlankUnit = "-";
+    private const string BlankUnit = "não cadastrada";
 
     /// <summary>
     /// Ordem: nota (número/série/chave, pela <see cref="SupplierNfeKeyGuard"/>) → data → linhas → encargos → unidade.

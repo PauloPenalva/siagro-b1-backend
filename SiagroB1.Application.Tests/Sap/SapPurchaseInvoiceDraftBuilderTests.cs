@@ -197,4 +197,18 @@ public class SapPurchaseInvoiceDraftBuilderTests
             SapPurchaseInvoiceDraftBuilder.Build(invoice, invoice.Items.ToList(), branch, Reference, null));
         Assert.Equal("A filial 3 está sem o depósito do SAP configurado.", e.Message);
     }
+
+    [Fact]
+    public void Build_trims_the_item_code_and_strips_spaces_from_the_key_without_depending_on_the_rules()
+    {
+        // Sem SapPurchaseInvoicePostingRules.Ensure antes (que normaliza a chave no documento): o JSON sai limpo assim mesmo.
+        var invoice = Invoice(Line(" P000803 ", 100m, 1.25m, 47));
+        var key = Key();
+        invoice.ChaveNFe = $" {key[..20]} {key[20..]} ";
+
+        var json = Json(Build(invoice));
+
+        Assert.Equal(key, (string?)json["U_ChaveAcesso"]);
+        Assert.Equal("P000803", (string?)json["DocumentLines"]![0]!["ItemCode"]);
+    }
 }

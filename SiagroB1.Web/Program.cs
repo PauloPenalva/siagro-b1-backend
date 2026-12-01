@@ -162,6 +162,9 @@ switch (erp.ToUpper().Trim())
         // "Informar Nota Fiscal" da devolução: a nota do cliente vira nota de crédito no SAP pelo mesmo núcleo.
         builder.Services.AddSapSalesReturnTaxDocument();
 
+        // Confirmar o Documento de Entrada acompanhado lança a nota do fornecedor no SAP (GAC-1226 fatia 3).
+        builder.Services.AddSapPurchaseInvoiceDocument();
+
         // Add-on fiscal do cliente (chave de acesso e status da NF-e das invoices do SAP): TaxPlusApi, InvOne ou nenhum.
         builder.Services.AddSapFiscalAddon(builder.Configuration);
         break;

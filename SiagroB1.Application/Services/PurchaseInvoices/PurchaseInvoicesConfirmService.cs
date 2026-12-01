@@ -35,12 +35,17 @@ public class PurchaseInvoicesConfirmService(
     PurchaseInvoicesTaxApplyService taxApply,
     FiscalStockPeriodGuard? periodGuard = null,
     AccountingAssignmentGuard? dimensionGuard = null,
-    IAccountingPostingService? accounting = null)
+    IAccountingPostingService? accounting = null,
+    IPurchaseInvoiceErpDocument? erp = null)
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
     public async Task ExecuteAsync(Guid key, string userName, bool enforceAccountingAssignment = false)
     {
+        // GAC-1226 fatia 3: a trava do documento (nfe:{Key}) ANTES de ler — a segunda requisição de um duplo clique leria o
+        // documento ainda Pendente e lançaria a nota de novo no SAP. Sem ERP (STANDALONE), nenhuma trava.
+        await using var held = erp is null ? null : await erp.LockAsync(key);
+
         var invoice = await db.Context.PurchaseInvoices
                           .FirstOrDefaultAsync(x => x.Key == key)
                       ?? throw new NotFoundException("Documento de entrada não encontrado.");
@@ -95,6 +100,43 @@ public class PurchaseInvoicesConfirmService(
         if (invoice.InvoiceType == PurchaseInvoiceType.IcmsComplement)
             await taxApply.EnsureComplementAsync(invoice, lines);
 
+        // GAC-1226 fatia 3 (spec §6.2): o documento acompanhado lança a nota no SAP. Regras do lançamento e duplicidade no
+        // SAP DEPOIS das validações do Siagro e ANTES de qualquer efeito; a transação só existe para ele (o resto confirma
+        // como sempre, num SaveChanges só).
+        var posts = erp is not null && await erp.PostsOnConfirmAsync(invoice);
+        if (!posts)
+        {
+            await ApplyEffectsAsync(invoice, lines, userName);
+            await db.SaveChangesAsync();
+            return;
+        }
+
+        await erp!.EnsureCanPostAsync(invoice, lines);
+
+        await db.BeginTransactionAsync();
+        try
+        {
+            await ApplyEffectsAsync(invoice, lines, userName);
+
+            // Por último: o SAP não desfaz a nota com o rollback do Siagro — nada do Siagro pode recusar depois dela.
+            await erp.PostAsync(invoice, lines, userName);
+
+            await db.SaveChangesAsync();
+            await db.CommitAsync();
+        }
+        catch (Exception e)
+        {
+            await erp.PostNotSavedAsync(invoice, e);
+            await db.RollbackAsync();
+            throw;
+        }
+
+        await erp.PostSavedAsync(invoice);
+    }
+
+    /// <summary>Os efeitos da confirmação no Siagro (títulos, situação, contabilidade), sem gravar.</summary>
+    private async Task ApplyEffectsAsync(PurchaseInvoice invoice, List<PurchaseInvoiceItem> lines, string userName)
+    {
         // Spec 2026-10-13 D11: o complemento de valor cria os títulos firmes aqui, no MESMO SaveChanges da confirmação.
         await firmSync.EnqueueForValueComplementAsync(invoice, lines, userName);
 
@@ -114,7 +156,5 @@ public class PurchaseInvoicesConfirmService(
             await accounting.PostAsync("650", itemsCtx, userName);
             await accounting.PostAsync("660", documentCtx, userName);
         }
-
-        await db.SaveChangesAsync();
     }
 }

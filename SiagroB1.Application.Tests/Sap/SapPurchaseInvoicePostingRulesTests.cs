@@ -210,4 +210,13 @@ public class SapPurchaseInvoicePostingRulesTests
         line.FreightValue = 0m;
         Assert.StartsWith("Linha 1 (P000803): a unidade TON", Refused(invoice));
     }
+
+    [Fact]
+    public void Blank_unit_reads_as_not_registered_in_the_message()
+    {
+        Assert.Equal(string.Format(SapPurchaseInvoicePostingRules.UnitMismatchMessage, 1, "P000803", "não cadastrada", "KG"),
+            Refused(Invoice(Line("P000803", 100m, 1.25m, 47, unit: " "))));
+        Assert.Equal(string.Format(SapPurchaseInvoicePostingRules.UnitMismatchMessage, 1, "P000803", "KG", "não cadastrada"),
+            Refused(Good(), Uoms(("P000803", null))));
+    }
 }

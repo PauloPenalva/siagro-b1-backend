@@ -59,7 +59,10 @@ public static class SapPurchaseInvoiceDraftBuilder
         series = series.TrimStart('0');
         if (series.Length == 0) series = "0";
 
-        if (string.IsNullOrWhiteSpace(invoice.ChaveNFe))
+        // A chave sem espaço nenhum, como a guarda da chave a normaliza (SupplierNfeKeyGuard): o U_ChaveAcesso não pode
+        // depender de as regras terem rodado antes.
+        var accessKey = string.Concat((invoice.ChaveNFe ?? string.Empty).Where(c => !char.IsWhiteSpace(c)));
+        if (accessKey.Length == 0)
             throw new DefaultException(SapPurchaseInvoicePostingRules.MissingTaxDocumentMessage);
 
         if (invoice.IssueDate is not { } issueDate)
@@ -72,7 +75,7 @@ public static class SapPurchaseInvoiceDraftBuilder
         {
             if (string.IsNullOrWhiteSpace(item.ItemCode) || item.UsageCode is not { } usage)
                 throw new DefaultException(string.Format(SapPurchaseInvoicePostingRules.IncompleteLineMessage, index + 1));
-            return SapDraftLine.Priced(item.ItemCode, item.Quantity, item.UnitPrice, warehouse, usage);
+            return SapDraftLine.Priced(item.ItemCode.Trim(), item.Quantity, item.UnitPrice, warehouse, usage);
         }).ToList();
 
         return new SapDraftRequest(
@@ -98,7 +101,7 @@ public static class SapPurchaseInvoiceDraftBuilder
             SequenceSerial: number,
             SeriesString: series,
             SequenceModel: NfeSequenceModel,
-            UserFields: new Dictionary<string, object> { ["U_ChaveAcesso"] = invoice.ChaveNFe });
+            UserFields: new Dictionary<string, object> { ["U_ChaveAcesso"] = accessKey });
     }
 
     private static string Iso(DateTime date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);

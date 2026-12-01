@@ -55,17 +55,20 @@ public static class TaxTestServices
         UnitOfWork db, string? erp = "STANDALONE", IBusinessPartnerService? partners = null, FakeNfeSefazClient? sefaz = null,
         FakeDocNumberSequenceService? firmNumbers = null,
         Services.Accounting.AccountingAssignmentGuard? dimensionGuard = null,
-        Services.Accounting.Postings.IAccountingPostingService? accounting = null)
+        Services.Accounting.Postings.IAccountingPostingService? accounting = null,
+        IPurchaseInvoiceErpDocument? erpDocument = null, IUnitOfWork? confirmDb = null)
     {
         sefaz ??= new FakeNfeSefazClient();
         firmNumbers ??= new FakeDocNumberSequenceService();
         var config = NfeTestSeed.Config(erp);
 
-        return new PurchaseInvoicesConfirmService(db, new TaxCalculationGate(db, config), partners ?? new FakeBusinessPartnerService(),
+        // erpDocument: a nota no ERP (GAC-1226 fatia 3); o parâmetro "erp" já era o modo. confirmDb: a unidade de trabalho
+        // do próprio Confirmar (ex.: uma que conta as transações), sobre o mesmo contexto de db.
+        return new PurchaseInvoicesConfirmService(confirmDb ?? db, new TaxCalculationGate(db, config), partners ?? new FakeBusinessPartnerService(),
             new SupplierNfeAuthorizationService(db, new BranchNfeSettingsService(db, new NfeOptions(config), sefaz), sefaz),
             FinancialDocumentTestServices.FirmSync(db, firmNumbers, erp ?? "STANDALONE"),
             FinancialDocumentTestServices.OtherPurchase(db, firmNumbers, erp ?? "STANDALONE", partners ?? new FakeBusinessPartnerService()),
             PurchaseApply(db, partners ?? new FakeBusinessPartnerService(), erp ?? "STANDALONE"),
-            dimensionGuard: dimensionGuard, accounting: accounting);
+            dimensionGuard: dimensionGuard, accounting: accounting, erp: erpDocument);
     }
 }
