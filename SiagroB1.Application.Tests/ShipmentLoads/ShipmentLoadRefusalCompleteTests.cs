@@ -7,17 +7,21 @@ using SiagroB1.Domain.Exceptions;
 
 namespace SiagroB1.Application.Tests.ShipmentLoads;
 
-/// <summary>Segundo tempo da recusa (spec 2026-10-09 §5.3): a confirmação da última devolução conclui.</summary>
+/// <summary>
+/// Segundo tempo da recusa (spec 2026-10-09 §5.3): a confirmação da última devolução conclui. LEGADO desde GAC-1226
+/// fatia 2 — a recusa nova conclui na hora; a Pendente gravada antes do deploy
+/// (<see cref="NfeLoadRefusalTestSeed.RegisterLegacyPendingRefusalAsync"/>) continua concluindo assim.
+/// </summary>
 public class ShipmentLoadRefusalCompleteTests
 {
     private static async Task<(NfeLoadRefusalScenario S, List<Guid> Returns)> RefuseAsync(
         int documents, decimal quantity, RefusalDestination destination, string? warehouse = null)
     {
         var s = await NfeLoadRefusalTestSeed.SeedAsync(documents);
-        await NfeLoadRefusalTestSeed.RefuseService(s.Db).ExecuteAsync(
+        await NfeLoadRefusalTestSeed.RegisterLegacyPendingRefusalAsync(
+            s.Db,
             new RefusalRequest(s.Load.Key, s.SaleKeys.Select(k => new RefusalLine(k, quantity)).ToList(),
-                destination, warehouse, "Recusado por umidade"),
-            "tester");
+                destination, warehouse, "Recusado por umidade"));
 
         var returns = await s.Db.Context.SalesInvoices.AsNoTracking()
             .Where(i => i.InvoiceType == SalesInvoiceType.Return)
@@ -107,10 +111,10 @@ public class ShipmentLoadRefusalCompleteTests
         await s.Db.SaveChangesAsync();
         context.ChangeTracker.Clear();
 
-        await NfeLoadRefusalTestSeed.RefuseService(s.Db).ExecuteAsync(
+        await NfeLoadRefusalTestSeed.RegisterLegacyPendingRefusalAsync(
+            s.Db,
             new RefusalRequest(load.Key, [new RefusalLine(s.SaleKeys[0], 30_000m)],
-                RefusalDestination.Warehouse, NfeLoadRefusalTestSeed.DestinationWarehouse, "Recusado por umidade"),
-            "tester");
+                RefusalDestination.Warehouse, NfeLoadRefusalTestSeed.DestinationWarehouse, "Recusado por umidade"));
         var returnKey = await context.SalesInvoices.AsNoTracking()
             .Where(i => i.InvoiceType == SalesInvoiceType.Return).Select(i => i.Key).SingleAsync();
         context.ChangeTracker.Clear();

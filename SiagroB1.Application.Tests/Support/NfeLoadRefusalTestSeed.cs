@@ -12,6 +12,7 @@ using SiagroB1.Commons.Resources;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Infra;
+using SiagroB1.Infra.Enums;
 
 namespace SiagroB1.Application.Tests.Support;
 
@@ -97,15 +98,42 @@ public static class NfeLoadRefusalTestSeed
     public static FakeWarehouseService Warehouses() =>
         new(new Dictionary<string, string> { [OriginWarehouse] = "ARMAZEM ORIGEM", [DestinationWarehouse] = "ARMAZEM RETAGUARDA" });
 
-    private static SalesInvoicesCreateService Create(UnitOfWork db)
+    /// <param name="erp">
+    /// Modo do deploy. Em SAPB1 a natureza continua vindo do <c>UsageService</c> local (o do SAP lê o OUSG), mas a
+    /// guarda da natureza, o cálculo de tributos e o complemento fiscal seguem as regras do modo.
+    /// </param>
+    private static SalesInvoicesCreateService Create(UnitOfWork db, string erp = "STANDALONE")
     {
         var usages = new UsageService(db, NullLogger<UsageService>.Instance);
         var partners = Partners();
 
         return new SalesInvoicesCreateService(
-            db, partners, Items(), new FakeDocNumberSequenceService(), new SalesInvoicesUsageGuardService(usages),
-            new SalesInvoicesCfopResolveService(db, usages, partners), TaxTestServices.Apply(db, partners, "STANDALONE"),
+            db, partners, Items(), new FakeDocNumberSequenceService(),
+            new SalesInvoicesUsageGuardService(usages, TaxTestServices.Config(erp), TaxTestServices.IssuanceGate(db, erp)),
+            new SalesInvoicesCfopResolveService(db, usages, partners), TaxTestServices.Apply(db, partners, erp),
             TaxTestServices.InactiveFiscalComplement(db), NullLogger<SalesInvoicesCreateService>.Instance);
+    }
+
+    /// <summary>
+    /// SAPB1 (GAC-1226 fatia 2): filial "01" ligada ao envio da nota ao SAP e, com <paramref name="issuedBySiagro"/>,
+    /// as vendas marcadas como emitidas pelo Siagro no SAP (esboço e nota).
+    /// </summary>
+    public static async Task ConfigureSapB1Async(NfeLoadRefusalScenario s, params Guid[] issuedBySiagro)
+    {
+        var branch = await s.Db.Context.Branchs.SingleAsync(b => b.Code == "01");
+        branch.SapNfSequenceCode = 44;
+        branch.SapWarehouseCode = "02";
+
+        var docEntry = 500;
+        foreach (var key in issuedBySiagro)
+        {
+            var sale = await s.Db.Context.SalesInvoices.SingleAsync(i => i.Key == key);
+            sale.SapDraftEntry = docEntry + 100;
+            sale.SapDocEntry = docEntry++;
+        }
+
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
     }
 
     public static ShipmentLoadRefusalEffectsService Effects(IUnitOfWork db) =>
@@ -127,7 +155,8 @@ public static class NfeLoadRefusalTestSeed
     /// <param name="complete">
     /// Conclusão da recusa. <c>null</c> (padrão) é a confirmação do fluxo síncrono, a que <see cref="RefuseService"/> usa.
     /// </param>
-    public static SalesInvoicesConfirmService ConfirmService(IUnitOfWork db, ShipmentLoadRefusalCompleteService? complete = null) =>
+    public static SalesInvoicesConfirmService ConfirmService(
+        IUnitOfWork db, ShipmentLoadRefusalCompleteService? complete = null, string erp = "STANDALONE") =>
         new(db,
             new SalesShipmentReleasesRecalculateShippedService(db.Context),
             new SalesContractsAllocationCreateService(db, new SalesContractsFixedVolumeService(db.Context)),
@@ -137,19 +166,72 @@ public static class NfeLoadRefusalTestSeed
             new ShipmentLoadsBalanceHookService(db.Context, new ShipmentLoadsMovementLogService(db.Context)),
             new ShipmentLoadsClosureHookService(db.Context, new ShipmentLoadsChangeLogService(db.Context)),
             new FakeStringLocalizer<Resource>(),
-            TaxTestServices.Gate(db, "STANDALONE"),
+            TaxTestServices.Gate(db, erp),
             complete);
 
+    /// <summary>
+    /// A recusa com as dependências do deploy: a confirmação das devoluções leva a conclusão da recusa
+    /// (<see cref="Complete"/>), como no container — é o que prova que a recusa concluída na hora não aplica os
+    /// efeitos duas vezes.
+    /// </summary>
     public static ShipmentLoadsRefuseService RefuseService(UnitOfWork db, string erp = "STANDALONE") =>
         new(db,
-            Create(db),
-            ConfirmService(db),
+            Create(db, erp),
+            ConfirmService(db, Complete(db), erp),
             Effects(db),
             new ShipmentLoadsMovementLogService(db.Context),
             Warehouses(),
             NullLogger<ShipmentLoadsRefuseService>.Instance,
-            TaxTestServices.Gate(db, erp),
+            new RefusalTaxDocumentRule(TaxTestServices.Gate(db, erp), TaxTestServices.IssuanceGate(db, erp)),
             new SalesInvoiceNfeReturnBuilder(db, NfeTestSeed.Clock, NfeIssueInputAssembler.BrasiliaZone));
+
+    /// <summary>
+    /// Recusa <see cref="ShipmentLoadRefusalStatus.Pending"/> do fluxo antigo (até GAC-1226 fatia 2), gravada como a
+    /// recusa em dois tempos gravava: uma devolução Pendente com NF-e própria por documento, ligada à recusa, e a carga
+    /// recalculada (RefusalPending). Recusa nova não nasce mais assim; estas recusas existem nos bancos implantados e
+    /// continuam concluindo pela autorização da NF-e (<see cref="ShipmentLoadRefusalCompleteService"/>) ou pelo
+    /// "Cancelar recusa". Os documentos do cenário têm um item só: a quantidade da linha vai inteira para ele.
+    /// </summary>
+    public static async Task<Guid> RegisterLegacyPendingRefusalAsync(UnitOfWork db, RefusalRequest request)
+    {
+        var context = db.Context;
+        var load = await context.ShipmentLoads.SingleAsync(l => l.Key == request.ShipmentLoadKey);
+        var builder = new SalesInvoiceNfeReturnBuilder(db, NfeTestSeed.Clock, NfeIssueInputAssembler.BrasiliaZone);
+        var warehouse = request.DestinationWarehouseCode is { } code ? await Warehouses().GetByIdAsync(code) : null;
+
+        var refusal = new ShipmentLoadRefusal
+        {
+            ShipmentLoadKey = load.Key,
+            Destination = request.Destination,
+            DestinationWarehouseCode = warehouse?.Code,
+            DestinationWarehouseName = warehouse?.Name,
+            Reason = request.Reason.Trim(),
+            TransitLossReason = request.Destination == RefusalDestination.TransitLoss ? request.TransitLossReason : null,
+            CreatedBy = "tester",
+        };
+        context.ShipmentLoadRefusals.Add(refusal);
+        await db.SaveChangesAsync();
+
+        foreach (var line in request.Lines)
+        {
+            var origin = await context.SalesInvoices.Include(i => i.Items).SingleAsync(i => i.Key == line.SalesInvoiceKey);
+            var built = await builder.BuildAsync(
+                origin,
+                new Dictionary<Guid, decimal> { [origin.Items.Single().Key!.Value] = line.Quantity },
+                $"Recusa da carga {load.Code}. {SalesInvoiceNfeReturnBuilder.ReferenceText(origin)} " +
+                $"Motivo: {request.Reason.Trim()}",
+                "tester");
+
+            await Create(db).ExecuteAsync(built, "tester", CommitMode.Deferred, nfeReturn: true);
+            built.ShipmentLoadRefusalKey = refusal.Key;
+            await db.SaveChangesAsync();
+        }
+
+        await ShipmentLoadsRecalculateInvoicedService.RecalculateAsync(context, load.Key, excludedInvoiceKeys: null);
+        await db.SaveChangesAsync();
+
+        return refusal.Key!.Value;
+    }
 
     /// <summary>Cancelamento do documento de saída com as dependências reais do banco.</summary>
     /// <param name="complete">Reavaliação da recusa no cancelamento pós-SEFAZ (2b). <c>null</c> (padrão): sem ela.</param>

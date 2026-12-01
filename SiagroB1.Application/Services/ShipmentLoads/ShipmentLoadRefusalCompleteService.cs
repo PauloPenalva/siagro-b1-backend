@@ -6,7 +6,9 @@ using SiagroB1.Infra;
 namespace SiagroB1.Application.Services.ShipmentLoads;
 
 /// <summary>
-/// Segundo tempo da recusa de carga na filial que emite NF-e pelo Siagro (spec 2026-10-09 §5.3). Chamado por
+/// Segundo tempo da recusa de carga na filial que emite NF-e pelo Siagro (spec 2026-10-09 §5.3) — LEGADO desde GAC-1226
+/// fatia 2: recusa nova nasce concluída e aqui não age (só sobre Pendente); a Pendente gravada antes do deploy continua
+/// concluindo por aqui. Chamado por
 /// <c>SalesInvoicesConfirmService</c> a cada devolução confirmada e por <c>SalesInvoicesCancelService</c> quando o 2b
 /// cancela a NF-e de uma devolução da recusa; quando TODAS as devoluções vivas da recusa estão confirmadas, aplica os
 /// efeitos do destino e conclui a recusa — na transação de quem chamou.

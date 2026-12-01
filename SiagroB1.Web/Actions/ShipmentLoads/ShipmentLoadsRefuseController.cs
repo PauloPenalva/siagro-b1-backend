@@ -101,7 +101,8 @@ public class ShipmentLoadsRefuseController(
                 load.ReturnedToWarehouseQuantity,
                 load.TransitLossQuantity,
                 load.AvailableQuantity,
-                // Só na filial que emite NF-e pelo Siagro: a recusa fica Pendente até as NF-e de entrada.
+                // Só quando as devoluções nascem marcadas para nota (filial que emite pelo fluxo do Siagro): a recusa
+                // gravada, já concluída (GAC-1226 fatia 2).
                 RefusalKey = result.RefusalKey,
             });
         }

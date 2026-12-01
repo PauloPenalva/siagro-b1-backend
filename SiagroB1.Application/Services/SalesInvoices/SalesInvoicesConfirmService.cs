@@ -115,12 +115,31 @@ public class SalesInvoicesConfirmService(
     /// no destino armazém creditaria o grão duas vezes.
     /// </para>
     /// </param>
-    public virtual async Task ExecuteAsync(
+    public virtual Task ExecuteAsync(
         Guid key,
         string userName,
         CommitMode commitMode = CommitMode.Auto,
         IReadOnlyDictionary<Guid, StorageTransactionsStatus>? shipmentOutcomes = null,
-        bool enforceAccountingAssignment = false)
+        bool enforceAccountingAssignment = false) =>
+        ConfirmAsync(key, userName, commitMode, shipmentOutcomes, enforceAccountingAssignment, taxDocumentLater: false);
+
+    /// <summary>
+    /// GAC-1226 fatia 2 (spec 2026-11-30 §6.2): confirma a devolução marcada para nota (<c>IsNfeReturn</c>) ANTES da
+    /// nota — é a confirmação que movimenta carga, contrato e armazém, e a nota (emitida ou informada) vem depois, sem
+    /// movimentar de novo. Hoje só a recusa de carga chama, dentro da transação dela. O <see cref="ExecuteAsync"/> de
+    /// sempre continua exigindo a NF-e autorizada da devolução própria na filial que emite.
+    /// </summary>
+    public Task ExecuteBeforeTaxDocumentAsync(Guid key, string userName, CommitMode commitMode = CommitMode.Auto) =>
+        ConfirmAsync(key, userName, commitMode, shipmentOutcomes: null, enforceAccountingAssignment: false,
+            taxDocumentLater: true);
+
+    private async Task ConfirmAsync(
+        Guid key,
+        string userName,
+        CommitMode commitMode,
+        IReadOnlyDictionary<Guid, StorageTransactionsStatus>? shipmentOutcomes,
+        bool enforceAccountingAssignment,
+        bool taxDocumentLater)
     {
         var invoice = await db.Context.SalesInvoices
             .Include(x => x.SalesTransactions)
@@ -168,9 +187,10 @@ public class SalesInvoicesConfirmService(
         // NF-e STANDALONE: na filial com a regra ativa, a devolução própria só confirma com a NF-e autorizada — é a
         // emissão que chama esta confirmação. O documento Normal confirma aqui e transmite a NF-e depois (spec
         // 2026-10-06 D1); as demais devoluções seguem como sempre. Sem o gate (os testes antigos constroem o serviço
-        // sem ele) a regra fica inativa.
+        // sem ele) a regra fica inativa. A confirmação antes da nota (ExecuteBeforeTaxDocumentAsync) não passa por aqui.
         if (gate is not null &&
             invoice.IsNfeReturn &&
+            !taxDocumentLater &&
             invoice.NfeStatus != NfeStatus.Authorized &&
             await gate.IsActiveAsync(invoice.BranchCode))
         {

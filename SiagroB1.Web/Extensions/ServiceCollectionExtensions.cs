@@ -703,6 +703,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ShipmentLoadRefusalEffectsService>();
         services.AddScoped<ShipmentLoadRefusalCompleteService>();
         services.AddScoped<ShipmentLoadRefusalReopenService>();
+        services.AddScoped<RefusalTaxDocumentRule>();
         services.AddScoped<ShipmentLoadsRefuseService>();
         services.AddScoped<ShipmentLoadsCancelRefusalService>();
         services.AddScoped<ShipmentLoadsRefusableDocumentsService>();

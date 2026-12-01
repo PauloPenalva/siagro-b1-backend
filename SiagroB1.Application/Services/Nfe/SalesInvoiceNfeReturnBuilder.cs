@@ -10,8 +10,8 @@ namespace SiagroB1.Application.Services.Nfe;
 
 /// <summary>
 /// Monta a devolução com NF-e PRÓPRIA de entrada (finalidade 4) a partir de uma venda autorizada. Um lugar só
-/// para o "Devolver" (<see cref="SalesInvoicesNfeReturnCreateService"/>) e a recusa de carga em dois tempos
-/// (<c>ShipmentLoadsRefuseService</c>, spec 2026-10-09) gerarem a mesma nota. Não grava nada.
+/// para o "Devolver" (<see cref="SalesInvoicesNfeReturnCreateService"/>) e a recusa de carga
+/// (<c>ShipmentLoadsRefuseService</c>) gerarem a mesma nota. Não grava nada.
 /// </summary>
 /// <remarks>
 /// A regra "documento com carga não" NÃO mora aqui: ela é do "Devolver", que não sabe destravar a carga.
@@ -39,14 +39,24 @@ public class SalesInvoiceNfeReturnBuilder(
                 "a devolução com NF-e parte de uma venda autorizada.");
     }
 
+    /// <param name="issuedThroughSap">
+    /// GAC-1226 fatia 2: a nota da devolução sai pelo SAP (modo SAPB1). A natureza vem do SAP (OUSG), sem natureza de
+    /// devolução cadastrada no Siagro: a devolução mantém a da venda, como as notas de crédito do SAP (spec §4.1). E a
+    /// linha é referenciada pela linha da nota do SAP, não pelo nItem da NF-e do Siagro: a numeração não é exigida.
+    /// </param>
     public async Task<SalesInvoice> BuildAsync(
         SalesInvoice origin,
         IReadOnlyDictionary<Guid, decimal> quantitiesByOriginItemKey,
         string comments,
-        string userName)
+        string userName,
+        bool issuedThroughSap = false)
     {
-        var returnUsages = await ResolveReturnUsagesAsync(origin, quantitiesByOriginItemKey.Keys);
-        EnsureSaleItemNumbers(origin, quantitiesByOriginItemKey.Keys);
+        var returnUsages = issuedThroughSap
+            ? null
+            : await ResolveReturnUsagesAsync(origin, quantitiesByOriginItemKey.Keys);
+
+        if (!issuedThroughSap)
+            EnsureSaleItemNumbers(origin, quantitiesByOriginItemKey.Keys);
 
         var returnInvoice = SalesInvoiceReturnFactory.CreateFrom(origin, userName, quantitiesByOriginItemKey);
         returnInvoice.InvoiceDate = TimeZoneInfo.ConvertTime(_now(), _storageZone).DateTime;
@@ -63,7 +73,12 @@ public class SalesInvoiceNfeReturnBuilder(
         returnInvoice.Comments = comments;
 
         foreach (var item in returnInvoice.Items)
-            item.UsageCode = returnUsages[item.SalesInvoiceItemOriginKey!.Value];
+        {
+            var originItemKey = item.SalesInvoiceItemOriginKey!.Value;
+            item.UsageCode = returnUsages is null
+                ? origin.Items.First(i => i.Key == originItemKey).UsageCode
+                : returnUsages[originItemKey];
+        }
 
         return returnInvoice;
     }
