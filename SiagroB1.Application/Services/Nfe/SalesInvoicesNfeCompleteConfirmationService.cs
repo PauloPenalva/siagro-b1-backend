@@ -14,4 +14,8 @@ public class SalesInvoicesNfeCompleteConfirmationService(IUnitOfWork db, SalesIn
     /// </summary>
     protected override bool HasPendingCompletion(SalesInvoice document) =>
         document.IsNfeReturn && document.InvoiceStatus == InvoiceStatus.Confirmed && document.NfeConfirmationError is not null;
+
+    protected override string NothingToCompleteMessage =>
+        "Só documento com NF-e autorizada ainda Pendente, ou devolução Confirmada com a contabilização da NF-e por " +
+        "concluir, tem confirmação a concluir.";
 }

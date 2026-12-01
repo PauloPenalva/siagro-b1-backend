@@ -121,7 +121,13 @@ public class SalesReturnPostingTests
         var (db, key) = await ReturnAsync();
 
         await Issue(db, AuthorizingSefaz()).ExecuteAsync(key, "tester");
-        await Handler(db).ConfirmAsync(key, "tester"); // retorno repetido (consulta) não lança de novo
+
+        // Retorno repetido pela consulta (a NF-e já autorizada): não lança de novo.
+        db.Context.ChangeTracker.Clear();
+        var invoice = await db.Context.SalesInvoices.SingleAsync(i => i.Key == key);
+        var signed = await new SalesInvoiceNfeStore(db).SignedXmlsAsync(key);
+        await Handler(db).ApplyConsultAsync(invoice, signed,
+            FakeNfeSefazClient.Authorized(invoice.ChaveNFe!, digVal: SiagroB1.Fiscal.Nfe.NfeProcComposer.SignedDigest(signed[0])), "tester");
 
         var entries = await EntriesAsync(db, key);
         Assert.Equal(["610", "620"], entries.Select(e => e.StandardPostingCode));
@@ -184,6 +190,69 @@ public class SalesReturnPostingTests
         var after = await EntriesAsync(db, key);
         Assert.Equal(["610", "620", "630", "620"], after.Select(e => e.StandardPostingCode));
         Assert.All(after.Take(2), e => Assert.NotNull(e.ReversedByDocEntry));
+    }
+
+    [Fact]
+    public async Task Completing_a_confirmed_return_without_a_failed_posting_is_refused_with_both_cases_in_the_message()
+    {
+        var (db, key) = await ReturnAsync();
+        await Issue(db, AuthorizingSefaz()).ExecuteAsync(key, "tester");
+
+        var ex = await Assert.ThrowsAsync<SiagroB1.Domain.Exceptions.DefaultException>(() =>
+            new SalesInvoicesNfeCompleteConfirmationService(db, Handler(db)).ExecuteAsync(key, "tester"));
+
+        Assert.Equal(
+            "Só documento com NF-e autorizada ainda Pendente, ou devolução Confirmada com a contabilização da NF-e por " +
+            "concluir, tem confirmação a concluir.", ex.Message);
+    }
+
+    [Fact]
+    public async Task Informing_and_removing_twice_leaves_at_most_one_live_posting_each_reversed_once()
+    {
+        var (db, key) = await ReturnAsync();
+        var request = new InformTaxDocumentRequest(key, "198238", "1", InformedKey, new DateTime(2026, 11, 10));
+
+        for (var round = 0; round < 2; round++)
+        {
+            db.Context.ChangeTracker.Clear();
+            await Inform(db).InformAsync(request, "tester");
+            var live = (await EntriesAsync(db, key))
+                .Where(e => e.ReversalOfDocEntry == null && e.ReversedByDocEntry == null).ToList();
+            Assert.Equal(["610", "620"], live.Select(e => e.StandardPostingCode));
+
+            db.Context.ChangeTracker.Clear();
+            await Inform(db).RemoveAsync(key, "tester");
+        }
+
+        var entries = await EntriesAsync(db, key);
+        Assert.Equal(["610", "620", "630", "620", "610", "620", "630", "620"], entries.Select(e => e.StandardPostingCode));
+        var originals = entries.Where(e => e.ReversalOfDocEntry == null).ToList();
+        Assert.Equal(4, originals.Count);
+        Assert.All(originals, o => Assert.Single(entries, r => r.ReversalOfDocEntry == o.DocEntry));
+    }
+
+    /// <summary>
+    /// Fluxo novo: confirmada, NF-e autorizada (610/620) e depois cancelada na SEFAZ. O documento é cancelado (2b) e o
+    /// estorno sai uma vez só.
+    /// </summary>
+    [Fact]
+    public async Task Cancelling_the_authorized_nfe_of_a_confirmed_return_cancels_it_and_reverses_once()
+    {
+        var (db, key) = await ReturnAsync();
+        await Issue(db, AuthorizingSefaz()).ExecuteAsync(key, "tester");
+        db.Context.ChangeTracker.Clear();
+        var invoice = await db.Context.SalesInvoices.SingleAsync(i => i.Key == key);
+        var handler = new SalesInvoiceNfeCancellationHandler(db, Cancel(db), NullLogger<SalesInvoiceNfeCancellationHandler>.Instance);
+
+        await handler.ApplyRegisteredAsync(invoice, FakeNfeSefazClient.CancellationRegistered(invoice.ChaveNFe!), "Erro de digitação", "tester");
+        db.Context.ChangeTracker.Clear();
+
+        var saved = await db.Context.SalesInvoices.AsNoTracking().SingleAsync(i => i.Key == key);
+        Assert.Equal((InvoiceStatus.Cancelled, NfeStatus.Cancelled, (string?)null),
+            (saved.InvoiceStatus!.Value, saved.NfeStatus, saved.NfeCancellationError));
+        var entries = await EntriesAsync(db, key);
+        Assert.Equal(["610", "620", "630", "620"], entries.Select(e => e.StandardPostingCode));
+        Assert.All(entries.Take(2), e => Assert.NotNull(e.ReversedByDocEntry));
     }
 
     [Fact]
