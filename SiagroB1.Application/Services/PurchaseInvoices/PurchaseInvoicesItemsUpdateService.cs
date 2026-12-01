@@ -114,6 +114,8 @@ public class PurchaseInvoicesItemsUpdateService(
 
         // Travas da NF-e: devolução de compra só muda a quantidade e os quatro valores; emitido/em processamento trava a linha.
         var entry = db.Context.Entry(existing);
+        // O código de imposto do SAP (GAC-1226 fatia 3) é do servidor.
+        PurchaseInvoiceSapLock.RestoreSapLineFields(entry);
         if (invoice.IsNfeReturn)
         {
             PurchaseInvoiceNfeLock.RestoreReturnLine(entry);

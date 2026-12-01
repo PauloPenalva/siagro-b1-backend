@@ -5876,6 +5876,21 @@ namespace SiagroB1.Migrations.AppContext
 
                     SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("RowId"));
 
+                    b.Property<int?>("SapDocEntry")
+                        .HasColumnType("int");
+
+                    b.Property<int?>("SapDocNum")
+                        .HasColumnType("int");
+
+                    b.Property<int?>("SapDraftEntry")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime?>("SapPendingAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("SapPendingReason")
+                        .HasColumnType("VARCHAR(500)");
+
                     b.Property<DateTime?>("SupplierNfeCheckedAt")
                         .HasColumnType("datetime2");
 
@@ -5969,6 +5984,10 @@ namespace SiagroB1.Migrations.AppContext
                     b.HasIndex("ProducerInvoiceKey");
 
                     b.HasIndex("PurchaseInvoiceOriginKey");
+
+                    b.HasIndex(new[] { "SapDocEntry" }, "IX_PURCHASE_INVOICES_SapDocEntry")
+                        .IsUnique()
+                        .HasFilter("[SapDocEntry] IS NOT NULL AND [InvoiceStatus] <> 2");
 
                     b.ToTable("PURCHASE_INVOICES");
                 });
@@ -6231,6 +6250,9 @@ namespace SiagroB1.Migrations.AppContext
 
                     b.Property<Guid?>("SalesInvoiceItemKey")
                         .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("SapTaxCode")
+                        .HasColumnType("VARCHAR(8)");
 
                     b.Property<string>("UnitOfMeasureCode")
                         .HasColumnType("VARCHAR(4)");

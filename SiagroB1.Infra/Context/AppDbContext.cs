@@ -13,6 +13,9 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     /// <summary>Índice único do DocEntry do SAP na devolução marcada para nota (nota de crédito, ORIN).</summary>
     public const string SalesReturnSapDocEntryIndexName = "IX_SALES_INVOICES_SapDocEntry_Return";
 
+    /// <summary>Índice único do DocEntry da nota de entrada do SAP (OPCH) no Documento de Entrada vivo (GAC-1226 fatia 3).</summary>
+    public const string PurchaseInvoiceSapDocEntryIndexName = "IX_PURCHASE_INVOICES_SapDocEntry";
+
     public DbSet<State> States { get; set; }
     public DbSet<Branch> Branchs { get; set; }
     public DbSet<UnitOfMeasure> UnitsOfMeasure { get; set; }
@@ -571,6 +574,14 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             .HasIndex(x => x.ChaveNFe)
             .IsUnique()
             .HasFilter($"[ChaveNFe] IS NOT NULL AND [InvoiceStatus] <> {(int)InvoiceStatus.Cancelled}");
+
+        // Uma nota de entrada do SAP (OPCH), um Documento de Entrada vivo (GAC-1226 fatia 3). Filtrado porque cancelar o
+        // documento LIBERA o DocEntry. É a última proteção contra duas notas no Siagro apontando a mesma OPCH: o SAP aceita
+        // número repetido do fornecedor e efetiva de novo um esboço já efetivado.
+        modelBuilder.Entity<PurchaseInvoice>()
+            .HasIndex(x => x.SapDocEntry, PurchaseInvoiceSapDocEntryIndexName)
+            .IsUnique()
+            .HasFilter($"[SapDocEntry] IS NOT NULL AND [InvoiceStatus] <> {(int)InvoiceStatus.Cancelled}");
 
         // Uma invoice do SAP, um documento de saída ativo (GAC-1226). Filtrado porque cancelar/devolver o documento
         // LIBERA a invoice para um novo vínculo. Dois universos de DocEntry (revisão final B-I1): a devolução marcada

@@ -132,6 +132,8 @@ public class PurchaseInvoicesUpdateService(
         // cabeçalho que a identifica; emitido/em processamento tem o cabeçalho fiscal travado.
         var entry = db.Context.Entry(existing);
         PurchaseInvoiceNfeLock.RestoreIssuanceFields(entry);
+        // A nota de entrada do SAP (GAC-1226 fatia 3) é do servidor: o corpo nunca a escreve.
+        PurchaseInvoiceSapLock.RestoreSapFields(entry);
         PurchaseInvoiceNfeLock.RestoreReturnHeader(entry);
         PurchaseInvoiceNfeLock.RestoreCounterNoteHeader(entry);
         PurchaseInvoiceNfeLock.EnsureHeaderEditable(entry);
@@ -348,6 +350,7 @@ public class PurchaseInvoicesUpdateService(
 
             // Na devolução de compra só a quantidade e os quatro valores da linha mudam (a descrição re-resolvida também volta).
             var lineEntry = db.Context.Entry(current);
+            PurchaseInvoiceSapLock.RestoreSapLineFields(lineEntry);
             if (existing.IsNfeReturn)
             {
                 PurchaseInvoiceNfeLock.RestoreReturnLine(lineEntry);

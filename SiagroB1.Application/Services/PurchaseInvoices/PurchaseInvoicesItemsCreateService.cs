@@ -30,6 +30,9 @@ public class PurchaseInvoicesItemsCreateService(
         // O vínculo com a linha da escrituração só nasce no "Gerar contra-nota" (spec 2026-10-10 §4).
         item.ProducerInvoiceItemKey = null;
 
+        // O código de imposto do SAP só é lido depois do lançamento (GAC-1226 fatia 3); o corpo nunca o escreve.
+        item.SapTaxCode = null;
+
         await PurchaseInvoiceLineGuard.EnsureParentIsPendingAsync(db, item.PurchaseInvoiceKey);
 
         var invoice = await db.Context.PurchaseInvoices.FirstAsync(x => x.Key == item.PurchaseInvoiceKey);
