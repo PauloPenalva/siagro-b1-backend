@@ -40,16 +40,26 @@ public static class SalesInvoiceFiscalDate
 
     private static Expression<Func<T, bool>> Range<T>(ParameterExpression parameter, Expression invoice, DateTime from, DateTime toExclusive)
     {
-        var date = new ParameterReplacer(Selector.Parameters[0], invoice).Visit(Selector.Body);
-        // Pelo membro de um objeto (e não constante): o EF manda como parâmetro SQL.
+        var body = new ParameterReplacer(InRange.Parameters[0], invoice).Visit(InRange.Body);
+        // Os limites pelo membro de um objeto (e não constante): o EF manda como parâmetro SQL.
         var bounds = Expression.Constant(new Bounds(from, toExclusive));
-        var body = Expression.AndAlso(
-            Expression.GreaterThanOrEqual(date, Expression.Property(bounds, nameof(Bounds.From))),
-            Expression.LessThan(date, Expression.Property(bounds, nameof(Bounds.ToExclusive))));
+        body = new ParameterReplacer(InRange.Parameters[1], bounds).Visit(body);
         return Expression.Lambda<Func<T, bool>>(body, parameter);
     }
 
-    private sealed record Bounds(DateTime? From, DateTime? ToExclusive);
+    /// <summary>
+    /// O mesmo critério do <see cref="Selector"/>, em ramos sem CASE: o documento comum filtra a InvoiceDate pura (o índice
+    /// dela continua valendo na Conferência e no kardex, que varrem toda a venda); só a devolução marcada paga a regra.
+    /// </summary>
+    private static readonly Expression<Func<SalesInvoice, Bounds, bool>> InRange = (i, b) =>
+        (!i.IsNfeReturn && i.InvoiceDate >= b.From && i.InvoiceDate < b.ToExclusive)
+        || (i.IsNfeReturn && i.TaxDocumentIssuedByThirdParty
+            && i.TaxDocumentIssueDate >= b.From && i.TaxDocumentIssueDate < b.ToExclusive)
+        || (i.IsNfeReturn && !i.TaxDocumentIssuedByThirdParty
+            && (i.NfeStatus == NfeStatus.Authorized || i.NfeStatus == NfeStatus.Cancelled)
+            && (i.NfeAuthorizedAt ?? i.InvoiceDate) >= b.From && (i.NfeAuthorizedAt ?? i.InvoiceDate) < b.ToExclusive);
+
+    private sealed record Bounds(DateTime From, DateTime ToExclusive);
 
     private sealed class ParameterReplacer(ParameterExpression from, Expression to) : ExpressionVisitor
     {

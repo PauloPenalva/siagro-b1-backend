@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Infra;
 using SiagroB1.Reports.Dtos;
@@ -12,19 +13,30 @@ public static class SpedVoidDocumentLoader
     /// NF-e própria do mês com situação cancelada (02), denegada (04) ou inutilizada (05). Não filtra
     /// pela situação do documento: a NF-e cancelada costuma ter o documento cancelado também.
     /// </summary>
+    /// <summary>
+    /// Documentos de saída com NF-e própria cancelada, denegada ou inutilizada no período. A NF-e da devolução marcada para
+    /// nota sai depois da confirmação (GAC-1226 §6.6): fica no mês da NF-e; a denegada não grava data própria e segue
+    /// pela data do documento. Dois ramos sem CASE para o filtro de data usar índice.
+    /// </summary>
+    public static IQueryable<SalesInvoice> VoidSalesOfPeriod(IQueryable<SalesInvoice> source, string branchCode,
+        DateTime from, DateTime toExclusive)
+    {
+        NfeStatus[] statuses = [NfeStatus.Cancelled, NfeStatus.Denied, NfeStatus.Voided];
+        return source
+            .Where(s => s.BranchCode == branchCode && s.TaxDocumentKind == TaxDocumentKind.Nfe)
+            .Where(s => statuses.Contains(s.NfeStatus))
+            .Where(s => (!s.IsNfeReturn && s.InvoiceDate >= from && s.InvoiceDate < toExclusive)
+                        || (s.IsNfeReturn && (s.NfeAuthorizedAt ?? s.InvoiceDate) >= from
+                                          && (s.NfeAuthorizedAt ?? s.InvoiceDate) < toExclusive));
+    }
+
     public static async Task<List<SpedVoidDocument>> LoadAsync(IUnitOfWork db, string branchCode, int year, int month)
     {
         var from = new DateTime(year, month, 1);
         var toExclusive = from.AddMonths(1);
         NfeStatus[] statuses = [NfeStatus.Cancelled, NfeStatus.Denied, NfeStatus.Voided];
 
-        var sales = await db.Context.SalesInvoices.AsNoTracking()
-            .Where(s => s.BranchCode == branchCode && s.TaxDocumentKind == TaxDocumentKind.Nfe)
-            .Where(s => statuses.Contains(s.NfeStatus))
-            // A NF-e da devolução marcada para nota sai depois da confirmação (GAC-1226 §6.6): fica no mês da NF-e.
-            // A denegada não grava data própria e segue pela data do documento.
-            .Where(s => (s.IsNfeReturn ? s.NfeAuthorizedAt ?? s.InvoiceDate : s.InvoiceDate) >= from
-                        && (s.IsNfeReturn ? s.NfeAuthorizedAt ?? s.InvoiceDate : s.InvoiceDate) < toExclusive)
+        var sales = await VoidSalesOfPeriod(db.Context.SalesInvoices.AsNoTracking(), branchCode, from, toExclusive)
             .Select(s => new
             {
                 s.NfeStatus, s.TaxDocumentSeries, s.TaxDocumentNumber, s.InvoiceNumber, s.ChaveNFe,
