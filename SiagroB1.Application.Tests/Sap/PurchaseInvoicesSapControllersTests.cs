@@ -75,6 +75,24 @@ public class PurchaseInvoicesSapControllersTests
         Assert.Equal(SapPurchaseInvoiceSyncService.NotPostedBySiagroMessage, ErrorOf(result));
     }
 
+    /// <summary>
+    /// RR9: Pendente acompanhado com aviso e sem ciclo aberto (a nota foi cancelada no SAP e a sincronização o devolveu): 200
+    /// com a situação atual. A recusa "não foi lançado pelo Siagro" fica para quem nunca teve nada no SAP (teste acima).
+    /// </summary>
+    [Fact]
+    public async Task Refresh_of_a_pending_document_with_a_warning_and_no_cycle_returns_the_status_dto()
+    {
+        var s = await PurchaseInvoiceSapScenario.CreateAsync();
+        const string warning = "A nota de entrada foi cancelada no SAP em 29/11/2026: confira e confirme de novo, ou cancele o documento.";
+        await s.UpdateAsync(d => SiagroB1.Application.Services.PurchaseInvoices.PurchaseInvoiceSapTracking.SetPending(d, warning, DateTime.Now));
+
+        var result = await new PurchaseInvoicesRefreshSapStatusController(Sync(s))
+            .PostAsync(new ODataActionParameters { ["Key"] = s.Key });
+
+        var dto = Assert.IsType<PurchaseInvoiceSapStatusDto>(Assert.IsType<OkObjectResult>(result).Value);
+        Assert.Equal(("Pending", (int?)null, warning), (dto.InvoiceStatus, dto.SapDocEntry, dto.SapPendingReason));
+    }
+
     [Fact]
     public async Task Refresh_of_a_live_note_returns_the_status_dto()
     {

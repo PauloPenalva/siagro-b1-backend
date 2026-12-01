@@ -63,6 +63,13 @@ public interface IPurchaseInvoiceErpDocument
     /// anterior recusa — cancelar deixaria no ERP uma nota viva sem documento.
     /// </summary>
     Task CancelLeftoverAsync(PurchaseInvoice invoice, string userName);
+
+    /// <summary>
+    /// Rodada residual RR1: a tentativa mais recente de lançar a nota deste documento ainda está pendente no ERP (nota viva,
+    /// esboço aberto ou pedido incerto dentro do tempo mínimo)? É o que impede trocar emissor, tipo, modelo e filial. Só
+    /// leitura. Sem ERP: nunca (nada é consultado).
+    /// </summary>
+    Task<bool> HasPendingAttemptAsync(PurchaseInvoice invoice) => Task.FromResult(false);
 }
 
 /// <summary>Sem ERP (STANDALONE): sem trava, nada lança, nada a fazer.</summary>

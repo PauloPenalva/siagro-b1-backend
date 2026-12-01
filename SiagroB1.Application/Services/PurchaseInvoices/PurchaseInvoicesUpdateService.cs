@@ -2,7 +2,6 @@ using SiagroB1.Application.Services.Accounting;
 using SiagroB1.Application.Services.StorageCustody;
 using SiagroB1.Application.Services.StorageDeposits;
 using SiagroB1.Application.Services.Nfe;
-using SiagroB1.Application.Services.SAP;
 using Microsoft.EntityFrameworkCore;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
@@ -29,12 +28,13 @@ public class PurchaseInvoicesUpdateService(
     IItemService itemService,
     PurchaseInvoicesTaxApplyService taxApply,
     AccountingAssignmentValidator? dimensionValidator = null,
-    AccountingAssignmentDefaultsResolver? dimensionDefaults = null)
+    AccountingAssignmentDefaultsResolver? dimensionDefaults = null,
+    IPurchaseInvoiceErpDocument? erp = null)
 {
     /// <summary>
-    /// Revisão final BE-M4 (GAC-1226 fatia 3): com uma tentativa de lançamento da nota de entrada no SAP em aberto (ex.: a
-    /// nota foi lançada e o Siagro não gravou), trocar emissor, tipo, modelo ou filial tiraria o documento do acompanhamento —
-    /// e o Confirmar confirmaria sem adotar a nota viva.
+    /// Revisão final BE-M4 (GAC-1226 fatia 3): com uma tentativa de lançamento da nota de entrada ainda pendente no SAP (ex.:
+    /// a nota foi lançada e o Siagro não gravou), trocar emissor, tipo, modelo ou filial tiraria o documento do
+    /// acompanhamento — e o Confirmar confirmaria sem adotar a nota viva (RR1: <c>HasPendingAttemptAsync</c>).
     /// </summary>
     public const string OpenSapCycleMessage =
         "Este documento tem uma tentativa de lançamento da nota de entrada no SAP em aberto: o emissor, o tipo, o modelo e a filial não podem ser trocados agora. Confirme o documento (a nota já lançada é adotada) ou use Atualizar situação.";
@@ -50,11 +50,11 @@ public class PurchaseInvoicesUpdateService(
             throw new DefaultException(
                 "Somente documento pendente pode ser alterado. Estorne a confirmação antes.");
 
-        // BE-M4: só consulta o registro de pedidos quando um desses campos muda (no STANDALONE nunca há pedido ao SAP).
+        // BE-M4 / RR1: só quando um desses campos muda, e só se a tentativa mais recente ainda está pendente no ERP (a porta
+        // do ERP decide; no STANDALONE ela é a nula e nada é consultado).
         if ((entity.IssuerType != existing.IssuerType || entity.InvoiceType != existing.InvoiceType
              || entity.TaxDocumentKind != existing.TaxDocumentKind || entity.BranchCode != existing.BranchCode)
-            && await SapDocumentRequestLog.OpenCreatesQuery(db.Context, existing.Key, SapRequestDocumentType.PurchaseInvoice)
-                .AnyAsync())
+            && erp is not null && await erp.HasPendingAttemptAsync(existing))
             throw new DefaultException(OpenSapCycleMessage);
 
         // Capturado ANTES da cópia do corpo: é com isto que se sabe se a autorização da SEFAZ ficou velha.

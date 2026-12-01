@@ -885,6 +885,35 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         await _core.CloseQuietlyAsync(deleteKey, SapRequestStatus.Succeeded, draftEntry);
     }
 
+    /// <summary>
+    /// RR1: só o ciclo mais recente conta, e só quando ainda há algo pendente no SAP — nota viva, esboço aberto, efetivação
+    /// ou criação incerta dentro do tempo mínimo. Ciclo que nada mais fecha (criação que expirou sem esboço, esboço que
+    /// sumiu) não trava. Sem ciclo aberto, nenhuma leitura no SAP; escrita bloqueada ou leitura que falha → recusa (não
+    /// dá para conferir).
+    /// </summary>
+    public async Task<bool> HasPendingAttemptAsync(PurchaseInvoice invoice)
+    {
+        if (await log.LastOpenCreateAsync(invoice.Key, RequestType) is null)
+            return false;
+
+        if (options.WriteBlockReason is { } blocked)
+            throw new DefaultException(blocked);
+
+        if (await ProbeForLeftoverAsync(invoice) is not { } attempt)
+            return false;
+        if (attempt.LiveNote is not null || attempt.DraftState == SapDraftState.Open)
+            return true;
+
+        var conversion = await log.LastOfReferenceAsync(invoice.Key, SapRequestOperation.ConvertDraft, RequestType,
+            attempt.Create.Reference);
+        if (conversion is { Status: SapRequestStatus.Pending or SapRequestStatus.Unknown }
+            && !SapSalesInvoiceDraftService.HasSettled(conversion, clock))
+            return true;
+
+        return attempt.Create.Status is SapRequestStatus.Pending or SapRequestStatus.Unknown
+               && !SapSalesInvoiceDraftService.HasSettled(attempt.Create, clock);
+    }
+
     /// <summary>A sonda para Excluir/Cancelar: falha de leitura vira a recusa de leitura do SAP (G1).</summary>
     private async Task<PreviousAttempt?> ProbeForLeftoverAsync(PurchaseInvoice invoice)
     {
@@ -1215,9 +1244,9 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
             }
             line.CstPis = Fit(sapLine.CstPis, CstMaxLength, ref complete);
             line.CstCofins = Fit(sapLine.CstCofins, CstMaxLength, ref complete);
-            (line.IcmsBase, line.IcmsRate, line.IcmsValue) = (sapLine.Icms.Base, sapLine.Icms.Rate, sapLine.Icms.Value);
-            (line.PisBase, line.PisRate, line.PisValue) = (sapLine.Pis.Base, sapLine.Pis.Rate, sapLine.Pis.Value);
-            (line.CofinsBase, line.CofinsRate, line.CofinsValue) = (sapLine.Cofins.Base, sapLine.Cofins.Rate, sapLine.Cofins.Value);
+            (line.IcmsBase, line.IcmsRate, line.IcmsValue) = Fit(sapLine.Icms, ref complete);
+            (line.PisBase, line.PisRate, line.PisValue) = Fit(sapLine.Pis, ref complete);
+            (line.CofinsBase, line.CofinsRate, line.CofinsValue) = Fit(sapLine.Cofins, ref complete);
         }
 
         return complete;
@@ -1264,6 +1293,32 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         }
 
         return matched;
+    }
+
+    /// <summary>Maior alíquota que cabe em DECIMAL(7,4) (exclusiva).</summary>
+    private const decimal RateLimit = 1_000m;
+
+    /// <summary>Maior base/valor que cabe em DECIMAL(18,2) (exclusivo).</summary>
+    private const decimal AmountLimit = 10_000_000_000_000_000m;
+
+    /// <summary>
+    /// RR7: base, alíquota e valor do SAP nas colunas do Siagro (DECIMAL(18,2) e DECIMAL(7,4)); o que não cabe fica 0 e
+    /// <paramref name="complete"/> = false — nunca uma exceção de banco depois de a nota existir.
+    /// </summary>
+    private static (decimal Base, decimal Rate, decimal Value) Fit(SapTaxAmount tax, ref bool complete)
+    {
+        var amountBase = FitNumber(tax.Base, AmountLimit, ref complete);
+        var rate = FitNumber(tax.Rate, RateLimit, ref complete);
+        var value = FitNumber(tax.Value, AmountLimit, ref complete);
+        return (amountBase, rate, value);
+    }
+
+    private static decimal FitNumber(decimal value, decimal limit, ref bool complete)
+    {
+        if (Math.Abs(value) < limit)
+            return value;
+        complete = false;
+        return 0m;
     }
 
     /// <summary>O texto aparado, se cabe em <paramref name="maxLength"/>; senão nulo e <paramref name="complete"/> = false.</summary>
@@ -1325,11 +1380,15 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         if (others.Count == 0)
             return;
 
-        var reason = string.Format(TwoLiveNotesMessage, invoice.TaxDocumentNumber!.Trim(), invoice.TaxDocumentSeries!.Trim(),
-            docNum, string.Join(", ", others.Select(n => n.DocNum)));
+        var reason = TwoLiveNotesText(invoice, docNum, others);
         logger.LogError("Documento {Key}: {Reason}", invoice.Key, reason);
         PurchaseInvoiceSapTracking.SetPending(invoice, reason, now);
     }
+
+    /// <summary>O aviso de duas notas vivas: a do documento (<paramref name="docNum"/>) e as outras.</summary>
+    internal static string TwoLiveNotesText(PurchaseInvoice invoice, int? docNum, IEnumerable<SapPurchaseInvoiceRef> others) =>
+        string.Format(TwoLiveNotesMessage, invoice.TaxDocumentNumber?.Trim(), invoice.TaxDocumentSeries?.Trim(), docNum,
+            string.Join(", ", others.Select(n => n.DocNum)));
 
     // ---------- leituras ----------
 

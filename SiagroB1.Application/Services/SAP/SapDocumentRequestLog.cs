@@ -251,6 +251,13 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
             && await PurchaseInvoicePointsToNoteQuery(db, documentKey, note).AnyAsync())
             return string.Empty;
 
+        // RR2: o que a limpeza de órfãos registrou como resolvido não é erro para o usuário do documento de entrada; só o que
+        // pede conferência ("Precisa de ...") continua na faixa.
+        if (documentType == SapRequestDocumentType.PurchaseInvoice && last.LastError is { } cleanup
+            && cleanup.StartsWith(SapDraftOrphanCleaner.ResolvedPrefix, StringComparison.Ordinal)
+            && !cleanup.Contains("Precisa de", StringComparison.Ordinal))
+            return string.Empty;
+
         if (!string.IsNullOrWhiteSpace(last.LastError))
             return last.LastError;
 

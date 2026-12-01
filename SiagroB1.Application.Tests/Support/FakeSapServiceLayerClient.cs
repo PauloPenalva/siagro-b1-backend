@@ -129,6 +129,13 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
     /// </summary>
     public Action<int>? BeforeConvert { get; set; }
 
+    /// <summary>
+    /// Rodada residual RR8: efetivar de novo um esboço de nota de entrada JÁ efetivado — o SAP real cria uma SEGUNDA nota viva
+    /// (outro DocEntry, mesmo número/série/draftKey). No lugar de <see cref="BeforeConvert"/>, este gancho recebe o esboço; o
+    /// cenário da nota de entrada grava a segunda nota no banco do SAP.
+    /// </summary>
+    public Action<int>? PurchaseDraftConvertedAgain { get; set; }
+
     /// <summary>Tipo de cada esboço criado, na mesma ordem de <see cref="CreatedDrafts"/>.</summary>
     public List<SapMarketingDocument> CreatedDraftDocuments { get; } = [];
 
@@ -278,7 +285,11 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
         if (_purchaseInvoiceDraftEntries.Contains(draftEntry) && DeletedDrafts.Contains(draftEntry))
             throw new SiagroB1.Domain.Exceptions.DefaultException($"Esboço {draftEntry} não encontrado no SAP.");
 
-        BeforeConvert?.Invoke(draftEntry);
+        if (_purchaseInvoiceDraftEntries.Contains(draftEntry) && ConvertedDrafts.Contains(draftEntry)
+            && PurchaseDraftConvertedAgain is not null)
+            PurchaseDraftConvertedAgain(draftEntry);
+        else
+            BeforeConvert?.Invoke(draftEntry);
         ConvertedDrafts.Add(draftEntry);
         // O esboço efetivado deixa de estar aberto (o SAP real o fecha).
         if (DraftByReference?.DocEntry == draftEntry) DraftByReference = null;

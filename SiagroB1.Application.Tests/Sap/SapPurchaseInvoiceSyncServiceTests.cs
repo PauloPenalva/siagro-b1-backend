@@ -1351,4 +1351,97 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
         Assert.Equal("A nota de entrada foi cancelada no SAP em 29/11/2026: confira e confirme de novo, ou cancele o documento.",
             (await s.LoadAsync()).SapPendingReason);
     }
+
+    // ---------- rodada residual: RR5 e RR9 ----------
+
+    /// <summary>
+    /// RR5: o aviso de duas notas tinha sobrescrito o do imposto. Cancelada a outra nota, o aviso de duas notas sai e o
+    /// imposto que falta é relido; sem casar, o aviso do imposto volta.
+    /// </summary>
+    [Fact]
+    public async Task RR5_tax_warning_comes_back_when_the_two_notes_warning_leaves_and_the_tax_still_does_not_match()
+    {
+        var s = await PurchaseInvoicesReverseSapTests.ConfirmedAsync();
+        s.AddNote(139500, 5500);
+        await s.SapDb.SaveChangesAsync();
+        await s.UpdateAsync(d =>
+        {
+            var line = d.Items.Single();
+            line.ItemCode = "MILHO"; // não casa com a linha do SAP (TRIGO)
+            (line.SapTaxCode, line.Cfop) = (null, null);
+            PurchaseInvoiceSapTracking.SetPending(d, TwoLiveNotes(5500), DateTime.Now);
+        });
+        s.SapDb.SapPurchaseInvoices.Single(n => n.DocEntry == 139500).Canceled = "Y";
+        await s.SapDb.SaveChangesAsync();
+
+        await new Harness(s).SyncAsync();
+
+        Assert.Equal(SapPurchaseInvoicePostService.TaxReadFailedMessage, (await s.LoadAsync()).SapPendingReason);
+    }
+
+    [Fact]
+    public async Task RR5_tax_is_read_again_when_the_two_notes_warning_leaves()
+    {
+        var s = await PurchaseInvoicesReverseSapTests.ConfirmedAsync();
+        s.AddNote(139500, 5500);
+        await s.SapDb.SaveChangesAsync();
+        await s.UpdateAsync(d =>
+        {
+            var line = d.Items.Single();
+            (line.SapTaxCode, line.Cfop, line.IcmsValue) = (null, null, 0m);
+            PurchaseInvoiceSapTracking.SetPending(d, TwoLiveNotes(5500), DateTime.Now);
+        });
+        s.SapDb.SapPurchaseInvoices.Single(n => n.DocEntry == 139500).Canceled = "Y";
+        await s.SapDb.SaveChangesAsync();
+
+        await new Harness(s).SyncAsync();
+
+        var saved = await s.LoadAsync();
+        Assert.Null(saved.SapPendingReason);
+        Assert.Equal(("1102-F01", 180m), (saved.Items.Single().SapTaxCode, saved.Items.Single().IcmsValue));
+    }
+
+    /// <summary>RR5: a lista das outras notas vivas mudou (uma das duas foi cancelada): o aviso é reescrito com as que restam.</summary>
+    [Fact]
+    public async Task RR5_two_notes_warning_is_rewritten_when_the_other_notes_change()
+    {
+        var s = await PurchaseInvoicesReverseSapTests.ConfirmedAsync();
+        s.AddNote(139500, 5500);
+        s.AddNote(139600, 5600);
+        await s.SapDb.SaveChangesAsync();
+        await s.UpdateAsync(d => PurchaseInvoiceSapTracking.SetPending(d, TwoLiveNotes(5500, 5600), DateTime.Now));
+        s.SapDb.SapPurchaseInvoices.Single(n => n.DocEntry == 139600).Canceled = "Y";
+        await s.SapDb.SaveChangesAsync();
+
+        await new Harness(s).SyncAsync();
+
+        Assert.Equal(TwoLiveNotes(5500), (await s.LoadAsync()).SapPendingReason);
+    }
+
+    /// <summary>
+    /// RR9: o documento que a sincronização devolveu a Pendente (nota cancelada no SAP, ciclo fechado) com o aviso: "Atualizar
+    /// situação" responde a situação atual, sem erro e sem mexer em nada.
+    /// </summary>
+    [Fact]
+    public async Task RR9_refresh_of_a_pending_document_with_a_warning_and_no_open_cycle_answers_the_current_state()
+    {
+        var s = await PurchaseInvoicesReverseSapTests.ConfirmedAsync();
+        CancelInSap(s, DocEntry, CancelledOn);
+        var h = new Harness(s);
+        await h.SyncAsync();
+        var before = await s.LoadAsync();
+        Assert.Null(await s.Log.LastOpenCreateAsync(s.Key, SapRequestDocumentType.PurchaseInvoice));
+        var reads = h.Reader.Reads;
+        var requests = (await s.RequestsAsync()).Count;
+
+        var status = await h.Service().RefreshOneAsync(s.Key);
+
+        Assert.Equal(("Pending", (int?)null, (int?)null, CancelledText(CancelledOn.Date)),
+            (status.InvoiceStatus, status.SapDocEntry, status.SapDocNum, status.SapPendingReason));
+        var after = await s.LoadAsync();
+        Assert.Equal((before.SapPendingReason, before.SapPendingAt, before.UpdatedAt),
+            (after.SapPendingReason, after.SapPendingAt, after.UpdatedAt));
+        Assert.Equal(reads, h.Reader.Reads);
+        Assert.Equal(requests, (await s.RequestsAsync()).Count);
+    }
 }

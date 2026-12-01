@@ -118,6 +118,8 @@ internal sealed class PurchaseInvoiceSapScenario
         scenario.ProgramCancellation();
         // BE-T3: o falso da Service Layer tão exigente quanto o SAP real para a nota de entrada.
         scenario.Sap.StrictPurchaseReferences = true;
+        // RR8: efetivar de novo um esboço já efetivado cria a segunda nota viva, como o SAP real.
+        scenario.Sap.PurchaseDraftConvertedAgain = scenario.AddSecondNoteOfDraft;
         scenario.Sap.PurchaseInvoiceCancelState = docEntry =>
             scenario.SapDb.SapPurchaseInvoices.AsNoTracking().FirstOrDefault(n => n.DocEntry == docEntry) is { } note
                 ? (true, note.Canceled)
@@ -241,6 +243,34 @@ internal sealed class PurchaseInvoiceSapScenario
                 AddLine(DocEntry, line, line == 0 ? "TRIGO" : "MILHO", lineTotal);
             SapDb.SaveChanges();
         };
+    }
+
+    /// <summary>
+    /// RR8: a segunda nota viva que o SAP cria ao efetivar de novo o esboço <paramref name="draftEntry"/>: cópia da primeira
+    /// nota dele (mesmo número/série/draftKey), com o próximo DocEntry e DocNum, e as mesmas linhas e impostos.
+    /// </summary>
+    public void AddSecondNoteOfDraft(int draftEntry)
+    {
+        var first = SapDb.SapPurchaseInvoices.AsNoTracking().Where(n => n.DraftKey == draftEntry).OrderBy(n => n.DocEntry).First();
+        var docEntry = SapDb.SapPurchaseInvoices.AsNoTracking().Max(n => n.DocEntry) + 1;
+        var docNum = SapDb.SapPurchaseInvoices.AsNoTracking().Max(n => n.DocNum) + 1;
+        SapDb.SapPurchaseInvoices.Add(new SapPurchaseInvoice
+        {
+            DocEntry = docEntry, DocNum = docNum, DocDate = first.DocDate, CardCode = first.CardCode, Canceled = "N",
+            Serial = first.Serial, SeriesStr = first.SeriesStr, Model = first.Model, DraftKey = draftEntry,
+            DocTotal = first.DocTotal, AccessKey = first.AccessKey,
+        });
+        foreach (var line in SapDb.SapPurchaseInvoiceLines.AsNoTracking().Where(l => l.DocEntry == first.DocEntry).ToList())
+        {
+            line.DocEntry = docEntry;
+            SapDb.SapPurchaseInvoiceLines.Add(line);
+        }
+        foreach (var tax in SapDb.SapPurchaseInvoiceLineTaxes.AsNoTracking().Where(t => t.DocEntry == first.DocEntry).ToList())
+        {
+            tax.DocEntry = docEntry;
+            SapDb.SapPurchaseInvoiceLineTaxes.Add(tax);
+        }
+        SapDb.SaveChanges();
     }
 
     /// <summary>Nota de entrada em OPCH (por padrão, a do mesmo fornecedor, número e série; viva).</summary>

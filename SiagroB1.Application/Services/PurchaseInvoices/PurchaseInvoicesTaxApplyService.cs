@@ -28,14 +28,22 @@ public class PurchaseInvoicesTaxApplyService(
     private readonly TaxLineCalculator _lines = new(db, ibsCbsRatesService);
 
     /// <summary>A natureza da linha não existe no serviço de naturezas do modo (em SAPB1, a do SAP). {0} = código.</summary>
+    /// <summary>RR6: as naturezas não puderam ser lidas (em SAPB1, o banco do SAP fora).</summary>
+    public const string UsageReadFailedMessage =
+        "Não foi possível ler as naturezas de operação no SAP para gravar a linha. Tente de novo em instantes.";
+
+    /// <summary>Nomes das naturezas, lidos uma vez por requisição (o serviço é por escopo) — RR6.</summary>
+    private Dictionary<int, string?>? _usageNames;
+
     public const string UnknownUsageMessage =
         "A natureza de operação {0} não foi encontrada: escolha outra natureza para a linha.";
 
     /// <summary>
     /// Revisão final BE-X1 (GAC-1226 fatia 3): em SAPB1 o motor fiscal, que grava o nome da natureza, não roda. Natureza
-    /// informada ou trocada (<paramref name="codeChanged"/>), ou gravada sem nome → o nome vem do serviço de naturezas do
-    /// modo (o mesmo da entidade <c>Usages</c>); código desconhecido recusa; código limpo limpa o nome. No STANDALONE nada
-    /// muda (o motor fiscal faz isso).
+    /// informada ou trocada (<paramref name="codeChanged"/>) → o nome vem do serviço de naturezas do modo (o mesmo da
+    /// entidade <c>Usages</c>), lido uma vez por requisição; código desconhecido recusa; código limpo limpa o nome. Linha
+    /// que não mexe na natureza não é conferida (RR6: a legada cujo código sumiu do SAP continua gravando). Leitura que
+    /// falha → <see cref="UsageReadFailedMessage"/>. No STANDALONE nada muda (o motor fiscal faz isso).
     /// </summary>
     public async Task ResolveUsageNameAsync(PurchaseInvoiceItem line, bool codeChanged)
     {
@@ -48,12 +56,25 @@ public class PurchaseInvoicesTaxApplyService(
             return;
         }
 
-        if (!codeChanged && !string.IsNullOrWhiteSpace(line.UsageName))
+        if (!codeChanged)
             return;
 
-        var usage = await usageService.GetByIdAsync(code)
-                    ?? throw new DefaultException(string.Format(UnknownUsageMessage, code));
-        line.UsageName = usage.Name;
+        if (_usageNames is null)
+        {
+            try
+            {
+                _usageNames = (await usageService.GetAllAsync()).GroupBy(u => u.Code)
+                    .ToDictionary(g => g.Key, g => g.First().Name);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                throw new DefaultException(UsageReadFailedMessage);
+            }
+        }
+
+        line.UsageName = _usageNames.TryGetValue(code, out var name)
+            ? name
+            : throw new DefaultException(string.Format(UnknownUsageMessage, code));
     }
 
     public Task<bool> IsBranchActiveAsync(string? branchCode) => gate.IsActiveAsync(branchCode);

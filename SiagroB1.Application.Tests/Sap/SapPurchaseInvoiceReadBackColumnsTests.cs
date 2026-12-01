@@ -178,6 +178,21 @@ public class SapPurchaseInvoiceReadBackColumnsTests
     private static void Check<T>(IModel model, T entity, List<string> problems) where T : class
     {
         var type = model.FindEntityType(typeof(T))!;
+        // RR7: DECIMAL(p,s) — a parte inteira cabe em p - s dígitos.
+        foreach (var property in type.GetProperties().Where(p => p.ClrType == typeof(decimal) && p.PropertyInfo is not null))
+        {
+            var columnType = (string?)property.FindAnnotation("Relational:ColumnType")?.Value;
+            var match = columnType is null ? Match.Empty : Regex.Match(columnType, @"^\s*DECIMAL\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)",
+                RegexOptions.IgnoreCase);
+            if (!match.Success)
+                continue;
+            var integerDigits = int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture)
+                                - int.Parse(match.Groups[2].Value, CultureInfo.InvariantCulture);
+            var value = (decimal)property.PropertyInfo!.GetValue(entity)!;
+            if (Math.Abs(decimal.Truncate(value)).ToString(CultureInfo.InvariantCulture).Length > integerDigits)
+                problems.Add($"{typeof(T).Name}.{property.Name} ({columnType}): {value}");
+        }
+
         foreach (var property in type.GetProperties().Where(p => p.ClrType == typeof(string) && p.PropertyInfo is not null))
         {
             if (MaxLength(property) is not { } max)

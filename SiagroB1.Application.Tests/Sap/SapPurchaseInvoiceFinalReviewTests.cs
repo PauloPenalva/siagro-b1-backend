@@ -117,7 +117,7 @@ public class SapPurchaseInvoiceFinalReviewTests
 
     private static PurchaseInvoicesUpdateService Update(PurchaseInvoiceSapScenario s) =>
         new(s.Db, PurchaseNfeTestSeed.Partners(), new FakeItemService(new Dictionary<string, string> { ["TRIGO"] = "TRIGO EM GRAOS" }),
-            TaxTestServices.PurchaseApply(s.Db, PurchaseNfeTestSeed.Partners(), "SAPB1"));
+            TaxTestServices.PurchaseApply(s.Db, PurchaseNfeTestSeed.Partners(), "SAPB1"), erp: s.Service());
 
     private static async Task<PurchaseInvoice> DocumentAsync(PurchaseInvoiceSapScenario s)
     {
@@ -130,6 +130,8 @@ public class SapPurchaseInvoiceFinalReviewTests
         var create = await s.Log.OpenAsync(s.Key, SapRequestOperation.CreateDraft, "A1B2C3D4E5F6", "tester",
             SapRequestDocumentType.PurchaseInvoice);
         await s.Log.CloseAsync(create, SapRequestStatus.Succeeded, draftEntry: DraftEntry);
+        // RR1: só trava com algo pendente no SAP — aqui, o esboço do ciclo ainda aberto.
+        s.Sap.SeedOpenPurchaseInvoiceDraft(DraftEntry);
     }
 
     [Theory]

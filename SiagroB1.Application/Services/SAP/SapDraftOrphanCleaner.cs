@@ -76,6 +76,13 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
     /// <summary>Começo do <c>LastError</c> do pedido já tratado por esta limpeza: marca de "resolvido", sem coluna nova.</summary>
     public const string ResolvedPrefix = "Limpeza de esboços:";
 
+    /// <summary>
+    /// RR3: DELETE de esboço de nota de entrada que falhou sem recusa do SAP (sem resposta, rede) — texto de negócio no
+    /// pedido; o técnico vai para o log. A venda e a devolução continuam com o texto de sempre.
+    /// </summary>
+    public const string PurchaseDeleteFailedError =
+        ResolvedPrefix + " o SAP não respondeu ao pedido de exclusão do esboço; tentado de novo na próxima rodada.";
+
     public async Task ExecuteAsync(CancellationToken ct)
     {
         if (options.WriteBlockReason is not null)
@@ -259,7 +266,7 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
             : await serviceLayer.FindDraftByReferenceAsync(request.Reference, cardCode, kind, ct);
         if (draft is null && kind == SapMarketingDocument.PurchaseInvoice)
         {
-            await NothingLeftOfPurchaseDraftAsync(request, kind, ct);
+            await NothingLeftOfPurchaseDraftAsync(request, kind, cardCode, ct);
             return;
         }
 
@@ -306,7 +313,7 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
     /// quando o esboço é conhecido e a leitura por draftKey existe (sem isso o ciclo fica aberto).
     /// </summary>
     private async Task NothingLeftOfPurchaseDraftAsync(SapDocumentRequest request, SapMarketingDocument kind,
-        CancellationToken ct)
+        string? cardCode, CancellationToken ct)
     {
         var deletion = await requests.LastOfReferenceAsync(request.DocumentKey, SapRequestOperation.DeleteDraft,
             request.DocumentType, request.Reference);
@@ -323,8 +330,18 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
             return;
         }
 
-        // BE-M1: com prova (o esboço conhecido e a leitura por draftKey disponível), o ciclo resolvido FECHA: o pedido de
-        // criação fica Failed (o esboço sumiu sem virar nota). Sem prova, o status fica e o ciclo segue aberto (P5).
+        // RR4: a busca pela referência usa o fornecedor ATUAL e o Comments; trocado um ou outro, o esboço aberto não aparece
+        // por ela. Pelo DocEntry ele ainda está aberto → nunca "nada sobrou": vai para a exclusão guardada.
+        if (draftEntry is { } open && await serviceLayer.GetDraftStateAsync(open, ct) == SapDraftState.Open)
+        {
+            logger.LogWarning("Esboço {DraftEntry} do pedido {RequestKey} aberto no SAP, mas não achado pela referência: apagado.",
+                open, request.Key);
+            await DeleteAsync(request, kind, cardCode, open, ct);
+            return;
+        }
+
+        // BE-M1: com prova (o esboço conhecido, não aberto, e a leitura por draftKey disponível), o ciclo resolvido FECHA: o
+        // pedido de criação fica Failed (o esboço sumiu sem virar nota). Sem prova, o status fica e o ciclo segue aberto (P5).
         var proven = draftEntry is not null && draftKeyLookup is not null;
         await requests.CloseAsync(request.Key, proven ? SapRequestStatus.Failed : request.Status,
             error: $"{ResolvedPrefix} nenhum esboço aberto nem nota com esta referência no SAP; nada a apagar.");
@@ -390,7 +407,12 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
         catch (Exception e)
         {
             var status = e is SapResultUnknownException ? SapRequestStatus.Unknown : SapRequestStatus.Failed;
-            await requests.CloseAsync(deletion, status, draftEntry, error: $"Limpeza de esboços: {e.Message}");
+            // RR3: na nota de entrada só a recusa do SAP (DefaultException) vai como está; o resto vira texto de negócio.
+            var error = request.DocumentType == SapRequestDocumentType.PurchaseInvoice && e is not DefaultException
+                ? PurchaseDeleteFailedError
+                : $"Limpeza de esboços: {e.Message}";
+            logger.LogWarning(e, "Limpeza: esboço {DraftEntry} (referência {Reference}) não apagado.", draftEntry, request.Reference);
+            await requests.CloseAsync(deletion, status, draftEntry, error: error);
             throw;
         }
 
@@ -422,8 +444,10 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
         }
         catch (Exception e)
         {
+            // RR3: sem o texto técnico da exceção (vai para o log; a exceção sobe para a rodada).
+            logger.LogWarning(e, "Limpeza: esboço {DraftEntry} apagado sem conferir se virou nota.", draftEntry);
             await requests.CloseAsync(deletion, SapRequestStatus.Unknown, draftEntry,
-                error: $"{ResolvedPrefix} o esboço {draftEntry} foi apagado, mas não foi possível conferir no SAP se ele já tinha virado nota: {e.Message}");
+                error: $"{ResolvedPrefix} o esboço {draftEntry} foi apagado, mas não foi possível conferir no SAP se ele já tinha virado nota.");
             throw;
         }
 
