@@ -170,6 +170,10 @@ como situação da NF-e "Nota pendente" no documento, na lista e na seção de d
 - Devolução confirmada sem nota **não entra** em livro nem SPED enquanto estiver pendente; o estoque fiscal
   (kardex) também só recebe a entrada com a nota. O saldo comercial (carga, contrato, armazém) é o que anda na
   confirmação.
+- Contabilização automática da devolução (610/620): só quando a nota existe — NF-e própria autorizada ou nota do
+  cliente informada —, junto com a escrituração fiscal e pela data da nota. Devolução confirmada sem nota não aparece
+  no contábil. O estorno (630/635) só existe se houve lançamento: cancelar devolução nunca contabilizada não lança nada;
+  remover a nota informada estorna; cancelar a NF-e estorna como hoje. Decisão do cliente em 30/11/2026.
 
 ### 6.7 Relatório "Devoluções com nota pendente"
 
@@ -231,6 +235,8 @@ TaxPlus (13 × 14), ramos da sincronização. `SapDocEntry` da devolução guard
 - Devolução sem nota fica fora de livro, SPED e kardex fiscal até a nota existir; a data da NF-e própria é a da
   transmissão.
 - Nota informada é escriturada como emissão de terceiros com os valores calculados pelo Siagro (STANDALONE).
+- Contabilização da devolução só com a nota — decisão do cliente em 30/11/2026 (o 610/620 nasce com a NF-e
+  autorizada ou a nota informada, não na confirmação).
 - Em SAPB1 o acompanhamento de nota só vale para devolução de venda emitida pelo Siagro no SAP; a nota do
   cliente vai sem base na nota de saída, como a Yokotobi lança hoje; e não se cancela pelo Siagro.
 - Migration prevista: campos da nota informada na devolução (emitente terceiro, data de emissão informada) se os
