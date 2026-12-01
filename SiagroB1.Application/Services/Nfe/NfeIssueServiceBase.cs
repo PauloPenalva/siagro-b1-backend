@@ -188,6 +188,9 @@ public abstract class NfeIssueServiceBase<TDocument>(
     /// <summary>Trava do mês fechado do estoque fiscal na data de entrada no estoque, antes de reservar e enviar.</summary>
     protected abstract Task EnsureStockPeriodOpenAsync(TDocument document);
 
+    /// <summary>Hoje em Brasília: a data (dhEmi) da NF-e que esta transmissão emite.</summary>
+    protected DateTime TodayInBrasilia() => TimeZoneInfo.ConvertTime(_now(), NfeIssueInputAssembler.BrasiliaZone).Date;
+
     /// <summary>Última conferência antes de reservar o número (ex.: o saldo da origem na devolução).</summary>
     protected virtual Task EnsureBeforeReservationAsync(TDocument document) => Task.CompletedTask;
 

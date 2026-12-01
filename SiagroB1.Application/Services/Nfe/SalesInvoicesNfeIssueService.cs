@@ -37,8 +37,22 @@ public class SalesInvoicesNfeIssueService(
 {
     private readonly IUnitOfWork _db = db;
 
-    protected override Task EnsureStockPeriodOpenAsync(SalesInvoice invoice) =>
-        new FiscalStockPeriodGuard(_db).EnsureOpenAsync(invoice);
+    /// <summary>
+    /// A NF-e da devolução marcada para nota conta no estoque fiscal pela data dela — a de hoje (GAC-1226 §6.6) —, não
+    /// pela data da confirmação: confere o mês de hoje. O resto confere a data do documento, como sempre.
+    /// </summary>
+    protected override async Task EnsureStockPeriodOpenAsync(SalesInvoice invoice)
+    {
+        var guard = new FiscalStockPeriodGuard(_db);
+        if (!invoice.IsNfeReturn)
+        {
+            await guard.EnsureOpenAsync(invoice);
+            return;
+        }
+
+        if (await guard.SalesMovesStockAsync(invoice.Key))
+            await guard.EnsureOpenIfDatedAsync(invoice.BranchCode, TodayInBrasilia());
+    }
 
     protected override void EnsureIssuableType(SalesInvoice invoice)
     {

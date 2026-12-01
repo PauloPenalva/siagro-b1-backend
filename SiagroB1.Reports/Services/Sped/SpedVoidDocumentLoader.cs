@@ -21,7 +21,10 @@ public static class SpedVoidDocumentLoader
         var sales = await db.Context.SalesInvoices.AsNoTracking()
             .Where(s => s.BranchCode == branchCode && s.TaxDocumentKind == TaxDocumentKind.Nfe)
             .Where(s => statuses.Contains(s.NfeStatus))
-            .Where(s => s.InvoiceDate >= from && s.InvoiceDate < toExclusive)
+            // A NF-e da devolução marcada para nota sai depois da confirmação (GAC-1226 §6.6): fica no mês da NF-e.
+            // A denegada não grava data própria e segue pela data do documento.
+            .Where(s => (s.IsNfeReturn ? s.NfeAuthorizedAt ?? s.InvoiceDate : s.InvoiceDate) >= from
+                        && (s.IsNfeReturn ? s.NfeAuthorizedAt ?? s.InvoiceDate : s.InvoiceDate) < toExclusive)
             .Select(s => new
             {
                 s.NfeStatus, s.TaxDocumentSeries, s.TaxDocumentNumber, s.InvoiceNumber, s.ChaveNFe,

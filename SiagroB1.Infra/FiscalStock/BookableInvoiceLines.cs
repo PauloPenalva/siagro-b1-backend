@@ -31,10 +31,14 @@ public static class BookableInvoiceLines
         .Where(i => BookableKinds.Contains(i.PurchaseInvoice!.TaxDocumentKind))
         .Where(i => !VoidNfeStatuses.Contains(i.PurchaseInvoice!.NfeStatus));
 
-    /// <summary>Saídas escrituráveis: NF-e (toda saída é própria) só se autorizada.</summary>
+    /// <summary>
+    /// Saídas escrituráveis: NF-e própria só se autorizada. Devolução marcada para nota (GAC-1226, spec 2026-11-30 §6.6)
+    /// só com a nota: a NF-e própria autorizada ou a nota do cliente informada (emissão de terceiros); sem nota, fora.
+    /// </summary>
     public static IQueryable<SalesInvoiceItem> Sales(IQueryable<SalesInvoiceItem> source) => SalesValid(source)
-        .Where(i => i.SalesInvoice!.TaxDocumentKind != TaxDocumentKind.Nfe
-                 || i.SalesInvoice.NfeStatus == NfeStatus.Authorized);
+        .Where(i => i.SalesInvoice!.IsNfeReturn
+            ? i.SalesInvoice.NfeStatus == NfeStatus.Authorized || i.SalesInvoice.TaxDocumentIssuedByThirdParty
+            : i.SalesInvoice.TaxDocumentKind != TaxDocumentKind.Nfe || i.SalesInvoice.NfeStatus == NfeStatus.Authorized);
 
     private static IQueryable<PurchaseInvoiceItem> PurchasesIssued(IQueryable<PurchaseInvoiceItem> source) => PurchasesValid(source)
         .Where(i => i.PurchaseInvoice!.IssuerType != DocumentIssuerType.Own
@@ -59,10 +63,15 @@ public static class BookableInvoiceLines
                                     && BookableStatuses.Contains(c.InvoiceStatus)
                                     && c.NfeStatus == NfeStatus.Authorized));
 
-    /// <summary>Saídas de NF-e ainda não autorizada (a Conferência lista como inconsistência).</summary>
+    /// <summary>
+    /// Saídas de NF-e ainda não autorizada (a Conferência lista como inconsistência; o fechamento do estoque fiscal recusa).
+    /// A devolução marcada para nota não entra: sem nota ela não tem efeito fiscal no mês da confirmação (o efeito vai
+    /// para o mês da nota, spec 2026-11-30 §6.6), e com a nota do cliente informada não é NF-e própria.
+    /// </summary>
     public static IQueryable<SalesInvoiceItem> UnauthorizedOwnSales(IQueryable<SalesInvoiceItem> source) => SalesValid(source)
         .Where(i => i.SalesInvoice!.TaxDocumentKind == TaxDocumentKind.Nfe
-                 && i.SalesInvoice.NfeStatus != NfeStatus.Authorized);
+                 && i.SalesInvoice.NfeStatus != NfeStatus.Authorized
+                 && !i.SalesInvoice.IsNfeReturn);
 
     /// <summary>Entradas de NF-e própria ainda não autorizada.</summary>
     public static IQueryable<PurchaseInvoiceItem> UnauthorizedOwnPurchases(IQueryable<PurchaseInvoiceItem> source) => PurchasesValid(source)
