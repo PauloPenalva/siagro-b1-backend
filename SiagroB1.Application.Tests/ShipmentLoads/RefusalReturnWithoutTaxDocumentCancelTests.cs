@@ -309,6 +309,59 @@ public class RefusalReturnWithoutTaxDocumentCancelTests
         await AssertConfirmedReplacementAsync(s, returns[0], entry.Key);
     }
 
+    // ---- contabilização na substituição (GAC-1226; decisão do cliente em 30/11/2026: 610/620 só com a nota) ----
+
+    private static SalesInvoicesCancelService AccountingCancelService(NfeLoadRefusalScenario s)
+    {
+        var accounting = Accounting.Postings.AccountingPostingServiceTests.Service(s.Db);
+        return NfeLoadRefusalTestSeed.CancelService(s.Db, NfeLoadRefusalTestSeed.Complete(s.Db),
+            NfeLoadRefusalTestSeed.Reopen(s.Db, accounting: accounting), accounting);
+    }
+
+    private static Task<List<JournalEntry>> JournalAsync(NfeLoadRefusalScenario s) =>
+        s.Db.Context.JournalEntries.AsNoTracking().OrderBy(e => e.DocEntry).ToListAsync();
+
+    [Fact]
+    public async Task Replacing_a_return_that_never_had_a_note_posts_nothing()
+    {
+        var s = await NfeLoadRefusalTestSeed.SeedAsync();
+        var returns = await RefuseAsync(s, 10_000m, RefusalDestination.Warehouse, NfeLoadRefusalTestSeed.DestinationWarehouse);
+        await ReshipAsync(s);
+        await Accounting.Postings.SalesReturnPostingTests.SeedAccountingAsync(s.Db);
+
+        await AccountingCancelService(s).ExecuteAsync(returns[0], "tester");
+        s.Db.Context.ChangeTracker.Clear();
+
+        await AssertConfirmedReplacementAsync(s, returns[0], (await EntriesAsync(s, StorageTransactionType.SalesShipmentReturn)).Single().Key);
+        Assert.Empty(await JournalAsync(s));
+    }
+
+    [Fact]
+    public async Task Replacing_a_return_whose_nfe_was_posted_reverses_it_and_the_replacement_posts_nothing()
+    {
+        var s = await NfeLoadRefusalTestSeed.SeedAsync();
+        var returns = await RefuseAsync(s, 10_000m, RefusalDestination.Warehouse, NfeLoadRefusalTestSeed.DestinationWarehouse);
+        await ReshipAsync(s);
+        await Accounting.Postings.SalesReturnPostingTests.SeedAccountingAsync(s.Db);
+        await SetAsync(s, returns[0], i => { i.NfeStatus = NfeStatus.Authorized; i.NfeAuthorizedAt = new DateTime(2026, 10, 2, 10, 0, 0); });
+        var issued = await s.Db.Context.SalesInvoices.SingleAsync(i => i.Key == returns[0]);
+        await SalesInvoiceAccountingPosting.PostAsync(s.Db, Accounting.Postings.AccountingPostingServiceTests.Service(s.Db), issued,
+            await s.Db.Context.SalesInvoicesItems.Where(l => l.SalesInvoiceKey == issued.Key).ToListAsync(), "tester");
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+        await SetAsync(s, returns[0], i => i.NfeStatus = NfeStatus.Cancelled);
+
+        await AccountingCancelService(s).CancelAfterNfeAsync(returns[0], "tester");
+        s.Db.Context.ChangeTracker.Clear();
+
+        var replacement = await AssertConfirmedReplacementAsync(s, returns[0],
+            (await EntriesAsync(s, StorageTransactionType.SalesShipmentReturn)).Single().Key);
+        var journal = await JournalAsync(s);
+        Assert.Equal(["610", "620", "630", "620"], journal.Select(e => e.StandardPostingCode));
+        Assert.All(journal, e => Assert.Equal(returns[0].ToString(), e.SourceDocumentKey));
+        Assert.DoesNotContain(journal, e => e.SourceDocumentKey == replacement.Key.ToString());
+    }
+
     /// <summary>Refaturamento com o volume já faturado de novo: mesma substituição, saldo de antes do cancelamento.</summary>
     [Fact]
     public async Task Rebilled_load_keeps_the_refusal_and_replaces_with_a_confirmed_return()

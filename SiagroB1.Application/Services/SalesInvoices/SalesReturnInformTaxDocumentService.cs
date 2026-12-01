@@ -1,10 +1,12 @@
 using Microsoft.EntityFrameworkCore;
+using SiagroB1.Application.Services.Accounting.Postings;
 using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra;
+using SiagroB1.Infra.FiscalStock;
 
 namespace SiagroB1.Application.Services.SalesInvoices;
 
@@ -13,9 +15,16 @@ namespace SiagroB1.Application.Services.SalesInvoices;
 /// devolução, o usuário digita número, série, chave e data. A nota informada não movimenta saldo (a confirmação já
 /// movimentou) e exclui a NF-e própria: uma devolução tem no máximo uma nota.
 /// </summary>
+/// <remarks>
+/// A nota é o que faz a devolução entrar na escrituração (spec §6.6): informar confere o mês fechado do estoque fiscal na
+/// data de emissão e lança o 610/620 por ela (decisão do cliente em 30/11/2026); remover confere o mesmo mês e estorna.
+/// </remarks>
 public class SalesReturnInformTaxDocumentService(
-    IUnitOfWork db, ISalesReturnErpTaxDocument erp, IBusinessPartnerService partners, TimeProvider? clock = null)
+    IUnitOfWork db, ISalesReturnErpTaxDocument erp, IBusinessPartnerService partners, TimeProvider? clock = null,
+    FiscalStockPeriodGuard? periodGuard = null, IAccountingPostingService? accounting = null)
 {
+    private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
+
     public const string NotTrackedMessage = "Este documento não é uma devolução com nota a informar.";
     public const string NotConfirmedMessage = "Confirme a devolução antes de informar a nota.";
     public const string IssuedMessage = "Esta devolução já tem NF-e emitida.";
@@ -55,6 +64,10 @@ public class SalesReturnInformTaxDocumentService(
         await EnsureIssueDateAsync(invoice, request.IssueDate);
         await EnsureKeyNotUsedAsync(invoice, accessKey);
 
+        // A devolução entra no estoque fiscal na data de emissão da nota: mês fechado recusa.
+        if (await _periodGuard.SalesMovesStockAsync(invoice.Key))
+            await _periodGuard.EnsureOpenIfDatedAsync(invoice.BranchCode, request.IssueDate);
+
         var normalized = request with { Number = request.Number!.Trim(), Series = request.Series!.Trim(), AccessKey = accessKey };
 
         // Antes de gravar: se o ERP recusar, nada muda no Siagro.
@@ -65,10 +78,18 @@ public class SalesReturnInformTaxDocumentService(
         invoice.ChaveNFe = accessKey;
         invoice.TaxDocumentIssueDate = request.IssueDate;
         invoice.TaxDocumentIssuedByThirdParty = true;
+
+        // Contabilização da devolução pela data de emissão informada, no mesmo SaveChanges: LP com erro recusa.
+        if (accounting is not null)
+            await SalesInvoiceAccountingPosting.PostAsync(db, accounting, invoice, await LinesAsync(invoice), userName);
+
         await db.SaveChangesAsync();
 
         return invoice;
     }
+
+    private Task<List<SalesInvoiceItem>> LinesAsync(SalesInvoice invoice) =>
+        db.Context.SalesInvoicesItems.Where(l => l.SalesInvoiceKey == invoice.Key).ToListAsync();
 
     public async Task<SalesInvoice> RemoveAsync(Guid salesInvoiceKey, string userName)
     {
@@ -80,6 +101,13 @@ public class SalesReturnInformTaxDocumentService(
 
         if (!erp.AllowsRemoval)
             throw new DefaultException(RemovalNotAllowedMessage);
+
+        // A devolução sai do estoque fiscal da data da nota informada: mês fechado recusa.
+        await _periodGuard.EnsureOpenAsync(invoice);
+
+        // Estorno do 610/620 lançado com a nota (sem lançamento vivo, não faz nada), antes de limpar os campos.
+        if (accounting is not null)
+            await SalesInvoiceAccountingPosting.ReverseAsync(db, accounting, invoice, await LinesAsync(invoice), DateTime.Today, userName);
 
         invoice.TaxDocumentNumber = null;
         invoice.TaxDocumentSeries = null;

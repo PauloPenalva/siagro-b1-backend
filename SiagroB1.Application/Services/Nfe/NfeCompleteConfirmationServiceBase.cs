@@ -14,9 +14,13 @@ public abstract class NfeCompleteConfirmationServiceBase<TDocument>(
     {
         var invoice = await store.FindReadOnlyAsync(key) ?? throw new NotFoundException(store.NotFoundMessage);
 
-        if (invoice.NfeStatus != NfeStatus.Authorized || invoice.InvoiceStatus != InvoiceStatus.Pending)
+        if (invoice.NfeStatus != NfeStatus.Authorized
+            || (invoice.InvoiceStatus != InvoiceStatus.Pending && !HasPendingCompletion(invoice)))
             throw new DefaultException("Só documento com NF-e autorizada e ainda Pendente tem confirmação a concluir.");
 
         return await resultHandler.ConfirmAsync(key, userName);
     }
+
+    /// <summary>Documento já confirmado cujo passo da NF-e autorizada falhou (ex.: contabilização da devolução).</summary>
+    protected virtual bool HasPendingCompletion(TDocument document) => false;
 }

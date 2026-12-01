@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using SiagroB1.Application.Services;
+using SiagroB1.Application.Services.Accounting.Postings;
 using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.SalesContracts;
 using SiagroB1.Application.Services.SalesInvoices;
@@ -156,7 +157,8 @@ public static class NfeLoadRefusalTestSeed
     /// Conclusão da recusa. <c>null</c> (padrão) é a confirmação do fluxo síncrono, a que <see cref="RefuseService"/> usa.
     /// </param>
     public static SalesInvoicesConfirmService ConfirmService(
-        IUnitOfWork db, ShipmentLoadRefusalCompleteService? complete = null, string erp = "STANDALONE") =>
+        IUnitOfWork db, ShipmentLoadRefusalCompleteService? complete = null, string erp = "STANDALONE",
+        IAccountingPostingService? accounting = null) =>
         new(db,
             new SalesShipmentReleasesRecalculateShippedService(db.Context),
             new SalesContractsAllocationCreateService(db, new SalesContractsFixedVolumeService(db.Context)),
@@ -167,7 +169,8 @@ public static class NfeLoadRefusalTestSeed
             new ShipmentLoadsClosureHookService(db.Context, new ShipmentLoadsChangeLogService(db.Context)),
             new FakeStringLocalizer<Resource>(),
             TaxTestServices.Gate(db, erp),
-            complete);
+            complete,
+            accounting: accounting);
 
     /// <summary>
     /// A recusa com as dependências do deploy: a confirmação das devoluções leva a conclusão da recusa
@@ -237,23 +240,26 @@ public static class NfeLoadRefusalTestSeed
     /// <param name="complete">Reavaliação da recusa no cancelamento pós-SEFAZ (2b). <c>null</c> (padrão): sem ela.</param>
     /// <param name="reopen">Estorno da recusa concluída no cancelamento da NF-e. <c>null</c> (padrão): a recusa concluída barra.</param>
     public static SalesInvoicesCancelService CancelService(
-        UnitOfWork db, ShipmentLoadRefusalCompleteService? complete = null, ShipmentLoadRefusalReopenService? reopen = null) =>
+        UnitOfWork db, ShipmentLoadRefusalCompleteService? complete = null, ShipmentLoadRefusalReopenService? reopen = null,
+        IAccountingPostingService? accounting = null) =>
         new(db,
             new SalesShipmentReleasesRecalculateShippedService(db.Context),
             new SalesContractsAllocationDeleteForInvoiceService(db),
             new ShipmentLoadsBalanceHookService(db.Context, new ShipmentLoadsMovementLogService(db.Context)),
             NullLogger<SalesInvoicesCancelService>.Instance,
             complete,
+            accounting: accounting,
             refusalReopen: reopen);
 
     /// <summary>
     /// Reabertura da recusa concluída: cancelamento da NF-e da devolução ou "Cancelar" da devolução com a nota pendente.
     /// A substituta é criada e confirmada como a recusa cria e confirma as devoluções dela, na regra do modo.
     /// </summary>
-    public static ShipmentLoadRefusalReopenService Reopen(IUnitOfWork db, string erp = "STANDALONE") =>
+    public static ShipmentLoadRefusalReopenService Reopen(IUnitOfWork db, string erp = "STANDALONE",
+        IAccountingPostingService? accounting = null) =>
         new(db, new ShipmentReleasesRecalculateShippedService(db.Context), new ShipmentLoadsMovementLogService(db.Context),
             new SalesInvoiceNfeReturnBuilder(db, NfeTestSeed.Clock, NfeIssueInputAssembler.BrasiliaZone), Create((UnitOfWork)db, erp),
-            ConfirmService(db, Complete(db), erp),
+            ConfirmService(db, Complete(db), erp, accounting),
             new RefusalTaxDocumentRule(TaxTestServices.Gate(db, erp), TaxTestServices.IssuanceGate(db, erp)));
 
     /// <summary>"Cancelar recusa" (spec 2026-10-09 §5.4).</summary>

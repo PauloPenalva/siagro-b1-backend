@@ -300,14 +300,10 @@ public class SalesInvoicesConfirmService(
             invoice.ApprovedAt = DateTime.Now;
 
             // Contabilização on-line (610 itens / 620 total), na mesma transação: LP com erro recusa a confirmação.
+            // Devolução marcada para nota sem nota não lança (decisão do cliente em 30/11/2026): quem lança é a
+            // autorização da NF-e ou a nota informada. Confirmada pela autorização (fluxo antigo), lança aqui.
             if (accounting is not null)
-            {
-                var (itemsCtx, documentCtx) = await Accounting.Postings.SalesInvoicePostingContext.BuildAsync(db, invoice,
-                    invoice.Items.ToList(), Accounting.Postings.SalesInvoicePostingContext.ConfirmEvent,
-                    invoice.InvoiceDate ?? DateTime.Today);
-                await accounting.PostAsync("610", itemsCtx, userName);
-                await accounting.PostAsync("620", documentCtx, userName);
-            }
+                await SalesInvoiceAccountingPosting.PostAsync(db, accounting, invoice, invoice.Items.ToList(), userName);
 
             // GAC-1171 (rateio): a quantidade devolvida da ORIGEM nasce aqui, com a devolução já
             // Confirmada no rastreador. A Recusa de carga passa por este ponto, e o recálculo da
