@@ -52,8 +52,8 @@ public class SapInvoiceDraftKeyLookup(SapErpDbContext sap)
 
     /// <summary>
     /// Documentos do esboço na tabela do tipo. A nota de saída passa por <see cref="FindInvoicesByDraftKeyAsync"/> (que os
-    /// testes sobrescrevem para simular falha); a nota de crédito por <see cref="FindCreditMemosByDraftKeyAsync"/>. A
-    /// nota de entrada de terceiro (OPCH) ainda não é lida aqui.
+    /// testes sobrescrevem para simular falha); a nota de crédito por <see cref="FindCreditMemosByDraftKeyAsync"/>; a
+    /// nota de entrada de terceiro por <see cref="FindPurchaseInvoicesByDraftKeyAsync"/>.
     /// </summary>
     public Task<SapDraftKeyMatch?> FindAllByDraftKeyAsync(SapMarketingDocument document, int draftEntry,
         CancellationToken ct = default) =>
@@ -61,9 +61,7 @@ public class SapInvoiceDraftKeyLookup(SapErpDbContext sap)
         {
             SapMarketingDocument.Invoice => FindInvoicesByDraftKeyAsync(draftEntry, ct),
             SapMarketingDocument.CreditMemo => FindCreditMemosByDraftKeyAsync(draftEntry, ct),
-            // A leitura de OPCH pelo draftKey entra na Task 3 da fatia 3.
-            SapMarketingDocument.PurchaseInvoice => throw new NotSupportedException(
-                "A busca da nota de entrada pelo esboço (OPCH.draftKey) ainda não existe."),
+            SapMarketingDocument.PurchaseInvoice => FindPurchaseInvoicesByDraftKeyAsync(draftEntry, ct),
             _ => throw new ArgumentOutOfRangeException(nameof(document), document, null),
         };
 
@@ -89,7 +87,21 @@ public class SapInvoiceDraftKeyLookup(SapErpDbContext sap)
             .Select(i => new DraftKeyRow(i.DocEntry, i.DocNum, i.DocTotal, i.Serial, i.SeriesStr, i.Canceled))
             .ToListAsync(ct));
 
-    private sealed record DraftKeyRow(int DocEntry, int DocNum, decimal? DocTotal, int? Serial, string? SeriesStr,
+    /// <summary>
+    /// Notas de entrada de terceiro (OPCH) do esboço, com a mesma regra de <see cref="FindInvoicesByDraftKeyAsync"/>: a
+    /// linha de estorno (<c>CANCELED = 'C'</c>, draftKey nulo no SAP real) nunca é a nota (GAC-1226 fatia 3).
+    /// </summary>
+    public virtual async Task<SapDraftKeyMatch?> FindPurchaseInvoicesByDraftKeyAsync(int draftEntry,
+        CancellationToken ct = default) =>
+        Pick(await PurchaseInvoicesByDraftKeyQuery(sap, draftEntry).ToListAsync(ct));
+
+    /// <summary>Consulta de <see cref="FindPurchaseInvoicesByDraftKeyAsync"/>, estática para o teste de tradução.</summary>
+    internal static IQueryable<DraftKeyRow> PurchaseInvoicesByDraftKeyQuery(SapErpDbContext sap, int draftEntry) =>
+        sap.SapPurchaseInvoices.AsNoTracking()
+            .Where(i => i.DraftKey == draftEntry && (i.Canceled == null || i.Canceled != "C"))
+            .Select(i => new DraftKeyRow(i.DocEntry, i.DocNum, i.DocTotal, i.Serial, i.SeriesStr, i.Canceled));
+
+    internal sealed record DraftKeyRow(int DocEntry, int DocNum, decimal? DocTotal, int? Serial, string? SeriesStr,
         string? Canceled);
 
     private static SapDraftKeyMatch? Pick(List<DraftKeyRow> rows)

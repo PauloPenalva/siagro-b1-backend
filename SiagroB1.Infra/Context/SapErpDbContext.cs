@@ -47,6 +47,18 @@ namespace SiagroB1.Infra.Context
         /// <summary>Linhas do A/R Credit Memo (RIN1), somente leitura.</summary>
         public DbSet<SapCreditMemoLine> SapCreditMemoLines { get; set; }
 
+        /// <summary>A/P Invoice do SAP (OPCH): nota de entrada de terceiro (GAC-1226 fatia 3). Somente leitura.</summary>
+        public DbSet<SapPurchaseInvoice> SapPurchaseInvoices { get; set; }
+
+        /// <summary>Linhas da A/P Invoice (PCH1), somente leitura.</summary>
+        public DbSet<SapPurchaseInvoiceLine> SapPurchaseInvoiceLines { get; set; }
+
+        /// <summary>Imposto por linha da A/P Invoice (PCH4), somente leitura.</summary>
+        public DbSet<SapPurchaseInvoiceLineTax> SapPurchaseInvoiceLineTaxes { get; set; }
+
+        /// <summary>Tipos de imposto (OSTT), somente leitura.</summary>
+        public DbSet<SapSalesTaxType> SapSalesTaxTypes { get; set; }
+
         /// <summary>Sequências de numeração de NF (NFN1), somente leitura, sem chave.</summary>
         public DbSet<SapNfSequence> NfSequences { get; set; }
 
@@ -84,6 +96,12 @@ namespace SiagroB1.Infra.Context
                 .HasOne(l => l.CreditMemo)
                 .WithMany(c => c.Lines)
                 .HasForeignKey(l => l.DocEntry);
+
+            modelBuilder.Entity<SapPurchaseInvoiceLine>()
+                .HasKey(l => new { l.DocEntry, l.LineNum });
+
+            modelBuilder.Entity<SapPurchaseInvoiceLineTax>()
+                .HasKey(t => new { t.DocEntry, t.LineNum, t.StaType });
 
             modelBuilder.Entity<SapInvoiceTransport>()
                 .HasOne(t => t.Invoice)

@@ -33,4 +33,8 @@ public class Usage
     
     [Column("CFOPOE", TypeName = "VARCHAR(4)")]
     public string? CfopOutgoingExport { get; set; }
+
+    /// <summary>OUSG.FreeChrgBP: 'Y' = utilização sem cobrança (o total da nota no SAP volta zerado para essas linhas).</summary>
+    [Column("FreeChrgBP", TypeName = "CHAR(1)")]
+    public string? FreeOfChargeBP { get; set; }
 }

@@ -1,0 +1,97 @@
+using Microsoft.EntityFrameworkCore;
+using SiagroB1.Application.Services.SAP;
+using SiagroB1.Infra.Context;
+
+namespace SiagroB1.Application.Tests.Infra;
+
+/// <summary>
+/// As consultas da nota de entrada do SAP (GAC-1226 fatia 3) traduzem para SQL Server. O InMemory avalia LINQ que o SQL
+/// Server recusaria; aqui o provedor real monta o SQL (<c>ToQueryString</c>) sem abrir conexão.
+/// </summary>
+public class SapPurchaseInvoiceQueriesSqlTranslationTests
+{
+    private static SapErpDbContext SqlServer() => new(new DbContextOptionsBuilder<SapErpDbContext>()
+        .UseSqlServer("Server=localhost;Database=SBO_TEST;User Id=x;Password=x;TrustServerCertificate=True;").Options);
+
+    [Fact]
+    public void Supplier_note_lookup_filters_supplier_number_model_and_live_rows_in_sql()
+    {
+        using var sap = SqlServer();
+
+        var sql = SapPurchaseInvoiceReader.SupplierNoteQuery(sap, "F022920", 992115).ToQueryString();
+
+        Assert.Contains("[OPCH]", sql);
+        Assert.Contains("[CardCode] = @", sql);
+        Assert.Contains("[Serial] = @", sql);
+        Assert.Contains("[Model] = N'39'", sql);
+        Assert.Contains("[CANCELED]", sql);
+        Assert.Contains("[draftKey]", sql);
+        Assert.Contains("[UpdateDate]", sql);
+        Assert.Contains("[DocTotal]", sql);
+    }
+
+    [Fact]
+    public void Doc_entry_lookups_translate()
+    {
+        using var sap = SqlServer();
+
+        var one = SapPurchaseInvoiceReader.ByDocEntryQuery(sap, 5001).ToQueryString();
+        var many = SapPurchaseInvoiceReader.ByDocEntriesQuery(sap, [5001, 5002, 5003]).ToQueryString();
+
+        Assert.Contains("[OPCH]", one);
+        Assert.Contains("[DocEntry] = @", one);
+        Assert.Contains("[OPCH]", many);
+        Assert.Contains("[DocEntry]", many);
+    }
+
+    [Fact]
+    public void Lines_and_line_taxes_translate()
+    {
+        using var sap = SqlServer();
+
+        var lines = SapPurchaseInvoiceReader.LinesQuery(sap, 5001).ToQueryString();
+        var taxes = SapPurchaseInvoiceReader.LineTaxesQuery(sap, 5001).ToQueryString();
+
+        Assert.Contains("[PCH1]", lines);
+        Assert.Contains("[CFOPCode]", lines);
+        Assert.Contains("[CSTCode]", lines);
+        Assert.Contains("[CSTfPIS]", lines);
+        Assert.Contains("[CSTfCOFINS]", lines);
+        Assert.Contains("[TaxCode]", lines);
+        Assert.Contains("[PCH4]", taxes);
+        Assert.Contains("[OSTT]", taxes);
+        Assert.Contains("[staType]", taxes);
+        Assert.Contains("[AbsId]", taxes);
+        Assert.Contains("[BaseSum]", taxes);
+        Assert.Contains("[TaxSum]", taxes);
+        Assert.Contains("[TaxRate]", taxes);
+    }
+
+    [Fact]
+    public void Master_data_lookups_translate()
+    {
+        using var sap = SqlServer();
+
+        var usages = SapPurchaseInvoiceReader.FreeOfChargeUsagesQuery(sap, [47, 56]).ToQueryString();
+        var units = SapPurchaseInvoiceReader.InventoryUomsQuery(sap, ["SOJA", "MILHO"]).ToQueryString();
+
+        Assert.Contains("[OUSG]", usages);
+        Assert.Contains("[FreeChrgBP] = 'Y'", usages);
+        Assert.Contains("[OITM]", units);
+        Assert.Contains("[InvntryUom]", units);
+    }
+
+    [Fact]
+    public void Purchase_invoice_draft_key_lookup_reads_opch_only()
+    {
+        using var sap = SqlServer();
+
+        var sql = SapInvoiceDraftKeyLookup.PurchaseInvoicesByDraftKeyQuery(sap, 131430).ToQueryString();
+
+        Assert.Contains("[OPCH]", sql);
+        Assert.Contains("[draftKey] = @", sql);
+        Assert.Contains("[CANCELED]", sql);
+        Assert.DoesNotContain("[OINV]", sql);
+        Assert.DoesNotContain("[ORIN]", sql);
+    }
+}
