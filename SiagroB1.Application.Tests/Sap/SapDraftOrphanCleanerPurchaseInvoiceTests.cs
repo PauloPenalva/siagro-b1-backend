@@ -304,6 +304,113 @@ public sealed class SapDraftOrphanCleanerPurchaseInvoiceTests
         Assert.Equal(0, s.Lock.LockAttempts);
     }
 
+    // ---------- rodada de correção 1 ----------
+
+    /// <summary>J1: documento confirmado e depois estornado/cancelado: o ciclo fechou por CancelInvoice Succeeded.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Reversed_or_cancelled_document_is_not_a_candidate(bool reverse)
+    {
+        var s = await PurchaseInvoiceSapScenario.CreateAsync();
+        await s.ConfirmAsync();
+        if (reverse)
+            await s.ReverseAsync();
+        else
+            await s.CancelAsync();
+        var before = await s.RequestsAsync();
+        Assert.Contains(before, r => r is { Operation: SapRequestOperation.CancelInvoice, Status: SapRequestStatus.Succeeded });
+        Assert.Null((await s.LoadAsync()).SapDraftEntry);
+        var locks = s.Lock.LockAttempts;
+        var lookups = s.Sap.PurchaseInvoiceLookups;
+
+        await Cleaner(s, shift: TimeSpan.FromMinutes(20)).ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal(locks, s.Lock.LockAttempts);
+        Assert.Equal(lookups, s.Sap.PurchaseInvoiceLookups);
+        Assert.Empty(s.Sap.DeletedDrafts);
+        var after = await s.RequestsAsync();
+        Assert.Equal(before.Select(r => (r.Key, r.Status, r.LastError, r.SapDocEntry)),
+            after.Select(r => (r.Key, r.Status, r.LastError, r.SapDocEntry)));
+    }
+
+    /// <summary>J1: o ciclo fechado pela sincronização (Task 10) depois do cancelamento no SAP vale igual.</summary>
+    [Fact]
+    public async Task Cycle_closed_by_a_sync_cancel_invoice_request_is_not_a_candidate()
+    {
+        var s = await PurchaseInvoiceSapScenario.CreateAsync();
+        await AddCreateAsync(s);
+        s.Db.Context.SapDocumentRequests.Add(new SapDocumentRequest
+        {
+            DocumentType = SapRequestDocumentType.PurchaseInvoice, DocumentKey = s.Key,
+            Operation = SapRequestOperation.CancelInvoice, Reference = Reference, Status = SapRequestStatus.Succeeded,
+            SapDocEntry = 139120, CreatedBy = "sap-sync", CreatedAt = DateTime.Now.AddMinutes(-10),
+        });
+        await s.Db.Context.SaveChangesAsync();
+        s.Sap.PurchaseInvoiceDraftByReference = Document(DraftEntry);
+
+        await Cleaner(s).ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal(0, s.Lock.LockAttempts);
+        Assert.Equal(0, s.Sap.PurchaseInvoiceLookups);
+        Assert.Empty(s.Sap.DeletedDrafts);
+    }
+
+    /// <summary>
+    /// J2: conferência de depois do DELETE falhou (DeleteDraft Unknown). Na rodada seguinte não há esboço nem nota (também
+    /// pelo draftKey): o DeleteDraft fecha Succeeded — ciclo fechado, faixa some.
+    /// </summary>
+    [Fact]
+    public async Task Next_round_closes_the_unconfirmed_delete_when_neither_draft_nor_note_exists()
+    {
+        var s = await PurchaseInvoiceSapScenario.CreateAsync();
+        var create = await AddCreateAsync(s);
+        s.Sap.PurchaseInvoiceDraftByReference = Document(DraftEntry);
+        s.Sap.AfterDelete = () => s.Sap.FailFindPurchaseInvoiceWith = new TimeoutException("SAP lento");
+        await Cleaner(s).ExecuteAsync(CancellationToken.None);
+        Assert.Equal(SapRequestStatus.Unknown,
+            Assert.Single(await AllRequestsAsync(s), r => r.Operation == SapRequestOperation.DeleteDraft).Status);
+
+        s.Sap.AfterDelete = null;
+        s.Sap.FailFindPurchaseInvoiceWith = null;
+        s.Sap.PurchaseInvoiceDraftByReference = null;
+        await Cleaner(s).ExecuteAsync(CancellationToken.None);
+
+        var rows = await AllRequestsAsync(s);
+        var deletion = Assert.Single(rows, r => r.Operation == SapRequestOperation.DeleteDraft);
+        Assert.Equal(SapRequestStatus.Succeeded, deletion.Status);
+        Assert.StartsWith(SapDraftOrphanCleaner.ResolvedPrefix, Assert.Single(rows, r => r.Key == create.Key).LastError);
+        Assert.Null(await s.Log.LastOpenCreateAsync(s.Key, SapRequestDocumentType.PurchaseInvoice));
+        Assert.Equal(string.Empty, await s.Log.LastErrorAsync(s.Key, SapRequestDocumentType.PurchaseInvoice));
+        Assert.Equal([DraftEntry], s.Sap.DeletedDrafts);
+    }
+
+    /// <summary>J2: na rodada seguinte a nota aparece só pelo draftKey: nada fecha, o pedido recebe a nota.</summary>
+    [Fact]
+    public async Task Next_round_finds_the_note_by_draft_key_and_keeps_the_cycle_open()
+    {
+        var s = await PurchaseInvoiceSapScenario.CreateAsync();
+        var create = await AddCreateAsync(s);
+        s.Sap.PurchaseInvoiceDraftByReference = Document(DraftEntry);
+        s.Sap.AfterDelete = () => s.Sap.FailFindPurchaseInvoiceWith = new TimeoutException("SAP lento");
+        await Cleaner(s).ExecuteAsync(CancellationToken.None);
+
+        s.Sap.AfterDelete = null;
+        s.Sap.FailFindPurchaseInvoiceWith = null;
+        s.Sap.PurchaseInvoiceDraftByReference = null;
+        s.AddNote(139500, 5050, draftKey: DraftEntry);
+        await s.SapDb.SaveChangesAsync();
+        await Cleaner(s).ExecuteAsync(CancellationToken.None);
+
+        var rows = await AllRequestsAsync(s);
+        Assert.Equal(SapRequestStatus.Unknown,
+            Assert.Single(rows, r => r.Operation == SapRequestOperation.DeleteDraft).Status);
+        var row = Assert.Single(rows, r => r.Key == create.Key);
+        Assert.Equal(139500, row.SapDocEntry);
+        Assert.StartsWith(SapDraftOrphanCleaner.ResolvedPrefix, row.LastError);
+        Assert.Equal(create.Key, (await s.Log.LastOpenCreateAsync(s.Key, SapRequestDocumentType.PurchaseInvoice))?.Key);
+    }
+
     /// <summary>
     /// A lista de candidatos é lida antes da trava: o Confirmar que a segurava pode ter fechado o ciclo nesse meio tempo
     /// (aqui: criação que não aconteceu → Failed). Sob a trava o pedido é relido; deixou de ser candidato → nada feito,

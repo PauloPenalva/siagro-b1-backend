@@ -84,8 +84,10 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
         // O registro grava CreatedAt com DateTime.Now (hora local do servidor): a comparação é em hora local.
         var cutoff = clock.GetLocalNow().DateTime - MinimumAge;
 
-        var candidates = await CandidatesQuery(context, cutoff)
-            .ToListAsync(ct);
+        var candidates = (await SaleCandidatesQuery(context, cutoff).ToListAsync(ct))
+            .Concat(await PurchaseCandidatesQuery(context, cutoff).ToListAsync(ct))
+            .OrderBy(r => r.CreatedAt)
+            .ToList();
 
         for (var i = 0; i < candidates.Count; i++)
         {
@@ -113,12 +115,17 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
         }
     }
 
-    /// <summary>Pedidos candidatos, mais antigo primeiro; estática para o teste de tradução.</summary>
-    internal static IQueryable<SapDocumentRequest> CandidatesQuery(AppDbContext db, DateTime cutoff) =>
+    /// <summary>A trava do documento chegou pelo DI (teste de registro).</summary>
+    internal bool TakesDocumentLock => emissionLock is not null;
+
+    /// <summary>
+    /// Candidatos da nota de saída e da devolução, mais antigo primeiro (a consulta de antes da fatia 3, sem mudança);
+    /// estática para o teste de tradução.
+    /// </summary>
+    internal static IQueryable<SapDocumentRequest> SaleCandidatesQuery(AppDbContext db, DateTime cutoff) =>
         db.SapDocumentRequests.AsNoTracking()
             .Where(r => (r.DocumentType == SapRequestDocumentType.SalesInvoice
-                         || r.DocumentType == SapRequestDocumentType.SalesReturn
-                         || r.DocumentType == SapRequestDocumentType.PurchaseInvoice)
+                         || r.DocumentType == SapRequestDocumentType.SalesReturn)
                         && r.Operation == SapRequestOperation.CreateDraft
                         && r.CreatedAt <= cutoff
                         && r.SapDocEntry == null
@@ -126,17 +133,30 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
                         && ((r.Status == SapRequestStatus.Succeeded && r.SapDraftEntry != null)
                             || r.Status == SapRequestStatus.Pending
                             || r.Status == SapRequestStatus.Unknown))
-            // Esboço atual de algum documento do MESMO tipo (nota de entrada em PurchaseInvoices, saída/devolução em
-            // SalesInvoices; nunca uma tabela pela outra): nem pergunta ao SAP.
-            .Where(r => r.SapDraftEntry == null
-                        || (r.DocumentType == SapRequestDocumentType.PurchaseInvoice
-                            && !db.PurchaseInvoices.Any(p => p.SapDraftEntry == r.SapDraftEntry))
-                        || (r.DocumentType != SapRequestDocumentType.PurchaseInvoice
-                            && !db.SalesInvoices.Any(s => s.SapDraftEntry == r.SapDraftEntry)))
+            // Esboço atual de algum documento: nem pergunta ao SAP.
+            .Where(r => r.SapDraftEntry == null || !db.SalesInvoices.Any(s => s.SapDraftEntry == r.SapDraftEntry))
             // Já apagado (pelo estorno/cancelamento/exclusão ou por esta limpeza).
             .Where(r => !db.SapDocumentRequests.Any(d =>
                 d.Operation == SapRequestOperation.DeleteDraft && d.Status == SapRequestStatus.Succeeded
                 && d.DocumentKey == r.DocumentKey && d.Reference == r.Reference))
+            .OrderBy(r => r.CreatedAt);
+
+    /// <summary>
+    /// Candidatos da nota de entrada, mais antigo primeiro; estática para o teste de tradução. Só ciclo ABERTO, pela regra
+    /// de <see cref="SapDocumentRequestLog.OpenCycleCreatesQuery"/> (a mesma da sonda do Confirmar): estornar ou cancelar
+    /// o documento — pelo Siagro ou pela sincronização depois do cancelamento no SAP — grava <c>CancelInvoice</c>
+    /// <c>Succeeded</c> com a referência do ciclo e o tira daqui, como o <c>DeleteDraft</c> <c>Succeeded</c>. O "esboço
+    /// atual" é conferido em <c>PurchaseInvoices</c>.
+    /// </summary>
+    internal static IQueryable<SapDocumentRequest> PurchaseCandidatesQuery(AppDbContext db, DateTime cutoff) =>
+        SapDocumentRequestLog.OpenCycleCreatesQuery(db, SapRequestDocumentType.PurchaseInvoice)
+            .Where(r => r.CreatedAt <= cutoff
+                        && r.SapDocEntry == null
+                        && (r.LastError == null || !r.LastError.StartsWith(ResolvedPrefix))
+                        && ((r.Status == SapRequestStatus.Succeeded && r.SapDraftEntry != null)
+                            || r.Status == SapRequestStatus.Pending
+                            || r.Status == SapRequestStatus.Unknown))
+            .Where(r => r.SapDraftEntry == null || !db.PurchaseInvoices.Any(p => p.SapDraftEntry == r.SapDraftEntry))
             .OrderBy(r => r.CreatedAt);
 
     private async Task CleanAsync(SapDocumentRequest request, DateTime cutoff, CancellationToken ct)
@@ -162,7 +182,7 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
 
         // A lista foi lida antes da trava: quem a segurava (Confirmar, Excluir) pode ter fechado o ciclo ou mudado o
         // pedido. Relido sob a trava; deixou de ser candidato → nada (e nada sobrescrito com o status lido antes).
-        var current = await CandidatesQuery(context, cutoff).FirstOrDefaultAsync(r => r.Key == request.Key, ct);
+        var current = await PurchaseCandidatesQuery(context, cutoff).FirstOrDefaultAsync(r => r.Key == request.Key, ct);
         if (current is null)
             return;
 
@@ -237,6 +257,12 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
         var draft = kind == SapMarketingDocument.Invoice
             ? await serviceLayer.FindDraftByReferenceAsync(request.Reference, cardCode, ct)
             : await serviceLayer.FindDraftByReferenceAsync(request.Reference, cardCode, kind, ct);
+        if (draft is null && kind == SapMarketingDocument.PurchaseInvoice)
+        {
+            await NothingLeftOfPurchaseDraftAsync(request, kind, ct);
+            return;
+        }
+
         if (draft is null)
         {
             // Nada a apagar. O status fica: um pedido Succeeded criou mesmo o esboço (apagado depois por outro caminho).
@@ -269,6 +295,39 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
         }
 
         await DeleteAsync(request, kind, cardCode, draft.DocEntry, ct);
+    }
+
+    /// <summary>
+    /// Nota de entrada sem esboço aberto nem nota pela referência. O esboço conhecido (do pedido de criação ou do
+    /// <c>DeleteDraft</c> do ciclo) ainda é conferido pelo <c>draftKey</c> em OPCH: nota achada → o pedido de criação
+    /// recebe esboço e nota com o aviso de conferência, e o ciclo segue aberto para a adoção. Nada → o pedido é marcado
+    /// resolvido como na venda e, se a exclusão do ciclo ficou <c>Unknown</c> (conferência de depois do DELETE que
+    /// falhou), ela fecha <c>Succeeded</c>: o esboço sumiu sem virar nota, o ciclo fecha e a faixa do documento some.
+    /// </summary>
+    private async Task NothingLeftOfPurchaseDraftAsync(SapDocumentRequest request, SapMarketingDocument kind,
+        CancellationToken ct)
+    {
+        var deletion = await requests.LastOfReferenceAsync(request.DocumentKey, SapRequestOperation.DeleteDraft,
+            request.DocumentType, request.Reference);
+        var draftEntry = request.SapDraftEntry ?? deletion?.SapDraftEntry;
+
+        if (draftEntry is { } entry && draftKeyLookup is not null
+            && await draftKeyLookup.FindByDraftKeyAsync(kind, entry, ct) is { } converted)
+        {
+            logger.LogError(
+                "Esboço {DraftEntry} do pedido {RequestKey} (referência {Reference}) já virou a nota {DocEntry}/{DocNum} no SAP (draftKey): precisa de conferência.",
+                entry, request.Key, request.Reference, converted.DocEntry, converted.DocNum);
+            await requests.CloseAsync(request.Key, SapRequestStatus.Succeeded, entry, converted.DocEntry,
+                error: $"{ResolvedPrefix} o esboço {entry} virou a nota {converted.DocNum} (DocEntry {converted.DocEntry}) no SAP (draftKey); nada apagado. Precisa de conferência.");
+            return;
+        }
+
+        await requests.CloseAsync(request.Key, request.Status,
+            error: $"{ResolvedPrefix} nenhum esboço aberto nem nota com esta referência no SAP; nada a apagar.");
+
+        if (deletion is { Status: SapRequestStatus.Unknown })
+            await requests.CloseAsync(deletion.Key, SapRequestStatus.Succeeded,
+                error: $"{ResolvedPrefix} conferido depois: o esboço {draftEntry} não existe mais e não virou nota no SAP.");
     }
 
     /// <summary>Nunca apaga: uma nota existe no SAP sem documento no Siagro. Só uma pessoa resolve.</summary>

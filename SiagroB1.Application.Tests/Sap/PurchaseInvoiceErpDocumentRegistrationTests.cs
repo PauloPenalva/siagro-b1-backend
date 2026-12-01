@@ -106,6 +106,26 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
         Assert.DoesNotContain(services, d => d.ImplementationType == typeof(NullPurchaseInvoiceErpDocument));
     }
 
+    /// <summary>
+    /// Task 9 (J3): em SAPB1 a limpeza de órfãos recebe pelo DI a trava do documento no parâmetro opcional — sem ela, a
+    /// limpeza da nota de entrada rodaria sem trava em silêncio. O registro da limpeza é o de <c>Program.cs</c>.
+    /// </summary>
+    [Fact]
+    public void Sapb1_orphan_cleaner_receives_the_document_lock()
+    {
+        Assert.Contains(new ServiceCollection().AddApplicationServices(),
+            d => d.ServiceType == typeof(NfeNumberReservationService));
+
+        using var provider = BuildProvider("SAPB1", s =>
+        {
+            s.AddSapServices().AddSapPurchaseInvoiceDocument();
+            s.AddScoped<SapDraftOrphanCleaner>();
+        });
+        using var scope = provider.CreateScope();
+
+        Assert.True(scope.ServiceProvider.GetRequiredService<SapDraftOrphanCleaner>().TakesDocumentLock);
+    }
+
     /// <summary>Task 10: a sincronização do Documento de Entrada só existe em SAPB1.</summary>
     [Fact]
     public void Purchase_invoice_sync_exists_only_in_sapb1()

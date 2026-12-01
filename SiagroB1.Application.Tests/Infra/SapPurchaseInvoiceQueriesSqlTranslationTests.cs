@@ -152,22 +152,29 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
     }
 
     /// <summary>
-    /// Task 9: os candidatos da limpeza de órfãos incluem o pedido da nota de entrada, e o "esboço atual de algum
-    /// documento" é conferido na tabela do tipo (PURCHASE_INVOICES para ele, SALES_INVOICES para os de saída).
+    /// Task 9: os candidatos da limpeza de órfãos da nota de entrada conferem o "esboço atual" em PURCHASE_INVOICES e o
+    /// ciclo fechado (DeleteDraft ou CancelInvoice Succeeded, regra de <c>OpenCreatesQuery</c>); os da venda/devolução
+    /// seguem só em SALES_INVOICES.
     /// </summary>
     [Fact]
     public void Orphan_draft_candidates_translate_with_the_current_draft_checked_per_document_table()
     {
         using var db = AppSqlServer();
+        var cutoff = new DateTime(2026, 12, 1, 9, 0, 0);
 
-        var sql = SapDraftOrphanCleaner.CandidatesQuery(db, new DateTime(2026, 12, 1, 9, 0, 0)).ToQueryString();
+        var purchase = SapDraftOrphanCleaner.PurchaseCandidatesQuery(db, cutoff).ToQueryString();
+        var sale = SapDraftOrphanCleaner.SaleCandidatesQuery(db, cutoff).ToQueryString();
 
-        Assert.Contains("[SAP_DOCUMENT_REQUESTS]", sql, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("[PURCHASE_INVOICES]", sql, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("[SALES_INVOICES]", sql, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("[SapDraftEntry]", sql);
-        Assert.Contains("NOT EXISTS", sql);
-        Assert.Contains("ORDER BY", sql);
+        Assert.Contains("[SAP_DOCUMENT_REQUESTS]", purchase, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("[PURCHASE_INVOICES]", purchase, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("[SALES_INVOICES]", purchase, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("[SapDraftEntry]", purchase);
+        Assert.Contains("[Reference] = ", purchase);
+        Assert.Contains("NOT EXISTS", purchase);
+        Assert.Contains("ORDER BY", purchase);
+        Assert.Contains("[SALES_INVOICES]", sale, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("[PURCHASE_INVOICES]", sale, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("NOT EXISTS", sale);
     }
 
     [Fact]

@@ -172,13 +172,22 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
     /// <summary>Consulta de <see cref="LastOpenCreateAsync"/>, mais recente primeiro; estática para o teste de tradução.</summary>
     internal static IQueryable<SapDocumentRequest> OpenCreatesQuery(AppDbContext db, Guid documentKey,
         SapRequestDocumentType documentType) =>
-        db.SapDocumentRequests.AsNoTracking()
-            .Where(r => r.DocumentType == documentType && r.DocumentKey == documentKey
-                && r.Operation == SapRequestOperation.CreateDraft && r.Status != SapRequestStatus.Failed
-                && !db.SapDocumentRequests.Any(c => c.DocumentType == documentType && c.DocumentKey == documentKey
-                    && c.Reference == r.Reference && c.Status == SapRequestStatus.Succeeded
-                    && (c.Operation == SapRequestOperation.DeleteDraft || c.Operation == SapRequestOperation.CancelInvoice)))
+        OpenCycleCreatesQuery(db, documentType)
+            .Where(r => r.DocumentKey == documentKey && r.Status != SapRequestStatus.Failed)
             .OrderByDescending(r => r.CreatedAt);
+
+    /// <summary>
+    /// Pedidos <c>CreateDraft</c> do tipo, de qualquer documento, cujo ciclo NÃO foi fechado: sem pedido
+    /// <c>DeleteDraft</c> ou <c>CancelInvoice</c> <c>Succeeded</c> com a mesma referência e o mesmo documento. A regra de
+    /// fechamento de ciclo num lugar só: <see cref="LastOpenCreateAsync"/> e a limpeza de órfãos da nota de entrada.
+    /// </summary>
+    internal static IQueryable<SapDocumentRequest> OpenCycleCreatesQuery(AppDbContext db,
+        SapRequestDocumentType documentType) =>
+        db.SapDocumentRequests.AsNoTracking()
+            .Where(r => r.DocumentType == documentType && r.Operation == SapRequestOperation.CreateDraft
+                && !db.SapDocumentRequests.Any(c => c.DocumentType == documentType && c.DocumentKey == r.DocumentKey
+                    && c.Reference == r.Reference && c.Status == SapRequestStatus.Succeeded
+                    && (c.Operation == SapRequestOperation.DeleteDraft || c.Operation == SapRequestOperation.CancelInvoice)));
 
     /// <summary>Último pedido da operação com a referência <paramref name="reference"/> (o ciclo de um esboço).</summary>
     public Task<SapDocumentRequest?> LastOfReferenceAsync(Guid documentKey, SapRequestOperation operation,
