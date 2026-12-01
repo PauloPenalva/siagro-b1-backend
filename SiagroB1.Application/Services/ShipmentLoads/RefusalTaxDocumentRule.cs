@@ -9,9 +9,11 @@ namespace SiagroB1.Application.Services.ShipmentLoads;
 /// (<see cref="SalesInvoice.IsNfeReturn"/>, nota pendente até ser emitida ou informada)? Uma regra para os dois modos.
 /// </summary>
 /// <remarks>
-/// A regra só diz se o documento ENTRA no acompanhamento. Que a NF-e da origem esteja autorizada, com chave de 44
-/// dígitos, é conferido depois, na montagem da devolução, com a mensagem de sempre — entrar no acompanhamento com a nota
-/// da origem fora de ordem recusa a recusa em vez de criar uma devolução sem marca.
+/// STANDALONE: a regra só diz se o documento ENTRA no acompanhamento; a NF-e autorizada da origem é conferida depois, na
+/// montagem da devolução, com a mensagem de sempre ("transmita a NF-e ou cancele o documento"), porque lá o usuário
+/// pode fazer as duas coisas. SAPB1: a NF-e autorizada com chave de 44 dígitos faz parte da regra — a origem emitida
+/// pelo Siagro no SAP com a nota Rejeitada (a sincronização a mantém) não pode ser transmitida nem cancelada pelo
+/// Siagro, e segue a devolução síncrona sem marca de antes.
 /// </remarks>
 public class RefusalTaxDocumentRule(TaxCalculationGate taxGate, NfeIssuanceGate issuanceGate)
 {
@@ -23,8 +25,9 @@ public class RefusalTaxDocumentRule(TaxCalculationGate taxGate, NfeIssuanceGate 
     /// <summary>
     /// A devolução deste documento nasce marcada para nota? STANDALONE: filial que emite + origem com NF-e (a regra de
     /// sempre da recusa em dois tempos). SAPB1: filial ligada ao envio da nota ao SAP + origem emitida pelo Siagro no
-    /// SAP (<see cref="SalesInvoice.SapDraftEntry"/> e <see cref="SalesInvoice.SapDocEntry"/>); a venda antiga do SAP
-    /// e o vínculo manual (nota sem esboço) ficam de fora.
+    /// SAP (<see cref="SalesInvoice.SapDraftEntry"/> e <see cref="SalesInvoice.SapDocEntry"/>) com NF-e autorizada e
+    /// chave de 44 dígitos; a venda antiga do SAP, o vínculo manual (nota sem esboço) e a nota não autorizada ficam de
+    /// fora.
     /// </summary>
     public async Task<bool> TracksTaxDocumentAsync(SalesInvoice origin)
     {
@@ -36,6 +39,8 @@ public class RefusalTaxDocumentRule(TaxCalculationGate taxGate, NfeIssuanceGate 
 
         return origin.SapDraftEntry is not null
                && origin.SapDocEntry is not null
+               && origin.NfeStatus == NfeStatus.Authorized
+               && origin.ChaveNFe is { Length: 44 }
                && await issuanceGate.IsActiveAsync(origin.BranchCode);
     }
 }

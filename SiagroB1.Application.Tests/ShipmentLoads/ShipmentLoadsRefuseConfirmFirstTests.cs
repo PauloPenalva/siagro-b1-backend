@@ -239,6 +239,57 @@ public class ShipmentLoadsRefuseConfirmFirstTests
         Assert.Equal(ShipmentLoadStatus.PartiallyInvoiced, (await LoadAsync(s)).Status);
     }
 
+    /// <summary>
+    /// Fix round 1: em SAPB1 a origem emitida pelo Siagro no SAP só entra no acompanhamento com a NF-e autorizada e
+    /// chave de 44 dígitos. Fora disso (ex.: Rejeitada, que a sincronização mantém), a devolução síncrona sem marca de
+    /// antes — no SAPB1 não há como transmitir nem cancelar pelo Siagro, então recusar a recusa travaria a carga.
+    /// </summary>
+    [Theory]
+    [InlineData(NfeStatus.Rejected, true)]
+    [InlineData(NfeStatus.Authorized, false)]
+    public async Task Sapb1_issued_sale_without_authorized_nfe_keeps_the_unmarked_synchronous_return(
+        NfeStatus status, bool keepKey)
+    {
+        var s = await NfeLoadRefusalTestSeed.SeedAsync();
+        await NfeLoadRefusalTestSeed.ConfigureSapB1Async(s, s.SaleKeys[0]);
+        var sale = await s.Db.Context.SalesInvoices.SingleAsync(i => i.Key == s.SaleKeys[0]);
+        sale.NfeStatus = status;
+        if (!keepKey) sale.ChaveNFe = null;
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+
+        var result = await NfeLoadRefusalTestSeed.RefuseService(s.Db, erp: "SAPB1").ExecuteAsync(Request(s, 10_000m), "tester");
+
+        Assert.Null(result.RefusalKey);
+        Assert.False(await s.Db.Context.ShipmentLoadRefusals.AnyAsync());
+        var returned = Assert.Single(await ReturnsAsync(s));
+        Assert.False(returned.IsNfeReturn);
+        Assert.Equal(InvoiceStatus.Confirmed, returned.InvoiceStatus);
+        Assert.Null(returned.ShipmentLoadRefusalKey);
+        Assert.Equal(10_000m, returned.Items.Single().Quantity);
+        var load = await LoadAsync(s);
+        Assert.Equal(ShipmentLoadStatus.PartiallyInvoiced, load.Status);
+        Assert.Equal(20_000m, load.InvoicedQuantity);
+        Assert.Equal(10_000m, load.AvailableQuantity);
+    }
+
+    [Fact]
+    public async Task Sapb1_mixing_authorized_and_rejected_issued_sales_is_refused_without_writing()
+    {
+        var s = await NfeLoadRefusalTestSeed.SeedAsync(documents: 2);
+        await NfeLoadRefusalTestSeed.ConfigureSapB1Async(s, s.SaleKeys[0], s.SaleKeys[1]);
+        (await s.Db.Context.SalesInvoices.SingleAsync(i => i.Key == s.SaleKeys[1])).NfeStatus = NfeStatus.Rejected;
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            NfeLoadRefusalTestSeed.RefuseService(s.Db, erp: "SAPB1").ExecuteAsync(Request(s, 1_000m), "tester"));
+
+        Assert.Equal(RefusalTaxDocumentRule.MixedMessage, ex.Message);
+        Assert.False(await s.Db.Context.ShipmentLoadRefusals.AnyAsync());
+        Assert.Empty(await ReturnsAsync(s));
+    }
+
     [Fact]
     public async Task Sapb1_mixing_issued_and_not_issued_sales_is_refused_without_writing()
     {

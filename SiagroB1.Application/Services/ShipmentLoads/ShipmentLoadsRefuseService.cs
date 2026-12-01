@@ -192,7 +192,8 @@ public class ShipmentLoadsRefuseService(
     /// <summary>
     /// Monta, sem gravar, a devolução marcada para nota de cada documento (<see cref="SalesInvoiceNfeReturnBuilder"/>:
     /// natureza de devolução, referência à NF-e da origem), na ordem de <paramref name="lines"/>. A origem sem NF-e
-    /// autorizada é recusada aqui, com a mensagem de sempre.
+    /// autorizada é recusada aqui, com a mensagem de sempre — só alcançável no STANDALONE: em SAPB1 a NF-e autorizada
+    /// faz parte da <see cref="RefusalTaxDocumentRule"/>, e a origem sem ela segue a devolução síncrona sem marca.
     /// </summary>
     private async Task<IReadOnlyList<SalesInvoice>> BuildTrackedReturnsAsync(
         ShipmentLoad load, RefusalRequest request, IReadOnlyList<ResolvedLine> lines, string userName)
