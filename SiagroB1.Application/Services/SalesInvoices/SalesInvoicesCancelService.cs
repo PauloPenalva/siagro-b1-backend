@@ -34,6 +34,8 @@ public class SalesInvoicesCancelService(
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
+    public const string InformedNoteMessage = "Remova a nota informada antes de cancelar a devolução.";
+
     public Task ExecuteAsync(Guid key, string userName) => CancelAsync(key, userName, afterNfe: false);
 
     /// <summary>Fase 2 do cancelamento da NF-e: a SEFAZ já cancelou; a trava da NF-e não se aplica.</summary>
@@ -93,6 +95,11 @@ public class SalesInvoicesCancelService(
             // GAC-1226 parte B: com a nota já criada no SAP, só a sincronização (afterNfe) cancela o documento.
             SalesInvoiceNfeLock.EnsureNoSapIssuedInvoice(existingInvoice);
             SalesInvoiceNfeLock.EnsureCancellable(existingInvoice);
+
+            // GAC-1226 (spec §6.5): devolução com a nota do cliente informada — a nota sai primeiro (Remover nota
+            // informada), depois o documento. Vale para toda devolução marcada para nota, da recusa ou do "Devolver".
+            if (existingInvoice.IsNfeReturn && existingInvoice.TaxDocumentIssuedByThirdParty)
+                throw new DefaultException(InformedNoteMessage);
         }
 
         // Diferido (recusa de carga, desvincular NFs do SAP): a transação é de outro e este cancelamento não fala com
@@ -110,9 +117,12 @@ public class SalesInvoicesCancelService(
         if (!afterNfe && !fromRefusal)
             await SalesInvoicesRefusalLink.EnsureNotInPendingRefusalAsync(db.Context, existingInvoice);
 
-        // A recusa concluída só se desfaz pelo cancelamento da NF-e (afterNfe), que a reabre dentro da transação
-        // abaixo; por qualquer outro caminho o cancelamento da devolução é barrado.
-        var reopensRefusal = afterNfe && refusalReopen is not null;
+        // A recusa concluída se desfaz pela reabertura, dentro da transação abaixo, em dois casos: o cancelamento da NF-e
+        // (afterNfe) e — GAC-1226 §6.5 — o "Cancelar" da devolução Confirmada com a nota pendente (sem nota, NF-e
+        // rejeitada ou denegada), que não tem NF-e a cancelar. Por qualquer outro caminho o cancelamento é barrado.
+        var reopensRefusal = refusalReopen is not null &&
+                             (afterNfe || (!fromRefusal && commitMode == CommitMode.Auto &&
+                                           SalesReturnTaxDocument.IsPending(existingInvoice)));
         if (!fromRefusal && !reopensRefusal)
             await SalesInvoicesRefusalLink.EnsureNotInCompletedRefusalAsync(db.Context, existingInvoice);
 
@@ -248,15 +258,18 @@ public class SalesInvoicesCancelService(
                 await db.SaveChangesAsync();
             }
 
-            // Recusa concluída cujos efeitos ficaram de pé: nasce a devolução Pendente que substitui a cancelada.
-            // DEPOIS do cancelamento gravado — a origem precisa ter voltado a valer para ser devolvida de novo.
+            // Recusa concluída cujos efeitos ficaram de pé: nasce a devolução que substitui a cancelada, Confirmada com a
+            // nota pendente (GAC-1226). DEPOIS do cancelamento gravado — a origem precisa ter voltado a valer para ser
+            // devolvida de novo.
             if (reopenOutcome is { KeepsEffects: true })
                 await refusalReopen!.ReplaceReturnAsync(existingInvoice, reopenOutcome, userName);
 
             // Spec 2026-10-09: o 2b cancelou a NF-e de uma devolução de recusa pendente. Sem reavaliar aqui, nada
             // concluiria (as demais já confirmadas) nem cancelaria (era a única viva) a recusa — carga travada para
             // sempre. DEPOIS do cancelamento gravado: a reavaliação lê as devoluções vivas do banco. Mesma transação.
-            if (afterNfe && refusalComplete is not null && existingInvoice.ShipmentLoadRefusalKey is { } refusalKey)
+            // A reabertura pelo "Cancelar" da nota pendente devolveu a recusa a Pendente da mesma forma (GAC-1226).
+            if ((afterNfe || reopensRefusal) && refusalComplete is not null &&
+                existingInvoice.ShipmentLoadRefusalKey is { } refusalKey)
             {
                 await refusalComplete.TryCompleteAsync(refusalKey, userName);
                 await db.SaveChangesAsync();

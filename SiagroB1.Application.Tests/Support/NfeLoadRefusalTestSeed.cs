@@ -246,10 +246,15 @@ public static class NfeLoadRefusalTestSeed
             complete,
             refusalReopen: reopen);
 
-    /// <summary>Estorno da recusa concluída pelo cancelamento da NF-e da devolução.</summary>
-    public static ShipmentLoadRefusalReopenService Reopen(IUnitOfWork db) =>
+    /// <summary>
+    /// Reabertura da recusa concluída: cancelamento da NF-e da devolução ou "Cancelar" da devolução com a nota pendente.
+    /// A substituta é criada e confirmada como a recusa cria e confirma as devoluções dela, na regra do modo.
+    /// </summary>
+    public static ShipmentLoadRefusalReopenService Reopen(IUnitOfWork db, string erp = "STANDALONE") =>
         new(db, new ShipmentReleasesRecalculateShippedService(db.Context), new ShipmentLoadsMovementLogService(db.Context),
-            new SalesInvoiceNfeReturnBuilder(db, NfeTestSeed.Clock, NfeIssueInputAssembler.BrasiliaZone), Create((UnitOfWork)db));
+            new SalesInvoiceNfeReturnBuilder(db, NfeTestSeed.Clock, NfeIssueInputAssembler.BrasiliaZone), Create((UnitOfWork)db, erp),
+            ConfirmService(db, Complete(db), erp),
+            new RefusalTaxDocumentRule(TaxTestServices.Gate(db, erp), TaxTestServices.IssuanceGate(db, erp)));
 
     /// <summary>"Cancelar recusa" (spec 2026-10-09 §5.4).</summary>
     public static ShipmentLoadsCancelRefusalService CancelRefusalService(UnitOfWork db) =>

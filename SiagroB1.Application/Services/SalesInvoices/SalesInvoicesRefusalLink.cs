@@ -29,8 +29,9 @@ public static class SalesInvoicesRefusalLink
 
     /// <summary>
     /// A devolução que concluiu a recusa já gerou os efeitos do destino (entrada no armazém, liberações, transbordo):
-    /// cancelar a devolução sem desfazê-los os deixaria para trás. Quem desfaz é o cancelamento da NF-e, por
-    /// <c>ShipmentLoadRefusalReopenService</c>; esta trava vale para os demais caminhos.
+    /// cancelar a devolução sem desfazê-los os deixaria para trás. Quem desfaz é <c>ShipmentLoadRefusalReopenService</c>,
+    /// pelo cancelamento da NF-e ou pelo "Cancelar" da devolução Confirmada com a nota pendente (GAC-1226 §6.5); esta
+    /// trava vale para os demais caminhos.
     /// </summary>
     public static async Task EnsureNotInCompletedRefusalAsync(AppDbContext context, SalesInvoice invoice)
     {
@@ -46,7 +47,8 @@ public static class SalesInvoicesRefusalLink
             return;
 
         // Pendente dentro de recusa concluída = a substituta de uma devolução cuja NF-e foi cancelada com os efeitos
-        // da recusa mantidos (ShipmentLoadRefusalReopenService): sem ela o romaneio fica sem documento fiscal.
+        // da recusa mantidos (ShipmentLoadRefusalReopenService): sem ela o romaneio fica sem documento fiscal. Desde a
+        // GAC-1226 a substituta nasce Confirmada; esta trava fica para as Pendentes gravadas antes.
         if (invoice.InvoiceStatus == InvoiceStatus.Pending)
             throw new DefaultException(
                 $"Esta devolução substitui a NF-e cancelada da recusa da carga {loadCode}: corrija o documento e " +

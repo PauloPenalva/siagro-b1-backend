@@ -32,9 +32,11 @@ public sealed record RefusalReopenOutcome(Guid LoadKey, Guid? EntryKey, string? 
 /// conclua de novo só com as devoluções que continuam valendo.</item>
 /// <item><b>Substitui</b> — quando o físico já andou (mercadoria reembarcada, saldo do armazém consumido, volume
 /// refaturado, transbordo da recusa de pé): nada é desfeito, a recusa continua Concluída e nasce uma devolução
-/// Pendente igual à cancelada, com os mesmos vínculos, para o usuário corrigir e transmitir. O erro era só do
-/// documento fiscal; travar o cancelamento deixava o usuário sem saída (20/11/2026).</item>
+/// igual à cancelada, com os mesmos vínculos, CONFIRMADA com a nota pendente (GAC-1226), para o usuário emitir ou
+/// informar a nota. O erro era só do documento fiscal; travar o cancelamento deixava o usuário sem saída (20/11/2026).</item>
 /// </list>
+/// GAC-1226 (spec 2026-11-30 §6.5): duas entradas, o cancelamento da NF-e e o "Cancelar" da devolução Confirmada com a
+/// nota pendente (sem nota, NF-e rejeitada ou denegada) — as duas pelo mesmo plano e com o mesmo desfecho.
 /// </summary>
 /// <remarks>
 /// <see cref="EnsureCanReopenAsync"/> é o ensaio que roda ANTES de falar com a SEFAZ: tudo que impediria o desfecho
@@ -44,8 +46,10 @@ public sealed record RefusalReopenOutcome(Guid LoadKey, Guid? EntryKey, string? 
 /// conclusão da recusa.
 /// </para>
 /// <para>
-/// ⚠️ Entre o cancelamento e a autorização da devolução substituta, a origem volta a valer com o romaneio de pé: o
-/// saldo da carga fica negativo nesse intervalo, de propósito — ele fecha quando a substituta é confirmada.
+/// A substituta é confirmada na mesma transação do cancelamento: o saldo da carga, a quantidade devolvida da venda e o
+/// ledger do contrato terminam iguais aos de antes (até a GAC-1226 ela nascia Pendente e o saldo da carga ficava
+/// negativo até a NF-e dela ser autorizada). Substituta Pendente gravada antes disso continua travada
+/// (<c>SalesInvoicesRefusalLink.EnsureNotInCompletedRefusalAsync</c>).
 /// </para>
 /// <para>
 /// Roda SEMPRE na transação de quem chama (<c>SalesInvoicesCancelService</c>); só salva, nunca comita.
@@ -56,7 +60,9 @@ public class ShipmentLoadRefusalReopenService(
     ShipmentReleasesRecalculateShippedService recalcShipped,
     ShipmentLoadsMovementLogService movementLog,
     SalesInvoiceNfeReturnBuilder? nfeReturnBuilder = null,
-    SalesInvoicesCreateService? createService = null)
+    SalesInvoicesCreateService? createService = null,
+    SalesInvoicesConfirmService? confirmService = null,
+    RefusalTaxDocumentRule? taxDocumentRule = null)
 {
     private const decimal Tolerance = 0.001m;
 
@@ -91,7 +97,7 @@ public class ShipmentLoadRefusalReopenService(
         {
             release.Status = ReleaseStatus.Cancelled;
             release.CancellationReason =
-                $"Recusa da carga {load.Code} desfeita pelo cancelamento da NF-e da devolução {returnInvoice.InvoiceNumber}.";
+                $"Recusa da carga {load.Code} desfeita pelo cancelamento da {Lower(CancelledText(returnInvoice))}.";
             release.CanceledAt = now;
             release.CanceledBy = userName;
             release.UpdatedAt = now;
@@ -107,7 +113,7 @@ public class ShipmentLoadRefusalReopenService(
             entry.UpdatedAt = now;
             entry.UpdatedBy = userName;
             entry.Comments = Truncate(
-                $"{entry.Comments} NF-e da devolução {returnInvoice.InvoiceNumber} cancelada por {userName} em " +
+                $"{entry.Comments} {CancelledText(returnInvoice)} cancelada por {userName} em " +
                 $"{now:dd/MM/yyyy HH:mm}: recusa desfeita.");
         }
 
@@ -130,7 +136,7 @@ public class ShipmentLoadRefusalReopenService(
             ShipmentLoadMovementType.RefusalCancelled,
             entry?.NetWeight ?? decimal.Zero,
             load.AvailableQuantity,
-            $"Recusa concluída desfeita pelo cancelamento da NF-e da devolução {returnInvoice.InvoiceNumber}." +
+            $"Recusa concluída desfeita pelo cancelamento da {Lower(CancelledText(returnInvoice))}." +
             (entry is null ? string.Empty : $" Romaneio {entry.Code} cancelado ({entry.NetWeight:N3})."),
             userName,
             movementContext: entry is null ? null : new ShipmentLoadMovementContext(StorageTransactionKey: entry.Key));
@@ -143,14 +149,22 @@ public class ShipmentLoadRefusalReopenService(
     }
 
     /// <summary>
-    /// Depois do cancelamento gravado (a origem já voltou a valer): cria a devolução Pendente que substitui a
-    /// cancelada, com os vínculos da recusa e do romaneio. A recusa continua Concluída — a confirmação da substituta
-    /// não reaplica efeito nenhum (<see cref="ShipmentLoadRefusalCompleteService"/> só age em recusa Pendente).
+    /// Depois do cancelamento gravado (a origem já voltou a valer): cria a devolução que substitui a cancelada, com os
+    /// vínculos da recusa e do romaneio, e a CONFIRMA com a nota pendente — pelo mesmo caminho com que a recusa cria e
+    /// confirma as devoluções dela (GAC-1226 §6.5). A recusa continua Concluída e a confirmação da substituta não
+    /// reaplica efeito nenhum (<see cref="ShipmentLoadRefusalCompleteService"/> só age em recusa Pendente).
     /// </summary>
+    /// <remarks>
+    /// Confirmada porque representa efeitos que continuam aplicados: o cancelamento soltou a quantidade devolvida da
+    /// venda, o saldo da carga e o ledger do contrato; a confirmação da substituta os toma de volta, na mesma quantidade
+    /// (líquido zero). Pendente, a carga ficaria com saldo negativo até a nota sair, e um "Cancelar" da substituta pelas
+    /// regras novas não teria o que soltar.
+    /// </remarks>
     public async Task<SalesInvoice> ReplaceReturnAsync(
         SalesInvoice cancelledReturn, RefusalReopenOutcome outcome, string userName)
     {
         var create = createService ?? throw new InvalidOperationException("SalesInvoicesCreateService não registrado.");
+        var confirm = confirmService ?? throw new InvalidOperationException("SalesInvoicesConfirmService não registrado.");
         var replacement = await BuildReplacementAsync(cancelledReturn, userName);
 
         await create.ExecuteAsync(replacement, userName, CommitMode.Deferred, nfeReturn: true);
@@ -158,6 +172,11 @@ public class ShipmentLoadRefusalReopenService(
         // DEPOIS da criação: ela zera os vínculos vindos do corpo (SalesInvoiceNfeLock.ResetIssuanceFields).
         replacement.ShipmentLoadRefusalKey = cancelledReturn.ShipmentLoadRefusalKey;
         replacement.RefusalStorageTransactionKey = cancelledReturn.RefusalStorageTransactionKey ?? outcome.EntryKey;
+
+        // A nota precisa EXISTIR no banco antes do confirm: ele a busca por chave.
+        await db.SaveChangesAsync();
+
+        await confirm.ExecuteAsync(replacement.Key, userName, CommitMode.Deferred);
         await db.SaveChangesAsync();
 
         var load = await db.Context.ShipmentLoads.FirstAsync(x => x.Key == outcome.LoadKey);
@@ -167,8 +186,8 @@ public class ShipmentLoadRefusalReopenService(
             ShipmentLoadMovementType.Refused,
             decimal.Zero,
             load.AvailableQuantity,
-            $"NF-e da devolução {cancelledReturn.InvoiceNumber} cancelada com a recusa mantida ({outcome.KeptReason}). " +
-            $"Devolução {replacement.InvoiceNumber} criada para substituí-la, aguardando NF-e de entrada.",
+            $"{CancelledText(cancelledReturn)} cancelada com a recusa mantida ({outcome.KeptReason}). " +
+            $"Devolução {replacement.InvoiceNumber} criada para substituí-la, confirmada com a nota pendente.",
             userName,
             replacement.Key,
             replacement.InvoiceNumber,
@@ -204,8 +223,20 @@ public class ShipmentLoadRefusalReopenService(
             throw new DefaultException(
                 $"A devolução {cancelledReturn.InvoiceNumber} está sem itens ligados à origem. Acione o suporte.");
 
-        return await builder.BuildAsync(origin, quantities, cancelledReturn.Comments ?? string.Empty, userName);
+        // Em SAPB1 a natureza vem do SAP: a substituta mantém a da venda, como a devolução que a recusa cria (Task 2).
+        return await builder.BuildAsync(origin, quantities, cancelledReturn.Comments ?? string.Empty, userName,
+            issuedThroughSap: taxDocumentRule?.IssuesThroughSap ?? false);
     }
+
+    /// <summary>"NF-e da devolução X" quando a NF-e foi cancelada; "Devolução X" no "Cancelar" da nota pendente.</summary>
+    private static string CancelledText(SalesInvoice returnInvoice) =>
+        returnInvoice.NfeStatus == NfeStatus.Cancelled
+            ? $"NF-e da devolução {returnInvoice.InvoiceNumber}"
+            : $"Devolução {returnInvoice.InvoiceNumber}";
+
+    /// <summary>"Devolução X" no meio da frase: "devolução X". "NF-e" fica como está.</summary>
+    private static string Lower(string text) =>
+        text.StartsWith("Devolução", StringComparison.Ordinal) ? "d" + text[1..] : text;
 
     private async Task<Plan?> BuildPlanAsync(SalesInvoice returnInvoice)
     {
