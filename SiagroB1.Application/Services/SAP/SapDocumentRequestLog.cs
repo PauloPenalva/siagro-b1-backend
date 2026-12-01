@@ -23,12 +23,24 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
     /// <summary>Referência gravada no <c>Comments</c> do documento do SAP: 12 caracteres [0-9A-F], aleatórios.</summary>
     public static string NewReference() => Convert.ToHexString(RandomNumberGenerator.GetBytes(6));
 
-    public Task<Guid> OpenAsync(Guid documentKey, SapRequestOperation operation, string reference, string userName) =>
+    /// <summary>
+    /// Tipo do pedido de um documento de saída: a devolução marcada para nota vira nota de crédito no SAP
+    /// (<see cref="SapRequestDocumentType.SalesReturn"/>); o resto, nota de saída.
+    /// </summary>
+    public static SapRequestDocumentType DocumentTypeOf(SalesInvoice invoice) =>
+        invoice.InvoiceType == SalesInvoiceType.Return && invoice.IsNfeReturn
+            ? SapRequestDocumentType.SalesReturn
+            : SapRequestDocumentType.SalesInvoice;
+
+    /// <param name="documentType">Em que entidade do SAP o documento nasce. As consultas por documento abaixo filtram
+    /// pelo mesmo tipo: quem procura o pedido da nota de saída nunca acha o da nota de crédito, e vice-versa.</param>
+    public Task<Guid> OpenAsync(Guid documentKey, SapRequestOperation operation, string reference, string userName,
+        SapRequestDocumentType documentType = SapRequestDocumentType.SalesInvoice) =>
         RunAsync(async db =>
         {
             var request = new SapDocumentRequest
             {
-                DocumentType = SapRequestDocumentType.SalesInvoice,
+                DocumentType = documentType,
                 DocumentKey = documentKey,
                 Operation = operation,
                 Reference = reference,
@@ -60,17 +72,19 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
         });
 
     /// <summary>Referência do pedido que criou o esboço <paramref name="draftEntry"/> do documento.</summary>
-    public Task<string?> FindDraftReferenceAsync(Guid documentKey, int draftEntry) =>
+    public Task<string?> FindDraftReferenceAsync(Guid documentKey, int draftEntry,
+        SapRequestDocumentType documentType = SapRequestDocumentType.SalesInvoice) =>
         RunAsync(db => db.SapDocumentRequests.AsNoTracking()
-            .Where(r => r.DocumentType == SapRequestDocumentType.SalesInvoice && r.DocumentKey == documentKey
+            .Where(r => r.DocumentType == documentType && r.DocumentKey == documentKey
                 && r.Operation == SapRequestOperation.CreateDraft && r.SapDraftEntry == draftEntry)
             .OrderByDescending(r => r.CreatedAt)
             .Select(r => r.Reference)
             .FirstOrDefaultAsync());
 
-    public Task<SapDocumentRequest?> LastAsync(Guid documentKey, SapRequestOperation operation) =>
+    public Task<SapDocumentRequest?> LastAsync(Guid documentKey, SapRequestOperation operation,
+        SapRequestDocumentType documentType = SapRequestDocumentType.SalesInvoice) =>
         RunAsync(db => db.SapDocumentRequests.AsNoTracking()
-            .Where(r => r.DocumentType == SapRequestDocumentType.SalesInvoice && r.DocumentKey == documentKey
+            .Where(r => r.DocumentType == documentType && r.DocumentKey == documentKey
                 && r.Operation == operation)
             .OrderByDescending(r => r.CreatedAt)
             .FirstOrDefaultAsync());
@@ -84,11 +98,12 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
     /// Erro a mostrar no documento: o do pedido MAIS RECENTE (de qualquer operação), se ele recusou ou ficou incerto.
     /// Pedido bem-sucedido ou pendente depois de um erro apaga a faixa: vazio.
     /// </summary>
-    public Task<string> LastErrorAsync(Guid documentKey) =>
+    public Task<string> LastErrorAsync(Guid documentKey,
+        SapRequestDocumentType documentType = SapRequestDocumentType.SalesInvoice) =>
         RunAsync(async db =>
         {
             var last = await db.SapDocumentRequests.AsNoTracking()
-                .Where(r => r.DocumentType == SapRequestDocumentType.SalesInvoice && r.DocumentKey == documentKey)
+                .Where(r => r.DocumentType == documentType && r.DocumentKey == documentKey)
                 .OrderByDescending(r => r.CreatedAt)
                 .Select(r => new { r.Status, r.LastError })
                 .FirstOrDefaultAsync();

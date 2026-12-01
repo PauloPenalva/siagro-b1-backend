@@ -100,6 +100,12 @@ public class SalesInvoicesConfirmService(
     /// tudo o que viesse depois rodaria sem proteção e o commit final estouraria NRE.
     /// É o que <c>ShipmentLoadsRefuseService</c> precisa evitar ao confirmar N devoluções.
     /// </para>
+    /// <para>
+    /// ⚠️ Em <c>Deferred</c> a devolução marcada para nota confirma SEM o esboço do SAP (GAC-1226 §7.1): o dono da
+    /// transação chama <see cref="ISalesInvoiceErpDraft.CreateAsync"/> para ela imediatamente antes do commit dele e
+    /// <see cref="ISalesInvoiceErpDraft.CompensateAsync"/> se a transação falhar (recusa de carga e substituta da
+    /// reabertura fazem assim).
+    /// </para>
     /// </param>
     /// <param name="shipmentOutcomes">
     /// Destino de cada romaneio da origem numa devolução do fluxo LEGADO: a chave do romaneio e o
@@ -229,9 +235,10 @@ public class SalesInvoicesConfirmService(
         if (commitMode == CommitMode.Auto)
             await db.BeginTransactionAsync();
 
-        // Esboço da nota no SAP (GAC-1226 parte B), como no faturamento: só no documento de carga/romaneio (ramo
-        // abaixo), só com transação própria (em Deferred quem comita é outro) e nunca no vínculo manual antigo
-        // (SapDocEntry sem esboço espelha uma nota que já existe no SAP). Fora de escopo, o próprio serviço não faz nada.
+        // Esboço da nota no SAP (GAC-1226 parte B), como no faturamento: só no documento de carga/romaneio e na devolução
+        // marcada para nota (ramos abaixo), só com transação própria (em Deferred quem comita é outro) e nunca no
+        // vínculo manual antigo (SapDocEntry sem esboço espelha uma nota que já existe no SAP). Fora de escopo, o próprio
+        // serviço não faz nada.
         var draftsInErp = false;
 
         try
@@ -245,6 +252,13 @@ public class SalesInvoicesConfirmService(
             }
             else if (invoice.InvoiceType == SalesInvoiceType.Return)
             {
+                // Devolução marcada para nota em SAPB1 (GAC-1226 fatia 2, spec §7.1): esboço da nota de crédito, pela
+                // mesma regra do documento de carga (ramo seguinte). Só com transação própria: em Deferred (recusa de carga,
+                // substituta da reabertura) quem cria o esboço é o dono da transação, imediatamente antes do commit
+                // dele, e quem o compensa se a transação falhar. STANDALONE nunca chama o ERP.
+                draftsInErp = erpDraft is not null && commitMode == CommitMode.Auto && invoice.IsNfeReturn &&
+                              invoice.SapDocEntry is null && issuanceGate is { IsSapB1: true };
+
                 await ProcessReturnInvoiceAsync(
                     invoice,
                     userName,

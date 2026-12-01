@@ -159,6 +159,10 @@ public class ShipmentLoadRefusalReopenService(
     /// venda, o saldo da carga e o ledger do contrato; a confirmação da substituta os toma de volta, na mesma quantidade
     /// (líquido zero). Pendente, a carga ficaria com saldo negativo até a nota sair, e um "Cancelar" da substituta pelas
     /// regras novas não teria o que soltar.
+    /// <para>
+    /// Em SAPB1 o esboço da nota de crédito da substituta não nasce aqui (a confirmação é diferida): quem o cria, antes do
+    /// commit, e o compensa na falha é o dono da transação, <c>SalesInvoicesCancelService</c>.
+    /// </para>
     /// </remarks>
     public async Task<SalesInvoice> ReplaceReturnAsync(
         SalesInvoice cancelledReturn, RefusalReopenOutcome outcome, string userName)

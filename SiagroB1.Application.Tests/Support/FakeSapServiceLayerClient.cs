@@ -106,24 +106,39 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
     /// </summary>
     public void SeedOpenDraft(int draftEntry) => _createdEntries.Add(draftEntry);
 
+    /// <summary>
+    /// Documento devolvido por <see cref="CreateDraftAsync"/> montado a partir do pedido (ex.: um DocEntry por esboço);
+    /// tem precedência sobre <see cref="NextDraft"/>.
+    /// </summary>
+    public Func<SapDraftRequest, SapDocumentResult>? DraftFactory { get; set; }
+
+    /// <summary>Com <see cref="FailCreateWith"/>: só a tentativa de número N (1, 2, ...) falha. Nulo = todas.</summary>
+    public int? FailCreateOnAttempt { get; set; }
+
     public Task<SapDocumentResult> CreateDraftAsync(SapDraftRequest draft, CancellationToken ct = default)
     {
         CreateAttempts++;
-        if (FailCreateWith is not null) throw FailCreateWith;
+        if (FailCreateWith is not null && (FailCreateOnAttempt is null || FailCreateOnAttempt == CreateAttempts))
+            throw FailCreateWith;
 
         var kind = SapMarketingDocumentInfo.FromDocObjectCode(draft.DocObjectCode);
         CreatedDrafts.Add(draft);
         CreatedDraftDocuments.Add(kind);
-        var created = NextDraft
+        var created = DraftFactory?.Invoke(draft) ?? NextDraft
             ?? throw new InvalidOperationException("Programe FakeSapServiceLayerClient.NextDraft antes de criar o esboço.");
         _createdEntries.Add(created.DocEntry);
         if (kind == SapMarketingDocument.CreditMemo) _creditMemoDraftEntries.Add(created.DocEntry);
         return Task.FromResult(created);
     }
 
+    /// <summary>Esboços cuja exclusão o SAP recusa (os demais são apagados normalmente).</summary>
+    public HashSet<int> FailDeleteEntries { get; } = [];
+
     public Task DeleteDraftAsync(int draftEntry, CancellationToken ct = default)
     {
         if (FailDeleteWith is not null) throw FailDeleteWith;
+        if (FailDeleteEntries.Contains(draftEntry))
+            throw new InvalidOperationException($"SAP recusou a exclusão do esboço {draftEntry}.");
 
         DeletedDrafts.Add(draftEntry);
         AfterDelete?.Invoke();

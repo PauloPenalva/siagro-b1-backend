@@ -9,7 +9,11 @@ namespace SiagroB1.Application.Services.SalesInvoices;
 /// </summary>
 public interface ISalesInvoiceErpDraft
 {
-    /// <summary>Fora de escopo (filial desligada, tipo "Outro", documento solto) ou já com esboço: não faz nada.</summary>
+    /// <summary>
+    /// Fora de escopo (filial desligada, tipo "Outro", documento solto) ou já com esboço: não faz nada. Venda: esboço de
+    /// nota de saída. Devolução marcada para nota com a venda emitida pelo Siagro no ERP: esboço de nota de crédito
+    /// baseado na nota da venda (GAC-1226 fatia 2).
+    /// </summary>
     Task CreateAsync(SalesInvoice invoice, string userName);
 
     /// <summary>Sem esboço: não faz nada. Falha do ERP sobe (a operação do Siagro falha junto).</summary>

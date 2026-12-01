@@ -495,6 +495,10 @@ public class SapInvoiceSyncService(
     {
         var rows = await context.SalesInvoices.AsNoTracking()
             .Where(x => x.SapDraftEntry != null && x.SapDocEntry == null && x.InvoiceStatus == InvoiceStatus.Confirmed)
+            // A devolução tem esboço de NOTA DE CRÉDITO (GAC-1226 fatia 2): os ramos abaixo procuram nota de saída
+            // (Invoices/OINV) e leriam o esboço dela como "fechado"/"sumido". Ela entra com a sincronização da devolução
+            // contra ORIN (spec §7.4).
+            .Where(x => !(x.InvoiceType == SalesInvoiceType.Return && x.IsNfeReturn))
             .OrderBy(x => x.SapDraftEntry)
             .Select(x => new { x.Key, DraftEntry = x.SapDraftEntry!.Value })
             .ToListAsync(ct);

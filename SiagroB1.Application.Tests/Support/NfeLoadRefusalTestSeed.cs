@@ -156,9 +156,11 @@ public static class NfeLoadRefusalTestSeed
     /// <param name="complete">
     /// Conclusão da recusa. <c>null</c> (padrão) é a confirmação do fluxo síncrono, a que <see cref="RefuseService"/> usa.
     /// </param>
+    /// <param name="erpDraft">Esboço no ERP (GAC-1226 parte B). Informado, a confirmação recebe também o gate de emissão
+    /// do modo, como no container.</param>
     public static SalesInvoicesConfirmService ConfirmService(
         IUnitOfWork db, ShipmentLoadRefusalCompleteService? complete = null, string erp = "STANDALONE",
-        IAccountingPostingService? accounting = null) =>
+        IAccountingPostingService? accounting = null, ISalesInvoiceErpDraft? erpDraft = null) =>
         new(db,
             new SalesShipmentReleasesRecalculateShippedService(db.Context),
             new SalesContractsAllocationCreateService(db, new SalesContractsFixedVolumeService(db.Context)),
@@ -170,23 +172,49 @@ public static class NfeLoadRefusalTestSeed
             new FakeStringLocalizer<Resource>(),
             TaxTestServices.Gate(db, erp),
             complete,
-            accounting: accounting);
+            accounting: accounting,
+            issuanceGate: erpDraft is null ? null : TaxTestServices.IssuanceGate(db, erp),
+            erpDraft: erpDraft);
 
     /// <summary>
     /// A recusa com as dependências do deploy: a confirmação das devoluções leva a conclusão da recusa
     /// (<see cref="Complete"/>), como no container — é o que prova que a recusa concluída na hora não aplica os
     /// efeitos duas vezes.
     /// </summary>
-    public static ShipmentLoadsRefuseService RefuseService(UnitOfWork db, string erp = "STANDALONE") =>
-        new(db,
+    /// <param name="transaction">Unidade de trabalho da própria recusa (ex.: a que registra Begin/Commit/Rollback);
+    /// padrão, <paramref name="db"/>.</param>
+    /// <param name="erpDraft">Esboço no ERP (GAC-1226 §7.1), entregue à recusa e à confirmação, como no container.</param>
+    public static ShipmentLoadsRefuseService RefuseService(UnitOfWork db, string erp = "STANDALONE",
+        IUnitOfWork? transaction = null, ISalesInvoiceErpDraft? erpDraft = null) =>
+        new(transaction ?? db,
             Create(db, erp),
-            ConfirmService(db, Complete(db), erp),
+            ConfirmService(db, Complete(db), erp, erpDraft: erpDraft),
             Effects(db),
             new ShipmentLoadsMovementLogService(db.Context),
             Warehouses(),
             NullLogger<ShipmentLoadsRefuseService>.Instance,
             new RefusalTaxDocumentRule(TaxTestServices.Gate(db, erp), TaxTestServices.IssuanceGate(db, erp)),
-            new SalesInvoiceNfeReturnBuilder(db, NfeTestSeed.Clock, NfeIssueInputAssembler.BrasiliaZone));
+            new SalesInvoiceNfeReturnBuilder(db, NfeTestSeed.Clock, NfeIssueInputAssembler.BrasiliaZone),
+            erpDraft);
+
+    /// <summary>
+    /// Devolução marcada para nota ainda Pendente, como o "Devolver" do documento de saída a grava (GAC-1226 §6.3): a
+    /// confirmação dela é o "Confirmar" da tela. Em SAPB1 mantém a natureza da venda.
+    /// </summary>
+    public static async Task<Guid> CreatePendingTrackedReturnAsync(UnitOfWork db, Guid saleKey, decimal quantity,
+        string erp = "STANDALONE")
+    {
+        var origin = await db.Context.SalesInvoices.Include(i => i.Items).SingleAsync(i => i.Key == saleKey);
+        var built = await new SalesInvoiceNfeReturnBuilder(db, NfeTestSeed.Clock, NfeIssueInputAssembler.BrasiliaZone)
+            .BuildAsync(origin, new Dictionary<Guid, decimal> { [origin.Items.Single().Key!.Value] = quantity },
+                $"{SalesInvoiceNfeReturnBuilder.ReferenceText(origin)} Motivo: avaria", "tester",
+                issuedThroughSap: erp == "SAPB1");
+
+        await Create(db, erp).ExecuteAsync(built, "tester", CommitMode.Deferred, nfeReturn: true);
+        await db.SaveChangesAsync();
+        db.Context.ChangeTracker.Clear();
+        return built.Key;
+    }
 
     /// <summary>
     /// Recusa <see cref="ShipmentLoadRefusalStatus.Pending"/> do fluxo antigo (até GAC-1226 fatia 2), gravada como a
@@ -239,27 +267,30 @@ public static class NfeLoadRefusalTestSeed
     /// <summary>Cancelamento do documento de saída com as dependências reais do banco.</summary>
     /// <param name="complete">Reavaliação da recusa no cancelamento pós-SEFAZ (2b). <c>null</c> (padrão): sem ela.</param>
     /// <param name="reopen">Estorno da recusa concluída no cancelamento da NF-e. <c>null</c> (padrão): a recusa concluída barra.</param>
+    /// <param name="erpDraft">Esboço no ERP (GAC-1226 parte B).</param>
+    /// <param name="transaction">Unidade de trabalho do próprio cancelamento; padrão, <paramref name="db"/>.</param>
     public static SalesInvoicesCancelService CancelService(
         UnitOfWork db, ShipmentLoadRefusalCompleteService? complete = null, ShipmentLoadRefusalReopenService? reopen = null,
-        IAccountingPostingService? accounting = null) =>
-        new(db,
+        IAccountingPostingService? accounting = null, ISalesInvoiceErpDraft? erpDraft = null, IUnitOfWork? transaction = null) =>
+        new(transaction ?? db,
             new SalesShipmentReleasesRecalculateShippedService(db.Context),
             new SalesContractsAllocationDeleteForInvoiceService(db),
             new ShipmentLoadsBalanceHookService(db.Context, new ShipmentLoadsMovementLogService(db.Context)),
             NullLogger<SalesInvoicesCancelService>.Instance,
             complete,
             accounting: accounting,
-            refusalReopen: reopen);
+            refusalReopen: reopen,
+            erpDraft: erpDraft);
 
     /// <summary>
     /// Reabertura da recusa concluída: cancelamento da NF-e da devolução ou "Cancelar" da devolução com a nota pendente.
     /// A substituta é criada e confirmada como a recusa cria e confirma as devoluções dela, na regra do modo.
     /// </summary>
     public static ShipmentLoadRefusalReopenService Reopen(IUnitOfWork db, string erp = "STANDALONE",
-        IAccountingPostingService? accounting = null) =>
+        IAccountingPostingService? accounting = null, ISalesInvoiceErpDraft? erpDraft = null) =>
         new(db, new ShipmentReleasesRecalculateShippedService(db.Context), new ShipmentLoadsMovementLogService(db.Context),
             new SalesInvoiceNfeReturnBuilder(db, NfeTestSeed.Clock, NfeIssueInputAssembler.BrasiliaZone), Create((UnitOfWork)db, erp),
-            ConfirmService(db, Complete(db), erp, accounting),
+            ConfirmService(db, Complete(db), erp, accounting, erpDraft),
             new RefusalTaxDocumentRule(TaxTestServices.Gate(db, erp), TaxTestServices.IssuanceGate(db, erp)));
 
     /// <summary>"Cancelar recusa" (spec 2026-10-09 §5.4).</summary>

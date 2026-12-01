@@ -85,7 +85,8 @@ public class ShipmentLoadsRefuseService(
     IWarehouseService warehouseService,
     ILogger<ShipmentLoadsRefuseService> logger,
     RefusalTaxDocumentRule? taxDocumentRule = null,
-    SalesInvoiceNfeReturnBuilder? nfeReturnBuilder = null)
+    SalesInvoiceNfeReturnBuilder? nfeReturnBuilder = null,
+    ISalesInvoiceErpDraft? erpDraft = null)
 {
     private const decimal Tolerance = 0.001m;
 
@@ -126,6 +127,10 @@ public class ShipmentLoadsRefuseService(
         var firstInvoice = lines[0].Invoice;
         ShipmentLoadRefusal? refusal = null;
 
+        // GAC-1226 §7.1: em SAPB1 cada devolução marcada nasce com o esboço da nota de crédito no SAP.
+        var draftsInErp = built is not null && erpDraft is not null && taxDocumentRule!.IssuesThroughSap;
+        var returns = new List<SalesInvoice>();
+
         try
         {
             await db.BeginTransactionAsync();
@@ -150,7 +155,6 @@ public class ShipmentLoadsRefuseService(
             if (built is not null)
                 refusal = await RegisterCompletedRefusalAsync(load, request, warehouse, userName);
 
-            var returns = new List<SalesInvoice>();
             for (var i = 0; i < lines.Count; i++)
             {
                 returns.Add(built is not null
@@ -177,10 +181,27 @@ public class ShipmentLoadsRefuseService(
             load.UpdatedBy = userName;
 
             await db.SaveChangesAsync();
+
+            // Por último, imediatamente antes do commit (como o faturamento): os esboços das notas de crédito, um por
+            // devolução. Recusa do SAP em qualquer um desfaz a recusa inteira, e os já criados são apagados no catch.
+            if (draftsInErp)
+            {
+                foreach (var returned in returns)
+                    await erpDraft!.CreateAsync(returned, userName);
+            }
+
             await db.CommitAsync();
         }
         catch (Exception e)
         {
+            // Antes do rollback: os esboços criados nesta recusa (o SAP não desfaz com o rollback) são apagados.
+            // Melhor esforço, nunca lança; o que não sair fica registrado para a limpeza de órfãos.
+            if (draftsInErp)
+            {
+                foreach (var returned in returns)
+                    await erpDraft!.CompensateAsync(returned, userName);
+            }
+
             await db.RollbackAsync();
             logger.LogError(e, "Erro ao registrar a recusa da carga {Code}", load.Code);
             throw;
@@ -259,8 +280,9 @@ public class ShipmentLoadsRefuseService(
 
     /// <summary>
     /// Cria a devolução marcada para nota, liga-a à recusa e a CONFIRMA antes da nota
-    /// (<see cref="SalesInvoicesConfirmService.ExecuteAsync"/>), tudo diferido. Em SAPB1 ela confirma,
-    /// por enquanto, sem esboço no SAP (o esboço na confirmação vem numa etapa seguinte da fatia 2).
+    /// (<see cref="SalesInvoicesConfirmService.ExecuteAsync"/>), tudo diferido. Em SAPB1 o esboço da nota de crédito
+    /// não nasce aqui: a confirmação diferida não fala com o SAP, e <see cref="ExecuteAsync"/> cria os esboços de todas
+    /// as devoluções no fim, imediatamente antes do commit.
     /// </summary>
     private async Task<SalesInvoice> ReturnTrackedAsync(SalesInvoice returnInvoice, ShipmentLoadRefusal refusal, string userName)
     {

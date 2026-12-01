@@ -134,6 +134,10 @@ public class SalesInvoicesCancelService(
         // Liberações de venda afetadas: coletar antes de limpar a chave para recalcular depois.
         var affectedReleaseKeys = new HashSet<Guid>();
 
+        // Substituta da reabertura (GAC-1226 §6.5), confirmada em Deferred: o esboço da nota de crédito dela é criado
+        // aqui, antes do commit, e compensado se a transação falhar.
+        SalesInvoice? replacement = null;
+
         try
         {
             if (commitMode == CommitMode.Auto)
@@ -262,7 +266,7 @@ public class SalesInvoicesCancelService(
             // nota pendente (GAC-1226). DEPOIS do cancelamento gravado — a origem precisa ter voltado a valer para ser
             // devolvida de novo.
             if (reopenOutcome is { KeepsEffects: true })
-                await refusalReopen!.ReplaceReturnAsync(existingInvoice, reopenOutcome, userName);
+                replacement = await refusalReopen!.ReplaceReturnAsync(existingInvoice, reopenOutcome, userName);
 
             // Spec 2026-10-09: o 2b cancelou a NF-e de uma devolução de recusa pendente. Sem reavaliar aqui, nada
             // concluiria (as demais já confirmadas) nem cancelaria (era a única viva) a recusa — carga travada para
@@ -279,6 +283,11 @@ public class SalesInvoicesCancelService(
             // o cancelamento. Com a nota já criada no SAP (SapDocEntry, caminho da sincronização) o esboço virou a nota
             // e não há o que apagar. Resíduo aceito: commit que falha depois da exclusão deixa o documento com um
             // SapDraftEntry que não existe mais; não se recria o esboço — cancelar de novo resolve.
+            // A substituta ganha o esboço dela ANTES de o da cancelada sair: falha ao apagar este compensa aquele, e a
+            // cancelada fica como estava.
+            if (erpDraft is not null && commitMode == CommitMode.Auto && replacement is not null)
+                await erpDraft.CreateAsync(replacement, userName);
+
             if (erpDraft is not null && commitMode == CommitMode.Auto && existingInvoice.SapDocEntry is null)
                 await erpDraft.DeleteAsync(existingInvoice, userName);
 
@@ -290,6 +299,10 @@ public class SalesInvoicesCancelService(
             // Diferido: quem abriu a transação desfaz; a exceção sobe sem embrulho.
             if (commitMode != CommitMode.Auto)
                 throw;
+
+            // Esboço da substituta criado nesta operação: apagado no SAP antes do rollback (melhor esforço).
+            if (erpDraft is not null && replacement is not null)
+                await erpDraft.CompensateAsync(replacement, userName);
 
             await db.RollbackAsync();
             logger.LogError(e.Message);
