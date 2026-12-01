@@ -543,6 +543,88 @@ public sealed class SapSalesReturnTaxDocumentServiceTests : IDisposable
         Assert.True((await ReloadAsync(ret.Key)).TaxDocumentIssuedByThirdParty);
     }
 
+    // ---------------------------------------------------------------- incerto passado pelo tempo mínimo: conferência depois do DELETE
+
+    private async Task<Guid> SettledUnknownConversionOfTheBasedDraftAsync(Guid key)
+    {
+        var based = Assert.Single(await RequestsAsync(key), r => r.Operation == SapRequestOperation.CreateDraft);
+        var convert = await _log.OpenAsync(key, SapRequestOperation.ConvertDraft, based.Reference, "tester",
+            SapRequestDocumentType.SalesReturn);
+        await _log.CloseAsync(convert, SapRequestStatus.Unknown, BasedDraftEntry);
+        _clock = new LaterClock(10);
+        return convert;
+    }
+
+    [Fact]
+    public async Task Settled_uncertain_transmit_whose_credit_memo_appears_after_the_delete_refuses_without_creating()
+    {
+        // A efetivação do "Transmitir" terminou entre a sonda e o DELETE (que o SAP aceita mesmo com o esboço efetivado).
+        var ret = await ConfirmedReturnAsync();
+        var convert = await SettledUnknownConversionOfTheBasedDraftAsync(ret.Key);
+        _sap.AfterDelete = () => _sap.CreditMemoByReference = CustomerCreditMemo(serial: 198240, series: "1");
+
+        var saved = await AssertRefusedAsync(ret.Key, SapSalesInvoiceDraftService.ConvertedInvoiceExistsMessage);
+
+        Assert.Equal([BasedDraftEntry], _sap.DeletedDrafts);
+        Assert.Single(_sap.CreatedDrafts); // nenhum externo
+        Assert.Empty(_sap.ConvertedDrafts);
+        // O ponteiro continua no esboço que virou a nota; o pedido incerto fica para a adoção (Transmitir/sincronização).
+        Assert.Equal(BasedDraftEntry, saved.SapDraftEntry);
+        Assert.Null(saved.SapDocEntry);
+        var requests = await RequestsAsync(ret.Key);
+        Assert.Equal(SapRequestStatus.Failed, Assert.Single(requests, r => r.Operation == SapRequestOperation.DeleteDraft).Status);
+        Assert.Equal(SapRequestStatus.Unknown, requests.Single(r => r.Key == convert).Status);
+        Assert.DoesNotContain(requests, r => SapDocumentRequestLog.IsExternalReference(r.Reference));
+    }
+
+    [Fact]
+    public async Task Settled_uncertain_conversion_of_the_external_draft_appearing_after_the_delete_is_adopted()
+    {
+        var ret = await ConfirmedReturnAsync();
+        _sap.FailConvertWith = new SapResultUnknownException("timeout");
+        await AssertRefusedAsync(ret.Key, Unconfirmed);
+        _sap.FailConvertWith = null;
+        _clock = new LaterClock(10);
+        _sap.AfterDelete = () => _sap.CreditMemoByReference = CustomerCreditMemo();
+
+        await Inform().InformAsync(Request(ret.Key), "tester");
+
+        Assert.Equal([BasedDraftEntry, BasedDraftEntry + 1], _sap.DeletedDrafts);
+        Assert.Equal(2, _sap.CreatedDrafts.Count); // nenhum segundo externo
+        Assert.Empty(_sap.ConvertedDrafts); // nenhuma efetivação pelo Siagro depois da incerta
+        AssertNeverTwoLiveDrafts();
+        var done = await ReloadAsync(ret.Key);
+        Assert.Equal(CreditMemoEntry, done.SapDocEntry);
+        Assert.Equal(BasedDraftEntry + 1, done.SapDraftEntry);
+        Assert.True(done.TaxDocumentIssuedByThirdParty);
+        var requests = await RequestsAsync(ret.Key);
+        var convert = Assert.Single(requests, r => r.Operation == SapRequestOperation.ConvertDraft);
+        Assert.Equal(SapRequestStatus.Succeeded, convert.Status);
+        Assert.Equal(CreditMemoEntry, convert.SapDocEntry);
+        Assert.Equal(SapRequestStatus.Failed,
+            Assert.Single(requests, r => r.Operation == SapRequestOperation.DeleteDraft && r.SapDraftEntry == BasedDraftEntry + 1).Status);
+    }
+
+    [Fact]
+    public async Task Settled_uncertain_conversion_with_nothing_after_the_delete_closes_it_failed_and_proceeds()
+    {
+        var ret = await ConfirmedReturnAsync();
+        var convert = await SettledUnknownConversionOfTheBasedDraftAsync(ret.Key);
+        _sap.CreditMemoAfterConvert = CustomerCreditMemo();
+
+        await Inform().InformAsync(Request(ret.Key), "tester");
+
+        Assert.Equal([BasedDraftEntry], _sap.DeletedDrafts);
+        Assert.Equal([BasedDraftEntry + 1], _sap.ConvertedDrafts);
+        AssertNeverTwoLiveDrafts();
+        var requests = await RequestsAsync(ret.Key);
+        var stale = requests.Single(r => r.Key == convert);
+        Assert.Equal(SapRequestStatus.Failed, stale.Status);
+        Assert.Contains("apagado", stale.LastError);
+        Assert.Equal(SapRequestStatus.Succeeded, Assert.Single(requests, r => r.Operation == SapRequestOperation.DeleteDraft).Status);
+        Assert.True((await ReloadAsync(ret.Key)).TaxDocumentIssuedByThirdParty);
+    }
+
     [Fact]
     public async Task Uncertain_conversion_then_retry_with_another_number_is_refused_naming_the_booked_note()
     {

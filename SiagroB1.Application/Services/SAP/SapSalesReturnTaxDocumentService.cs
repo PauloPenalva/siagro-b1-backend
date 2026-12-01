@@ -105,7 +105,28 @@ public class SapSalesReturnTaxDocumentService(IUnitOfWork db, ISapServiceLayerCl
 
             // (4a) Apaga: aberto, ou que a sonda não pôde ler pela falta da referência (lido como aberto pelo DocEntry).
             if (existing is null || existing.DraftState == SapDraftState.Open)
-                await DeleteDraftAsync(returnInvoice, current, currentReference, userName);
+            {
+                var deleteKey = await DeleteDraftAsync(returnInvoice, current, currentReference, userName);
+
+                // Efetivação incerta superada só pelo tempo mínimo: ela pode ter terminado entre a sonda e o DELETE (o SAP
+                // apaga até esboço efetivado). Mesmo cuidado de SapSalesInvoiceDraftService.DeleteAsync.
+                if (existing?.SettledUncertain is { } settled)
+                {
+                    var appeared = await ConvertedMeanwhileAsync(returnInvoice, deleteKey, current, settled);
+                    if (appeared is not null)
+                    {
+                        // Externo: é a nota do cliente, adotada pelo próprio pedido incerto. Baseado: recusa (AdoptAsync),
+                        // com o ponteiro no esboço que virou a nota e o pedido incerto para o Transmitir/sincronização.
+                        await AdoptAsync(returnInvoice, request, current, currentReference, settled.Key, appeared, userName);
+                        return;
+                    }
+
+                    await CloseQuietlyAsync(settled.Key, SapRequestStatus.Failed, current,
+                        error: $"Esboço {current} apagado no SAP ainda aberto: a efetivação não aconteceu.");
+                }
+
+                await CloseQuietlyAsync(deleteKey, SapRequestStatus.Succeeded, current);
+            }
 
             returnInvoice.SapDraftEntry = null;
             await db.SaveChangesAsync();
@@ -283,7 +304,39 @@ public class SapSalesReturnTaxDocumentService(IUnitOfWork db, ISapServiceLayerCl
             throw new DefaultException(string.Format(CreditMemoMismatchMessage, found.SequenceSerial, found.SeriesString));
     }
 
-    private async Task DeleteDraftAsync(SalesInvoice invoice, int draftEntry, string? reference, string userName)
+    /// <summary>
+    /// Nota da efetivação incerta (<paramref name="settled"/>) aparecida depois do DELETE, pelas fontes da sonda
+    /// (<see cref="SapSalesInvoiceIssueService.FindAfterDeleteAsync"/>). Achou → pedido de exclusão <c>Failed</c> ("já tinha
+    /// virado a nota"); a busca falhou → exclusão <c>Unknown</c> e "não confirmou".
+    /// </summary>
+    private async Task<SapDocumentResult?> ConvertedMeanwhileAsync(SalesInvoice invoice, Guid deleteKey, int draftEntry,
+        SapDocumentRequest settled)
+    {
+        SapDocumentResult? appeared;
+        try
+        {
+            appeared = await InformTextAsync(() => issue.FindAfterDeleteAsync(invoice, draftEntry, settled.Reference));
+        }
+        catch (DefaultException e)
+        {
+            await CloseQuietlyAsync(deleteKey, SapRequestStatus.Unknown, draftEntry,
+                error: $"{e.Message} (busca da nota depois da exclusão falhou)");
+            throw;
+        }
+
+        if (appeared is not null)
+        {
+            logger.LogError("Esboço {DraftEntry} da devolução {Key} já tinha virado a nota de crédito {DocEntry} antes da exclusão.",
+                draftEntry, invoice.Key, appeared.DocEntry);
+            await CloseQuietlyAsync(deleteKey, SapRequestStatus.Failed, draftEntry,
+                error: $"O esboço {draftEntry} já tinha virado a nota {appeared.DocEntry} no SAP antes da exclusão.");
+        }
+
+        return appeared;
+    }
+
+    /// <summary>Apaga o esboço; quem chama fecha o pedido devolvido (<c>Succeeded</c>, ou <c>Failed</c> se a nota apareceu).</summary>
+    private async Task<Guid> DeleteDraftAsync(SalesInvoice invoice, int draftEntry, string? reference, string userName)
     {
         var requestKey = await log.OpenAsync(invoice.Key, SapRequestOperation.DeleteDraft,
             reference ?? SapDocumentRequestLog.NewReference(), userName, SapRequestDocumentType.SalesReturn);
@@ -305,7 +358,7 @@ public class SapSalesReturnTaxDocumentService(IUnitOfWork db, ISapServiceLayerCl
             throw;
         }
 
-        await CloseQuietlyAsync(requestKey, SapRequestStatus.Succeeded, draftEntry);
+        return requestKey;
     }
 
     /// <summary>
