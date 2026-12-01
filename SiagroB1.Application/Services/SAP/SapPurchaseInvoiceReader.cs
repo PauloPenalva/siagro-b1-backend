@@ -4,8 +4,10 @@ using SiagroB1.Infra.Context;
 namespace SiagroB1.Application.Services.SAP;
 
 /// <summary>Nota de entrada do SAP (OPCH) no formato que o lançamento da entrada de terceiro consulta.</summary>
+/// <param name="CardCode">Fornecedor da nota (a adoção confere com o do documento).</param>
+/// <param name="AccessKey">Chave de acesso (OPCH.U_ChaveAcesso), quando a nota tem uma.</param>
 public sealed record SapPurchaseInvoiceRef(int DocEntry, int DocNum, string? Canceled, DateTime? UpdateDate,
-    decimal? DocTotal, int? DraftKey, int? Serial, string? SeriesStr)
+    decimal? DocTotal, int? DraftKey, int? Serial, string? SeriesStr, string? CardCode = null, string? AccessKey = null)
 {
     /// <summary>Não cancelada. 'Y' é a nota cancelada; 'C' é a linha de estorno, que nunca é "a nota".</summary>
     public bool IsLive => Canceled is null or "N";
@@ -162,7 +164,7 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
 
     private static IQueryable<SapPurchaseInvoiceRef> ToRef(IQueryable<SiagroB1.Domain.Entities.SAP.SapPurchaseInvoice> query) =>
         query.Select(i => new SapPurchaseInvoiceRef(i.DocEntry, i.DocNum, i.Canceled, i.UpdateDate, i.DocTotal, i.DraftKey,
-            i.Serial, i.SeriesStr));
+            i.Serial, i.SeriesStr, i.CardCode, i.AccessKey));
 
     private static SapTaxAmount Sum(IReadOnlyList<TaxRow> taxes, string typeName)
     {

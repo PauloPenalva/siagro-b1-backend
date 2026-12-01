@@ -57,6 +57,9 @@ internal static class PurchaseInvoiceErpCancellation
 
             // A nota já está cancelada no ERP e o Siagro não gravou: rastro e aviso no documento; a mensagem de negócio diz
             // como concluir (a próxima tentativa encontra a nota já cancelada). O erro original vai ao log e ao pedido.
+            // Commit AMBÍGUO (o banco gravou e o cliente recebeu erro): o documento já está Pendente/Cancelado sem a nota;
+            // CancelNotSavedAsync relê e só grava o aviso se o documento ainda apontar a nota cancelada. O aviso que chegar a
+            // ser gravado é limpo pela próxima ação bem-sucedida: Estornar/Cancelar (ClearSapDocument) ou a sincronização.
             await erp.CancelNotSavedAsync(invoice, e);
             throw new DefaultException(string.Format(SapPurchaseInvoicePostService.CancelNotSavedMessage, docNum));
         }

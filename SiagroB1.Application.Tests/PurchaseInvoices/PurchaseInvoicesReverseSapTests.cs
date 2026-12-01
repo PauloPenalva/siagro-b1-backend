@@ -25,6 +25,9 @@ public class PurchaseInvoicesReverseSapTests
     private const int SecondDraftEntry = 131431;
     private const int SecondDocEntry = 139121;
     private const int SecondDocNum = 5002;
+    private const int ThirdDraftEntry = 131432;
+    private const int ThirdDocEntry = 139122;
+    private const int ThirdDocNum = 5003;
 
     private static SapResultUnknownException Timeout() => new("O SAP não respondeu a tempo.");
 
@@ -305,12 +308,73 @@ public class PurchaseInvoicesReverseSapTests
         Assert.Equal(SapRequestStatus.Succeeded, cancel.Status);
         Assert.Contains("queda no SaveChanges", cancel.LastError);
 
-        // A próxima tentativa converge: o SAP aceita de novo (-5002 + Cancelled = tYES no cliente real).
+        // A próxima tentativa converge pelo ramo -5002: o SAP responde 400 "já cancelada" e o cliente aceita depois de reler
+        // Cancelled = tYES. Nunca pelo ramo "sem resposta" (que diria "o SAP não confirmou").
         s.Db.Context.ChangeTracker.Clear();
         await s.ReverseAsync();
 
         await AssertBackToPendingWithoutSapFieldsAsync(s);
-        Assert.Equal([DocEntry, DocEntry], s.Sap.CancelledPurchaseInvoices);
+        Assert.Equal([DocEntry], s.Sap.CancelledPurchaseInvoices);
+        Assert.Equal(1, s.Sap.PurchaseInvoiceCancelsAlreadyClosed);
+        var cancels = (await s.RequestsAsync()).Where(r => r.Operation == SapRequestOperation.CancelInvoice).ToList();
+        Assert.Equal(2, cancels.Count);
+        Assert.Equal((SapRequestStatus.Succeeded, (string?)null), (cancels[1].Status, cancels[1].LastError));
+        Assert.DoesNotContain(cancels, r => r.LastError?.Contains(SapPurchaseInvoicePostService.CancelUnconfirmedMessage) == true);
+        // Uma linha de estorno só em OPCH: o gancho do falso é idempotente.
+        Assert.Equal(1, await s.SapDb.SapPurchaseInvoices.AsNoTracking().CountAsync(n => n.Canceled == "C"));
+    }
+
+    /// <summary>
+    /// G5: o commit respondeu erro mas o banco gravou (resultado ambíguo). O documento está Pendente sem a nota: o aviso
+    /// "não conseguiu gravar" nunca é escrito nele.
+    /// </summary>
+    [Fact]
+    public async Task Ambiguous_commit_after_the_sap_cancel_never_leaves_the_warning_on_the_reversed_document()
+    {
+        var s = await ConfirmedAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.ReverseAsync(db: new AmbiguousCommitUnitOfWork(s.Db)));
+
+        Assert.Equal(string.Format(SapPurchaseInvoicePostService.CancelNotSavedMessage, DocNum), e.Message);
+        await AssertBackToPendingWithoutSapFieldsAsync(s);
+    }
+
+    /// <summary>G3: dois ciclos seguidos — cada CancelInvoice fecha o ciclo certo; 3 notas, 2 canceladas, nenhuma adotada.</summary>
+    [Fact]
+    public async Task Two_reverse_cycles_in_a_row_close_each_cycle_and_never_adopt()
+    {
+        var s = await ConfirmedAsync();
+        await s.ReverseAsync();
+        s.ProgramNextPosting(SecondDraftEntry, SecondDocEntry, SecondDocNum);
+        s.Db.Context.ChangeTracker.Clear();
+        await s.ConfirmAsync();
+        s.Db.Context.ChangeTracker.Clear();
+        await s.ReverseAsync();
+        s.ProgramNextPosting(ThirdDraftEntry, ThirdDocEntry, ThirdDocNum);
+        s.Db.Context.ChangeTracker.Clear();
+        await s.ConfirmAsync();
+
+        var saved = await s.LoadAsync();
+        Assert.Equal((InvoiceStatus.Confirmed, (int?)ThirdDocEntry, (int?)ThirdDraftEntry),
+            (saved.InvoiceStatus, saved.SapDocEntry, saved.SapDraftEntry));
+        Assert.Equal([DraftEntry, SecondDraftEntry, ThirdDraftEntry], s.Sap.ConvertedDrafts);
+        Assert.Equal(3, s.Sap.CreateAttempts);
+        Assert.Equal([DocEntry, SecondDocEntry], s.Sap.CancelledPurchaseInvoices);
+        Assert.Equal(0, s.Sap.PurchaseInvoiceCancelsAlreadyClosed);
+
+        var requests = await s.RequestsAsync();
+        var creates = requests.Where(r => r.Operation == SapRequestOperation.CreateDraft).ToList();
+        var cancels = requests.Where(r => r.Operation == SapRequestOperation.CancelInvoice).ToList();
+        Assert.Equal(3, creates.Select(r => r.Reference).Distinct().Count());
+        Assert.Equal([creates[0].Reference, creates[1].Reference], cancels.Select(r => r.Reference));
+        Assert.Equal([(int?)DocEntry, SecondDocEntry], cancels.Select(r => r.SapDocEntry));
+        Assert.All(cancels, r => Assert.Equal(SapRequestStatus.Succeeded, r.Status));
+        // Cada efetivação foi a do seu ciclo, com a sua nota (nada adotado de um ciclo velho).
+        var conversions = requests.Where(r => r.Operation == SapRequestOperation.ConvertDraft).ToList();
+        Assert.Equal(creates.Select(r => r.Reference), conversions.Select(r => r.Reference));
+        Assert.Equal([(int?)DocEntry, SecondDocEntry, ThirdDocEntry], conversions.Select(r => r.SapDocEntry));
+        Assert.Equal(creates[2].Key, (await s.Log.LastOpenCreateAsync(s.Key, SapRequestDocumentType.PurchaseInvoice))?.Key);
+        Assert.Equal(1, await s.SapDb.SapPurchaseInvoices.AsNoTracking().CountAsync(n => n.Canceled == "N"));
     }
 
     // ---------- fora do alcance ----------
@@ -421,6 +485,16 @@ public class PurchaseInvoicesReverseSapTests
         public Task CommitAsync() => inner.CommitAsync();
         public Task RollbackAsync() => inner.RollbackAsync();
         public Task SaveChangesAsync() => throw new InvalidOperationException("queda no SaveChanges");
+    }
+
+    /// <summary>Commit ambíguo: o banco gravou (o InMemory grava no SaveChanges) e o cliente recebeu erro.</summary>
+    internal sealed class AmbiguousCommitUnitOfWork(UnitOfWork inner) : IUnitOfWork
+    {
+        public AppDbContext Context => inner.Context;
+        public Task BeginTransactionAsync() => inner.BeginTransactionAsync();
+        public Task CommitAsync() => throw new InvalidOperationException("conexão caiu na resposta do commit");
+        public Task RollbackAsync() => inner.RollbackAsync();
+        public Task SaveChangesAsync() => inner.SaveChangesAsync();
     }
 
     /// <summary>Leitor do banco do SAP que não consegue ler a nota pelo DocEntry.</summary>

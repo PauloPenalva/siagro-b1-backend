@@ -122,6 +122,8 @@ internal sealed class PurchaseInvoiceSapScenario
     public void ProgramCancellation() => Sap.AfterCancelPurchaseInvoice = docEntry =>
     {
         var note = SapDb.SapPurchaseInvoices.Single(n => n.DocEntry == docEntry);
+        if (note.Canceled == "Y")
+            return; // idempotente: uma linha de estorno por nota
         note.Canceled = "Y";
         SapDb.SapPurchaseInvoices.Add(new SapPurchaseInvoice
         {
@@ -243,11 +245,11 @@ internal sealed class PurchaseInvoiceSapScenario
         });
     }
 
-    public void AddLine(int docEntry, int lineNum, string itemCode, decimal lineTotal)
+    public void AddLine(int docEntry, int lineNum, string itemCode, decimal lineTotal, decimal quantity = 1000m)
     {
         SapDb.SapPurchaseInvoiceLines.Add(new SapPurchaseInvoiceLine
         {
-            DocEntry = docEntry, LineNum = lineNum, ItemCode = itemCode, Quantity = 1000m, LineTotal = lineTotal,
+            DocEntry = docEntry, LineNum = lineNum, ItemCode = itemCode, Quantity = quantity, LineTotal = lineTotal,
             TaxCode = "1102-F01", CfopCode = "1102", CstCode = "000", CstPis = "50", CstCofins = "50",
         });
         SapDb.SapPurchaseInvoiceLineTaxes.AddRange(

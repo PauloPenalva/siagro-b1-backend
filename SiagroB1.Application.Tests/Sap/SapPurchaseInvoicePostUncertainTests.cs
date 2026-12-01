@@ -708,6 +708,186 @@ public class SapPurchaseInvoicePostUncertainTests
         await AssertNeverTwoAsync(s);
     }
 
+    // ---------- rodada de correção 1 da Task 8 (re-revisão da Task 7) ----------
+
+    /// <summary>H1: o SAP arredonda a quantidade nas casas da empresa (2 aqui): 1000,004 no Siagro, 1000,00 no SAP.</summary>
+    [Fact]
+    public async Task H1_quantity_rounded_by_sap_within_the_tolerance_is_adopted()
+    {
+        var s = await ScenarioAsync();
+        await s.UpdateAsync(d => d.Items.Single().Quantity = 1000.004m);
+        await Assert.ThrowsAsync<DefaultException>(() => ConfirmWithFailingSaveAsync(s));
+        NewRequest(s);
+
+        await s.ConfirmAsync();
+
+        await AssertConfirmedWithAsync(s, DocEntry, DraftEntry);
+        Assert.Equal((1, 1), (s.Sap.CreateAttempts, s.Sap.ConvertedDrafts.Count));
+    }
+
+    /// <summary>H1: uma edição de 0,01 na quantidade (mesmo total) continua recusada.</summary>
+    [Fact]
+    public async Task H1_quantity_edit_of_one_hundredth_is_still_refused()
+    {
+        var s = await ScenarioAsync();
+        await Assert.ThrowsAsync<DefaultException>(() => ConfirmWithFailingSaveAsync(s));
+        NewRequest(s);
+        await s.UpdateAsync(d => (d.Items.Single().Quantity, d.Items.Single().UnitPrice) = (1000.01m, 1.49999m));
+        NewRequest(s);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync());
+
+        Assert.Equal(string.Format(SapPurchaseInvoicePostService.NoteMismatchMessage, DocNum, 992115, "007", 1500m), e.Message);
+        Assert.Equal(InvoiceStatus.Pending, (await s.LoadAsync()).InvoiceStatus);
+    }
+
+    /// <summary>Duas linhas do mesmo item: o SAP as tem na ordem inversa da do documento.</summary>
+    private static async Task<PurchaseInvoiceSapScenario> TwoWheatLinesPostedInReverseOrderAsync()
+    {
+        var s = await ScenarioAsync();
+        await s.UpdateAsync(d => d.Items.Single().Quantity = 600m);
+        s.Db.Context.PurchaseInvoicesItems.Add(new PurchaseInvoiceItem
+        {
+            Key = Guid.NewGuid(), PurchaseInvoiceKey = s.Key, ItemCode = "TRIGO", ItemName = "TRIGO EM GRAOS",
+            UnitOfMeasureCode = "KG", Quantity = 400m, UnitPrice = 1.5m, UsageCode = s.PurchaseUsage,
+        });
+        await s.Db.SaveChangesAsync();
+        NewRequest(s);
+        var ordered = SapPurchaseInvoiceDraftBuilder.Ordered((await s.LoadAsync()).Items);
+        NewRequest(s);
+        s.Sap.NextDraft = new SapDocumentResult(DraftEntry, null, 1500m, null, null,
+            ordered.Select(l => new SapDocumentLineResult("1102-F01", "1102", l.Total)).ToList());
+        s.Sap.BeforeConvert = draft =>
+        {
+            s.AddNote(DocEntry, DocNum, draftKey: draft);
+            for (var line = 0; line < ordered.Count; line++)
+            {
+                var source = ordered[ordered.Count - 1 - line];
+                s.AddLine(DocEntry, line, "TRIGO", source.Total, source.Quantity);
+            }
+            s.SapDb.SaveChanges();
+        };
+        await Assert.ThrowsAsync<DefaultException>(() => ConfirmWithFailingSaveAsync(s));
+        NewRequest(s);
+        return s;
+    }
+
+    [Fact]
+    public async Task H1_identical_item_lines_in_another_order_are_adopted()
+    {
+        var s = await TwoWheatLinesPostedInReverseOrderAsync();
+
+        await s.ConfirmAsync();
+
+        var saved = await s.LoadAsync();
+        Assert.Equal((InvoiceStatus.Confirmed, (int?)DocEntry), (saved.InvoiceStatus, saved.SapDocEntry));
+        Assert.Equal((1, 1), (s.Sap.CreateAttempts, s.Sap.ConvertedDrafts.Count));
+    }
+
+    [Fact]
+    public async Task H1_identical_item_lines_with_other_quantities_are_refused()
+    {
+        var s = await TwoWheatLinesPostedInReverseOrderAsync();
+        await s.UpdateAsync(d =>
+        {
+            foreach (var line in d.Items)
+                line.Quantity = 500m;
+        });
+        NewRequest(s);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync());
+
+        Assert.Equal(string.Format(SapPurchaseInvoicePostService.NoteMismatchMessage, DocNum, 992115, "007", 1500m), e.Message);
+        Assert.Equal(InvoiceStatus.Pending, (await s.LoadAsync()).InvoiceStatus);
+    }
+
+    /// <summary>H2: depois da gravação que falhou, o fornecedor do documento Pendente mudou (número, série e linhas iguais).</summary>
+    [Fact]
+    public async Task H2_note_of_another_supplier_is_never_adopted()
+    {
+        var s = await ScenarioAsync();
+        await Assert.ThrowsAsync<DefaultException>(() => ConfirmWithFailingSaveAsync(s));
+        NewRequest(s);
+        await s.UpdateAsync(d => (d.CardCode, d.CardName) = ("F-OUTRO", "OUTRO PRODUTOR"));
+        NewRequest(s);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync());
+
+        Assert.Equal(string.Format(SapPurchaseInvoicePostService.NoteMismatchMessage, DocNum, 992115, "007", 1500m), e.Message);
+        var saved = await s.LoadAsync();
+        Assert.Equal((InvoiceStatus.Pending, (int?)null), (saved.InvoiceStatus, saved.SapDocEntry));
+        Assert.Equal((1, 1), (s.Sap.CreateAttempts, s.Sap.ConvertedDrafts.Count));
+    }
+
+    /// <summary>H2: a nota do SAP tem a chave de acesso: outra chave recusa, a mesma (com espaços) adota.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task H2_access_key_of_the_note_must_be_the_document_key(bool sameKey)
+    {
+        var s = await ScenarioAsync();
+        await Assert.ThrowsAsync<DefaultException>(() => ConfirmWithFailingSaveAsync(s));
+        NewRequest(s);
+        var documentKey = (await s.LoadAsync()).ChaveNFe!;
+        var note = await s.SapDb.SapPurchaseInvoices.SingleAsync(n => n.DocEntry == DocEntry);
+        note.AccessKey = sameKey ? " " + documentKey + " " : SapPurchaseInvoiceTestData.Key(SupplierTaxId, Series, "992116");
+        await s.SapDb.SaveChangesAsync();
+        NewRequest(s);
+
+        if (sameKey)
+        {
+            await s.ConfirmAsync();
+            await AssertConfirmedWithAsync(s, DocEntry, DraftEntry);
+            return;
+        }
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync());
+        Assert.Equal(string.Format(SapPurchaseInvoicePostService.NoteMismatchMessage, DocNum, 992115, "007", 1500m), e.Message);
+        Assert.Equal(InvoiceStatus.Pending, (await s.LoadAsync()).InvoiceStatus);
+    }
+
+    /// <summary>H3: o SAP RECUSA apagar o esboço que sobrou: a mensagem traz o motivo e diz o que fazer.</summary>
+    [Fact]
+    public async Task H3_sap_refusing_to_delete_the_leftover_draft_says_why_and_what_to_do()
+    {
+        var s = await ScenarioAsync();
+        var create = await s.Log.OpenAsync(s.Key, SapRequestOperation.CreateDraft, "A1B2C3D4E5F6", "tester",
+            SapRequestDocumentType.PurchaseInvoice);
+        await s.Log.CloseAsync(create, SapRequestStatus.Succeeded, draftEntry: DraftEntry);
+        s.Sap.SeedOpenPurchaseInvoiceDraft(DraftEntry);
+        s.Sap.FailDeleteWith = new DefaultException("Esboço em uso por outro usuário");
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync());
+
+        Assert.Equal(string.Format(SapPurchaseInvoicePostService.DraftDeleteRefusedMessage, DraftEntry,
+            "Esboço em uso por outro usuário"), e.Message);
+        Assert.Equal(InvoiceStatus.Pending, (await s.LoadAsync()).InvoiceStatus);
+        Assert.Equal((0, 0), (s.Sap.CreateAttempts, s.Sap.ConvertedDrafts.Count));
+    }
+
+    /// <summary>H3: o outro documento sem número interno nunca deixa a mensagem em branco (nem passa por "sem vínculo").</summary>
+    [Fact]
+    public async Task H3_note_linked_to_another_document_without_number_says_so()
+    {
+        var s = await ScenarioAsync();
+        await Assert.ThrowsAsync<DefaultException>(() => ConfirmWithFailingSaveAsync(s));
+        NewRequest(s);
+        var other = await s.Db.Context.PurchaseInvoices.AsNoTracking().SingleAsync(i => i.Key == s.Key);
+        other.Key = Guid.NewGuid();
+        other.InvoiceNumber = null;
+        other.InvoiceStatus = InvoiceStatus.Confirmed;
+        other.SapDocEntry = DocEntry;
+        other.SapDraftEntry = null;
+        s.Db.Context.PurchaseInvoices.Add(other);
+        await s.Db.SaveChangesAsync();
+        NewRequest(s);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync());
+
+        Assert.Equal(string.Format(SapPurchaseInvoicePostService.NoteOfAnotherDocumentMessage, DocNum, "sem número"), e.Message);
+        Assert.Equal(InvoiceStatus.Pending, (await s.LoadAsync()).InvoiceStatus);
+    }
+
     // ---------- apoio ----------
 
     /// <summary>Unidade de trabalho do Confirmar cujo SaveChanges falha (e, opcionalmente, o rollback também).</summary>
@@ -743,6 +923,7 @@ public class SapPurchaseInvoicePostUncertainTests
         public Task CancelAsync(PurchaseInvoice invoice, string userName) => inner.CancelAsync(invoice, userName);
         public Task CancelNotSavedAsync(PurchaseInvoice invoice, Exception failure) => inner.CancelNotSavedAsync(invoice, failure);
         public Task DeleteLeftoverDraftAsync(PurchaseInvoice invoice, string userName) => inner.DeleteLeftoverDraftAsync(invoice, userName);
+        public Task CancelLeftoverAsync(PurchaseInvoice invoice, string userName) => inner.CancelLeftoverAsync(invoice, userName);
     }
 
     /// <summary>Leitor cujas linhas da nota (item, quantidade, total) não podem ser lidas.</summary>

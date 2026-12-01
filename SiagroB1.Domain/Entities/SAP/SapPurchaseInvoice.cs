@@ -61,4 +61,8 @@ public class SapPurchaseInvoice
     /// <summary>Total do documento (OPCH.DocTotal, numeric(19,6), anulável no esquema).</summary>
     [Column("DocTotal", TypeName = "NUMERIC(19,6)")]
     public decimal? DocTotal { get; set; }
+
+    /// <summary>Chave de acesso da NF-e (campo de usuário OPCH.U_ChaveAcesso, já existente no SAP; conferido no banco real).</summary>
+    [Column("U_ChaveAcesso")]
+    public string? AccessKey { get; set; }
 }

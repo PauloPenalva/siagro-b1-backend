@@ -619,5 +619,8 @@ public class PurchaseInvoicesConfirmSapTests
 
         public Task DeleteLeftoverDraftAsync(Domain.Entities.PurchaseInvoice invoice, string userName) =>
             inner.DeleteLeftoverDraftAsync(invoice, userName);
+
+        public Task CancelLeftoverAsync(Domain.Entities.PurchaseInvoice invoice, string userName) =>
+            inner.CancelLeftoverAsync(invoice, userName);
     }
 }

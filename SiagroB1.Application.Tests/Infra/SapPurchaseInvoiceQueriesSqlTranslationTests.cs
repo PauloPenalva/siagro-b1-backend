@@ -45,6 +45,18 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[DocEntry]", many);
     }
 
+    /// <summary>H2: a adoção confere o fornecedor e a chave de acesso da nota (colunas conferidas no banco real).</summary>
+    [Fact]
+    public void Doc_entry_lookup_reads_supplier_and_access_key()
+    {
+        using var sap = SqlServer();
+
+        var sql = SapPurchaseInvoiceReader.ByDocEntryQuery(sap, 5001).ToQueryString();
+
+        Assert.Contains("[CardCode]", sql);
+        Assert.Contains("[U_ChaveAcesso]", sql);
+    }
+
     [Fact]
     public void Lines_and_line_taxes_translate()
     {

@@ -78,8 +78,12 @@ public class PurchaseInvoicesCancelService(
         await EnsureBusinessRulesAsync(invoice.Key, invoice.InvoiceStatus, invoice.InvoiceNumber);
         await EnsurePeriodOpenAsync(invoice);
 
-        // GAC-1226 fatia 3 (spec §6.4): o Confirmado com nota no SAP cancela a nota por último, dentro de uma transação. O
-        // Pendente não toca o SAP (resto de esboço fica para a limpeza de órfãos); o resto cancela como sempre.
+        // GAC-1226 fatia 3 (spec §6.4): o Pendente com uma tentativa anterior no SAP — nota viva recusa (o SAP ficaria com
+        // uma nota viva sem documento), esboço aberto é apagado como no Excluir. Sem ciclo aberto, nenhuma leitura no SAP.
+        if (erp is not null && !afterNfe && invoice.InvoiceStatus == InvoiceStatus.Pending)
+            await erp.CancelLeftoverAsync(invoice, userName);
+
+        // O Confirmado com nota no SAP cancela a nota por último, dentro de uma transação; o resto cancela como sempre.
         if (erp is null || afterNfe || invoice.InvoiceStatus != InvoiceStatus.Confirmed || invoice.SapDocEntry is null)
         {
             await ApplyEffectsAsync(invoice, userName, afterNfe);

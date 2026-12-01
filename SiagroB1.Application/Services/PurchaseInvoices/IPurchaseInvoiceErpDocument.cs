@@ -53,6 +53,12 @@ public interface IPurchaseInvoiceErpDocument
 
     /// <summary>Exclusão do documento Pendente: apaga o esboço aberto que uma tentativa deixou; nota viva recusa.</summary>
     Task DeleteLeftoverDraftAsync(PurchaseInvoice invoice, string userName);
+
+    /// <summary>
+    /// Cancelamento do documento Pendente: o mesmo da exclusão (esboço aberto apagado), e nota viva de uma tentativa
+    /// anterior recusa — cancelar deixaria no ERP uma nota viva sem documento.
+    /// </summary>
+    Task CancelLeftoverAsync(PurchaseInvoice invoice, string userName);
 }
 
 /// <summary>Sem ERP (STANDALONE): sem trava, nada lança, nada a fazer.</summary>
@@ -76,4 +82,6 @@ public sealed class NullPurchaseInvoiceErpDocument : IPurchaseInvoiceErpDocument
     public Task CancelNotSavedAsync(PurchaseInvoice invoice, Exception failure) => Task.CompletedTask;
 
     public Task DeleteLeftoverDraftAsync(PurchaseInvoice invoice, string userName) => Task.CompletedTask;
+
+    public Task CancelLeftoverAsync(PurchaseInvoice invoice, string userName) => Task.CompletedTask;
 }

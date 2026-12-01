@@ -61,6 +61,12 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
     /// <summary>Gancho depois de o SAP cancelar a nota de entrada (antes de <see cref="CancelPurchaseInvoiceThenFailWith"/>).</summary>
     public Action<int>? AfterCancelPurchaseInvoice { get; set; }
 
+    /// <summary>
+    /// Cancelamentos repetidos de nota de entrada já cancelada: o SAP real responde 400 código -5002 e o cliente
+    /// (<c>B1SLayerServiceLayerClient.CancelDocumentAsync</c>) relê <c>Cancelled = tYES</c> e devolve normalmente.
+    /// </summary>
+    public int PurchaseInvoiceCancelsAlreadyClosed { get; private set; }
+
     public Exception? FailFindPurchaseInvoiceWith { get; set; }
     public Exception? FailFindPurchaseInvoiceDraftWith { get; set; }
 
@@ -280,6 +286,12 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
                 return Task.CompletedTask;
             case SapMarketingDocument.PurchaseInvoice:
                 if (FailCancelPurchaseInvoiceWith is not null) throw FailCancelPurchaseInvoiceWith;
+                if (CancelledPurchaseInvoices.Contains(docEntry))
+                {
+                    // 400 -5002 "já fechada": o cliente real relê Cancelled = tYES e devolve normalmente.
+                    PurchaseInvoiceCancelsAlreadyClosed++;
+                    return Task.CompletedTask;
+                }
                 CancelledPurchaseInvoices.Add(docEntry);
                 AfterCancelPurchaseInvoice?.Invoke(docEntry);
                 if (CancelPurchaseInvoiceThenFailWith is not null) throw CancelPurchaseInvoiceThenFailWith;

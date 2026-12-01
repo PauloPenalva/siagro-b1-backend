@@ -81,6 +81,10 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
     public const string LiveNoteOnDeleteMessage =
         "Há uma nota de entrada lançada no SAP para este documento: confirme o documento ou cancele a nota no SAP antes de excluir.";
 
+    /// <summary>Cancelar o documento Pendente com uma nota viva de uma tentativa anterior: recusa ({0} = DocNum da nota).</summary>
+    public const string LiveNoteOnCancelMessage =
+        "Este documento tem a nota de entrada {0} lançada no SAP por uma tentativa anterior: confirme o documento (a nota é adotada) e depois cancele, ou cancele a nota no SAP.";
+
     /// <summary>
     /// A nota foi cancelada no SAP e a gravação do Siagro falhou depois: o documento continua Confirmado apontando a nota
     /// cancelada. É a recusa mostrada ao usuário e o aviso gravado no documento ({0} = DocNum da nota).
@@ -91,6 +95,13 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
     /// <summary>Excluir o documento Pendente: o esboço aberto da tentativa anterior não pôde ser apagado ({0} = motivo).</summary>
     public const string DraftNotDeletedMessage =
         "O esboço da nota de entrada deixado no SAP por uma tentativa anterior não pôde ser apagado ({0}). Tente excluir de novo.";
+
+    /// <summary>
+    /// O SAP RECUSOU apagar o esboço que sobrou de uma tentativa anterior: o Confirmar não cria outro por cima. {0} = esboço,
+    /// {1} = o motivo do SAP.
+    /// </summary>
+    public const string DraftDeleteRefusedMessage =
+        "O SAP recusou apagar o esboço {0} de uma tentativa anterior: {1}. Apague o esboço no SAP e confirme de novo.";
 
     /// <summary>A nota viva da tentativa anterior já é a nota de outro documento do Siagro: nunca adotada. {DocNum, número interno}.</summary>
     public const string NoteOfAnotherDocumentMessage =
@@ -105,6 +116,37 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         "A criação do esboço não aconteceu no SAP: nada achado pela referência depois do tempo mínimo.";
 
     private const SapRequestDocumentType RequestType = SapRequestDocumentType.PurchaseInvoice;
+
+    /// <summary>
+    /// Tolerância da quantidade na conferência da adoção (H1): o Siagro guarda 3 casas e o SAP arredonda nas casas da empresa
+    /// (2 é comum); uma edição de 0,01 ou mais continua diferente.
+    /// </summary>
+    internal const decimal QuantityTolerance = 0.005m;
+
+    /// <summary>
+    /// Marca (em <see cref="Exception.Data"/>) da recusa <see cref="UnconfirmedMessage"/> da exclusão guardada que achou o
+    /// esboço já virado nota (ou não conseguiu conferir depois do DELETE). Quem chama reconhece o caso pela marca, nunca
+    /// pelo texto (G4). A exceção continua sendo uma <c>DefaultException</c> comum para quem não olha a marca.
+    /// </summary>
+    private const string DraftBecameNoteMark = "SiagroB1.Sap.PurchaseInvoice.DraftBecameNote";
+
+    /// <summary>
+    /// Marca da recusa <see cref="UnconfirmedMessage"/> da sonda que não conseguiu ler o SAP. No Confirmar a mensagem é a
+    /// de sempre; Cancelar e Excluir a trocam pela recusa de leitura (G1).
+    /// </summary>
+    private const string ProbeReadFailedMark = "SiagroB1.Sap.PurchaseInvoice.ProbeReadFailed";
+
+    private static DefaultException Marked(string mark)
+    {
+        var refusal = new DefaultException(UnconfirmedMessage);
+        refusal.Data[mark] = true;
+        return refusal;
+    }
+
+    private static bool HasMark(Exception e, string mark) => e.Data[mark] is true;
+
+    /// <summary>Por que a exclusão guardada não apagou o esboço; <paramref name="RefusedBySap"/> = o SAP avaliou e recusou o DELETE.</summary>
+    private sealed record NotDeleted(string Reason, bool RefusedBySap);
 
     /// <summary>
     /// O que a tentativa anterior deste documento deixou no SAP (<see cref="ProbePreviousAttemptAsync"/>).
@@ -311,7 +353,7 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         catch (Exception e)
         {
             logger.LogError(e, "Falha ao sondar a tentativa anterior da nota de entrada do documento {Key}.", invoice.Key);
-            throw new DefaultException(UnconfirmedMessage);
+            throw Marked(ProbeReadFailedMark);
         }
     }
 
@@ -386,8 +428,11 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         IReadOnlyList<SapPurchaseLineAmount> sapLines;
         try
         {
-            otherDocument = await LinkedToAnotherDocumentQuery(db.Context, note.DocEntry, invoice.Key)
-                .Select(p => p.InvoiceNumber).FirstOrDefaultAsync();
+            // Projeção com a linha inteira: documento sem número interno (nulo) continua sendo "outro documento" (H3).
+            otherDocument = (await LinkedToAnotherDocumentQuery(db.Context, note.DocEntry, invoice.Key)
+                .Select(p => new { p.InvoiceNumber }).FirstOrDefaultAsync()) is { } linked
+                ? string.IsNullOrWhiteSpace(linked.InvoiceNumber) ? "sem número" : linked.InvoiceNumber.Trim()
+                : null;
             freeOfCharge = await FreeOfChargeAsync(ordered);
             sapLines = await reader.ReadLineAmountsAsync(note.DocEntry);
         }
@@ -405,7 +450,8 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
             return string.Format(NoteOfAnotherDocumentMessage, note.DocNum, otherDocument);
         }
 
-        if (SameNumber(invoice, note.Serial) && SameSeries(invoice, note.SeriesStr) && SameLines(ordered, sapLines)
+        if (SameSupplierAndKey(invoice, note)
+            && SameNumber(invoice, note.Serial) && SameSeries(invoice, note.SeriesStr) && SameLines(ordered, sapLines)
             // DocTotal nulo no banco do SAP: as linhas (uma a uma) já conferem; sem o total do cabeçalho para comparar.
             && (note.DocTotal is not { } docTotal || SapPurchaseInvoiceTotalCheck.Evaluate(
                 new SapDocumentResult(note.DocEntry, note.DocNum, docTotal, note.Serial, note.SeriesStr,
@@ -418,21 +464,39 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         return string.Format(NoteMismatchMessage, note.DocNum, note.Serial, note.SeriesStr?.Trim(), note.DocTotal ?? 0m);
     }
 
-    /// <summary>Linha a linha, pela posição em <c>Ordered</c> = LineNum: item, quantidade e total da linha.</summary>
+    /// <summary>
+    /// H2: o fornecedor da nota é o do documento (aparado, sem caixa) e, quando a nota tem a chave de acesso
+    /// (<c>U_ChaveAcesso</c>), ela é a do documento (sem espaços dos dois lados).
+    /// </summary>
+    private static bool SameSupplierAndKey(PurchaseInvoice invoice, SapPurchaseInvoiceRef note) =>
+        string.Equals(note.CardCode?.Trim(), invoice.CardCode?.Trim(), StringComparison.OrdinalIgnoreCase)
+        && (string.IsNullOrWhiteSpace(note.AccessKey)
+            || string.Equals(WithoutSpaces(note.AccessKey), WithoutSpaces(invoice.ChaveNFe), StringComparison.Ordinal));
+
+    private static string WithoutSpaces(string? value) =>
+        string.Concat((value ?? string.Empty).Where(c => !char.IsWhiteSpace(c)));
+
+    /// <summary>
+    /// Linha a linha como multiconjunto (H1), sem depender da ordem: cada linha do documento casa com uma linha do SAP
+    /// ainda não usada de mesmo item (aparado, sem caixa), quantidade na <see cref="QuantityTolerance"/> e total da linha na
+    /// tolerância de R$ 0,01. Mesma quantidade de linhas dos dois lados.
+    /// </summary>
     private static bool SameLines(IReadOnlyList<PurchaseInvoiceItem> ordered, IReadOnlyList<SapPurchaseLineAmount> sapLines)
     {
-        if (sapLines.Count != ordered.Count || sapLines.Select(l => l.LineNum).Distinct().Count() != sapLines.Count)
+        if (sapLines.Count != ordered.Count)
             return false;
 
-        var byLine = sapLines.ToDictionary(l => l.LineNum);
-        for (var i = 0; i < ordered.Count; i++)
+        var unused = sapLines.ToList();
+        foreach (var line in ordered)
         {
-            if (!byLine.TryGetValue(i, out var sapLine)
-                || !string.Equals(sapLine.ItemCode?.Trim(), ordered[i].ItemCode?.Trim(), StringComparison.OrdinalIgnoreCase)
-                || sapLine.Quantity != ordered[i].Quantity
-                || sapLine.LineTotal is not { } lineTotal
-                || Math.Abs(lineTotal - ordered[i].Total) > SapSalesInvoiceDraftService.TotalTolerance)
+            var match = unused.FindIndex(sapLine =>
+                string.Equals(sapLine.ItemCode?.Trim(), line.ItemCode?.Trim(), StringComparison.OrdinalIgnoreCase)
+                && sapLine.Quantity is { } quantity && Math.Abs(quantity - line.Quantity) <= QuantityTolerance
+                && sapLine.LineTotal is { } lineTotal
+                && Math.Abs(lineTotal - line.Total) <= SapSalesInvoiceDraftService.TotalTolerance);
+            if (match < 0)
                 return false;
+            unused.RemoveAt(match);
         }
 
         return true;
@@ -484,12 +548,12 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         logger.LogWarning("Esboço {DraftEntry} da tentativa {Reference} do documento {Key} sobrou aberto: será trocado.",
             draftEntry, reference, invoice.Key);
         var deleteKey = await log.OpenAsync(invoice.Key, SapRequestOperation.DeleteDraft, reference, userName, RequestType);
-        string? notDeleted;
+        NotDeleted? notDeleted;
         try
         {
-            notDeleted = await DiscardDraftAsync(target, draftEntry, reference, userName);
+            notDeleted = await DiscardDraftDetailedAsync(target, draftEntry, reference, userName);
         }
-        catch (DefaultException e) when (e.Message == UnconfirmedMessage)
+        catch (DefaultException e) when (HasMark(e, DraftBecameNoteMark))
         {
             // Unknown: o ciclo segue aberto (o pedido de efetivação Unknown com a nota já foi gravado).
             await _core.CloseQuietlyAsync(deleteKey, SapRequestStatus.Unknown, draftEntry, error: UnconfirmedMessage);
@@ -511,9 +575,12 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
 
         if (notDeleted is not null)
         {
-            // O esboço velho continua lá: não cria outro por cima (fica para a limpeza ou a próxima tentativa).
-            await _core.CloseQuietlyAsync(deleteKey, SapRequestStatus.Failed, draftEntry, error: notDeleted);
-            throw new DefaultException(UnconfirmedMessage);
+            // O esboço velho continua lá: não cria outro por cima. Recusa do SAP → o motivo dele e o que fazer (H3); procura
+            // ou resposta que falhou → "aguarde e confirme de novo" (fica para a limpeza ou a próxima tentativa).
+            await _core.CloseQuietlyAsync(deleteKey, SapRequestStatus.Failed, draftEntry, error: notDeleted.Reason);
+            throw new DefaultException(notDeleted.RefusedBySap
+                ? string.Format(DraftDeleteRefusedMessage, draftEntry, notDeleted.Reason.TrimEnd('.', ' '))
+                : UnconfirmedMessage);
         }
 
         await _core.CloseQuietlyAsync(deleteKey, SapRequestStatus.Succeeded, draftEntry);
@@ -635,6 +702,10 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
             // O rollback não desfaz o rastreador: descarta tudo e grava só o aviso, relendo o documento.
             db.Context.ChangeTracker.Clear();
             var reloaded = await db.Context.PurchaseInvoices.FirstAsync(i => i.Key == invoice.Key);
+            // Commit ambíguo (G5): o banco gravou e o cliente recebeu erro — o documento já não aponta a nota (estornado ou
+            // cancelado de verdade). Nada a avisar nele.
+            if (reloaded.SapDocEntry != cancelled.DocEntry)
+                return;
             PurchaseInvoiceSapTracking.SetPending(reloaded, message, clock.GetLocalNow().DateTime);
             await db.SaveChangesAsync();
         }
@@ -648,13 +719,27 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         }
     }
 
+    /// <summary>Excluir o documento Pendente (spec §6.4): o resto da tentativa anterior sai; nota viva → <see cref="LiveNoteOnDeleteMessage"/>.</summary>
+    public Task DeleteLeftoverDraftAsync(PurchaseInvoice invoice, string userName) =>
+        ClearLeftoverAsync(invoice, userName, _ => LiveNoteOnDeleteMessage);
+
     /// <summary>
-    /// Excluir o documento Pendente: sem ciclo aberto, nada (nenhuma leitura no SAP). Com ciclo: escrita bloqueada recusa;
-    /// a sonda da tentativa anterior decide — nota viva → <see cref="LiveNoteOnDeleteMessage"/>; pedido incerto ainda
-    /// dentro do tempo mínimo → <see cref="UnconfirmedMessage"/>; esboço aberto → apagado pela exclusão guardada (pedido
-    /// <c>DeleteDraft</c> com a referência do ciclo; virou nota antes/depois do DELETE → <see cref="LiveNoteOnDeleteMessage"/>).
+    /// Cancelar o documento Pendente (G1): o mesmo do Excluir; nota viva de tentativa anterior → <see cref="LiveNoteOnCancelMessage"/>
+    /// (cancelar deixaria no SAP uma nota viva sem documento e a chave livre para outro).
     /// </summary>
-    public async Task DeleteLeftoverDraftAsync(PurchaseInvoice invoice, string userName)
+    public Task CancelLeftoverAsync(PurchaseInvoice invoice, string userName) =>
+        ClearLeftoverAsync(invoice, userName, live => string.Format(LiveNoteOnCancelMessage, live.DocNum));
+
+    /// <summary>
+    /// O resto da tentativa anterior de um documento Pendente que vai sair (Excluir/Cancelar). Sem ciclo aberto, nada
+    /// (nenhuma leitura no SAP). Com ciclo: escrita bloqueada recusa; a sonda (só leitura) decide — falha de leitura →
+    /// <see cref="SapSalesInvoiceDraftService.SapReadFailedMessage"/> (nunca segue às cegas); nota viva →
+    /// <paramref name="liveNoteRefusal"/>; pedido incerto ainda dentro do tempo mínimo → <see cref="UnconfirmedMessage"/>;
+    /// esboço aberto → apagado pela exclusão guardada (pedido <c>DeleteDraft</c> com a referência do ciclo; virou nota
+    /// antes/depois do DELETE → <paramref name="liveNoteRefusal"/>; não apagou → <see cref="DraftNotDeletedMessage"/>).
+    /// </summary>
+    private async Task ClearLeftoverAsync(PurchaseInvoice invoice, string userName,
+        Func<SapPurchaseInvoiceRef, string> liveNoteRefusal)
     {
         if (await log.LastOpenCreateAsync(invoice.Key, RequestType) is null)
             return;
@@ -662,10 +747,10 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         if (options.WriteBlockReason is { } blocked)
             throw new DefaultException(blocked);
 
-        if (await ProbePreviousAttemptAsync(invoice) is not { } attempt)
+        if (await ProbeForLeftoverAsync(invoice) is not { } attempt)
             return;
-        if (attempt.LiveNote is not null)
-            throw new DefaultException(LiveNoteOnDeleteMessage);
+        if (attempt.LiveNote is { } live)
+            throw new DefaultException(liveNoteRefusal(live));
 
         // Efetivação (ou criação sem esboço) incerta e recente: pode estar acontecendo agora; nada é apagado.
         var conversion = await log.LastOfReferenceAsync(invoice.Key, SapRequestOperation.ConvertDraft, RequestType,
@@ -683,17 +768,17 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
 
         var reference = attempt.Create.Reference;
         var deleteKey = await log.OpenAsync(invoice.Key, SapRequestOperation.DeleteDraft, reference, userName, RequestType);
-        string? notDeleted;
+        NotDeleted? notDeleted;
         try
         {
-            notDeleted = await DiscardDraftAsync(TargetOf(invoice), draftEntry, reference, userName);
+            notDeleted = await DiscardDraftDetailedAsync(TargetOf(invoice), draftEntry, reference, userName);
         }
-        catch (DefaultException e) when (e.Message == UnconfirmedMessage)
+        catch (DefaultException e) when (HasMark(e, DraftBecameNoteMark))
         {
             // O esboço virou nota (ou não deu para conferir): o ciclo segue aberto; nota viva → a recusa dela.
             await _core.CloseQuietlyAsync(deleteKey, SapRequestStatus.Unknown, draftEntry, error: UnconfirmedMessage);
-            if (await ProbePreviousAttemptAsync(invoice) is { LiveNote: not null })
-                throw new DefaultException(LiveNoteOnDeleteMessage);
+            if (await ProbeForLeftoverAsync(invoice) is { LiveNote: { } becameLive })
+                throw new DefaultException(liveNoteRefusal(becameLive));
             throw;
         }
         catch
@@ -704,11 +789,24 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
 
         if (notDeleted is not null)
         {
-            await _core.CloseQuietlyAsync(deleteKey, SapRequestStatus.Failed, draftEntry, error: notDeleted);
-            throw new DefaultException(string.Format(DraftNotDeletedMessage, notDeleted));
+            await _core.CloseQuietlyAsync(deleteKey, SapRequestStatus.Failed, draftEntry, error: notDeleted.Reason);
+            throw new DefaultException(string.Format(DraftNotDeletedMessage, notDeleted.Reason));
         }
 
         await _core.CloseQuietlyAsync(deleteKey, SapRequestStatus.Succeeded, draftEntry);
+    }
+
+    /// <summary>A sonda para Excluir/Cancelar: falha de leitura vira a recusa de leitura do SAP (G1).</summary>
+    private async Task<PreviousAttempt?> ProbeForLeftoverAsync(PurchaseInvoice invoice)
+    {
+        try
+        {
+            return await ProbePreviousAttemptAsync(invoice);
+        }
+        catch (DefaultException e) when (HasMark(e, ProbeReadFailedMark))
+        {
+            throw new DefaultException(SapSalesInvoiceDraftService.SapReadFailedMessage);
+        }
     }
 
     // ---------- criação, duplicidade, exclusão ----------
@@ -792,11 +890,20 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
     /// depois falhada: registra um pedido de efetivação Unknown com o esboço (e a nota) e recusa com
     /// <see cref="UnconfirmedMessage"/>.
     /// </summary>
-    private async Task<string?> DiscardDraftAsync(SapDraftTarget target, int draftEntry, string reference, string userName)
+    private async Task<string?> DiscardDraftAsync(SapDraftTarget target, int draftEntry, string reference, string userName) =>
+        (await DiscardDraftDetailedAsync(target, draftEntry, reference, userName))?.Reason;
+
+    /// <summary>
+    /// <see cref="DiscardDraftAsync"/> dizendo também se o SAP RECUSOU o DELETE (<see cref="NotDeleted.RefusedBySap"/>:
+    /// <c>DefaultException</c> do cliente) ou se foi uma procura/resposta que falhou. Esboço virado nota →
+    /// a recusa marcada <see cref="DraftBecameNoteMark"/>.
+    /// </summary>
+    private async Task<NotDeleted?> DiscardDraftDetailedAsync(SapDraftTarget target, int draftEntry, string reference,
+        string userName)
     {
         var (readBefore, before) = await NoteOfDraftAsync(target, draftEntry, reference);
         if (!readBefore)
-            return "não foi possível conferir no SAP se o esboço já virou nota; nada apagado.";
+            return new NotDeleted("não foi possível conferir no SAP se o esboço já virou nota; nada apagado.", false);
         if (before is not null)
             await RecordConvertedDraftAsync(target, draftEntry, reference, userName, before, "antes da exclusão");
 
@@ -808,7 +915,7 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         {
             logger.LogError(e, "Esboço {DraftEntry} da nota de entrada do documento {Key} não foi apagado no SAP.", draftEntry,
                 target.DocumentKey);
-            return e.Message;
+            return new NotDeleted(e.Message, e is DefaultException);
         }
 
         var (readAfter, after) = await NoteOfDraftAsync(target, draftEntry, reference);
@@ -860,7 +967,7 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
                 target.DocumentKey);
         }
 
-        throw new DefaultException(UnconfirmedMessage);
+        throw Marked(DraftBecameNoteMark);
     }
 
     /// <summary>

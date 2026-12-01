@@ -1,5 +1,6 @@
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Tests.Sap;
+using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using static SiagroB1.Application.Tests.PurchaseInvoices.PurchaseInvoicesReverseSapTests;
@@ -86,6 +87,93 @@ public class PurchaseInvoicesCancelSapTests
         Assert.Empty(await s.RequestsAsync());
         Assert.Equal(0, s.Counting.Begins);
         Assert.Equal((1, 0), (s.Lock.LockAttempts, s.Lock.LocksHeld));
+    }
+
+    // ---------- G1: Pendente com tentativa anterior no SAP ----------
+
+    private const string PreviousReference = "A1B2C3D4E5F6";
+
+    /// <summary>Tentativa anterior de confirmar: o esboço <see cref="DraftEntry"/> criado (pedido Succeeded) e aberto no SAP.</summary>
+    private static async Task<PurchaseInvoiceSapScenario> PendingWithPreviousAttemptAsync()
+    {
+        var s = await CreateAsync();
+        s.Clock = new ManualTimeProvider(DateTimeOffset.UtcNow);
+        var create = await s.Log.OpenAsync(s.Key, SapRequestOperation.CreateDraft, PreviousReference, "tester",
+            SapRequestDocumentType.PurchaseInvoice);
+        await s.Log.CloseAsync(create, SapRequestStatus.Succeeded, draftEntry: DraftEntry);
+        s.Sap.SeedOpenPurchaseInvoiceDraft(DraftEntry);
+        return s;
+    }
+
+    [Fact]
+    public async Task Pending_with_a_live_note_of_a_previous_attempt_refuses_and_nothing_changes()
+    {
+        var s = await PendingWithPreviousAttemptAsync();
+        s.AddNote(DocEntry, DocNum, draftKey: DraftEntry);
+        await s.SapDb.SaveChangesAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.CancelAsync());
+
+        Assert.Equal(string.Format(SapPurchaseInvoicePostService.LiveNoteOnCancelMessage, DocNum), e.Message);
+        var saved = await s.LoadAsync();
+        Assert.Equal(InvoiceStatus.Pending, saved.InvoiceStatus);
+        Assert.True(string.IsNullOrEmpty(saved.CanceledBy));
+        Assert.Empty(s.Sap.DeletedDrafts);
+        Assert.Empty(s.Sap.CancelledPurchaseInvoices);
+        Assert.Equal(0, s.Lock.LocksHeld);
+    }
+
+    [Fact]
+    public async Task Pending_with_a_leftover_open_draft_deletes_it_and_cancels()
+    {
+        var s = await PendingWithPreviousAttemptAsync();
+
+        await s.CancelAsync();
+
+        Assert.Equal(InvoiceStatus.Cancelled, (await s.LoadAsync()).InvoiceStatus);
+        Assert.Equal([DraftEntry], s.Sap.DeletedDrafts);
+        var delete = (await s.RequestsAsync()).Single(r => r.Operation == SapRequestOperation.DeleteDraft);
+        Assert.Equal((SapRequestStatus.Succeeded, PreviousReference), (delete.Status, delete.Reference));
+        Assert.Empty(s.Sap.ConvertedDrafts);
+        Assert.Null(await s.Log.LastOpenCreateAsync(s.Key, SapRequestDocumentType.PurchaseInvoice));
+    }
+
+    [Fact]
+    public async Task Pending_whose_previous_attempt_cannot_be_read_refuses_with_the_read_message()
+    {
+        var s = await PendingWithPreviousAttemptAsync();
+        s.Sap.FailDraftStateWith = new TimeoutException("Service Layer lenta");
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.CancelAsync());
+
+        Assert.Equal(SapSalesInvoiceDraftService.SapReadFailedMessage, e.Message);
+        Assert.Equal(InvoiceStatus.Pending, (await s.LoadAsync()).InvoiceStatus);
+        Assert.Empty(s.Sap.DeletedDrafts);
+    }
+
+    [Fact]
+    public async Task Pending_without_an_open_cycle_reads_nothing_in_sap()
+    {
+        var s = await CreateAsync();
+
+        await s.CancelAsync();
+
+        Assert.Equal(InvoiceStatus.Cancelled, (await s.LoadAsync()).InvoiceStatus);
+        Assert.Equal((0, 0, 0), (s.Sap.PurchaseInvoiceLookups, s.Sap.DraftStateLookups, s.Sap.PurchaseInvoiceReferencesLookedUp.Count));
+        Assert.Empty(await s.RequestsAsync());
+    }
+
+    [Fact]
+    public async Task Standalone_port_cancels_a_pending_document_with_a_previous_attempt_as_today()
+    {
+        var s = await PendingWithPreviousAttemptAsync();
+        s.AddNote(DocEntry, DocNum, draftKey: DraftEntry);
+        await s.SapDb.SaveChangesAsync();
+
+        await s.CancelAsync(erp: new SiagroB1.Application.Services.PurchaseInvoices.NullPurchaseInvoiceErpDocument());
+
+        Assert.Equal(InvoiceStatus.Cancelled, (await s.LoadAsync()).InvoiceStatus);
+        Assert.Equal(0, s.Sap.DraftStateLookups);
     }
 
     [Fact]
