@@ -182,4 +182,36 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[DocumentKey] = @", sql);
         Assert.Contains("ORDER BY", sql);
     }
+
+    /// <summary>Task 10: os Confirmados com nota no SAP que a rodada lê (e se alguma linha está sem o imposto do SAP).</summary>
+    [Fact]
+    public void Sync_confirmed_candidates_translate()
+    {
+        using var db = AppSqlServer();
+
+        var all = SapPurchaseInvoiceSyncService.ConfirmedCandidatesQuery(db).ToQueryString();
+        var one = SapPurchaseInvoiceSyncService.ConfirmedCandidatesQuery(db, Guid.NewGuid()).ToQueryString();
+
+        Assert.Contains("[PURCHASE_INVOICES]", all, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("[SapDocEntry] IS NOT NULL", all);
+        Assert.Contains("[SapTaxCode] IS NULL", all);
+        Assert.Contains("EXISTS", all);
+        Assert.Contains("ORDER BY", all);
+        Assert.Contains("[Key] = @", one);
+    }
+
+    /// <summary>Task 10: os Pendentes com ciclo aberto e pedido incerto (ou com nota) já assentado.</summary>
+    [Fact]
+    public void Sync_pending_candidates_translate()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapPurchaseInvoiceSyncService.PendingCandidatesQuery(db, new DateTime(2026, 12, 1, 9, 0, 0)).ToQueryString();
+
+        Assert.Contains("[PURCHASE_INVOICES]", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("[SAP_DOCUMENT_REQUESTS]", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("COALESCE", sql);
+        Assert.Contains("NOT EXISTS", sql);
+        Assert.Contains("[SapDocEntry] IS NULL", sql);
+    }
 }

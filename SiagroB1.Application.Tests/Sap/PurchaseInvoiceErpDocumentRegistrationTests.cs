@@ -40,6 +40,7 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
             "SBO_X"));
         services.AddScoped<SapDocumentRequestLog>();
         services.AddScoped<SapInvoiceDraftKeyLookup>();
+        services.AddSingleton<ISapInvoiceSyncLock>(new InMemorySapInvoiceSyncLock());
         mode(services);
         services.AddApplicationServices();
         // Depois do registro da aplicação: a trava de verdade abre conexão com o SQL Server.
@@ -103,5 +104,18 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
         Assert.Equal(typeof(SapPurchaseInvoicePostService),
             services.Last(d => d.ServiceType == typeof(IPurchaseInvoiceErpDocument)).ImplementationType);
         Assert.DoesNotContain(services, d => d.ImplementationType == typeof(NullPurchaseInvoiceErpDocument));
+    }
+
+    /// <summary>Task 10: a sincronização do Documento de Entrada só existe em SAPB1.</summary>
+    [Fact]
+    public void Purchase_invoice_sync_exists_only_in_sapb1()
+    {
+        using (var sapb1 = BuildProvider("SAPB1", s => s.AddSapServices().AddSapPurchaseInvoiceDocument()))
+        using (var scope = sapb1.CreateScope())
+            Assert.NotNull(scope.ServiceProvider.GetRequiredService<SapPurchaseInvoiceSyncService>());
+
+        using (var standalone = BuildProvider("STANDALONE", s => s.AddStandAloneServices()))
+        using (var scope = standalone.CreateScope())
+            Assert.Null(scope.ServiceProvider.GetService<SapPurchaseInvoiceSyncService>());
     }
 }

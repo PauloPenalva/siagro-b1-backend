@@ -111,6 +111,8 @@ public class PurchaseInvoicesCancelService(
         invoice.InvoiceStatus = InvoiceStatus.Cancelled;
         invoice.CanceledAt = DateTime.Now;
         invoice.CanceledBy = userName;
+        // GAC-1226 fatia 3: o aviso do SAP (ex.: "nota cancelada no SAP: confirme de novo ou cancele") perde a razão.
+        PurchaseInvoiceSapTracking.ClearPending(invoice);
 
         await StorageReturnReconciliationsService.RemoveForInvoiceAsync(db.Context, invoice.Key);
         // Cancelada, a chave volta a ficar livre: o DF-e recebido deixa de apontar para o documento.

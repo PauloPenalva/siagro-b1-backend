@@ -358,6 +358,9 @@ public class SapInvoiceSyncService(
             }
         }
 
+        // GAC-1226 fatia 3: o Documento de Entrada lançado no SAP (nota cancelada no SAP, nota viva de tentativa anterior).
+        await SyncPurchaseInvoicesAsync(ct);
+
         if (withServiceLayer && !serviceLayerDown)
             await CleanOrphanDraftsAsync(ct);
 
@@ -1557,6 +1560,23 @@ public class SapInvoiceSyncService(
         {
             // O documento já tem a nota; o pedido é só registro.
             logger.LogError(e, "Não foi possível fechar o pedido de efetivação do documento {Key}.", item.Key);
+        }
+    }
+
+    /// <summary>
+    /// Ramo do Documento de Entrada (<see cref="SapPurchaseInvoiceSyncService"/>, só registrado em SAPB1), no escopo da
+    /// empresa; falha dele só vai para o log e não impede o carimbo da rodada.
+    /// </summary>
+    private async Task SyncPurchaseInvoicesAsync(CancellationToken ct)
+    {
+        try
+        {
+            await RunInCompanyScopeAsync(sp =>
+                sp.GetService<SapPurchaseInvoiceSyncService>()?.SyncAllAsync(ct) ?? Task.CompletedTask);
+        }
+        catch (Exception e) when (!ct.IsCancellationRequested)
+        {
+            logger.LogError(e, "Falha na sincronização dos documentos de entrada da empresa {Company}.", _company.Code);
         }
     }
 

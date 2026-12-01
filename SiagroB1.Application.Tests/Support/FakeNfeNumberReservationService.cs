@@ -8,14 +8,26 @@ public sealed class FakeNfeNumberReservationService(int next = 1) : NfeNumberRes
 {
     private int _next = next;
 
+    /// <summary>Chaves com a trava tomada agora (só conferidas com <see cref="NonReentrant"/>).</summary>
+    private readonly Dictionary<Guid, int> _held = [];
+
     public int Calls { get; private set; }
 
     /// <summary>Simula a trava de emissão já tomada por outra requisição.</summary>
     public bool EmissionBusy { get; set; }
 
+    /// <summary>
+    /// Trava de SESSÃO como a do SQL Server (<c>sp_getapplock</c> por conexão de requisição): pedir de novo a trava de uma
+    /// chave ainda tomada recusa, mesmo vindo do mesmo fluxo — ela não é reentrante. Desligado, como sempre foi.
+    /// </summary>
+    public bool NonReentrant { get; set; }
+
     public int LockAttempts { get; private set; }
 
     public int LocksHeld { get; private set; }
+
+    /// <summary>Pedidos recusados porque a chave já estava tomada (<see cref="NonReentrant"/>).</summary>
+    public int ReentrantRefusals { get; private set; }
 
     /// <summary>As séries pedidas, em ordem.</summary>
     public List<int> ReservedSeries { get; } = [];
@@ -34,15 +46,23 @@ public sealed class FakeNfeNumberReservationService(int next = 1) : NfeNumberRes
         if (EmissionBusy)
             throw new DefaultException("A emissão deste documento já está em andamento. Aguarde e consulte a situação.");
 
+        if (NonReentrant && _held.GetValueOrDefault(invoiceKey) > 0)
+        {
+            ReentrantRefusals++;
+            throw new DefaultException("A emissão deste documento já está em andamento. Aguarde e consulte a situação.");
+        }
+
         LocksHeld++;
-        return Task.FromResult<IAsyncDisposable>(new Release(this));
+        _held[invoiceKey] = _held.GetValueOrDefault(invoiceKey) + 1;
+        return Task.FromResult<IAsyncDisposable>(new Release(this, invoiceKey));
     }
 
-    private sealed class Release(FakeNfeNumberReservationService owner) : IAsyncDisposable
+    private sealed class Release(FakeNfeNumberReservationService owner, Guid key) : IAsyncDisposable
     {
         public ValueTask DisposeAsync()
         {
             owner.LocksHeld--;
+            owner._held[key]--;
             return ValueTask.CompletedTask;
         }
     }

@@ -105,6 +105,8 @@ public static class ServiceCollectionExtensions
         services.AddScoped<Application.Services.SAP.SapPurchaseInvoiceReader>();
         services.AddScoped<Application.Services.PurchaseInvoices.IPurchaseInvoiceErpDocument,
             Application.Services.SAP.SapPurchaseInvoicePostService>();
+        // A sincronização acompanha a nota lançada (cancelada no SAP, tentativa anterior); a rodada a chama se existir.
+        services.AddScoped<Application.Services.SAP.SapPurchaseInvoiceSyncService>();
         return services;
     }
 

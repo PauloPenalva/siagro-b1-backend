@@ -1065,8 +1065,11 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         await WarnOtherLiveNotesAsync(invoice, found.DocEntry, invoice.SapDocNum, now);
     }
 
-    /// <summary>Linha do SAP casada pela posição (LineNum = posição em <c>Ordered</c>) conferindo o item; tudo ou nada.</summary>
-    private static bool TryApplyTaxes(IReadOnlyList<PurchaseInvoiceItem> ordered, IReadOnlyList<SapPurchaseLineTaxes> taxes)
+    /// <summary>
+    /// Linha do SAP casada pela posição (LineNum = posição em <c>Ordered</c>) conferindo o item; tudo ou nada. Também a
+    /// releitura do imposto pela sincronização (<see cref="SapPurchaseInvoiceSyncService"/>).
+    /// </summary>
+    internal static bool TryApplyTaxes(IReadOnlyList<PurchaseInvoiceItem> ordered, IReadOnlyList<SapPurchaseLineTaxes> taxes)
     {
         // LineNum repetido nas linhas lidas: não há como casar com segurança — aviso, nunca exceção.
         if (taxes.Select(t => t.LineNum).Distinct().Count() != taxes.Count)

@@ -44,6 +44,9 @@ internal sealed class PurchaseInvoiceSapScenario
     public required int PurchaseUsage { get; init; }
     public required Guid Key { get; init; }
 
+    /// <summary>Banco em memória do Siagro: outros escopos de DI (a sincronização) abrem contexto próprio nele.</summary>
+    public required string DatabaseName { get; init; }
+
     public FakeSapServiceLayerClient Sap { get; } = new();
     public SapLookupTestContext SapDb { get; } = SapLookupTestContext.Create();
     public FakeNfeNumberReservationService Lock { get; } = new();
@@ -96,6 +99,7 @@ internal sealed class PurchaseInvoiceSapScenario
             Log = new SapDocumentRequestLog(provider.GetRequiredService<IServiceScopeFactory>(), new FakeCompanyContext()),
             PurchaseUsage = purchaseUsage,
             Key = document.Key,
+            DatabaseName = seed.DatabaseName,
         };
 
         scenario.SapDb.Items.AddRange(
