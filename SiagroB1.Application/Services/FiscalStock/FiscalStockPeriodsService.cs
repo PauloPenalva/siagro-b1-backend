@@ -207,6 +207,12 @@ public class FiscalStockPeriodsService(
             .Where(i => i.MovesFiscalInventory && i.SalesInvoice!.BranchCode == branchCode &&
                         i.SalesInvoice.InvoiceDate >= first && i.SalesInvoice.InvoiceDate < next)
             .Select(i => i.SalesInvoice!.InvoiceNumber).Distinct().ToListAsync();
+        // Devolução com a NF-e em processamento, confirmada até o fim deste mês: a autorização grava a data dela (sem
+        // data de transmissão gravada, ela pode cair neste mês) e mudaria o mês fechado em silêncio.
+        sales.AddRange(await BookableInvoiceLines.ProcessingOwnReturns(db.Context.SalesInvoicesItems.AsNoTracking())
+            .Where(i => i.MovesFiscalInventory && i.SalesInvoice!.BranchCode == branchCode && i.SalesInvoice.InvoiceDate < next)
+            .Select(i => i.SalesInvoice!.InvoiceNumber).Distinct().ToListAsync());
+        sales = sales.Distinct().ToList();
         var purchases = await BookableInvoiceLines.UnauthorizedOwnPurchases(db.Context.PurchaseInvoicesItems.AsNoTracking())
             .Where(i => i.MovesFiscalInventory && i.PurchaseInvoice!.BranchCode == branchCode &&
                         (i.PurchaseInvoice.PostingDate ?? i.PurchaseInvoice.IssueDate) >= first &&

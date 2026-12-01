@@ -121,6 +121,40 @@ public class SalesReturnFiscalPeriodTests
         Assert.Equal(FiscalStockPeriodStatus.Closed, period.Status);
     }
 
+    /// <summary>
+    /// NF-e da devolução em processamento (T6 F1): a autorização grava a data dela, que pode cair no mês em fechamento —
+    /// fechar agora deixaria a devolução entrar num mês fechado. Vale para a confirmada neste mês ou antes.
+    /// </summary>
+    [Theory]
+    [InlineData(9, 28)]
+    [InlineData(8, 20)]
+    public async Task Closing_the_month_is_refused_while_a_return_nfe_is_processing(int month, int day)
+    {
+        var db = TestDb.CreateUnitOfWork();
+        db.Context.FiscalInventoryOpeningBalances.Add(new FiscalInventoryOpeningBalance
+        {
+            Key = Guid.NewGuid(), BranchCode = "01", ItemCode = "SOJA", ItemName = "SOJA", BalanceDate = new DateTime(2026, 9, 1),
+            Quantity = 10m, TotalValue = 100m, UnitOfMeasureCode = "SC",
+        });
+        var ret = new SalesInvoice
+        {
+            Key = Guid.NewGuid(), BranchCode = "01", CardCode = "C0001", InvoiceNumber = "D1",
+            InvoiceDate = new DateTime(2026, month, day), InvoiceStatus = InvoiceStatus.Confirmed,
+            InvoiceType = SalesInvoiceType.Return, IsNfeReturn = true, NfeStatus = NfeStatus.Processing,
+        };
+        ret.AddItem(new SalesInvoiceItem
+        {
+            Key = Guid.NewGuid(), ItemCode = "SOJA", UnitOfMeasureCode = "SC", Quantity = 1m, UnitPrice = 1m, MovesFiscalInventory = true,
+            Cfop = "1202",
+        });
+        db.Context.SalesInvoices.Add(ret);
+        await db.SaveChangesAsync();
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => new FiscalStockPeriodsService(db).CloseAsync("01", 2026, 9, "paulo"));
+
+        Assert.Equal("Há NF-e confirmadas ainda não autorizadas no mês: D1. Transmita ou cancele antes de fechar.", ex.Message);
+    }
+
     // ---- nota informada ----
 
     private sealed class FixedClock(DateTime today) : TimeProvider

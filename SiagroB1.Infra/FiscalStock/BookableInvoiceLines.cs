@@ -73,6 +73,13 @@ public static class BookableInvoiceLines
                  && i.SalesInvoice.NfeStatus != NfeStatus.Authorized
                  && !i.SalesInvoice.IsNfeReturn);
 
+    /// <summary>
+    /// Devolução marcada para nota, confirmada, com a NF-e em processamento: ainda sem data fiscal, mas a autorização vai
+    /// gravar a dela (o fechamento do estoque fiscal recusa enquanto houver uma, GAC-1226 §6.6).
+    /// </summary>
+    public static IQueryable<SalesInvoiceItem> ProcessingOwnReturns(IQueryable<SalesInvoiceItem> source) => SalesValid(source)
+        .Where(i => i.SalesInvoice!.IsNfeReturn && i.SalesInvoice.NfeStatus == NfeStatus.Processing);
+
     /// <summary>Entradas de NF-e própria ainda não autorizada.</summary>
     public static IQueryable<PurchaseInvoiceItem> UnauthorizedOwnPurchases(IQueryable<PurchaseInvoiceItem> source) => PurchasesValid(source)
         .Where(i => i.PurchaseInvoice!.IssuerType == DocumentIssuerType.Own
