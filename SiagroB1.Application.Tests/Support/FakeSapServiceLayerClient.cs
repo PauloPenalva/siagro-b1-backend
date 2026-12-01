@@ -107,6 +107,16 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
     public void SeedOpenDraft(int draftEntry) => _createdEntries.Add(draftEntry);
 
     /// <summary>
+    /// Como <see cref="SeedOpenDraft"/>, para o esboço de NOTA DE CRÉDITO da devolução confirmada: efetivado, passa a
+    /// valer <see cref="CreditMemoAfterConvert"/>.
+    /// </summary>
+    public void SeedOpenCreditMemoDraft(int draftEntry)
+    {
+        _createdEntries.Add(draftEntry);
+        _creditMemoDraftEntries.Add(draftEntry);
+    }
+
+    /// <summary>
     /// Documento devolvido por <see cref="CreateDraftAsync"/> montado a partir do pedido (ex.: um DocEntry por esboço);
     /// tem precedência sobre <see cref="NextDraft"/>.
     /// </summary>

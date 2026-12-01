@@ -67,13 +67,9 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
     private readonly Dictionary<Guid, (Guid RequestKey, int DraftEntry, SapMarketingDocument Kind)> _created = [];
 
     /// <summary>Documento do SAP em que o documento de saída nasce: nota de crédito para a devolução marcada.</summary>
-    private static SapMarketingDocument KindOf(SalesInvoice invoice) =>
-        SapDocumentRequestLog.DocumentTypeOf(invoice) == SapRequestDocumentType.SalesReturn
-            ? SapMarketingDocument.CreditMemo
-            : SapMarketingDocument.Invoice;
+    private static SapMarketingDocument KindOf(SalesInvoice invoice) => SapDocumentRequestLog.DocumentKindOf(invoice);
 
-    private static SapRequestDocumentType TypeOf(SapMarketingDocument kind) =>
-        kind == SapMarketingDocument.CreditMemo ? SapRequestDocumentType.SalesReturn : SapRequestDocumentType.SalesInvoice;
+    private static SapRequestDocumentType TypeOf(SapMarketingDocument kind) => SapDocumentRequestLog.TypeOf(kind);
 
     public async Task CreateAsync(SalesInvoice invoice, string userName)
     {

@@ -17,6 +17,13 @@ namespace SiagroB1.Application.Services.SAP;
 /// <summary>
 /// "Transmitir NF-e" em SAPB1 (GAC-1226 parte B, spec §8.5): efetiva o esboço do documento em nota no SAP pela Service
 /// Layer. O add-on fiscal do SAP (InvOne) transmite a nota à SEFAZ sozinho; a situação volta pela sincronização.
+/// <para>
+/// A devolução marcada para nota (GAC-1226 fatia 2) passa pelo MESMO fluxo: o esboço dela é de nota de crédito, e toda
+/// busca vai à entidade/tabela do tipo (<c>CreditNotes</c>/<c>ORIN</c>) e aos pedidos do tipo
+/// <see cref="SapRequestDocumentType.SalesReturn"/>. O tipo é decidido por <see cref="SapDocumentRequestLog.DocumentKindOf"/>,
+/// o mesmo que criou o esboço. A trava de emissão é a mesma (<c>AcquireEmissionLockAsync(Key)</c>, recurso
+/// <c>nfe:{Key}</c>): quem troca o esboço da devolução precisa tomá-la também.
+/// </para>
 /// </summary>
 /// <remarks>
 /// <b>Uma efetivação a mais é uma NF-e a mais na base do cliente.</b> Por isso:
@@ -55,6 +62,7 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
     public const string AlreadyIssuedMessage = "A nota fiscal deste documento já existe no SAP.";
     public const string UnconfirmedMessage =
         "O SAP não confirmou a efetivação do esboço. Use Atualizar situação antes de transmitir de novo.";
+    public const string UnconfirmedReturnMessage = "Confirme a devolução antes de transmitir.";
     public const string SentReason = "Nota enviada ao SAP. Aguardando autorização.";
 
     public const string ManualTaxDocumentMessage =
@@ -78,7 +86,7 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
         await EnsurePreconditionsAsync(invoice);
         var draftEntry = invoice.SapDraftEntry!.Value;
 
-        var reference = await log.FindDraftReferenceAsync(invoice.Key, draftEntry)
+        var reference = await log.FindDraftReferenceAsync(invoice.Key, draftEntry, TypeOf(invoice))
             ?? throw new DefaultException(NoDraftMessage);
 
         // Antes da data: a nota de uma tentativa anterior existe no SAP, qualquer que seja o dia de hoje.
@@ -92,12 +100,14 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
         {
             // Nota achada sem pedido de efetivação incerto (esboço efetivado no SAP fora do Siagro): o pedido registra a
             // adoção e é fechado com a nota em StoreAsync.
-            requestKey ??= await log.OpenAsync(invoice.Key, SapRequestOperation.ConvertDraft, reference, userName);
+            requestKey ??= await log.OpenAsync(invoice.Key, SapRequestOperation.ConvertDraft, reference, userName,
+                TypeOf(invoice));
         }
         else
         {
             await EnsureNewConversionAllowedAsync(invoice);
-            requestKey = await log.OpenAsync(invoice.Key, SapRequestOperation.ConvertDraft, reference, userName);
+            requestKey = await log.OpenAsync(invoice.Key, SapRequestOperation.ConvertDraft, reference, userName,
+                TypeOf(invoice));
             found = await ConvertAndFindAsync(invoice, requestKey.Value, draftEntry, reference);
         }
 
@@ -121,7 +131,7 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
 
             state = await sap.GetDraftStateAsync(draftEntry);
             if (state == SapDraftState.Closed)
-                found = await sap.FindInvoiceByReferenceAsync(reference, invoice.CardCode!);
+                found = await FindByReferenceAsync(invoice, reference);
         }
         catch (Exception e)
         {
@@ -148,13 +158,35 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
         }
     }
 
-    /// <summary>Nota pelo <c>OINV.draftKey</c>; sem a leitura (STANDALONE, testes antigos), nada.</summary>
+    /// <summary>
+    /// Documento do SAP em que o documento nasce (nota de saída; nota de crédito para a devolução marcada). Decidido no
+    /// mesmo lugar que o esboço (<see cref="SapDocumentRequestLog.DocumentKindOf"/>): o Transmitir procura onde o
+    /// esboço foi criado.
+    /// </summary>
+    private static SapMarketingDocument KindOf(SalesInvoice invoice) => SapDocumentRequestLog.DocumentKindOf(invoice);
+
+    /// <summary>Tipo dos pedidos do documento: as consultas ao registro nunca misturam venda e devolução.</summary>
+    private static SapRequestDocumentType TypeOf(SalesInvoice invoice) => SapDocumentRequestLog.TypeOf(KindOf(invoice));
+
+    /// <summary>
+    /// Nota pela referência do esboço: em <c>Invoices</c> para a venda (pela chamada de sempre), em <c>CreditNotes</c>
+    /// para a devolução.
+    /// </summary>
+    private Task<SapDocumentResult?> FindByReferenceAsync(SalesInvoice invoice, string reference) =>
+        KindOf(invoice) == SapMarketingDocument.CreditMemo
+            ? sap.FindDocumentByReferenceAsync(SapMarketingDocument.CreditMemo, reference, invoice.CardCode!)
+            : sap.FindInvoiceByReferenceAsync(reference, invoice.CardCode!);
+
+    /// <summary>
+    /// Nota pelo <c>draftKey</c> na tabela do tipo (<c>OINV</c> para a venda, <c>ORIN</c> para a devolução); sem a
+    /// leitura (STANDALONE, testes antigos), nada.
+    /// </summary>
     private async Task<SapDocumentResult?> FindByDraftKeyAsync(SalesInvoice invoice, int draftEntry)
     {
         if (draftKeyLookup is null)
             return null;
 
-        var found = await draftKeyLookup.FindInvoiceByDraftKeyAsync(draftEntry);
+        var found = await draftKeyLookup.FindByDraftKeyAsync(KindOf(invoice), draftEntry);
         if (found is not null)
             logger.LogWarning("Nota {DocEntry} do esboço {DraftEntry} (documento {Key}) achada pelo draftKey.",
                 found.DocEntry, draftEntry, invoice.Key);
@@ -169,6 +201,10 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
 
         if (!gate.IsSapB1 || !await gate.IsActiveAsync(invoice.BranchCode))
             throw new DefaultException($"A filial {invoice.BranchCode} não emite NF-e pelo Siagro.");
+
+        // Em SAPB1 o esboço da nota de crédito da devolução só nasce na confirmação.
+        if (invoice.InvoiceStatus != InvoiceStatus.Confirmed && KindOf(invoice) == SapMarketingDocument.CreditMemo)
+            throw new DefaultException(UnconfirmedReturnMessage);
 
         if (invoice.InvoiceStatus != InvoiceStatus.Confirmed)
             throw new DefaultException("Só documento Confirmado pode ter a NF-e transmitida: confirme o documento antes.");
@@ -224,7 +260,7 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
     /// </summary>
     private async Task<(Guid? RequestKey, SapDocumentResult? Found)> AdoptPreviousAsync(SalesInvoice invoice, string reference)
     {
-        var previous = await log.LastAsync(invoice.Key, SapRequestOperation.ConvertDraft);
+        var previous = await log.LastAsync(invoice.Key, SapRequestOperation.ConvertDraft, TypeOf(invoice));
         // Pedido de um esboço anterior (outra referência) não diz nada sobre o esboço atual: a nota dele, se existisse,
         // teria recusado o estorno que apagou aquele esboço (SapSalesInvoiceDraftService.DeleteAsync).
         if (previous is null || previous.Status == SapRequestStatus.Succeeded || previous.Reference != reference)
@@ -234,7 +270,7 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
         try
         {
             // Pela referência e, sem nota por ela, pelo draftKey (o Comments pode ter sido editado no SAP).
-            found = await sap.FindInvoiceByReferenceAsync(reference, invoice.CardCode!)
+            found = await FindByReferenceAsync(invoice, reference)
                     ?? await FindByDraftKeyAsync(invoice, invoice.SapDraftEntry!.Value);
         }
         catch (Exception e)
@@ -290,7 +326,7 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
         SapDocumentResult? found;
         try
         {
-            found = await sap.FindInvoiceByReferenceAsync(reference, invoice.CardCode!)
+            found = await FindByReferenceAsync(invoice, reference)
                     ?? await FindByDraftKeyAsync(invoice, draftEntry);
         }
         catch (Exception e)
@@ -348,7 +384,7 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
 
         try
         {
-            return await draftKeyLookup.FindInvoicesByDraftKeyAsync(draftEntry);
+            return await draftKeyLookup.FindAllByDraftKeyAsync(KindOf(invoice), draftEntry);
         }
         catch (Exception e)
         {

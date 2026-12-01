@@ -45,5 +45,17 @@ public class SapCreditMemo
     [Column("Model", TypeName = "NVARCHAR(6)")]
     public string? Model { get; set; }
 
+    /// <summary>
+    /// DocEntry do esboço (ODRF) de que a nota de crédito nasceu, preenchido pelo SAP (ORIN.draftKey, int; mesmo
+    /// mapeamento de <see cref="SapInvoice.DraftKey"/>). Na base de teste do cliente: nota efetivada com o DocEntry do
+    /// esboço; a linha de estorno (CANCELED 'C') com nulo.
+    /// </summary>
+    [Column("draftKey")]
+    public int? DraftKey { get; set; }
+
+    /// <summary>Total do documento (ORIN.DocTotal; mesmo tipo de <see cref="SapInvoice.DocTotal"/>).</summary>
+    [Column("DocTotal", TypeName = "NUMERIC(19,6)")]
+    public decimal? DocTotal { get; set; }
+
     public ICollection<SapCreditMemoLine> Lines { get; set; } = new List<SapCreditMemoLine>();
 }

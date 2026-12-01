@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using SiagroB1.Domain.Dtos.Sap;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Infra.Companies;
@@ -31,6 +32,19 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
         invoice.InvoiceType == SalesInvoiceType.Return && invoice.IsNfeReturn
             ? SapRequestDocumentType.SalesReturn
             : SapRequestDocumentType.SalesInvoice;
+
+    /// <summary>
+    /// Documento do SAP em que o documento de saída nasce (nota de crédito para a devolução marcada). Um lugar só para o
+    /// esboço (<see cref="SapSalesInvoiceDraftService"/>) e o "Transmitir" (<see cref="SapSalesInvoiceIssueService"/>)
+    /// nunca discordarem.
+    /// </summary>
+    public static SapMarketingDocument DocumentKindOf(SalesInvoice invoice) => KindOf(DocumentTypeOf(invoice));
+
+    public static SapMarketingDocument KindOf(SapRequestDocumentType type) =>
+        type == SapRequestDocumentType.SalesReturn ? SapMarketingDocument.CreditMemo : SapMarketingDocument.Invoice;
+
+    public static SapRequestDocumentType TypeOf(SapMarketingDocument kind) =>
+        kind == SapMarketingDocument.CreditMemo ? SapRequestDocumentType.SalesReturn : SapRequestDocumentType.SalesInvoice;
 
     /// <param name="documentType">Em que entidade do SAP o documento nasce. As consultas por documento abaixo filtram
     /// pelo mesmo tipo: quem procura o pedido da nota de saída nunca acha o da nota de crédito, e vice-versa.</param>

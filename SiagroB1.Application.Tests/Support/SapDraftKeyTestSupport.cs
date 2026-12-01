@@ -33,6 +33,18 @@ public static class SapDraftKeyTestSupport
         sap.SaveChanges();
     }
 
+    /// <summary>Nota de crédito (ORIN) nascida do esboço <paramref name="draftKey"/> (GAC-1226, devolução de venda).</summary>
+    public static async Task AddCreditMemoAsync(SapErpDbContext sap, int docEntry, int? draftKey, int branchId,
+        decimal? total, int? serial = 198300, string? seriesStr = "1", string canceled = "N")
+    {
+        sap.SapCreditMemos.Add(new SapCreditMemo
+        {
+            DocEntry = docEntry, DocNum = docEntry, DraftKey = draftKey, BPLId = branchId, DocTotal = total,
+            Serial = serial, SeriesStr = seriesStr, Canceled = canceled,
+        });
+        await sap.SaveChangesAsync();
+    }
+
     /// <summary>Banco do SAP fora do ar na busca pelo draftKey.</summary>
     public sealed class FailingDraftKeyLookup(Exception error) : SapInvoiceDraftKeyLookup(CreateSapDb())
     {

@@ -43,17 +43,50 @@ public class SapInvoiceDraftKeyLookup(SapErpDbContext sap)
         (await FindInvoicesByDraftKeyAsync(draftEntry, ct))?.Invoice;
 
     /// <summary>
+    /// O documento a adotar do esboço na tabela do tipo (<c>OINV</c> para nota de saída, <c>ORIN</c> para nota de
+    /// crédito), ou nulo. Nunca procura na tabela do outro tipo.
+    /// </summary>
+    public async Task<SapDocumentResult?> FindByDraftKeyAsync(SapMarketingDocument document, int draftEntry,
+        CancellationToken ct = default) =>
+        (await FindAllByDraftKeyAsync(document, draftEntry, ct))?.Invoice;
+
+    /// <summary>
+    /// Documentos do esboço na tabela do tipo. A nota de saída passa por <see cref="FindInvoicesByDraftKeyAsync"/> (que os
+    /// testes sobrescrevem para simular falha); a nota de crédito por <see cref="FindCreditMemosByDraftKeyAsync"/>.
+    /// </summary>
+    public Task<SapDraftKeyMatch?> FindAllByDraftKeyAsync(SapMarketingDocument document, int draftEntry,
+        CancellationToken ct = default) =>
+        document == SapMarketingDocument.CreditMemo
+            ? FindCreditMemosByDraftKeyAsync(draftEntry, ct)
+            : FindInvoicesByDraftKeyAsync(draftEntry, ct);
+
+    /// <summary>
     /// Notas do esboço <paramref name="draftEntry"/>, nunca o documento de cancelamento (<c>CANCELED = 'C'</c>). A
     /// escolhida: a não cancelada; depois a de maior DocEntry (a original cancelada só se for a única). Linhas não lidas.
     /// <c>DocTotal</c> nulo no banco vira <see cref="SapDocumentResult.TotalUnknown"/>: a adoção pula a conferência do
     /// total em vez de estourar na leitura.
     /// </summary>
-    public virtual async Task<SapDraftKeyMatch?> FindInvoicesByDraftKeyAsync(int draftEntry, CancellationToken ct = default)
-    {
-        var rows = await sap.SapInvoices.AsNoTracking()
+    public virtual async Task<SapDraftKeyMatch?> FindInvoicesByDraftKeyAsync(int draftEntry, CancellationToken ct = default) =>
+        Pick(await sap.SapInvoices.AsNoTracking()
             .Where(i => i.DraftKey == draftEntry && (i.Canceled == null || i.Canceled != "C"))
-            .Select(i => new { i.DocEntry, i.DocNum, i.DocTotal, i.Serial, i.SeriesStr, i.Canceled })
-            .ToListAsync(ct);
+            .Select(i => new DraftKeyRow(i.DocEntry, i.DocNum, i.DocTotal, i.Serial, i.SeriesStr, i.Canceled))
+            .ToListAsync(ct));
+
+    /// <summary>
+    /// Notas de crédito (ORIN) do esboço da devolução, com a mesma regra de <see cref="FindInvoicesByDraftKeyAsync"/>: o
+    /// estorno (<c>CANCELED = 'C'</c>) nunca é a nota da devolução.
+    /// </summary>
+    public virtual async Task<SapDraftKeyMatch?> FindCreditMemosByDraftKeyAsync(int draftEntry, CancellationToken ct = default) =>
+        Pick(await sap.SapCreditMemos.AsNoTracking()
+            .Where(i => i.DraftKey == draftEntry && (i.Canceled == null || i.Canceled != "C"))
+            .Select(i => new DraftKeyRow(i.DocEntry, i.DocNum, i.DocTotal, i.Serial, i.SeriesStr, i.Canceled))
+            .ToListAsync(ct));
+
+    private sealed record DraftKeyRow(int DocEntry, int DocNum, decimal? DocTotal, int? Serial, string? SeriesStr,
+        string? Canceled);
+
+    private static SapDraftKeyMatch? Pick(List<DraftKeyRow> rows)
+    {
         if (rows.Count == 0)
             return null;
 
