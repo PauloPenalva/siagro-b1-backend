@@ -402,7 +402,7 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
         var saved = await s.LoadAsync();
         Assert.Null(saved.SapPendingReason);
         var line = saved.Items.Single();
-        Assert.Equal(("1102-F01", "1102", "000", 180m), (line.SapTaxCode, line.Cfop, line.CstIcms, line.IcmsValue));
+        Assert.Equal(("1102-F01", "1102", "00", 180m), (line.SapTaxCode, line.Cfop, line.CstIcms, line.IcmsValue));
     }
 
     // ---------- B: Pendente com nota viva de uma tentativa anterior ----------

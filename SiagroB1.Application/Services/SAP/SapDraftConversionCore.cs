@@ -16,8 +16,11 @@ namespace SiagroB1.Application.Services.SAP;
 /// <see cref="SapDocumentRequestLog.TypeOf(SapMarketingDocument)"/> dele.</param>
 /// <param name="NoDraftMessage">Recusa quando o esboço não existe no SAP (o texto muda com o tipo do documento).</param>
 /// <param name="UnconfirmedMessage">Recusa quando o SAP não confirmou (falha de leitura, resultado desconhecido).</param>
+/// <param name="BusinessErrorOnly">O pedido incerto grava só <paramref name="UnconfirmedMessage"/>, sem o texto técnico da
+/// exceção (a nota de entrada, revisão final BR-C1b: a faixa do documento nunca mostra texto técnico). A venda e a
+/// devolução continuam como antes.</param>
 internal sealed record SapDraftTarget(Guid DocumentKey, string? CardCode, SapMarketingDocument Kind,
-    string NoDraftMessage, string UnconfirmedMessage);
+    string NoDraftMessage, string UnconfirmedMessage, bool BusinessErrorOnly = false);
 
 /// <summary>
 /// Núcleo guardado de efetivar o esboço em nota no SAP e de adotar a nota que já existe (GAC-1226), extraído de
@@ -252,7 +255,7 @@ internal sealed class SapDraftConversionCore(ISapServiceLayerClient sap, SapDocu
             // criada. Unknown faz a próxima tentativa procurar antes de efetivar.
             logger.LogWarning(e, "Resultado desconhecido ao efetivar o esboço {DraftEntry} ({Reference}).", draftEntry, reference);
             await CloseQuietlyAsync(requestKey, SapRequestStatus.Unknown, draftEntry,
-                error: $"{target.UnconfirmedMessage} ({e.Message})");
+                error: target.BusinessErrorOnly ? target.UnconfirmedMessage : $"{target.UnconfirmedMessage} ({e.Message})");
             throw new DefaultException(target.UnconfirmedMessage);
         }
 

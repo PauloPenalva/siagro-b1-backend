@@ -249,13 +249,25 @@ internal sealed class PurchaseInvoiceSapScenario
         });
     }
 
+    /// <summary>
+    /// Ajuste de cada linha de PCH1 gravada por <see cref="AddLine"/> (ex.: o CST do ICMS ou um código maior que a coluna
+    /// do Siagro).
+    /// </summary>
+    public Action<SapPurchaseInvoiceLine>? AdjustSapLine { get; set; }
+
+    /// <remarks>
+    /// <c>CSTCode</c> no formato do SAP real ("&lt;origem&gt;.&lt;CST&gt;", conferido no SAP de teste: "0.00", "0.51",
+    /// "0.90"... até 4 caracteres) — revisão final BE-C1: antes "000", que cabia na coluna e escondia o estouro.
+    /// </remarks>
     public void AddLine(int docEntry, int lineNum, string itemCode, decimal lineTotal, decimal quantity = 1000m)
     {
-        SapDb.SapPurchaseInvoiceLines.Add(new SapPurchaseInvoiceLine
+        var line = new SapPurchaseInvoiceLine
         {
             DocEntry = docEntry, LineNum = lineNum, ItemCode = itemCode, Quantity = quantity, LineTotal = lineTotal,
-            TaxCode = "1102-F01", CfopCode = "1102", CstCode = "000", CstPis = "50", CstCofins = "50",
-        });
+            TaxCode = "1102-F01", CfopCode = "1102", CstCode = "0.00", CstPis = "50", CstCofins = "50",
+        };
+        AdjustSapLine?.Invoke(line);
+        SapDb.SapPurchaseInvoiceLines.Add(line);
         SapDb.SapPurchaseInvoiceLineTaxes.AddRange(
             Tax(docEntry, lineNum, IcmsType, 12m, lineTotal),
             Tax(docEntry, lineNum, PisType, 1.65m, lineTotal),

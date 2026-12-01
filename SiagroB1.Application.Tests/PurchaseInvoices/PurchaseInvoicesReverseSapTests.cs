@@ -269,6 +269,8 @@ public class PurchaseInvoicesReverseSapTests
         await AssertStillConfirmedAsync(s);
         var cancel = await CancelRequestAsync(s);
         Assert.Equal((SapRequestStatus.Unknown, (int?)DocEntry), (cancel.Status, cancel.SapDocEntry));
+        // BR-C1b: a faixa mostra só a mensagem de negócio, nunca o texto técnico da exceção.
+        Assert.Equal(SapPurchaseInvoicePostService.CancelUnconfirmedMessage, cancel.LastError);
         // O ciclo segue aberto: o cancelamento incerto não encerra a nota para a sonda.
         Assert.NotNull(await s.Log.LastOpenCreateAsync(s.Key, SapRequestDocumentType.PurchaseInvoice));
         Assert.Equal(1, s.Counting.Rollbacks);
@@ -306,7 +308,8 @@ public class PurchaseInvoicesReverseSapTests
         Assert.NotNull(saved.SapPendingAt);
         var cancel = await CancelRequestAsync(s);
         Assert.Equal(SapRequestStatus.Succeeded, cancel.Status);
-        Assert.Contains("queda no SaveChanges", cancel.LastError);
+        // BR-C1b: só a mensagem de negócio no pedido; o detalhe técnico vai para o log.
+        Assert.Equal(string.Format(SapPurchaseInvoicePostService.CancelNotSavedMessage, DocNum), cancel.LastError);
 
         // A próxima tentativa converge pelo ramo -5002: o SAP responde 400 "já cancelada" e o cliente aceita depois de reler
         // Cancelled = tYES. Nunca pelo ramo "sem resposta" (que diria "o SAP não confirmou").

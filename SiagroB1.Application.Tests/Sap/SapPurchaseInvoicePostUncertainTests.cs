@@ -113,7 +113,8 @@ public class SapPurchaseInvoicePostUncertainTests
         Assert.Equal(SapPurchaseInvoicePostService.SaveFailedMessage, e.Message);
         var conversion = (await s.RequestsAsync()).Single(r => r.Operation == SapRequestOperation.ConvertDraft);
         Assert.Equal((SapRequestStatus.Unknown, (int?)DocEntry), (conversion.Status, conversion.SapDocEntry));
-        Assert.StartsWith(SapPurchaseInvoicePostService.SaveFailedMessage,
+        // BR-C1b: a faixa mostra só a mensagem de negócio (o texto do EF vai para o log).
+        Assert.Equal(SapPurchaseInvoicePostService.SaveFailedMessage,
             await s.Log.LastErrorAsync(s.Key, SapRequestDocumentType.PurchaseInvoice));
 
         // A nota viva do SAP é a DESTE documento: a duplicidade não a recusa, a confirmação a adota.
@@ -138,8 +139,10 @@ public class SapPurchaseInvoicePostUncertainTests
 
         var e = await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync());
         Assert.Equal(SapPurchaseInvoicePostService.UnconfirmedMessage, e.Message);
-        Assert.Equal(SapRequestStatus.Unknown,
-            (await s.RequestsAsync()).Single(r => r.Operation == SapRequestOperation.ConvertDraft).Status);
+        var unknown = (await s.RequestsAsync()).Single(r => r.Operation == SapRequestOperation.ConvertDraft);
+        Assert.Equal(SapRequestStatus.Unknown, unknown.Status);
+        // BR-C1b: só a mensagem de negócio no pedido, sem o texto técnico do timeout.
+        Assert.Equal(SapPurchaseInvoicePostService.UnconfirmedMessage, unknown.LastError);
 
         s.Sap.ConvertThenFailWith = null;
         NewRequest(s);

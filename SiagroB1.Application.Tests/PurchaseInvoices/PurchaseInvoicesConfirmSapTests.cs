@@ -36,7 +36,7 @@ public class PurchaseInvoicesConfirmSapTests
 
         var line = Assert.Single(saved.Items);
         Assert.Equal(("1102", "1102-F01"), (line.Cfop, line.SapTaxCode));
-        Assert.Equal(("000", "50", "50"), (line.CstIcms, line.CstPis, line.CstCofins));
+        Assert.Equal(("00", (byte?)0, "50", "50"), (line.CstIcms, line.GoodsOrigin, line.CstPis, line.CstCofins));
         Assert.Equal((1500m, 12m, 180m), (line.IcmsBase, line.IcmsRate, line.IcmsValue));
         Assert.Equal((1500m, 1.65m, 24.75m), (line.PisBase, line.PisRate, line.PisValue));
         Assert.Equal((1500m, 7.6m, 114m), (line.CofinsBase, line.CofinsRate, line.CofinsValue));
@@ -258,7 +258,10 @@ public class PurchaseInvoicesConfirmSapTests
 
         // Task 7: nada achado pela referência depois do timeout → a mensagem própria da criação incerta.
         Assert.Equal(SapPurchaseInvoicePostService.CreateUnconfirmedMessage, e.Message);
-        Assert.Equal(SapRequestStatus.Unknown, Assert.Single(await s.RequestsAsync()).Status);
+        var create = Assert.Single(await s.RequestsAsync());
+        Assert.Equal(SapRequestStatus.Unknown, create.Status);
+        // BR-C1b: só a mensagem de negócio no pedido (a faixa do documento), nunca o texto técnico da exceção.
+        Assert.Equal(SapPurchaseInvoicePostService.CreateUnconfirmedMessage, create.LastError);
         await s.AssertNothingPostedInSiagroAsync();
     }
 
@@ -438,7 +441,7 @@ public class PurchaseInvoicesConfirmSapTests
 
         var conversion = (await s.RequestsAsync()).Single(r => r.Operation == SapRequestOperation.ConvertDraft);
         Assert.Equal((SapRequestStatus.Unknown, (int?)DocEntry), (conversion.Status, conversion.SapDocEntry));
-        Assert.StartsWith(SapPurchaseInvoicePostService.SaveFailedMessage, conversion.LastError);
+        Assert.Equal(SapPurchaseInvoicePostService.SaveFailedMessage, conversion.LastError);
         Assert.Equal(1, s.Counting.Rollbacks);
     }
 

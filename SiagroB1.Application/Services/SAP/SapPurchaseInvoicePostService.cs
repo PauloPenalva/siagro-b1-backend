@@ -141,6 +141,15 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
 
     private const SapRequestDocumentType RequestType = SapRequestDocumentType.PurchaseInvoice;
 
+    /// <summary>Tamanho de <see cref="PurchaseInvoiceItem.Cfop"/> (VARCHAR(4)); o teste confere com o modelo do EF.</summary>
+    internal const int CfopMaxLength = 4;
+
+    /// <summary>Tamanho de <see cref="PurchaseInvoiceItem.SapTaxCode"/> (VARCHAR(8)).</summary>
+    internal const int SapTaxCodeMaxLength = 8;
+
+    /// <summary>Tamanho de <c>CstIcms</c>, <c>CstPis</c> e <c>CstCofins</c> (VARCHAR(3)).</summary>
+    internal const int CstMaxLength = 3;
+
     /// <summary>
     /// Tolerância da quantidade na conferência da adoção (H1): o Siagro guarda 3 casas e o SAP arredonda nas casas da empresa
     /// (2 é comum); uma edição de 0,01 ou mais continua diferente.
@@ -168,6 +177,9 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
     }
 
     private static bool HasMark(Exception e, string mark) => e.Data[mark] is true;
+
+    /// <summary>Motivo gravado quando o DELETE do esboço falhou sem recusa do SAP (sem resposta, rede).</summary>
+    internal const string DeleteUnansweredReason = "o SAP não respondeu ao pedido de exclusão do esboço";
 
     /// <summary>Por que a exclusão guardada não apagou o esboço; <paramref name="RefusedBySap"/> = o SAP avaliou e recusou o DELETE.</summary>
     private sealed record NotDeleted(string Reason, bool RefusedBySap);
@@ -353,7 +365,8 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
     // ---------- tentativa anterior (resultado incerto) ----------
 
     private static SapDraftTarget TargetOf(PurchaseInvoice invoice) =>
-        new(invoice.Key, invoice.CardCode, SapMarketingDocument.PurchaseInvoice, NoDraftMessage, UnconfirmedMessage);
+        new(invoice.Key, invoice.CardCode, SapMarketingDocument.PurchaseInvoice, NoDraftMessage, UnconfirmedMessage,
+            BusinessErrorOnly: true);
 
     /// <summary>
     /// O que a tentativa anterior deixou no SAP, pela referência e pelo esboço DELA (do registro de pedidos, que sobrevive
@@ -645,8 +658,9 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         // A nota existe no SAP e o documento não a tem: Unknown (com a nota) faz a próxima tentativa adotá-la, nunca lançar.
         logger.LogError(failure, "Nota de entrada {DocEntry} lançada no SAP, mas o documento {Key} não foi gravado.",
             posted.DocEntry, invoice.Key);
+        // BR-C1b: o pedido (a faixa do documento) leva só a mensagem de negócio; o texto técnico (EF, banco) fica no log.
         await _core.CloseQuietlyAsync(posted.RequestKey, SapRequestStatus.Unknown, posted.DraftEntry, posted.DocEntry,
-            $"{SaveFailedMessage} ({failure.Message})");
+            SaveFailedMessage);
         return true;
     }
 
@@ -691,8 +705,9 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
                 docEntry, invoice.Key);
             if (!await IsCancelledInSapAsync(docEntry))
             {
+                // BR-C1b: a faixa mostra só a mensagem de negócio; a exceção foi para o log acima.
                 await _core.CloseQuietlyAsync(requestKey, SapRequestStatus.Unknown, docEntry: docEntry,
-                    error: $"{CancelUnconfirmedMessage} ({e.Message})");
+                    error: CancelUnconfirmedMessage);
                 throw new DefaultException(CancelUnconfirmedMessage);
             }
         }
@@ -733,8 +748,9 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         var message = string.Format(CancelNotSavedMessage, cancelled.DocNum ?? cancelled.DocEntry);
         logger.LogError(failure, "Nota de entrada {DocEntry} cancelada no SAP, mas o documento {Key} não foi gravado.",
             cancelled.DocEntry, invoice.Key);
+        // BR-C1b: só a mensagem de negócio no pedido; o texto técnico da falha foi para o log acima.
         await _core.CloseQuietlyAsync(cancelled.RequestKey, SapRequestStatus.Succeeded, docEntry: cancelled.DocEntry,
-            error: $"{message} ({failure.Message})");
+            error: message);
 
         try
         {
@@ -892,8 +908,8 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
             if (found is null)
             {
                 // Unknown, nunca Failed: a próxima tentativa sonda pela referência e espera o tempo mínimo.
-                await _core.CloseQuietlyAsync(createKey, SapRequestStatus.Unknown,
-                    error: $"{CreateUnconfirmedMessage} ({e.Message})");
+                // BR-C1b: só a mensagem de negócio; a exceção foi para o log acima.
+                await _core.CloseQuietlyAsync(createKey, SapRequestStatus.Unknown, error: CreateUnconfirmedMessage);
                 throw new DefaultException(CreateUnconfirmedMessage);
             }
 
@@ -962,7 +978,11 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         {
             logger.LogError(e, "Esboço {DraftEntry} da nota de entrada do documento {Key} não foi apagado no SAP.", draftEntry,
                 target.DocumentKey);
-            return new NotDeleted(e.Message, e is DefaultException);
+            // Recusa do SAP: o motivo dele (de negócio). Qualquer outra falha (sem resposta, rede): texto de negócio — o
+            // motivo vai ao pedido e à mensagem do usuário, e o técnico ficou no log acima (BR-C1b).
+            return e is DefaultException
+                ? new NotDeleted(e.Message, true)
+                : new NotDeleted(DeleteUnansweredReason, false);
         }
 
         var (readAfter, after) = await NoteOfDraftAsync(target, draftEntry, reference);
@@ -1135,20 +1155,71 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         if (taxes.Count != ordered.Count)
             return false;
 
+        // BE-C1: nenhum texto do SAP vira exceção de banco depois de a nota existir. O que não cabe na coluna (ou não se
+        // reconhece) fica vazio e o resultado é "não lido por inteiro" — quem chama confirma com o aviso do imposto.
+        var complete = true;
         foreach (var (line, sapLine) in matched)
         {
-            line.Cfop = sapLine.Cfop;
-            line.SapTaxCode = sapLine.TaxCode;
-            line.CstIcms = sapLine.CstIcms;
-            line.CstPis = sapLine.CstPis;
-            line.CstCofins = sapLine.CstCofins;
+            line.Cfop = Fit(sapLine.Cfop, CfopMaxLength, ref complete);
+            line.SapTaxCode = Fit(sapLine.TaxCode, SapTaxCodeMaxLength, ref complete);
+            if (IcmsCstOf(sapLine.CstIcms) is { } icms)
+            {
+                line.CstIcms = icms.Cst;
+                if (icms.Origin is { } origin)
+                    line.GoodsOrigin = origin;
+            }
+            else
+            {
+                line.CstIcms = null;
+                complete = false;
+            }
+            line.CstPis = Fit(sapLine.CstPis, CstMaxLength, ref complete);
+            line.CstCofins = Fit(sapLine.CstCofins, CstMaxLength, ref complete);
             (line.IcmsBase, line.IcmsRate, line.IcmsValue) = (sapLine.Icms.Base, sapLine.Icms.Rate, sapLine.Icms.Value);
             (line.PisBase, line.PisRate, line.PisValue) = (sapLine.Pis.Base, sapLine.Pis.Rate, sapLine.Pis.Value);
             (line.CofinsBase, line.CofinsRate, line.CofinsValue) = (sapLine.Cofins.Base, sapLine.Cofins.Rate, sapLine.Cofins.Value);
         }
 
-        return true;
+        return complete;
     }
+
+    /// <summary>O texto aparado, se cabe em <paramref name="maxLength"/>; senão nulo e <paramref name="complete"/> = false.</summary>
+    private static string? Fit(string? value, int maxLength, ref bool complete)
+    {
+        var trimmed = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+        if (trimmed is null || trimmed.Length <= maxLength)
+            return trimmed;
+        complete = false;
+        return null;
+    }
+
+    /// <summary>
+    /// <c>PCH1.CSTCode</c> no formato do Siagro (BE-C1). O SAP grava "&lt;origem&gt;.&lt;CST&gt;" ("0.51", "0.90"; conferido no
+    /// SAP de teste, até 4 caracteres); o Siagro guarda, como o XML do fornecedor e o motor fiscal, o CST (2 dígitos, ou o
+    /// CSOSN de 3) em <c>CstIcms</c> e a origem à parte, em <c>GoodsOrigin</c>. Sem ponto, só dígitos que cabem na coluna
+    /// valem como estão. Nulo/vazio → (nulo, nulo) — é um valor, não falha. Qualquer outra coisa → nulo (não reconhecido).
+    /// </summary>
+    internal static (string? Cst, byte? Origin)? IcmsCstOf(string? sapCst)
+    {
+        if (string.IsNullOrWhiteSpace(sapCst))
+            return (null, null);
+
+        var text = sapCst.Trim();
+        var dot = text.IndexOf('.');
+        if (dot < 0)
+            return IsDigits(text) && text.Length is >= 2 and <= CstMaxLength ? (text, null) : null;
+
+        var origin = text[..dot];
+        var cst = text[(dot + 1)..];
+        if (!IsDigits(cst) || cst.Length is < 2 or > CstMaxLength)
+            return null;
+        if (origin.Length == 0)
+            return (cst, null);
+        // Origem da mercadoria: um dígito de 0 a 8 (tabela A do CST).
+        return origin.Length == 1 && origin[0] is >= '0' and <= '8' ? (cst, (byte)(origin[0] - '0')) : null;
+    }
+
+    private static bool IsDigits(string text) => text.Length > 0 && text.All(char.IsAsciiDigit);
 
     /// <summary>
     /// Depois da leitura: outra nota viva do mesmo fornecedor/número/série além da nossa (lançada à mão tarde demais para
