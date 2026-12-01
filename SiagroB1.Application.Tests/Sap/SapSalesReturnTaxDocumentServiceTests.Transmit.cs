@@ -298,6 +298,118 @@ public sealed partial class SapSalesReturnTaxDocumentServiceTests
         await AssertOwnCreditMemoStoredAsync(ret.Key, lateDraft, EarlierDay);
     }
 
+    // ---------------------------------------------------------------- recusas sem o SAP antes do DELETE (rodada residual R1)
+
+    /// <summary>Recusa do Transmitir com o esboço antigo intacto: nenhum DELETE, nenhum esboço novo, ponteiro preservado.</summary>
+    private async Task AssertRefusedBeforeTheDeleteAsync(Guid key, string message)
+    {
+        var e = await TransmitRefusedAsync(key);
+        Assert.Equal(message, e.Message);
+        Assert.Empty(_sap.DeletedDrafts);
+        Assert.Single(_sap.CreatedDrafts); // só o da recusa
+        Assert.Empty(_sap.ConvertedDrafts);
+        Assert.Equal(BasedDraftEntry, (await ReloadAsync(key)).SapDraftEntry);
+        Assert.DoesNotContain(await RequestsAsync(key), r => r.Operation == SapRequestOperation.DeleteDraft);
+        AssertNeverTwoLiveDrafts();
+    }
+
+    [Fact]
+    public async Task Origin_line_missing_from_the_sap_invoice_refuses_with_the_old_draft_intact()
+    {
+        var ret = await ConfirmedReturnAsync();
+        await SetInvoiceDateAsync(ret.Key, EarlierDay);
+        _sapErp.SapInvoiceLines.RemoveRange(_sapErp.SapInvoiceLines);
+        await _sapErp.SaveChangesAsync();
+
+        await AssertRefusedBeforeTheDeleteAsync(ret.Key,
+            string.Format(SapSalesReturnDraftBuilder.OriginLineNotFoundMessage, "SOJA", await OriginNoteTextAsync()));
+    }
+
+    [Fact]
+    public async Task Ambiguous_origin_line_refuses_with_the_old_draft_intact()
+    {
+        var ret = await ConfirmedReturnAsync();
+        await SetInvoiceDateAsync(ret.Key, EarlierDay);
+        _sapErp.SapInvoiceLines.Add(new SapInvoiceLine
+        {
+            DocEntry = SaleDocEntry, LineNum = 1, ItemCode = "SOJA", Quantity = 1m, Price = Price,
+        });
+        await _sapErp.SaveChangesAsync();
+
+        await AssertRefusedBeforeTheDeleteAsync(ret.Key,
+            string.Format(SapSalesReturnDraftBuilder.OriginLineAmbiguousMessage, "SOJA", await OriginNoteTextAsync()));
+    }
+
+    /// <summary>Número da NF da venda como o SAP o mostra (o texto das recusas de linha).</summary>
+    private async Task<string> OriginNoteTextAsync()
+    {
+        await using var db = new AppDbContext(TestDb.Options(_s.DatabaseName));
+        var sale = await db.SalesInvoices.AsNoTracking().SingleAsync(i => i.Key == _s.SaleKeys[0]);
+        return sale.TaxDocumentNumber!.Trim().TrimStart('0');
+    }
+
+    [Fact]
+    public async Task Return_line_without_usage_refuses_with_the_old_draft_intact()
+    {
+        var ret = await ConfirmedReturnAsync();
+        await SetInvoiceDateAsync(ret.Key, EarlierDay);
+        string originNumber;
+        await using (var db = new AppDbContext(TestDb.Options(_s.DatabaseName)))
+        {
+            foreach (var item in await db.SalesInvoicesItems.Where(i => i.SalesInvoiceKey == ret.Key).ToListAsync())
+                item.UsageCode = null;
+            await db.SaveChangesAsync();
+            originNumber = (await db.SalesInvoices.AsNoTracking().SingleAsync(i => i.Key == _s.SaleKeys[0])).InvoiceNumber!;
+        }
+
+        await AssertRefusedBeforeTheDeleteAsync(ret.Key,
+            string.Format(SapSalesReturnDraftBuilder.MissingUsageMessage, originNumber));
+    }
+
+    [Fact]
+    public async Task Closed_fiscal_stock_month_of_today_refuses_with_the_old_draft_intact()
+    {
+        // A nota de crédito sai com a data de hoje (05/10): é por ela que a devolução entra no estoque fiscal.
+        var ret = await ConfirmedReturnAsync();
+        await SetInvoiceDateAsync(ret.Key, EarlierDay);
+        await using (var db = new AppDbContext(TestDb.Options(_s.DatabaseName)))
+        {
+            foreach (var item in await db.SalesInvoicesItems.Where(i => i.SalesInvoiceKey == ret.Key).ToListAsync())
+                item.MovesFiscalInventory = true;
+            db.FiscalStockPeriods.Add(new FiscalStockPeriod
+            {
+                Key = Guid.NewGuid(), BranchCode = "01", Year = 2026, Month = 10, Status = FiscalStockPeriodStatus.Closed,
+            });
+            await db.SaveChangesAsync();
+        }
+
+        await AssertRefusedBeforeTheDeleteAsync(ret.Key,
+            "O estoque fiscal de 10/2026 da filial 01 está fechado. Use uma data de entrada no estoque a partir de " +
+            "01/11/2026 ou peça a reabertura do mês.");
+    }
+
+    // ---------------------------------------------------------------- pesos da própria devolução (rodada residual R3)
+
+    [Fact]
+    public async Task Rebased_draft_carries_the_return_weights_not_the_sale_weights()
+    {
+        var ret = await ConfirmedReturnAsync();
+        await SetInvoiceDateAsync(ret.Key, EarlierDay);
+        _sap.CreditMemoAfterConvert = OwnCreditMemo();
+        var stored = await ReloadAsync(ret.Key);
+        Assert.Equal(Returned, stored.NetWeight);
+
+        await TransmitAsync(ret.Key);
+
+        foreach (var draft in new[] { _sap.CreatedDrafts[0], _sap.CreatedDrafts[1] }) // o da recusa e o recriado
+        {
+            Assert.NotNull(draft.TaxExtension);
+            Assert.Equal(stored.NetWeight, draft.TaxExtension!.NetWeight);
+            Assert.Equal(stored.GrossWeight, draft.TaxExtension.GrossWeight);
+            Assert.Equal("0", draft.TaxExtension.Incoterms); // CIF, como a venda
+        }
+    }
+
     // ---------------------------------------------------------------- "Informar": reinformação com o Comments editado (B-M4)
 
     [Fact]

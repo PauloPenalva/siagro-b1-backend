@@ -38,7 +38,6 @@ public class SalesReturnInformTaxDocumentService(
     public const string ModelMessage = "A chave de acesso não é de uma NF-e (modelo 55).";
     public const string NumberSeriesMessage = "O número e a série informados não conferem com a chave de acesso.";
     public const string IssuerMessage = "A chave de acesso não é de uma nota emitida pelo cliente desta devolução.";
-    public const string IssueDateMessage = "Data de emissão inválida.";
     public const string NumberLengthMessage = "O número da nota deve ter até 9 dígitos.";
     public const string SeriesLengthMessage = "A série da nota deve ter até 3 dígitos.";
 
@@ -232,21 +231,29 @@ public class SalesReturnInformTaxDocumentService(
             throw new DefaultException(IssuerMessage);
     }
 
+    /// <summary>
+    /// Data de emissão entre a data da nota de origem (a venda devolvida) e hoje, em Brasília. A recusa diz a regra
+    /// (rodada residual R6), com a data da origem quando há origem.
+    /// </summary>
     private async Task EnsureIssueDateAsync(SalesInvoice invoice, DateTime issueDate)
     {
         var now = (clock ?? TimeProvider.System).GetUtcNow();
         var today = TimeZoneInfo.ConvertTime(now, NfeIssueInputAssembler.BrasiliaZone).Date;
-        if (issueDate.Date > today)
-            throw new DefaultException(IssueDateMessage);
 
-        if (invoice.SalesInvoiceOriginKey is { } originKey)
-        {
-            var originDate = await db.Context.SalesInvoices.AsNoTracking()
-                .Where(i => i.Key == originKey).Select(i => i.InvoiceDate).FirstOrDefaultAsync();
-            if (originDate is { } sale && issueDate.Date < sale.Date)
-                throw new DefaultException(IssueDateMessage);
-        }
+        DateTime? originDate = invoice.SalesInvoiceOriginKey is { } originKey
+            ? await db.Context.SalesInvoices.AsNoTracking()
+                .Where(i => i.Key == originKey).Select(i => i.InvoiceDate).FirstOrDefaultAsync()
+            : null;
+
+        if (issueDate.Date > today || (originDate is { } sale && issueDate.Date < sale.Date))
+            throw new DefaultException(IssueDateMessageFor(originDate));
     }
+
+    /// <summary>Texto da recusa da data de emissão, pela regra que vale para o documento.</summary>
+    public static string IssueDateMessageFor(DateTime? originDate) => originDate is { } sale
+        ? string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"A data de emissão não pode ser anterior à data da nota de origem ({sale:dd/MM/yyyy}) nem posterior a hoje.")
+        : "A data de emissão não pode ser posterior a hoje.";
 
     private async Task EnsureKeyNotUsedAsync(SalesInvoice invoice, string accessKey)
     {

@@ -24,9 +24,6 @@ public partial class SapSalesReturnIssueServiceTests : IDisposable
     private const int CreditMemoEntry = 9001;
     private const string Reference = "B1C2D3E4F5A6";
     private const string Unconfirmed = "O SAP não confirmou a efetivação do esboço. Use Atualizar situação antes de transmitir de novo.";
-    // A devolução de recusa não estorna (SalesInvoicesReverseConfirmService): a saída é Cancelar (spec §6.5) ou informar.
-    private const string NoDraft =
-        "Esta devolução não tem esboço da nota de crédito no SAP: cancele a devolução e registre a recusa de novo, ou informe a nota do cliente.";
     private const string AlreadyIssued = "A nota fiscal deste documento já existe no SAP.";
 
     /// <summary>
@@ -275,7 +272,7 @@ public partial class SapSalesReturnIssueServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task Draft_that_no_longer_exists_in_sap_is_refused_without_converting()
+    public async Task Draft_that_no_longer_exists_without_an_issued_origin_is_refused_without_converting()
     {
         // Esboço apagado à mão no SAP, ou o resíduo de uma confirmação cujo commit falhou: mesma resposta da venda.
         var invoice = await ConfirmedReturnAsync();
@@ -321,7 +318,7 @@ public partial class SapSalesReturnIssueServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task Draft_request_of_the_sale_type_does_not_count_for_a_return()
+    public async Task Draft_without_a_return_creation_request_and_without_an_issued_origin_is_refused_untouched()
     {
         // O pedido que criou o esboço é procurado pelo tipo da devolução: o registro da venda não serve.
         var invoice = await ConfirmedReturnAsync(withDraftRequest: false);
@@ -335,7 +332,7 @@ public partial class SapSalesReturnIssueServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task Confirmed_return_without_any_draft_is_refused_with_the_return_text()
+    public async Task Confirmed_return_without_any_draft_and_without_an_issued_origin_is_refused()
     {
         var invoice = await ConfirmedReturnAsync(adjust: i => i.SapDraftEntry = null);
 

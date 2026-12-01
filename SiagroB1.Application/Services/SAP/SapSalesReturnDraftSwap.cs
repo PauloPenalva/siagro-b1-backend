@@ -175,17 +175,27 @@ public sealed class SapSalesReturnDraftSwap(IUnitOfWork db, ISapServiceLayerClie
         return null;
     }
 
+    private SapSalesInvoiceDraftService Drafts => basedDraft as SapSalesInvoiceDraftService
+        ?? throw new InvalidOperationException("O esboço baseado da devolução só é criado pelo SapSalesInvoiceDraftService (SAPB1).");
+
     /// <summary>
-    /// Cria o esboço baseado de hoje (<see cref="SapSalesInvoiceDraftService.CreateDatedReturnDraftAsync"/>) na devolução
-    /// sem esboço, com o ponteiro gravado numa gravação própria. Devolve o DocEntry e a referência (datada).
+    /// Monta o esboço baseado de hoje SEM gravar nada no SAP (rodada residual R1): as leituras do INV1 e as recusas da
+    /// montagem (sequência da filial, linha da nota não achada ou ambígua, natureza) acontecem com o esboço antigo intacto.
+    /// Fora de escopo para o esboço (as pré-condições da entrada já o excluem): "não tem esboço".
+    /// </summary>
+    internal async Task<SapSalesInvoiceDraftService.PreparedDraft> PrepareBasedDraftAsync(SalesInvoice invoice,
+        DateOnly documentDate) =>
+        await Drafts.PrepareDatedReturnDraftAsync(invoice, documentDate)
+        ?? throw new DefaultException(SapSalesInvoiceIssueService.ReturnNoDraftMessage);
+
+    /// <summary>
+    /// Cria no SAP o esboço montado por <see cref="PrepareBasedDraftAsync"/> na devolução sem esboço, com o ponteiro gravado
+    /// numa gravação própria. Devolve o DocEntry e a referência (datada).
     /// </summary>
     internal async Task<(int DraftEntry, string Reference)> CreateBasedDraftAsync(SalesInvoice invoice, string userName,
-        DateOnly documentDate)
+        SapSalesInvoiceDraftService.PreparedDraft prepared)
     {
-        if (basedDraft is not SapSalesInvoiceDraftService drafts)
-            throw new InvalidOperationException("O esboço baseado da devolução só é criado pelo SapSalesInvoiceDraftService (SAPB1).");
-
-        await drafts.CreateDatedReturnDraftAsync(invoice, userName, documentDate);
+        await Drafts.CreatePreparedReturnDraftAsync(invoice, prepared, userName);
 
         // Fora de escopo para o esboço (as pré-condições da entrada já o excluem): nada criado.
         var draftEntry = invoice.SapDraftEntry

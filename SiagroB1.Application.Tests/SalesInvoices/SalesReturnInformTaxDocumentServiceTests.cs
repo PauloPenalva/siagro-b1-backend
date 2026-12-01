@@ -401,7 +401,19 @@ public class SalesReturnInformTaxDocumentServiceTests
         var s = new Scenario();
         await s.SeedAsync();
 
-        await AssertRefusedAsync(s, s.Request(issueDate: DateTime.Parse(date)), "Data de emissão inválida.");
+        // Rodada residual R6: a recusa diz a regra (antes só "Data de emissão inválida.").
+        await AssertRefusedAsync(s, s.Request(issueDate: DateTime.Parse(date)),
+            "A data de emissão não pode ser anterior à data da nota de origem (01/11/2026) nem posterior a hoje.");
+    }
+
+    [Fact]
+    public async Task Issue_date_in_the_future_without_an_origin_says_only_the_today_rule()
+    {
+        var s = new Scenario();
+        await s.SeedAsync(r => r.SalesInvoiceOriginKey = null);
+
+        await AssertRefusedAsync(s, s.Request(issueDate: new DateTime(2026, 11, 21)),
+            "A data de emissão não pode ser posterior a hoje.");
     }
 
     [Theory]

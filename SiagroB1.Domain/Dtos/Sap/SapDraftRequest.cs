@@ -10,7 +10,8 @@ namespace SiagroB1.Domain.Dtos.Sap;
 /// crédito (<c>oCreditNotes</c>). Os opcionais depois de <paramref name="DocumentLines"/> só existem na nota de crédito.
 /// </summary>
 /// <param name="PaymentGroupCode">Só a nota de saída; a de crédito não envia.</param>
-/// <param name="TaxExtension">Só a nota de saída; a de crédito não envia.</param>
+/// <param name="TaxExtension">Transporte e pesos: a nota de saída e a nota de crédito BASEADA (com os da devolução);
+/// a externa (nota do cliente) não envia.</param>
 /// <param name="TaxDate">Data do documento fiscal (a da nota do cliente, na nota de crédito externa).</param>
 /// <param name="SequenceSerial">Número da nota do cliente (nota de crédito externa).</param>
 /// <param name="SeriesString">Série da nota do cliente (nota de crédito externa).</param>

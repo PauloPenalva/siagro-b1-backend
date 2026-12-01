@@ -392,4 +392,24 @@ public partial class SapSalesReturnIssueServiceTests
         Assert.Equal([ReturnDraftEntry], _s.Sap.DeletedDrafts);
         AssertEarlierInvariants();
     }
+
+    /// <summary>
+    /// Rodada residual R4: depois do D1 o "Transmitir" recria o esboço — os textos não mandam mais cancelar a devolução e
+    /// registrar a recusa de novo. A pendência gravada com o texto antigo continua reconhecida como pendência do esboço.
+    /// </summary>
+    [Fact]
+    public void Draft_texts_point_to_transmit_and_the_old_pendency_text_is_still_recognized()
+    {
+        foreach (var text in new[] { SapSalesInvoiceIssueService.ReturnNoDraftMessage, SapInvoiceSyncService.ReturnVanishedDraftMessage })
+        {
+            Assert.Contains("use Transmitir NF-e (o Siagro recria o esboço) ou informe a nota do cliente", text);
+            Assert.DoesNotContain("registre a recusa", text);
+        }
+
+        Assert.Contains("Aguarde alguns minutos", SapSalesInvoiceDraftService.ReturnTimeoutMessage);
+        Assert.True(SapInvoiceSyncService.IsDraftPendency(SapInvoiceSyncService.ReturnVanishedDraftMessage));
+        Assert.True(SapInvoiceSyncService.IsDraftPendency(
+            "O esboço da nota de crédito desta devolução não existe mais no SAP: cancele a devolução e registre a recusa de " +
+            "novo, ou informe a nota do cliente."));
+    }
 }

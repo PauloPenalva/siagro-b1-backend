@@ -57,8 +57,13 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
     public const string TimeoutMessage =
         "O SAP não respondeu a tempo e nenhum esboço foi criado. Tente faturar de novo.";
 
+    /// <summary>
+    /// Sem resposta ao criar o esboço da nota de crédito: ele ainda pode aparecer no SAP. Mesmo conselho da tentativa
+    /// seguinte (<see cref="SapSalesInvoiceIssueService.ReturnCreateUnconfirmedMessage"/>): aguardar e tentar de novo.
+    /// </summary>
     public const string ReturnTimeoutMessage =
-        "O SAP não respondeu a tempo e nenhum esboço da nota de crédito foi criado. Tente de novo.";
+        "O SAP não respondeu a tempo ao criar o esboço da nota de crédito. Aguarde alguns minutos e tente de novo: o " +
+        "Siagro procura o esboço antes de criar outro.";
 
     public const string SapReadFailedMessage =
         "Não foi possível consultar as notas fiscais no SAP. Tente novamente em instantes.";
@@ -74,36 +79,65 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
     public Task CreateAsync(SalesInvoice invoice, string userName) => CreateCoreAsync(invoice, userName, null);
 
     /// <summary>
-    /// Esboço baseado da devolução com <c>DocDate</c>/<c>TaxDate</c>/<c>DocDueDate</c> = <paramref name="documentDate"/>
-    /// (hoje), pedido pelo "Transmitir NF-e" da devolução (revisão final D1) quando o esboço atual é de outro dia, é o da
-    /// nota do cliente ou sumiu. A referência é datada (<see cref="SapDocumentRequestLog.NewDatedReference"/>). Fora da
-    /// transação de negócio: o ponteiro é gravado numa gravação própria e nada fica para compensar. Fora de escopo (sem
-    /// venda emitida pelo Siagro, filial desligada, nota digitada): nada é criado e o ponteiro continua vazio.
+    /// Esboço já montado (payload e referência), antes de qualquer gravação no SAP: tudo o que pode recusar sem o SAP
+    /// (filial, linhas da nota de origem no INV1, linha ambígua, natureza) já recusou.
     /// </summary>
-    internal async Task CreateDatedReturnDraftAsync(SalesInvoice invoice, string userName, DateOnly documentDate)
+    internal sealed record PreparedDraft(SapDraftRequest Draft, string Reference, SapMarketingDocument Kind,
+        DateOnly? ReturnDocumentDate);
+
+    /// <summary>
+    /// Monta o esboço baseado da devolução com <c>DocDate</c>/<c>TaxDate</c>/<c>DocDueDate</c> = <paramref name="documentDate"/>
+    /// (hoje), pedido pelo "Transmitir NF-e" da devolução (revisão final D1) quando o esboço atual é de outro dia, é o da
+    /// nota do cliente ou sumiu. A referência é datada (<see cref="SapDocumentRequestLog.NewDatedReference"/>). Só leitura:
+    /// o "Transmitir" monta ANTES de apagar o esboço antigo (rodada residual R1), e qualquer recusa daqui o deixa intacto.
+    /// Fora de escopo (sem venda emitida pelo Siagro, filial desligada, nota digitada): nulo.
+    /// </summary>
+    internal async Task<PreparedDraft?> PrepareDatedReturnDraftAsync(SalesInvoice invoice, DateOnly documentDate)
     {
         if (KindOf(invoice) != SapMarketingDocument.CreditMemo)
             throw new InvalidOperationException("Esboço datado só existe para a devolução marcada para nota.");
 
-        await CreateCoreAsync(invoice, userName, documentDate);
+        return await PrepareAsync(invoice, documentDate);
+    }
+
+    /// <summary>
+    /// Cria no SAP o esboço montado por <see cref="PrepareDatedReturnDraftAsync"/>, na devolução já sem esboço. Fora da
+    /// transação de negócio: o ponteiro é gravado numa gravação própria e nada fica para compensar.
+    /// </summary>
+    internal async Task CreatePreparedReturnDraftAsync(SalesInvoice invoice, PreparedDraft prepared, string userName)
+    {
+        if (invoice.SapDraftEntry is not null)
+            throw new InvalidOperationException("A devolução ainda tem esboço: apague-o antes de criar outro.");
+
+        await SendAsync(invoice, prepared, userName);
         _created.Remove(invoice.Key);
     }
 
     private async Task CreateCoreAsync(SalesInvoice invoice, string userName, DateOnly? returnDocumentDate)
     {
-        if (invoice.SapDraftEntry is not null || !gate.IsSapB1 || !await gate.IsActiveForDocumentAsync(invoice))
+        if (invoice.SapDraftEntry is not null)
             return;
+
+        if (await PrepareAsync(invoice, returnDocumentDate) is { } prepared)
+            await SendAsync(invoice, prepared, userName);
+    }
+
+    /// <summary>Leituras e montagem do esboço, sem gravar nada no SAP. Fora de escopo: nulo.</summary>
+    private async Task<PreparedDraft?> PrepareAsync(SalesInvoice invoice, DateOnly? returnDocumentDate)
+    {
+        if (!gate.IsSapB1 || !await gate.IsActiveForDocumentAsync(invoice))
+            return null;
 
         // R18: nota informada à mão — o documento já tem a nota dele; um esboço viraria uma segunda nota no "Transmitir".
         if (HasManualTaxDocument(invoice))
-            return;
+            return null;
 
         var kind = KindOf(invoice);
 
         // Devolução: só com a venda emitida pelo Siagro no SAP (esboço e nota) há nota de saída onde se basear.
         var origin = kind == SapMarketingDocument.CreditMemo ? await IssuedOriginAsync(invoice) : null;
         if (kind == SapMarketingDocument.CreditMemo && origin is null)
-            return;
+            return null;
 
         if (kind == SapMarketingDocument.Invoice)
             SapSalesInvoiceDraftBuilder.EnsureSupported(invoice, await ContractCurrencyAsync(invoice));
@@ -112,14 +146,22 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         var branch = await db.Context.Branchs.AsNoTracking().FirstAsync(b => b.Code == invoice.BranchCode);
         var loadCode = await db.Context.ShipmentLoads.AsNoTracking()
             .Where(l => l.Key == invoice.ShipmentLoadKey).Select(l => l.Code).FirstOrDefaultAsync();
+        var vehicleState = await VehicleStateAsync(invoice.TruckCode);
 
         var reference = returnDocumentDate is { } dated
             ? SapDocumentRequestLog.NewDatedReference(dated)
             : SapDocumentRequestLog.NewReference();
         var draft = kind == SapMarketingDocument.CreditMemo
             ? SapSalesReturnDraftBuilder.BuildBased(invoice, origin!, branch,
-                await OriginLinesAsync(origin!.SapDocEntry!.Value), reference, loadCode, returnDocumentDate)
-            : SapSalesInvoiceDraftBuilder.Build(invoice, branch, await VehicleStateAsync(invoice.TruckCode), reference, loadCode);
+                await OriginLinesAsync(origin!.SapDocEntry!.Value), reference, loadCode, returnDocumentDate, vehicleState)
+            : SapSalesInvoiceDraftBuilder.Build(invoice, branch, vehicleState, reference, loadCode);
+
+        return new PreparedDraft(draft, reference, kind, returnDocumentDate);
+    }
+
+    private async Task SendAsync(SalesInvoice invoice, PreparedDraft prepared, string userName)
+    {
+        var (draft, reference, kind, returnDocumentDate) = prepared;
 
         var requestKey = await log.OpenAsync(invoice.Key, SapRequestOperation.CreateDraft, reference, userName, TypeOf(kind));
 

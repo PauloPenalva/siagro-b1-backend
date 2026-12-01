@@ -103,13 +103,13 @@ public class SapInvoiceSyncService(
         "O esboço deste documento não existe mais no SAP: estorne a confirmação e confirme de novo.";
 
     /// <summary>
-    /// Pendência do esboço da NOTA DE CRÉDITO que não existe mais no SAP (devolução, GAC-1226 fatia 2). Não manda estornar:
-    /// a devolução de recusa não estorna; a saída é Cancelar ou informar a nota do cliente (mesma família do texto do
-    /// "Transmitir", <see cref="SapSalesInvoiceIssueService.ReturnNoDraftMessage"/>).
+    /// Pendência do esboço da NOTA DE CRÉDITO que não existe mais no SAP (devolução, GAC-1226 fatia 2). Não manda estornar
+    /// nem recriar a recusa: o "Transmitir NF-e" recria o esboço (revisão final D1), ou a nota do cliente é informada (mesma
+    /// família do texto do "Transmitir", <see cref="SapSalesInvoiceIssueService.ReturnNoDraftMessage"/>).
     /// </summary>
     public const string ReturnVanishedDraftMessage =
-        "O esboço da nota de crédito desta devolução não existe mais no SAP: cancele a devolução e registre a recusa de " +
-        "novo, ou informe a nota do cliente.";
+        "O esboço da nota de crédito desta devolução não existe mais no SAP: use Transmitir NF-e (o Siagro recria o " +
+        "esboço) ou informe a nota do cliente.";
 
     /// <summary>
     /// Pendência da nota do CLIENTE lançada no SAP (nota de crédito do esboço externo, referência "X") sem a nota gravada no
@@ -128,7 +128,13 @@ public class SapInvoiceSyncService(
     /// achado aberto, nota adotada, esboço apagado pelo estorno). Comparação pelo texto exato: outra pendência fica.
     /// </summary>
     public static bool IsDraftPendency(string? reason) =>
-        reason is VanishedDraftMessage or ReturnVanishedDraftMessage or DraftClosedOutsideMessage;
+        reason is VanishedDraftMessage or ReturnVanishedDraftMessage or LegacyReturnVanishedDraftMessage
+            or DraftClosedOutsideMessage;
+
+    /// <summary>Texto anterior de <see cref="ReturnVanishedDraftMessage"/> (até a rodada residual R4), ainda gravado em bancos de teste.</summary>
+    private const string LegacyReturnVanishedDraftMessage =
+        "O esboço da nota de crédito desta devolução não existe mais no SAP: cancele a devolução e registre a recusa de " +
+        "novo, ou informe a nota do cliente.";
 
     /// <summary>Motivo gravado na autorização quando o add-on não informa um (texto do cStat 100 da SEFAZ).</summary>
     public const string AuthorizedReason = "Autorizado o uso da NF-e.";

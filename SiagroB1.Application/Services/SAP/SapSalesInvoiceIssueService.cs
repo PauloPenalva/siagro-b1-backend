@@ -63,12 +63,12 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
     public const string NoDraftMessage = "Este documento não tem esboço no SAP: estorne a confirmação e confirme de novo.";
 
     /// <summary>
-    /// Devolução sem esboço da nota de crédito. Não manda estornar: a devolução de recusa de carga não estorna
-    /// (SalesInvoicesReverseConfirmService); a saída é Cancelar (spec §6.5) ou informar a nota do cliente.
+    /// Devolução sem esboço da nota de crédito que o Siagro não conseguiu recriar. Não manda estornar (a devolução de recusa
+    /// de carga não estorna) nem registrar a recusa de novo: o "Transmitir" recria o esboço (revisão final D1).
     /// </summary>
     public const string ReturnNoDraftMessage =
-        "Esta devolução não tem esboço da nota de crédito no SAP: cancele a devolução e registre a recusa de novo, " +
-        "ou informe a nota do cliente.";
+        "Esta devolução não tem esboço da nota de crédito no SAP: use Transmitir NF-e (o Siagro recria o esboço) ou " +
+        "informe a nota do cliente.";
     public const string AlreadyIssuedMessage = "A nota fiscal deste documento já existe no SAP.";
     public const string UnconfirmedMessage =
         "O SAP não confirmou a efetivação do esboço. Use Atualizar situação antes de transmitir de novo.";
@@ -166,20 +166,33 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
                 return await StoreAsync(invoice, requestKey, current.DraftEntry, converted, userName);
             }
 
-            // Troca: nada se apaga sem a venda de origem emitida pelo Siagro no SAP (sem ela o baseado não é recriado).
-            await swap.IssuedOriginAsync(invoice);
+            // Troca: tudo o que pode recusar sem o SAP vem ANTES do DELETE (rodada residual R1) — venda de origem emitida
+            // pelo Siagro, período do estoque fiscal, linhas do INV1 e a montagem do novo esboço. Recusa = esboço intacto.
+            var prepared = await PrepareReturnDraftAsync(swap, invoice, today);
             if (await swap.ReleaseProbedAsync(invoice, current, userName) is { } previous)
                 return await AdoptReturnDocumentAsync(invoice, previous.DraftEntry, previous.Reference, previous.RequestKey,
                     previous.Found, userName);
-        }
-        else
-        {
-            await swap.IssuedOriginAsync(invoice);
+
+            return await CreateAndConvertReturnDraftAsync(swap, invoice, prepared, userName);
         }
 
-        // Antes de criar: a conferência que valeria para a efetivação nova.
+        return await CreateAndConvertReturnDraftAsync(swap, invoice, await PrepareReturnDraftAsync(swap, invoice, today),
+            userName);
+    }
+
+    /// <summary>As conferências e a montagem que antecedem toda criação do esboço baseado de hoje — sem gravar no SAP.</summary>
+    private async Task<SapSalesInvoiceDraftService.PreparedDraft> PrepareReturnDraftAsync(SapSalesReturnDraftSwap swap,
+        SalesInvoice invoice, DateOnly today)
+    {
+        await swap.IssuedOriginAsync(invoice);
         await EnsureReturnConversionAllowedAsync(invoice);
-        var (draftEntry, reference) = await swap.CreateBasedDraftAsync(invoice, userName, today);
+        return await swap.PrepareBasedDraftAsync(invoice, today);
+    }
+
+    private async Task<NfeIssueOutcomeDto> CreateAndConvertReturnDraftAsync(SapSalesReturnDraftSwap swap,
+        SalesInvoice invoice, SapSalesInvoiceDraftService.PreparedDraft prepared, string userName)
+    {
+        var (draftEntry, reference) = await swap.CreateBasedDraftAsync(invoice, userName, prepared);
 
         var (newRequestKey, newFound) = await ConvertDraftAsync(invoice, draftEntry, reference, userName);
         return await StoreAsync(invoice, newRequestKey, draftEntry, newFound, userName);
@@ -218,10 +231,16 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
     }
 
     /// <summary>
-    /// Efetivação NOVA da devolução: só o período do estoque fiscal. A regra "data do documento = hoje" não vale (D1): o
-    /// esboço efetivado é sempre de hoje.
+    /// Efetivação NOVA da devolução: só o período do estoque fiscal, NA DATA DE HOJE — a nota de crédito sai com a data do
+    /// dia e é por ela que a devolução entra no estoque fiscal (como no STANDALONE). A regra "data do documento = hoje" não
+    /// vale (D1). (A versão anterior conferia a data fiscal do documento, que na devolução sem nota é nula: não conferia nada.)
     /// </summary>
-    private Task EnsureReturnConversionAllowedAsync(SalesInvoice invoice) => new FiscalStockPeriodGuard(db).EnsureOpenAsync(invoice);
+    private async Task EnsureReturnConversionAllowedAsync(SalesInvoice invoice)
+    {
+        var guard = new FiscalStockPeriodGuard(db);
+        if (await guard.SalesMovesStockAsync(invoice.Key))
+            await guard.EnsureOpenIfDatedAsync(invoice.BranchCode, BrasiliaToday(clock).ToDateTime(TimeOnly.MinValue));
+    }
 
     /// <summary>
     /// Nota que existe (ou pode existir) no SAP para o esboço, sem efetivar nada: a de uma tentativa anterior incerta

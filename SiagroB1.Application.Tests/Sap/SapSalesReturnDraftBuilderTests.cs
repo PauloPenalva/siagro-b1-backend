@@ -33,6 +33,9 @@ public class SapSalesReturnDraftBuilderTests
         {
             Key = Guid.NewGuid(), CardCode = "C004587", InvoiceNumber = "000002390", InvoiceType = SalesInvoiceType.Return,
             IsNfeReturn = true, TaxDocumentKind = TaxDocumentKind.Nfe, InvoiceDate = new DateTime(2026, 11, 30, 14, 5, 0),
+            // Rodada residual R3: transporte e pesos da PRÓPRIA devolução (a venda inteira pesava 3.000).
+            FreightTerms = FreightTerms.Fob, TruckingCompanyCode = "F004702", TruckCode = "ABC1D23", NetWeight = 300m,
+            GrossWeight = 310m,
             Comments = "Recusa da carga CG000001. Devolução da NF-e 198051 série 1 (doc.saída 000002388). Motivo: umidade",
         };
         foreach (var (item, quantity, price, usage) in lines)
@@ -58,12 +61,13 @@ public class SapSalesReturnDraftBuilderTests
     public void Based_draft_with_one_partial_line_is_the_exact_payload()
     {
         var draft = SapSalesReturnDraftBuilder.BuildBased(
-            Return(("P026031", 40m, 2.5m, 70)), Origin(), Branch(), OneLine, Reference, "CG000001");
+            Return(("P026031", 40m, 2.5m, 70)), Origin(), Branch(), OneLine, Reference, "CG000001", vehicleState: "PR");
 
         AssertSameJson("""
             {"DocObjectCode":"oCreditNotes","CardCode":"C004587","BPL_IDAssignedToInvoice":3,"DocDate":"2026-11-30",
              "SequenceCode":44,
              "Comments":"SIAGRO A1B2C3D4E5F6 DOC 000002390 CARGA CG000001 Recusa da carga CG000001. Devolução da NF-e 198051 série 1 (doc.saída 000002388). Motivo: umidade",
+             "TaxExtension":{"Incoterms":"1","Carrier":"F004702","Vehicle":"ABC1D23","VehicleState":"PR","NetWeight":300,"GrossWeight":310},
              "DocumentLines":[{"BaseType":13,"BaseEntry":310026,"BaseLine":0,"Quantity":40,"Usage":70,"WarehouseCode":"02"}]}
             """, draft);
     }
@@ -73,12 +77,13 @@ public class SapSalesReturnDraftBuilderTests
     {
         // Revisão final D1: a devolução foi confirmada em 30/11 e é transmitida em 01/12.
         var draft = SapSalesReturnDraftBuilder.BuildBased(
-            Return(("P026031", 40m, 2.5m, 70)), Origin(), Branch(), OneLine, Reference, "CG000001", Today);
+            Return(("P026031", 40m, 2.5m, 70)), Origin(), Branch(), OneLine, Reference, "CG000001", Today, "PR");
 
         AssertSameJson("""
             {"DocObjectCode":"oCreditNotes","CardCode":"C004587","BPL_IDAssignedToInvoice":3,"DocDate":"2026-12-01",
              "TaxDate":"2026-12-01","DocDueDate":"2026-12-01","SequenceCode":44,
              "Comments":"SIAGRO A1B2C3D4E5F6 DOC 000002390 CARGA CG000001 Recusa da carga CG000001. Devolução da NF-e 198051 série 1 (doc.saída 000002388). Motivo: umidade",
+             "TaxExtension":{"Incoterms":"1","Carrier":"F004702","Vehicle":"ABC1D23","VehicleState":"PR","NetWeight":300,"GrossWeight":310},
              "DocumentLines":[{"BaseType":13,"BaseEntry":310026,"BaseLine":0,"Quantity":40,"Usage":70,"WarehouseCode":"02"}]}
             """, draft);
     }
@@ -109,7 +114,7 @@ public class SapSalesReturnDraftBuilderTests
             draft.DocumentLines);
         Assert.StartsWith("SIAGRO A1B2C3D4E5F6 DOC 000002390 Recusa", draft.Comments);
         Assert.Null(draft.PaymentGroupCode);
-        Assert.Null(draft.TaxExtension);
+        Assert.Equal(new SapDraftTaxExtension("1", "F004702", "ABC1D23", null, 300m, 310m), draft.TaxExtension);
         Assert.Null(draft.ClosingRemarks);
         Assert.Null(draft.UserFieldProperties);
     }

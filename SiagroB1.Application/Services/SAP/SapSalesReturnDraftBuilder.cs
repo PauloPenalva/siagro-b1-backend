@@ -54,8 +54,15 @@ public static class SapSalesReturnDraftBuilder
     /// <param name="documentDate">Esboço recriado pelo "Transmitir NF-e" (revisão final D1): <c>DocDate</c>,
     /// <c>TaxDate</c> e <c>DocDueDate</c> = esta data (hoje). Nula (confirmação da devolução): <c>DocDate</c> = data da
     /// devolução, sem as outras duas.</param>
+    /// <param name="vehicleState">UF do veículo da devolução (o mesmo campo que a venda envia).</param>
+    /// <remarks>
+    /// Transporte e pesos (<c>TaxExtension</c>) vão como na venda, pelos mesmos campos, com os valores da PRÓPRIA devolução:
+    /// sem eles o SAP herda os da nota de origem e a NF-e de devolução de 300 KG saía com o peso da venda inteira (teste no
+    /// SAP real, 01/12/2026 — rodada residual R3).
+    /// </remarks>
     public static SapDraftRequest BuildBased(SalesInvoice returnInvoice, SalesInvoice origin, Branch branch,
-        IReadOnlyList<SapInvoiceLineRef> originLines, string reference, string? loadCode, DateOnly? documentDate = null)
+        IReadOnlyList<SapInvoiceLineRef> originLines, string reference, string? loadCode, DateOnly? documentDate = null,
+        string? vehicleState = null)
     {
         var (branchId, warehouse) = EnsureBranch(branch);
         var sequence = branch.SapNfSequenceCode
@@ -96,7 +103,13 @@ public static class SapSalesReturnDraftBuilder
             PaymentGroupCode: null,
             Comments: comments,
             ClosingRemarks: null,
-            TaxExtension: null,
+            TaxExtension: new SapDraftTaxExtension(
+                SapSalesInvoiceDraftBuilder.Incoterms(returnInvoice.FreightTerms),
+                SapSalesInvoiceDraftBuilder.NullIfBlank(returnInvoice.TruckingCompanyCode),
+                SapSalesInvoiceDraftBuilder.NullIfBlank(returnInvoice.TruckCode),
+                SapSalesInvoiceDraftBuilder.NullIfBlank(vehicleState),
+                returnInvoice.NetWeight,
+                returnInvoice.GrossWeight),
             DocumentLines: lines,
             TaxDate: dated,
             DocDueDate: dated);
