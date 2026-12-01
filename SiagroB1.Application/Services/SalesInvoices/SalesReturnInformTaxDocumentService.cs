@@ -29,6 +29,8 @@ public class SalesReturnInformTaxDocumentService(
     public const string NotConfirmedMessage = "Confirme a devolução antes de informar a nota.";
     public const string IssuedMessage = "Esta devolução já tem NF-e emitida.";
     public const string ProcessingMessage = "A NF-e desta devolução está em processamento.";
+    public const string VoidNfeMessage =
+        "Esta devolução teve NF-e denegada, cancelada ou inutilizada: cancele a devolução e registre outra para informar a nota do cliente.";
     public const string AlreadyInformedMessage = "Esta devolução já tem a nota do cliente informada.";
     public const string KeyLengthMessage = "A chave de acesso deve ter 44 dígitos.";
     public const string CheckDigitMessage = "Chave de acesso inválida: dígito verificador não confere.";
@@ -135,6 +137,11 @@ public class SalesReturnInformTaxDocumentService(
 
         if (invoice.InvoiceStatus != InvoiceStatus.Confirmed)
             throw new DefaultException(NotConfirmedMessage);
+
+        // NF-e própria denegada, cancelada ou inutilizada: o número dela segue declarado como NF-e da empresa (SPED,
+        // pela chave gravada) e o documento fica fora dos livros. A nota do cliente vai numa devolução nova.
+        if (invoice.NfeStatus is NfeStatus.Denied or NfeStatus.Cancelled or NfeStatus.Voided)
+            throw new DefaultException(VoidNfeMessage);
     }
 
     /// <summary>

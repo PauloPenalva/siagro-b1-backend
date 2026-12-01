@@ -128,6 +128,22 @@ public class SalesReturnInformTaxDocumentServiceTests
         Assert.True((await s.ReloadAsync()).TaxDocumentIssuedByThirdParty);
     }
 
+    /// <summary>
+    /// NF-e própria denegada, cancelada ou inutilizada (GAC-1226 T6 F2): o número dela continua declarado como NF-e da
+    /// empresa no SPED e o documento fica fora dos livros; a nota do cliente vai numa devolução nova.
+    /// </summary>
+    [Theory]
+    [InlineData(NfeStatus.Denied)]
+    [InlineData(NfeStatus.Cancelled)]
+    [InlineData(NfeStatus.Voided)]
+    public async Task Return_whose_own_nfe_was_denied_cancelled_or_voided_is_refused(NfeStatus nfe)
+    {
+        var s = new Scenario();
+        await s.SeedAsync(r => r.NfeStatus = nfe);
+
+        await AssertRefusedAsync(s, s.Request(), SalesReturnInformTaxDocumentService.VoidNfeMessage);
+    }
+
     [Fact]
     public async Task Not_a_tracked_return_is_refused()
     {
