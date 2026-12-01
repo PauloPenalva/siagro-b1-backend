@@ -58,6 +58,22 @@ public class NfeIssuanceGateTests
         Assert.True(await Gate(await DbWithBranch(true, 44, "02"), "SAPB1")
             .IsActiveForDocumentAsync("01", Guid.NewGuid(), SalesInvoiceType.Normal, TaxDocumentKind.Nfe, false));
 
+    /// <summary>GAC-1226 fatia 2: a devolução marcada para nota (origem emitida pelo Siagro no SAP) entra no fluxo.</summary>
+    [Fact]
+    public async Task Sapb1_marked_return_of_a_load_is_in_scope() =>
+        Assert.True(await Gate(await DbWithBranch(true, 44, "02"), "SAPB1")
+            .IsActiveForDocumentAsync("01", Guid.NewGuid(), SalesInvoiceType.Return, TaxDocumentKind.Nfe, true));
+
+    [Fact]
+    public async Task Sapb1_unmarked_return_is_out_of_scope() =>
+        Assert.False(await Gate(await DbWithBranch(true, 44, "02"), "SAPB1")
+            .IsActiveForDocumentAsync("01", Guid.NewGuid(), SalesInvoiceType.Return, TaxDocumentKind.Nfe, false));
+
+    [Fact]
+    public async Task Sapb1_marked_return_on_an_inactive_branch_is_out_of_scope() =>
+        Assert.False(await Gate(await DbWithBranch(true, null, "02"), "SAPB1")
+            .IsActiveForDocumentAsync("01", Guid.NewGuid(), SalesInvoiceType.Return, TaxDocumentKind.Nfe, true));
+
     [Fact]
     public async Task Standalone_document_scope_equals_the_branch_rule() =>
         Assert.True(await Gate(await DbWithBranch(true), "STANDALONE")

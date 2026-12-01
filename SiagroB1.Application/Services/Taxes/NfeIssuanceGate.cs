@@ -11,7 +11,8 @@ namespace SiagroB1.Application.Services.Taxes;
 /// Responde "esta filial/documento emite NF-e pelo fluxo do Siagro?", valendo nos dois modos. É uma
 /// pergunta diferente da do <see cref="TaxCalculationGate"/> ("o Siagro calcula os tributos?"), que
 /// continua só STANDALONE. Em SAPB1 a emissão exige também a sequência de NF e o depósito do SAP na
-/// filial, e só vale para a empresa padrão do deploy (a conexão com o SAP é por deploy, não por empresa).
+/// filial, e só vale para a empresa padrão do deploy (a conexão com o SAP é por deploy, não por empresa). Por
+/// documento, em SAPB1: documento de carga, NF-e, Normal — ou a devolução marcada para nota.
 /// </summary>
 public class NfeIssuanceGate(IUnitOfWork db, IConfiguration configuration, ICompanyContext company, ICompanyCatalog catalog)
 {
@@ -45,7 +46,10 @@ public class NfeIssuanceGate(IUnitOfWork db, IConfiguration configuration, IComp
         if (!IsSapB1)
             return true;
 
-        return shipmentLoadKey != null && type == SalesInvoiceType.Normal && !isNfeReturn && kind == TaxDocumentKind.Nfe;
+        // A devolução marcada para nota (GAC-1226 fatia 2) também entra: a marca só nasce quando a origem foi emitida
+        // pelo Siagro no SAP, e quem confere isso na criação é o RefusalTaxDocumentRule. A devolução sem marca, não.
+        return shipmentLoadKey != null && kind == TaxDocumentKind.Nfe &&
+               (isNfeReturn ? type == SalesInvoiceType.Return : type == SalesInvoiceType.Normal);
     }
 
     public Task<bool> IsActiveForDocumentAsync(SalesInvoice invoice) =>
