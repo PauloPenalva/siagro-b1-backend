@@ -14,8 +14,9 @@ namespace SiagroB1.Application.Services.Nfe;
 
 /// <summary>
 /// "Transmitir NF-e" do documento de saída (spec 2026-10-02 §9.2; spec 2026-10-06). O documento Normal é transmitido
-/// já Confirmado e com tipo NF-e; a devolução própria e o complemento de ICMS (spec 2026-10-18 S7) continuam Pendentes —
-/// neles, emitir é o que confirma.
+/// já Confirmado e com tipo NF-e; o complemento de ICMS (spec 2026-10-18 S7) continua Pendente — nele, emitir é o que
+/// confirma. A devolução própria (GAC-1226, spec 2026-11-30 §6.3/§6.4) é transmitida Confirmada (a autorização só grava
+/// a NF-e) ou, a de antes da mudança, ainda Pendente (a autorização a confirma, como sempre).
 /// Ordem que não pode mudar: reservar o número e SALVAR; assinar e validar; gravar "Em processamento" + XML assinado e
 /// SALVAR; só então enviar.
 /// </summary>
@@ -57,7 +58,31 @@ public class SalesInvoicesNfeIssueService(
     protected override InvoiceStatus RequiredStatus(SalesInvoice invoice) =>
         IssuedPending(invoice) ? InvoiceStatus.Pending : InvoiceStatus.Confirmed;
 
-    /// <summary>Devolução própria e complemento de ICMS: emitidos Pendentes; o resultado autorizado os confirma.</summary>
+    /// <summary>
+    /// Devolução própria: Confirmada (a confirmação já movimentou o saldo; o resultado autorizado não confirma de novo —
+    /// <see cref="NfeResultHandlerBase{TDocument}"/> só confirma documento Pendente) ou Pendente (a autorização confirma).
+    /// </summary>
+    protected override void EnsureIssuableStatus(SalesInvoice invoice)
+    {
+        if (!invoice.IsNfeReturn)
+        {
+            base.EnsureIssuableStatus(invoice);
+            return;
+        }
+
+        if (invoice.InvoiceStatus is not (InvoiceStatus.Pending or InvoiceStatus.Confirmed))
+            throw new DefaultException("Só devolução Pendente ou Confirmada pode ter a NF-e transmitida.");
+    }
+
+    /// <summary>
+    /// A devolução própria Confirmada transmite com a data de HOJE no dhEmi (spec 2026-11-30 §6.6), mesmo confirmada
+    /// em outro dia: a data do documento não é reescrita e os impostos dela são os da data da VENDA (IBS/CBS pela data
+    /// da origem), que não muda. A Pendente segue a regra de sempre, porque é a autorização que a confirma.
+    /// </summary>
+    protected override bool RequiresTodayDocumentDate(SalesInvoice invoice) =>
+        !(invoice.IsNfeReturn && invoice.InvoiceStatus == InvoiceStatus.Confirmed);
+
+    /// <summary>Devolução própria Pendente (a de antes da mudança) e complemento de ICMS: o resultado autorizado os confirma.</summary>
     private static bool IssuedPending(SalesInvoice invoice) =>
         invoice.IsNfeReturn || SalesInvoicesTaxApplyService.IsIcmsComplement(invoice);
 

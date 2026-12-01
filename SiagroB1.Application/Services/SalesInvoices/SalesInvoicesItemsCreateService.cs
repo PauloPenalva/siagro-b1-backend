@@ -44,7 +44,8 @@ public class SalesInvoicesItemsCreateService(
 
             SalesInvoiceNfeLock.EnsureLinesChangeable(invoice.NfeStatus, SalesInvoiceNfeLock.IsConfirmedFrozen(
                 invoice.InvoiceStatus, invoice.InvoiceType, await taxApply.IsNfeFlowActiveAsync(
-                    invoice.BranchCode, invoice.ShipmentLoadKey, invoice.InvoiceType, invoice.TaxDocumentKind, invoice.IsNfeReturn)),
+                    invoice.BranchCode, invoice.ShipmentLoadKey, invoice.InvoiceType, invoice.TaxDocumentKind, invoice.IsNfeReturn),
+                invoice.IsNfeReturn),
                 sapLinked: invoice.IsSapLinked);
 
             // Linha que movimenta o estoque fiscal num documento que já conta: mês fechado recusa.

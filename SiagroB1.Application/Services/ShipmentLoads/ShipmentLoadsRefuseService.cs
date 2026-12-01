@@ -259,7 +259,7 @@ public class ShipmentLoadsRefuseService(
 
     /// <summary>
     /// Cria a devolução marcada para nota, liga-a à recusa e a CONFIRMA antes da nota
-    /// (<see cref="SalesInvoicesConfirmService.ExecuteBeforeTaxDocumentAsync"/>), tudo diferido. Em SAPB1 ela confirma,
+    /// (<see cref="SalesInvoicesConfirmService.ExecuteAsync"/>), tudo diferido. Em SAPB1 ela confirma,
     /// por enquanto, sem esboço no SAP (o esboço na confirmação vem numa etapa seguinte da fatia 2).
     /// </summary>
     private async Task<SalesInvoice> ReturnTrackedAsync(SalesInvoice returnInvoice, ShipmentLoadRefusal refusal, string userName)
@@ -272,7 +272,7 @@ public class ShipmentLoadsRefuseService(
         // A nota precisa EXISTIR no banco antes do confirm: ele a busca por chave.
         await db.SaveChangesAsync();
 
-        await confirmService.ExecuteBeforeTaxDocumentAsync(returnInvoice.Key, userName, CommitMode.Deferred);
+        await confirmService.ExecuteAsync(returnInvoice.Key, userName, CommitMode.Deferred);
 
         await db.SaveChangesAsync();
 

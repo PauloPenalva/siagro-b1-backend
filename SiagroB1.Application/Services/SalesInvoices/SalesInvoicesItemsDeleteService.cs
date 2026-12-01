@@ -63,7 +63,8 @@ public class SalesInvoicesItemsDeleteService(
                 stored?.NfeStatus ?? NfeStatus.None,
                 stored is not null && SalesInvoiceNfeLock.IsConfirmedFrozen(
                     stored.InvoiceStatus, stored.InvoiceType, await taxApply.IsNfeFlowActiveAsync(
-                        stored.BranchCode, stored.ShipmentLoadKey, stored.InvoiceType, stored.TaxDocumentKind, stored.IsNfeReturn)),
+                        stored.BranchCode, stored.ShipmentLoadKey, stored.InvoiceType, stored.TaxDocumentKind, stored.IsNfeReturn),
+                    stored.IsNfeReturn),
                 sapLinked: stored?.SapDocEntry is not null);
 
             // GAC-1171: a FK de SHIPMENT_LOAD_DISCHARGE_ITEMS (o rateio do ticket) para a linha da

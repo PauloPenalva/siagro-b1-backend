@@ -52,7 +52,8 @@ public class SalesInvoicesUpdateService(
                     (Guid?)original[nameof(SalesInvoice.ShipmentLoadKey)],
                     (SalesInvoiceType)original[nameof(SalesInvoice.InvoiceType)]!,
                     (TaxDocumentKind)original[nameof(SalesInvoice.TaxDocumentKind)]!,
-                    (bool)original[nameof(SalesInvoice.IsNfeReturn)]!));
+                    (bool)original[nameof(SalesInvoice.IsNfeReturn)]!),
+                (bool)original[nameof(SalesInvoice.IsNfeReturn)]!);
 
             // Documento que conta no estoque fiscal: trocar data/filial tira a saída de um mês e põe em outro — os dois
             // precisam estar abertos (pelo gravado: no PATCH a instância já chega mutada).

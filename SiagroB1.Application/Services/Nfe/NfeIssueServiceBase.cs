@@ -206,6 +206,25 @@ public abstract class NfeIssueServiceBase<TDocument>(
     /// </summary>
     protected virtual InvoiceStatus RequiredStatus(TDocument document) => InvoiceStatus.Pending;
 
+    /// <summary>
+    /// Recusa (<see cref="DefaultException"/>) a situação do documento que não se emite. Padrão: só a de
+    /// <see cref="RequiredStatus"/>.
+    /// </summary>
+    protected virtual void EnsureIssuableStatus(TDocument document)
+    {
+        var requiredStatus = RequiredStatus(document);
+        if (document.InvoiceStatus != requiredStatus)
+            throw new DefaultException(requiredStatus == InvoiceStatus.Confirmed
+                ? "Só documento Confirmado pode ter a NF-e transmitida: confirme o documento antes."
+                : "Só documento Pendente pode ser emitido.");
+    }
+
+    /// <summary>
+    /// Se a data do documento precisa ser a de hoje para emitir. Padrão: sempre — a NF-e leva a data de hoje (dhEmi) e
+    /// os impostos do documento são os da data dele.
+    /// </summary>
+    protected virtual bool RequiresTodayDocumentDate(TDocument document) => true;
+
     /// <summary>O que o operador faz para corrigir a data do documento; vai na recusa da data.</summary>
     protected virtual string DateFixHint(TDocument document) => "altere a data e salve (os impostos são recalculados).";
 
@@ -216,11 +235,7 @@ public abstract class NfeIssueServiceBase<TDocument>(
 
         EnsureIssuableType(invoice);
 
-        var requiredStatus = RequiredStatus(invoice);
-        if (invoice.InvoiceStatus != requiredStatus)
-            throw new DefaultException(requiredStatus == InvoiceStatus.Confirmed
-                ? "Só documento Confirmado pode ter a NF-e transmitida: confirme o documento antes."
-                : "Só documento Pendente pode ser emitido.");
+        EnsureIssuableStatus(invoice);
 
         switch (invoice.NfeStatus)
         {
@@ -237,17 +252,20 @@ public abstract class NfeIssueServiceBase<TDocument>(
         // A NF-e leva a data de HOJE (dhEmi); o documento de outro dia teria data e impostos
         // (vigência do IBS/CBS) descolados da nota. Antes de reservar o número. Os dois lados em
         // Brasília: o documento das 22h de Brasília fica gravado no dia seguinte num servidor em UTC.
-        var brasilia = NfeIssueInputAssembler.BrasiliaZone;
-        var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(_now(), brasilia).DateTime);
-        DateOnly? invoiceDay = DocumentDate(invoice) is { } stored
-            ? DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(
-                DateTime.SpecifyKind(stored, DateTimeKind.Unspecified), _storageZone, brasilia))
-            : null;
+        if (RequiresTodayDocumentDate(invoice))
+        {
+            var brasilia = NfeIssueInputAssembler.BrasiliaZone;
+            var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(_now(), brasilia).DateTime);
+            DateOnly? invoiceDay = DocumentDate(invoice) is { } stored
+                ? DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(
+                    DateTime.SpecifyKind(stored, DateTimeKind.Unspecified), _storageZone, brasilia))
+                : null;
 
-        if (invoiceDay != today)
-            throw new DefaultException(
-                $"A data do documento ({invoiceDay:dd/MM/yyyy}) precisa ser a de hoje para emitir a NF-e: " +
-                DateFixHint(invoice));
+            if (invoiceDay != today)
+                throw new DefaultException(
+                    $"A data do documento ({invoiceDay:dd/MM/yyyy}) precisa ser a de hoje para emitir a NF-e: " +
+                    DateFixHint(invoice));
+        }
 
         var lines = Lines(invoice);
         if (lines.Count == 0)

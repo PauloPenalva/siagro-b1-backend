@@ -121,12 +121,16 @@ public static class SalesInvoiceNfeLock
     /// <summary>
     /// Confirmar e depois transmitir (spec 2026-10-06): com a regra da NF-e ativa, o documento Normal GRAVADO como
     /// Confirmado já baixou o contrato e é dele que a NF-e sai — até a transmissão, o que vai para o XML só muda
-    /// estornando a confirmação. A devolução própria fica Pendente até autorizar, então nunca cai aqui.
+    /// estornando a confirmação. A devolução marcada para nota (GAC-1226, <paramref name="storedNfeReturn"/>) também:
+    /// confirmada, ela já movimentou carga, contrato e a quantidade devolvida da venda, e a nota sai dela depois — editar
+    /// descasaria os saldos. A devolução sem marca segue editável como sempre.
     /// <paramref name="gateActive"/> é a regra da filial gravada: false na MH Agro e, em SAPB1, nas filiais desligadas do
     /// envio da nota ao SAP (GAC-1226 parte B), que seguem editando o confirmado como antes; true nas filiais ligadas.
     /// </summary>
-    public static bool IsConfirmedFrozen(InvoiceStatus? storedStatus, SalesInvoiceType storedType, bool gateActive) =>
-        gateActive && storedStatus == InvoiceStatus.Confirmed && storedType == SalesInvoiceType.Normal;
+    public static bool IsConfirmedFrozen(
+        InvoiceStatus? storedStatus, SalesInvoiceType storedType, bool gateActive, bool storedNfeReturn) =>
+        gateActive && storedStatus == InvoiceStatus.Confirmed &&
+        (storedType == SalesInvoiceType.Normal || (storedType == SalesInvoiceType.Return && storedNfeReturn));
 
     /// <summary>Chamado DEPOIS do SetValues: compara o gravado com o que chegou.</summary>
     /// <param name="confirmedFrozen">Ver <see cref="IsConfirmedFrozen"/>.</param>

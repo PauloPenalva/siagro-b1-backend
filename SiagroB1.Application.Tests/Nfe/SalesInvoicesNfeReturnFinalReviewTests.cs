@@ -137,30 +137,68 @@ public class SalesInvoicesNfeReturnFinalReviewTests
         await AssertSaleDeliveryUntouchedAsync(s, InvoiceStatus.Confirmed);
     }
 
-    [Fact]
-    public async Task B2_reverse_confirm_of_an_own_return_is_refused_and_touches_no_romaneio()
+    /// <summary>Romaneio solto do mesmo cliente e produto: o ramo legado do estorno o sequestraria para a venda.</summary>
+    private static async Task<StorageTransaction> AddOrphanShipmentAsync(NfeReturnScenario s)
     {
-        var s = await NfeReturnTestSeed.SeedAsync();
-        var created = await NfeReturnTestSeed.CreateReturnAsync(s, 10000m);
-        var context = s.Sale.Db.Context;
-        (await context.SalesInvoices.SingleAsync(i => i.Key == created.Key)).InvoiceStatus = InvoiceStatus.Confirmed;
         var orphan = new StorageTransaction
         {
             Key = Guid.NewGuid(), CardCode = NfeTestSeed.CardCode, ItemCode = "SOJA", UnitOfMeasureCode = "KG",
             WarehouseCode = "01", TransactionType = StorageTransactionType.SalesShipment,
             TransactionStatus = StorageTransactionsStatus.Confirmed, NetWeight = 10000m, GrossWeight = 10000m,
         };
-        context.StorageTransactions.Add(orphan);
+        s.Sale.Db.Context.StorageTransactions.Add(orphan);
         await s.Sale.Db.SaveChangesAsync();
+        return orphan;
+    }
+
+    private static async Task AssertOrphanUntouchedAsync(NfeReturnScenario s, Guid orphanKey)
+    {
+        var saved = await s.Sale.Db.Context.StorageTransactions.AsNoTracking().SingleAsync(t => t.Key == orphanKey);
+        Assert.Null(saved.SalesInvoiceKey);
+        Assert.Equal(StorageTransactionsStatus.Confirmed, saved.TransactionStatus);
+    }
+
+    /// <summary>
+    /// GAC-1226 fatia 3: a devolução própria confirma antes da NF-e, e com a nota pendente o estorno segue as regras da
+    /// devolução (volta a Pendente e desfaz a quantidade devolvida). Ela não tem romaneio: nenhum romaneio é tocado.
+    /// </summary>
+    [Fact]
+    public async Task B2_reverse_confirm_of_an_own_return_with_the_note_pending_touches_no_romaneio()
+    {
+        var s = await NfeReturnTestSeed.SeedAsync();
+        var created = await NfeReturnTestSeed.CreateReturnAsync(s, 10000m);
+        await NfeLoadRefusalTestSeed.ConfirmService(s.Sale.Db).ExecuteAsync(created.Key, "tester");
+        var orphan = await AddOrphanShipmentAsync(s);
+
+        await ReverseConfirm(s.Sale.Db).ExecuteAsync(created.Key, "tester");
+
+        var context = s.Sale.Db.Context;
+        Assert.Equal(InvoiceStatus.Pending, (await context.SalesInvoices.AsNoTracking().SingleAsync(i => i.Key == created.Key)).InvoiceStatus);
+        Assert.Equal(0m, (await context.SalesInvoicesItems.AsNoTracking().SingleAsync(i => i.Key == s.SaleItemKey)).ReturnedQuantity);
+        await AssertOrphanUntouchedAsync(s, orphan.Key);
+    }
+
+    /// <summary>Devolução própria com a NF-e autorizada ou em processamento só sai pelo cancelamento da NF-e.</summary>
+    [Theory]
+    [InlineData(NfeStatus.Authorized)]
+    [InlineData(NfeStatus.Processing)]
+    public async Task B2_reverse_confirm_of_an_own_return_with_an_emitted_nfe_is_refused_and_touches_no_romaneio(NfeStatus nfe)
+    {
+        var s = await NfeReturnTestSeed.SeedAsync();
+        var created = await NfeReturnTestSeed.CreateReturnAsync(s, 10000m);
+        var context = s.Sale.Db.Context;
+        var stored = await context.SalesInvoices.SingleAsync(i => i.Key == created.Key);
+        stored.InvoiceStatus = InvoiceStatus.Confirmed;
+        stored.NfeStatus = nfe;
+        var orphan = await AddOrphanShipmentAsync(s);
 
         var ex = await Assert.ThrowsAsync<DefaultException>(() => ReverseConfirm(s.Sale.Db).ExecuteAsync(created.Key, "tester"));
 
         Assert.Equal(
             "A devolução com NF-e não pode ser estornada: ela só sai pelo cancelamento da NF-e (botão Cancelar do documento).",
             ex.Message);
-        var saved = await context.StorageTransactions.AsNoTracking().SingleAsync(t => t.Key == orphan.Key);
-        Assert.Null(saved.SalesInvoiceKey);
-        Assert.Equal(StorageTransactionsStatus.Confirmed, saved.TransactionStatus);
+        Assert.Equal(InvoiceStatus.Confirmed, (await context.SalesInvoices.AsNoTracking().SingleAsync(i => i.Key == created.Key)).InvoiceStatus);
+        await AssertOrphanUntouchedAsync(s, orphan.Key);
     }
 
     [Fact]

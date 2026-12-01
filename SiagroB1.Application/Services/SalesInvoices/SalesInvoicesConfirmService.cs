@@ -4,6 +4,7 @@ using SiagroB1.Application.Services.StorageCustody;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
 using SiagroB1.Application.Services.Financials;
+using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.SalesContracts;
 using SiagroB1.Application.Services.SalesShipmentReleases;
 using SiagroB1.Application.Services.ShipmentLoads;
@@ -115,31 +116,18 @@ public class SalesInvoicesConfirmService(
     /// no destino armazém creditaria o grão duas vezes.
     /// </para>
     /// </param>
-    public virtual Task ExecuteAsync(
+    /// <remarks>
+    /// GAC-1226 (spec 2026-11-30 §6.3): a devolução marcada para nota (<c>IsNfeReturn</c>) também confirma por aqui,
+    /// ANTES da nota — é a confirmação que movimenta carga, contrato, armazém e a quantidade devolvida da venda; a
+    /// nota (emitida ou informada) vem depois e não movimenta de novo. O Confirmar da tela, a recusa de carga e o
+    /// retorno autorizado da SEFAZ da devolução ainda Pendente usam esta mesma entrada.
+    /// </remarks>
+    public virtual async Task ExecuteAsync(
         Guid key,
         string userName,
         CommitMode commitMode = CommitMode.Auto,
         IReadOnlyDictionary<Guid, StorageTransactionsStatus>? shipmentOutcomes = null,
-        bool enforceAccountingAssignment = false) =>
-        ConfirmAsync(key, userName, commitMode, shipmentOutcomes, enforceAccountingAssignment, taxDocumentLater: false);
-
-    /// <summary>
-    /// GAC-1226 fatia 2 (spec 2026-11-30 §6.2): confirma a devolução marcada para nota (<c>IsNfeReturn</c>) ANTES da
-    /// nota — é a confirmação que movimenta carga, contrato e armazém, e a nota (emitida ou informada) vem depois, sem
-    /// movimentar de novo. Hoje só a recusa de carga chama, dentro da transação dela. O <see cref="ExecuteAsync"/> de
-    /// sempre continua exigindo a NF-e autorizada da devolução própria na filial que emite.
-    /// </summary>
-    public Task ExecuteBeforeTaxDocumentAsync(Guid key, string userName, CommitMode commitMode = CommitMode.Auto) =>
-        ConfirmAsync(key, userName, commitMode, shipmentOutcomes: null, enforceAccountingAssignment: false,
-            taxDocumentLater: true);
-
-    private async Task ConfirmAsync(
-        Guid key,
-        string userName,
-        CommitMode commitMode,
-        IReadOnlyDictionary<Guid, StorageTransactionsStatus>? shipmentOutcomes,
-        bool enforceAccountingAssignment,
-        bool taxDocumentLater)
+        bool enforceAccountingAssignment = false)
     {
         var invoice = await db.Context.SalesInvoices
             .Include(x => x.SalesTransactions)
@@ -184,17 +172,16 @@ public class SalesInvoicesConfirmService(
         if (!icmsComplement)
             await StorageCustodyGuard.EnsureSalesAsync(db.Context, invoice, invoice.Items.ToList());
 
-        // NF-e STANDALONE: na filial com a regra ativa, a devolução própria só confirma com a NF-e autorizada — é a
-        // emissão que chama esta confirmação. O documento Normal confirma aqui e transmite a NF-e depois (spec
-        // 2026-10-06 D1); as demais devoluções seguem como sempre. Sem o gate (os testes antigos constroem o serviço
-        // sem ele) a regra fica inativa. A confirmação antes da nota (ExecuteBeforeTaxDocumentAsync) não passa por aqui.
-        if (gate is not null &&
-            invoice.IsNfeReturn &&
-            !taxDocumentLater &&
-            invoice.NfeStatus != NfeStatus.Authorized &&
-            await gate.IsActiveAsync(invoice.BranchCode))
+        // Devolução marcada para nota (GAC-1226): confirma antes da NF-e, como o documento Normal (spec 2026-10-06 D1).
+        // Com a NF-e na SEFAZ é o retorno dela que confirma — confirmar à mão no meio confirmaria duas vezes; com a NF-e
+        // denegada ou cancelada a nota não sai mais e confirmar devolveria saldo por ela.
+        if (invoice.IsNfeReturn)
         {
-            throw new DefaultException("Na filial que emite NF-e pelo Siagro, confirme emitindo a NF-e.");
+            if (invoice.NfeStatus == NfeStatus.Processing)
+                throw new DefaultException(NfeLockRules.ProcessingMessage);
+
+            if (invoice.NfeStatus is NfeStatus.Denied or NfeStatus.Cancelled)
+                throw new DefaultException("A NF-e deste documento foi denegada ou cancelada: cancele o documento.");
         }
 
         // Complemento de ICMS (spec 2026-10-18 S7): como a devolução própria, só confirma pela NF-e autorizada — o
