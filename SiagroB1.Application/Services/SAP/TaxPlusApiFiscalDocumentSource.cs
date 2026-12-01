@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging;
+using SiagroB1.Domain.Dtos.Sap;
 using SiagroB1.Domain.Interfaces;
 
 namespace SiagroB1.Application.Services.SAP;
@@ -34,6 +35,20 @@ public class TaxPlusApiFiscalDocumentSource(ITaxPlusApiClient api, TaxPlusBatchR
         var result = new Dictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>();
         await foreach (var (docEntry, resolved) in ResolveAllAsync(invoices, ct))
             result[docEntry] = [Map(resolved.Document)];
+        return result;
+    }
+
+    /// <summary>
+    /// Notas de crédito das devoluções (ORIN, GAC-1226 fatia 2): lote de tipo 14 (<c>&lt;entidade&gt;14&lt;DocEntry&gt;</c>),
+    /// confirmado com cliente e número do ORIN. Mesmas regras da nota de saída: uma chamada por nota, o disjuntor das
+    /// falhas transitórias, mais de uma entidade confirmando = sem informação.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<int, SapFiscalDocumentInfo>> GetForCreditMemosAsync(
+        IReadOnlyCollection<SapInvoiceRef> creditMemos, CancellationToken ct = default)
+    {
+        var result = new Dictionary<int, SapFiscalDocumentInfo>();
+        await foreach (var (docEntry, resolved) in ResolveAllAsync(creditMemos, ct, SapMarketingDocument.CreditMemo))
+            result[docEntry] = Map(resolved.Document);
         return result;
     }
 
@@ -89,9 +104,10 @@ public class TaxPlusApiFiscalDocumentSource(ITaxPlusApiClient api, TaxPlusBatchR
     /// nota não encontrada) zera a contagem; falha não transitória (recusa) não conta.
     /// </summary>
     private async IAsyncEnumerable<(int DocEntry, (string BatchId, TaxPlusDocument Document) Resolved)> ResolveAllAsync(
-        IReadOnlyCollection<SapInvoiceRef> invoices, [EnumeratorCancellation] CancellationToken ct)
+        IReadOnlyCollection<SapInvoiceRef> invoices, [EnumeratorCancellation] CancellationToken ct,
+        SapMarketingDocument document = SapMarketingDocument.Invoice)
     {
-        var built = (await probes.BuildAsync(invoices, ct)).Values.ToList();
+        var built = (await probes.BuildAsync(invoices, document, ct)).Values.ToList();
         var transientInARow = 0;
         for (var i = 0; i < built.Count; i++)
         {

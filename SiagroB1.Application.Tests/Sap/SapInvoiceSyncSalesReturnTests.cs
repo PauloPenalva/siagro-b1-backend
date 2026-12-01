@@ -444,6 +444,141 @@ public sealed class SapInvoiceSyncSalesReturnTests : IDisposable
         Assert.False(saved.TaxDocumentIssuedByThirdParty);
     }
 
+    // ---------------------------------------------------------------- 2b: situação da NF-e da nota de crédito própria
+
+    private const string CreditMemoKey = "35261111735975000265550010001982401540468919"; // NF 198240 série 1
+    private const string Protocol = "135260000123456";
+
+    /// <summary>Devolução já com a nota de crédito própria adotada (Transmitir): NF 198240 série 1, aguardando o add-on.</summary>
+    private async Task LinkOwnCreditMemoAsync(Guid key, NfeStatus nfeStatus = NfeStatus.Processing,
+        DateTime? authorizedAt = null, string? pending = null)
+    {
+        _sap.ConvertedDrafts.Add(BasedDraftEntry);
+        await SapDraftKeyTestSupport.AddCreditMemoAsync(_sapErp, CreditMemoEntry, BasedDraftEntry, 1, Returned * Price,
+            serial: 198240);
+        await UpdateReturnAsync(key, r =>
+        {
+            // BPLId do SAP é o Branch.Code em texto: o cenário usa "01", a nota de crédito "1".
+            r.BranchCode = "1";
+            r.SapDocEntry = CreditMemoEntry;
+            r.SapDocNum = 7002;
+            r.TaxDocumentNumber = "000198240";
+            r.TaxDocumentSeries = "001";
+            r.NfeStatus = nfeStatus;
+            if (nfeStatus == NfeStatus.Authorized)
+            {
+                r.ChaveNFe = CreditMemoKey;
+                r.NfeAuthorizedAt = authorizedAt;
+            }
+
+            r.SapCancelPending = pending is not null;
+            r.SapCancelPendingReason = pending;
+        });
+    }
+
+    [Fact]
+    public async Task Authorized_credit_memo_stores_the_nfe_without_confirming_again_or_moving_balances()
+    {
+        var ret = await RefusedReturnAsync();
+        await LinkOwnCreditMemoAsync(ret.Key);
+        var before = await SnapshotAsync();
+        var authorizedAt = new DateTime(2026, 10, 5, 9, 30, 0);
+        var fiscal = new CountingFiscal();
+        fiscal.CreditMemos[CreditMemoEntry] = new SapFiscalDocumentInfo(CreditMemoEntry, CreditMemoKey, true, false, Protocol,
+            AuthorizedAt: authorizedAt, CompanyScoped: true);
+        // Uma nota de SAÍDA com o mesmo DocEntry, autorizada, nunca vale para a devolução.
+        fiscal.Invoices[CreditMemoEntry] = new SapFiscalDocumentInfo(CreditMemoEntry, "1".PadLeft(44, '9'), true, false, "999");
+
+        await Sync(fiscal).ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReturnAsync(ret.Key);
+        Assert.Equal(NfeStatus.Authorized, saved.NfeStatus);
+        Assert.Equal(CreditMemoKey, saved.ChaveNFe);
+        Assert.Equal(Protocol, saved.NfeProtocol);
+        Assert.Equal(authorizedAt, saved.NfeAuthorizedAt);
+        Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
+        Assert.Equal([CreditMemoEntry], fiscal.AskedCreditMemos);
+        Assert.Empty(fiscal.AskedInvoices);
+        Assert.Equal(before, await SnapshotAsync());
+    }
+
+    [Fact]
+    public async Task Rejected_credit_memo_keeps_the_return_confirmed_with_the_note_pending_and_the_reason()
+    {
+        var ret = await RefusedReturnAsync();
+        await LinkOwnCreditMemoAsync(ret.Key);
+        var before = await SnapshotAsync();
+        const string reason = "Cód. 267 - Rejeição: Chave de Acesso referenciada inexistente [nRef: 1]";
+        var fiscal = new CountingFiscal();
+        fiscal.CreditMemos[CreditMemoEntry] = new SapFiscalDocumentInfo(CreditMemoEntry, CreditMemoKey, false, false, null,
+            Rejected: true, StatusReason: reason, CompanyScoped: true);
+
+        await Sync(fiscal).ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReturnAsync(ret.Key);
+        Assert.Equal(NfeStatus.Rejected, saved.NfeStatus);
+        Assert.Equal(reason, saved.NfeStatusReason);
+        Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
+        Assert.True(SalesReturnTaxDocument.IsPending(saved));
+        Assert.Equal(before, await SnapshotAsync());
+    }
+
+    [Fact]
+    public async Task Credit_memo_cancelled_only_in_the_addon_flags_the_pendency_and_cancels_nothing()
+    {
+        var ret = await RefusedReturnAsync();
+        await LinkOwnCreditMemoAsync(ret.Key, NfeStatus.Authorized, new DateTime(2026, 10, 4));
+        var before = await SnapshotAsync();
+        var fiscal = new CountingFiscal();
+        fiscal.CreditMemos[CreditMemoEntry] = new SapFiscalDocumentInfo(CreditMemoEntry, CreditMemoKey, false, true, Protocol,
+            CompanyScoped: true);
+
+        await Sync(fiscal).ExecuteAsync(CancellationToken.None);
+
+        var saved = await ReturnAsync(ret.Key);
+        Assert.Equal(SapInvoiceSyncService.InvOneOnlyCancelledMessage, saved.SapCancelPendingReason);
+        Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
+        Assert.Equal(NfeStatus.Authorized, saved.NfeStatus);
+        Assert.Equal(before, await SnapshotAsync());
+    }
+
+    [Fact]
+    public async Task Per_document_source_skips_a_credit_memo_authorized_beyond_the_window_and_keeps_its_pendency()
+    {
+        var ret = await RefusedReturnAsync();
+        // Autorizada há 10 dias (janela de 7), com a pendência "cancelada só no add-on" de antes.
+        await LinkOwnCreditMemoAsync(ret.Key, NfeStatus.Authorized, new DateTime(2026, 9, 25),
+            SapInvoiceSyncService.InvOneOnlyCancelledMessage);
+        var fiscal = new CountingFiscal(perDocument: true);
+        fiscal.CreditMemos[CreditMemoEntry] = new SapFiscalDocumentInfo(CreditMemoEntry, CreditMemoKey, true, false, Protocol,
+            CompanyScoped: true);
+
+        await Sync(fiscal).ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal(0, fiscal.Calls);
+        // Não perguntada ≠ "o add-on deixou de indicar cancelada": a pendência fica.
+        Assert.Equal(SapInvoiceSyncService.InvOneOnlyCancelledMessage, (await ReturnAsync(ret.Key)).SapCancelPendingReason);
+
+        // O "Atualizar situação" pergunta sem a janela; respondida sem cancelamento, a pendência sai.
+        await Sync(fiscal).RefreshOneAsync(ret.Key);
+
+        Assert.Equal([CreditMemoEntry], fiscal.AskedCreditMemos);
+        Assert.False((await ReturnAsync(ret.Key)).SapCancelPending);
+    }
+
+    [Fact]
+    public async Task Per_document_source_asks_a_credit_memo_still_waiting_for_the_addon()
+    {
+        var ret = await RefusedReturnAsync();
+        await LinkOwnCreditMemoAsync(ret.Key);
+        var fiscal = new CountingFiscal(perDocument: true);
+
+        await Sync(fiscal).ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal([CreditMemoEntry], fiscal.AskedCreditMemos);
+        Assert.Empty(fiscal.AskedInvoices);
+    }
+
     // ---------------------------------------------------------------- "Atualizar situação"
 
     [Fact]

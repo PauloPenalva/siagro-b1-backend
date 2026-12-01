@@ -1,5 +1,6 @@
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Tests.Support;
+using SiagroB1.Domain.Dtos.Sap;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Entities.SAP;
 using SiagroB1.Domain.Interfaces;
@@ -51,5 +52,22 @@ public class TaxPlusInvoiceProbeBuilderTests
         var (builder, _, _) = Create();
 
         Assert.Empty(await builder.BuildAsync([]));
+    }
+
+    /// <summary>GAC-1226 fatia 2: a nota de crédito tem DocEntry próprio; os dados vêm do ORIN, nunca do OINV.</summary>
+    [Fact]
+    public async Task Build_for_a_credit_memo_reads_orin_and_never_the_oinv_with_the_same_doc_entry()
+    {
+        var (builder, sap, app) = Create();
+        sap.SapInvoices.Add(new SapInvoice { DocEntry = 18785, CardCode = "OUTRO", Serial = 1, BPLId = 7 });
+        sap.SapCreditMemos.Add(new SapCreditMemo { DocEntry = 18785, CardCode = "C004587", Serial = 198240, BPLId = 7 });
+        await sap.SaveChangesAsync();
+        app.Branchs.Add(new Branch { Code = "7", BranchName = "Pilar", TaxId = "11735975000265" });
+        await app.SaveChangesAsync();
+
+        var result = await builder.BuildAsync([new SapInvoiceRef(18785, 7)], SapMarketingDocument.CreditMemo);
+
+        Assert.Equal(new TaxPlusInvoiceProbe(18785, 7, "C004587", "198240", null, "11735975000265",
+            SapMarketingDocument.CreditMemo), Assert.Single(result).Value);
     }
 }

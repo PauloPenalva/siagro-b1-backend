@@ -478,6 +478,17 @@ public class SapInvoiceSyncService(
                 foreach (var (docEntry, rows) in found)
                     allInfos[new SapDocKey(SapMarketingDocument.Invoice, docEntry)] = rows;
             }
+
+            // Nota de crédito da NF-e própria da devolução: a fonte de nota de crédito (TaxPlus tipo 14, InvOne DocType
+            // 14), nunca a de nota de saída — o DocEntry de ORIN é outra sequência. A linha devolvida entra como a única
+            // linha da nota; a escolha pela chave (BelongsToDocument) continua valendo.
+            foreach (var chunk in sapRows.Where(r => Asked(r.Key, SapMarketingDocument.CreditMemo, true)).Chunk(ChunkSize))
+            {
+                var found = await fiscal.GetForCreditMemosAsync(
+                    chunk.Select(r => new SapInvoiceRef(r.Key.DocEntry, r.Value.BranchId)).ToList(), ct);
+                foreach (var (docEntry, info) in found)
+                    allInfos[new SapDocKey(SapMarketingDocument.CreditMemo, docEntry)] = [info];
+            }
         }
 
         return new SapRead(sapRows, infos, allInfos);
