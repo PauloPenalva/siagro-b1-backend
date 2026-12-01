@@ -24,6 +24,19 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
     /// <summary>Referência gravada no <c>Comments</c> do documento do SAP: 12 caracteres [0-9A-F], aleatórios.</summary>
     public static string NewReference() => Convert.ToHexString(RandomNumberGenerator.GetBytes(6));
 
+    /// <summary>Primeiro caractere da referência do esboço EXTERNO (fora de [0-9A-F]: nunca sai de <see cref="NewReference"/>).</summary>
+    private const char ExternalMarker = 'X';
+
+    /// <summary>
+    /// Referência do esboço externo da devolução (nota do CLIENTE, "Informar Nota Fiscal" em SAPB1): "X" + 11 caracteres
+    /// [0-9A-F]. A marca fica no próprio pedido, sem coluna nova: é por ela que o "Transmitir" recusa efetivar a nota do
+    /// cliente como NF-e própria e que o "Informar" reconhece o esboço deixado por uma tentativa anterior.
+    /// </summary>
+    public static string NewExternalReference() => ExternalMarker + NewReference()[..11];
+
+    public static bool IsExternalReference(string? reference) =>
+        reference is { Length: > 0 } && reference[0] == ExternalMarker;
+
     /// <summary>
     /// Tipo do pedido de um documento de saída: a devolução marcada para nota vira nota de crédito no SAP
     /// (<see cref="SapRequestDocumentType.SalesReturn"/>); o resto, nota de saída.

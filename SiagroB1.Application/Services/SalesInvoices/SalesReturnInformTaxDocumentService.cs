@@ -21,7 +21,8 @@ namespace SiagroB1.Application.Services.SalesInvoices;
 /// </remarks>
 public class SalesReturnInformTaxDocumentService(
     IUnitOfWork db, ISalesReturnErpTaxDocument erp, IBusinessPartnerService partners, TimeProvider? clock = null,
-    FiscalStockPeriodGuard? periodGuard = null, IAccountingPostingService? accounting = null)
+    FiscalStockPeriodGuard? periodGuard = null, IAccountingPostingService? accounting = null,
+    NfeNumberReservationService? emissionLock = null)
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
@@ -41,8 +42,17 @@ public class SalesReturnInformTaxDocumentService(
     public const string RemovalNotAllowedMessage = "A nota informada não pode ser removida: cancele a nota de crédito no SAP.";
     public const string NothingToRemoveMessage = "Esta devolução não tem nota informada.";
 
+    public const string LockUnavailableMessage = "Não foi possível obter a trava de emissão deste documento. Tente de novo.";
+
+    /// <remarks>
+    /// Tudo sob a trava de emissão do documento (a mesma do "Transmitir NF-e", <c>nfe:{Key}</c>), tomada ANTES de ler o
+    /// documento: a conferência "nota pendente, sem NF-e em processamento" e a gravação no ERP (em SAPB1, troca de esboço e
+    /// efetivação) nunca correm junto com uma transmissão do mesmo documento. Vale nos dois modos.
+    /// </remarks>
     public async Task<SalesInvoice> InformAsync(InformTaxDocumentRequest request, string userName)
     {
+        await using var _ = await AcquireEmissionLockAsync(request.SalesInvoiceKey);
+
         var invoice = await db.Context.SalesInvoices.FirstOrDefaultAsync(i => i.Key == request.SalesInvoiceKey)
             ?? throw new NotFoundException("Documento de saída não encontrado.");
 
@@ -88,6 +98,26 @@ public class SalesReturnInformTaxDocumentService(
         await db.SaveChangesAsync();
 
         return invoice;
+    }
+
+    /// <summary>Trava ocupada: a mensagem da própria trava ("em andamento"); falha ao abri-la: mensagem de negócio.</summary>
+    private async Task<IAsyncDisposable?> AcquireEmissionLockAsync(Guid key)
+    {
+        if (emissionLock is null)
+            return null;
+
+        try
+        {
+            return await emissionLock.AcquireEmissionLockAsync(key);
+        }
+        catch (DefaultException)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            throw new DefaultException(LockUnavailableMessage);
+        }
     }
 
     private Task<List<SalesInvoiceItem>> LinesAsync(SalesInvoice invoice) =>

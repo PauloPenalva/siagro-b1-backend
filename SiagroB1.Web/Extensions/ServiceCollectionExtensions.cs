@@ -80,6 +80,21 @@ public static class ServiceCollectionExtensions
         return services;
     }
     
+    /// <summary>
+    /// SAPB1 (GAC-1226 fatia 2): "Transmitir NF-e" efetiva o esboço no SAP, e o "Informar Nota Fiscal" da devolução lança a
+    /// nota do cliente como nota de crédito de sequência externa pelo MESMO núcleo de efetivação — por isso o serviço do
+    /// "Transmitir" também é registrado pela classe concreta (uma instância por escopo para as duas entradas).
+    /// </summary>
+    public static IServiceCollection AddSapSalesReturnTaxDocument(this IServiceCollection services)
+    {
+        services.AddScoped<Application.Services.SAP.SapSalesInvoiceIssueService>();
+        services.AddScoped<Application.Services.Nfe.ISalesInvoiceNfeIssuer>(sp =>
+            sp.GetRequiredService<Application.Services.SAP.SapSalesInvoiceIssueService>());
+        services.AddScoped<Application.Services.SalesInvoices.ISalesReturnErpTaxDocument,
+            Application.Services.SAP.SapSalesReturnTaxDocumentService>();
+        return services;
+    }
+
     public static IServiceCollection AddStandAloneServices(this IServiceCollection services)
     {
         services.AddScoped<IBusinessPartnerService, Application.Services.BusinessPartnerService>();
@@ -97,7 +112,6 @@ public static class ServiceCollectionExtensions
         services.AddScoped<Application.Services.SalesInvoices.ISalesInvoiceErpDraft, Application.Services.SalesInvoices.NullSalesInvoiceErpDraft>();
         // Sem ERP: a nota que o cliente emitiu para a devolução só fica no Siagro (GAC-1226 §6.4).
         services.AddScoped<Application.Services.SalesInvoices.ISalesReturnErpTaxDocument, Application.Services.SalesInvoices.NullSalesReturnErpTaxDocument>();
-        services.AddScoped<Application.Services.SalesInvoices.SalesReturnInformTaxDocumentService>();
         // "Transmitir NF-e": o Siagro assina e envia à SEFAZ (GAC-1226 parte B; em SAPB1, efetiva o esboço no SAP).
         services.AddScoped<Application.Services.Nfe.ISalesInvoiceNfeIssuer, Application.Services.Nfe.SefazSalesInvoiceNfeIssuer>();
         // "Cancelar NF-e": o Siagro envia o evento à SEFAZ (GAC-1226; em SAPB1, pelo TaxPlus — ver AddSapFiscalAddon).
@@ -108,6 +122,10 @@ public static class ServiceCollectionExtensions
     
     public static IServiceCollection AddApplicationServices(this IServiceCollection services)
     {
+        // "Informar Nota Fiscal" da devolução (GAC-1226 §6.4): nos dois modos; o registro no ERP (ISalesReturnErpTaxDocument)
+        // é do modo — nulo no STANDALONE, nota de crédito no SAP (AddSapSalesReturnTaxDocument).
+        services.AddScoped<Application.Services.SalesInvoices.SalesReturnInformTaxDocumentService>();
+
         // websocket da balança rodoviária
         // Janela de 3 s com no mínimo 5 amostras; sem leitura por 2 s a balança é dada como offline.
         services.AddSingleton(new LiveReadingStore(
