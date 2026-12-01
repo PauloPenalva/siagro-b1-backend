@@ -148,6 +148,17 @@ public class PurchaseInvoiceSapLockTests
         Assert.Equal(900m, patched.Quantity);
     }
 
+    /// <summary>P9: a linha nova perde o código de imposto do SAP pela classe da trava (o POST da linha a usa).</summary>
+    [Fact]
+    public void ResetSapLineFields_clears_the_line_tax_code()
+    {
+        var item = new PurchaseInvoiceItem { SapTaxCode = "X" };
+
+        PurchaseInvoiceSapLock.ResetSapLineFields(item);
+
+        Assert.Null(item.SapTaxCode);
+    }
+
     [Fact]
     public void ResetSapFields_clears_header_and_lines()
     {

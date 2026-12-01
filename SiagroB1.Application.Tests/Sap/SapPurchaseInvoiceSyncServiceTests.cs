@@ -980,6 +980,83 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
         Assert.Equal((0, 0, 0), Postings(s));
     }
 
+    // ---------- rodada de acabamento (P6, P7) ----------
+
+    private sealed class SapDatabaseDownException() : System.Data.Common.DbException("banco do SAP fora do ar");
+
+    /// <summary>
+    /// P6: o banco do SAP fora do ar no ramo B para os demais candidatos daquela rodada (um log só), como a Service Layer
+    /// fora do ar (K6). Os dois candidatos têm nota registrada no pedido de efetivação: sem a parada, os dois leriam OPCH.
+    /// </summary>
+    [Fact]
+    public async Task P6_sap_database_down_stops_the_pending_branch_for_the_round()
+    {
+        var s = await PendingAsync();
+        var h = new Harness(s);
+        await SeedPostedButNotSavedAsync(s, TimeSpan.FromMinutes(20));
+        var other = new PurchaseInvoice
+        {
+            Key = Guid.NewGuid(), BranchCode = "01", CardCode = PurchaseNfeTestSeed.Supplier, CardName = "PRODUTOR RURAL TESTE",
+            InvoiceNumber = "DE000125", IssuerType = DocumentIssuerType.ThirdParty, InvoiceType = PurchaseInvoiceType.Normal,
+            TaxDocumentKind = TaxDocumentKind.Nfe, InvoiceStatus = InvoiceStatus.Pending, TaxDocumentNumber = "992300",
+            TaxDocumentSeries = Series, ChaveNFe = SapPurchaseInvoiceTestData.Key(SupplierTaxId, Series, "992300"),
+            IssueDate = new DateTime(2026, 11, 28), PostingDate = new DateTime(2026, 11, 30),
+        };
+        var at = DateTime.Now.AddMinutes(-20);
+        s.Db.Context.PurchaseInvoices.Add(other);
+        s.Db.Context.SapDocumentRequests.AddRange(
+            new SapDocumentRequest
+            {
+                DocumentType = SapRequestDocumentType.PurchaseInvoice, DocumentKey = other.Key,
+                Operation = SapRequestOperation.CreateDraft, Reference = "0123456789AB", Status = SapRequestStatus.Succeeded,
+                SapDraftEntry = 131500, CreatedBy = "tester", CreatedAt = at, UpdatedAt = at,
+            },
+            new SapDocumentRequest
+            {
+                DocumentType = SapRequestDocumentType.PurchaseInvoice, DocumentKey = other.Key,
+                Operation = SapRequestOperation.ConvertDraft, Reference = "0123456789AB", Status = SapRequestStatus.Unknown,
+                SapDraftEntry = 131500, SapDocEntry = 139600, CreatedBy = "tester", CreatedAt = at.AddSeconds(1),
+                UpdatedAt = at.AddSeconds(1),
+            });
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+        h.Reader.FailWith = new SapDatabaseDownException();
+
+        await h.SyncAsync();
+
+        // Uma leitura só: a primeira falha do banco do SAP encerra o ramo B nesta rodada.
+        Assert.Equal(1, h.Reader.Reads);
+        Assert.Equal(InvoiceStatus.Pending, (await s.LoadAsync()).InvoiceStatus);
+        Assert.Equal((0, 0, 0), Postings(s));
+    }
+
+    /// <summary>
+    /// P7: o aviso "nota viva com a filial desligada" (K5) sai quando o usuário confirma o documento com a filial desligada
+    /// (confirmação sem lançamento no SAP). Só os dois campos do aviso; nada mais do SAP muda.
+    /// </summary>
+    [Fact]
+    public async Task P7_confirm_with_the_branch_switched_off_clears_the_live_note_warning()
+    {
+        var s = await PendingAsync();
+        await SeedPostedButNotSavedAsync(s, TimeSpan.FromMinutes(20));
+        var branch = await s.Db.Context.Branchs.SingleAsync(b => b.Code == "01");
+        branch.SapWarehouseCode = "";
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+        await new Harness(s).SyncAsync();
+        Assert.Equal(string.Format(SapPurchaseInvoiceSyncService.BranchOffWithLiveNoteMessage, DocNum),
+            (await s.LoadAsync()).SapPendingReason);
+        s.Db.Context.ChangeTracker.Clear();
+
+        await s.ConfirmAsync();
+
+        var saved = await s.LoadAsync();
+        Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
+        Assert.Equal(((string?)null, (DateTime?)null), (saved.SapPendingReason, saved.SapPendingAt));
+        Assert.Equal(((int?)null, (int?)null, (int?)null), (saved.SapDocEntry, saved.SapDocNum, saved.SapDraftEntry));
+        Assert.Equal((0, 0, 0), Postings(s));
+    }
+
     /// <summary>K7: no "Atualizar situação", a Service Layer fora do ar é "SAP indisponível".</summary>
     [Fact]
     public async Task K7_refresh_of_a_pending_document_with_the_service_layer_down_says_sap_unavailable()

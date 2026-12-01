@@ -24,8 +24,11 @@ public static class PurchaseInvoiceSapLock
     {
         ClearHeader(invoice);
         foreach (var item in invoice.Items)
-            item.SapTaxCode = null;
+            ResetSapLineFields(item);
     }
+
+    /// <summary>Linha nova (POST da linha): o código de imposto do SAP só é lido depois do lançamento, nunca vem do corpo.</summary>
+    public static void ResetSapLineFields(PurchaseInvoiceItem item) => item.SapTaxCode = null;
 
     /// <summary>PATCH/PUT: os cinco campos do cabeçalho voltam ao gravado.</summary>
     public static void RestoreSapFields(EntityEntry<PurchaseInvoice> entry) => NfeLockRules.Restore(entry, HeaderFields);

@@ -30,12 +30,12 @@ public sealed class SapDraftOrphanCleanerPurchaseInvoiceTests
     }
 
     private static SapDraftOrphanCleaner Cleaner(PurchaseInvoiceSapScenario s, bool withLock = true,
-        TimeSpan? shift = null)
+        TimeSpan? shift = null, bool withDraftKeyLookup = true)
     {
         s.Db.Context.ChangeTracker.Clear();
         return new SapDraftOrphanCleaner(s.Db.Context, s.Sap, s.Log, new ShiftedClock(shift ?? TimeSpan.Zero),
-            NullLogger<SapDraftOrphanCleaner>.Instance, s.Options, new SapInvoiceDraftKeyLookup(s.SapDb),
-            withLock ? s.Lock : null);
+            NullLogger<SapDraftOrphanCleaner>.Instance, s.Options,
+            withDraftKeyLookup ? new SapInvoiceDraftKeyLookup(s.SapDb) : null, withLock ? s.Lock : null);
     }
 
     private static async Task<SapDocumentRequest> AddCreateAsync(PurchaseInvoiceSapScenario s, Guid? documentKey = null,
@@ -383,6 +383,54 @@ public sealed class SapDraftOrphanCleanerPurchaseInvoiceTests
         Assert.Null(await s.Log.LastOpenCreateAsync(s.Key, SapRequestDocumentType.PurchaseInvoice));
         Assert.Equal(string.Empty, await s.Log.LastErrorAsync(s.Key, SapRequestDocumentType.PurchaseInvoice));
         Assert.Equal([DraftEntry], s.Sap.DeletedDrafts);
+    }
+
+    /// <summary>
+    /// P5: sem a leitura por draftKey (<c>SapInvoiceDraftKeyLookup</c> ausente), "nada pela referência" não prova que o
+    /// esboço não virou nota: o DeleteDraft Unknown não fecha e o ciclo fica para a sonda do Confirmar.
+    /// </summary>
+    [Fact]
+    public async Task P5_without_the_draft_key_lookup_the_unconfirmed_delete_stays_unknown()
+    {
+        var s = await PurchaseInvoiceSapScenario.CreateAsync();
+        await AddCreateAsync(s);
+        s.Sap.PurchaseInvoiceDraftByReference = Document(DraftEntry);
+        s.Sap.AfterDelete = () => s.Sap.FailFindPurchaseInvoiceWith = new TimeoutException("SAP lento");
+        await Cleaner(s).ExecuteAsync(CancellationToken.None);
+
+        s.Sap.AfterDelete = null;
+        s.Sap.FailFindPurchaseInvoiceWith = null;
+        s.Sap.PurchaseInvoiceDraftByReference = null;
+        await Cleaner(s, withDraftKeyLookup: false).ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal(SapRequestStatus.Unknown,
+            Assert.Single(await AllRequestsAsync(s), r => r.Operation == SapRequestOperation.DeleteDraft).Status);
+        Assert.NotNull(await s.Log.LastOpenCreateAsync(s.Key, SapRequestDocumentType.PurchaseInvoice));
+    }
+
+    /// <summary>
+    /// P5: nenhum esboço conhecido (criação sem resposta e a exclusão do ciclo sem esboço): não há o que conferir pelo
+    /// draftKey, então o DeleteDraft Unknown não fecha.
+    /// </summary>
+    [Fact]
+    public async Task P5_without_a_known_draft_the_unconfirmed_delete_stays_unknown()
+    {
+        var s = await PurchaseInvoiceSapScenario.CreateAsync();
+        await AddCreateAsync(s, status: SapRequestStatus.Unknown, draftEntry: null);
+        s.Db.Context.SapDocumentRequests.Add(new SapDocumentRequest
+        {
+            DocumentType = SapRequestDocumentType.PurchaseInvoice, DocumentKey = s.Key,
+            Operation = SapRequestOperation.DeleteDraft, Reference = Reference, Status = SapRequestStatus.Unknown,
+            CreatedBy = "tester", CreatedAt = DateTime.Now.AddMinutes(-19),
+        });
+        await s.Db.Context.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+
+        await Cleaner(s).ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal(SapRequestStatus.Unknown,
+            Assert.Single(await AllRequestsAsync(s), r => r.Operation == SapRequestOperation.DeleteDraft).Status);
+        Assert.NotNull(await s.Log.LastOpenCreateAsync(s.Key, SapRequestDocumentType.PurchaseInvoice));
     }
 
     /// <summary>J2: na rodada seguinte a nota aparece só pelo draftKey: nada fecha, o pedido recebe a nota.</summary>

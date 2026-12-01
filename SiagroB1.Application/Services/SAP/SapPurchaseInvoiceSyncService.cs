@@ -378,9 +378,10 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             {
                 await SyncPendingOneAsync(keys[i], interactive: false, ct);
             }
-            catch (Exception e) when (e is not OperationCanceledException && SapServiceLayerError.StopsTheRound(e))
+            catch (Exception e) when (IsSapUnavailable(e))
             {
-                // Conectividade (Service Layer ou SAP sem resposta): um log só, os demais ficam para a próxima rodada.
+                // Conectividade (Service Layer ou SAP sem resposta, banco do SAP fora — P6): um log só, os demais ficam para
+                // a próxima rodada.
                 logger.LogWarning(e,
                     "SAP indisponível: {Count} documento(s) de entrada com tentativa anterior ficam para a próxima rodada.",
                     keys.Count - i);
@@ -700,8 +701,11 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
 
     private static bool IsCancelledWarning(string? reason) => StartsLike(reason, CancelledInSapMessage);
 
-    /// <summary>Avisos de nota viva de tentativa anterior no Pendente (confirmação recusada, filial desligada).</summary>
-    private static bool IsLiveNoteWarning(string? reason) =>
+    /// <summary>
+    /// Avisos de nota viva de tentativa anterior no Pendente (confirmação recusada, filial desligada). Também o Confirmar
+    /// sem lançamento no ERP os tira (P7).
+    /// </summary>
+    internal static bool IsLiveNoteWarning(string? reason) =>
         StartsLike(reason, LiveNoteNotConfirmedMessage) || MatchesTemplate(reason, BranchOffWithLiveNoteMessage);
 
     /// <summary>O texto começa como o modelo até o primeiro marcador (<c>{0...}</c>).</summary>

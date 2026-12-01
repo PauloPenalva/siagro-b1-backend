@@ -151,6 +151,53 @@ public class PurchaseInvoicesCancelSapTests
         Assert.Empty(s.Sap.DeletedDrafts);
     }
 
+    // ---------- rodada de acabamento (P1): textos do Cancelar ----------
+
+    /// <summary>P1: o SAP RECUSA apagar o esboço que sobrou → o motivo dele e "apague no SAP e cancele de novo".</summary>
+    [Fact]
+    public async Task P1_sap_refusing_the_leftover_draft_delete_says_why_and_to_cancel_again()
+    {
+        var s = await PendingWithPreviousAttemptAsync();
+        s.Sap.FailDeleteWith = new DefaultException("O SAP recusou: Documento bloqueado por outro usuário.");
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.CancelAsync());
+
+        Assert.Equal(string.Format(SapPurchaseInvoicePostService.LeftoverDraftDeleteRefusedMessage, DraftEntry,
+            "O SAP recusou: Documento bloqueado por outro usuário", "cancele"), e.Message);
+        Assert.Equal(InvoiceStatus.Pending, (await s.LoadAsync()).InvoiceStatus);
+    }
+
+    /// <summary>P1: o DELETE falhou sem recusa do SAP (sem resposta) → nunca "tente excluir" no Cancelar; texto neutro.</summary>
+    [Fact]
+    public async Task P1_leftover_draft_delete_without_answer_never_says_delete_on_cancel()
+    {
+        var s = await PendingWithPreviousAttemptAsync();
+        s.Sap.FailDeleteEntries.Add(DraftEntry);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.CancelAsync());
+
+        Assert.DoesNotContain("excluir", e.Message);
+        Assert.StartsWith("O esboço da nota de entrada deixado no SAP", e.Message);
+        Assert.EndsWith("aguarde alguns minutos e tente de novo.", e.Message);
+        Assert.Equal(InvoiceStatus.Pending, (await s.LoadAsync()).InvoiceStatus);
+    }
+
+    /// <summary>P1: efetivação incerta e recente → texto neutro (antes: "confirme de novo"), nada apagado.</summary>
+    [Fact]
+    public async Task P1_recent_uncertain_conversion_says_wait_and_try_again()
+    {
+        var s = await PendingWithPreviousAttemptAsync();
+        var convert = await s.Log.OpenAsync(s.Key, SapRequestOperation.ConvertDraft, PreviousReference, "tester",
+            SapRequestDocumentType.PurchaseInvoice);
+        await s.Log.CloseAsync(convert, SapRequestStatus.Unknown, draftEntry: DraftEntry);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.CancelAsync());
+
+        Assert.Equal(SapPurchaseInvoicePostService.LeftoverUnconfirmedMessage, e.Message);
+        Assert.Equal(InvoiceStatus.Pending, (await s.LoadAsync()).InvoiceStatus);
+        Assert.Empty(s.Sap.DeletedDrafts);
+    }
+
     [Fact]
     public async Task Pending_without_an_open_cycle_reads_nothing_in_sap()
     {

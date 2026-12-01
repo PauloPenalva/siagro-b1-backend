@@ -801,6 +801,48 @@ public class SapPurchaseInvoicePostUncertainTests
         Assert.Equal(InvoiceStatus.Pending, (await s.LoadAsync()).InvoiceStatus);
     }
 
+    // ---------- rodada de acabamento (P3): DocTotal nulo ----------
+
+    /// <summary>Depois da gravação que falhou: a nota do SAP fica com DocTotal nulo e cada LineTotal + <paramref name="perLine"/>.</summary>
+    private static async Task<PurchaseInvoiceSapScenario> NullDocTotalNoteAsync(decimal perLine)
+    {
+        var s = await TwoWheatLinesPostedInReverseOrderAsync();
+        s.SapDb.SapPurchaseInvoices.Single(n => n.DocEntry == DocEntry).DocTotal = null;
+        foreach (var line in s.SapDb.SapPurchaseInvoiceLines.Where(l => l.DocEntry == DocEntry).ToList())
+            line.LineTotal += perLine;
+        await s.SapDb.SaveChangesAsync();
+        return s;
+    }
+
+    /// <summary>
+    /// P3: com <c>OPCH.DocTotal</c> nulo, R$ 0,01 a mais em cada uma das duas linhas (cada uma na tolerância) soma R$ 0,02:
+    /// a soma das linhas do SAP × a soma das linhas do documento recusa.
+    /// </summary>
+    [Fact]
+    public async Task P3_null_doc_total_still_compares_the_line_sums()
+    {
+        var s = await NullDocTotalNoteAsync(0.01m);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync());
+
+        Assert.Equal(string.Format(SapPurchaseInvoicePostService.NoteMismatchMessage, DocNum, 992115, "007", 0m), e.Message);
+        Assert.Equal(InvoiceStatus.Pending, (await s.LoadAsync()).InvoiceStatus);
+        Assert.Equal((1, 1), (s.Sap.CreateAttempts, s.Sap.ConvertedDrafts.Count));
+    }
+
+    /// <summary>P3: DocTotal nulo e as somas batendo → adota, como antes.</summary>
+    [Fact]
+    public async Task P3_null_doc_total_with_matching_line_sums_is_adopted()
+    {
+        var s = await NullDocTotalNoteAsync(0m);
+
+        await s.ConfirmAsync();
+
+        var saved = await s.LoadAsync();
+        Assert.Equal((InvoiceStatus.Confirmed, (int?)DocEntry), (saved.InvoiceStatus, saved.SapDocEntry));
+        Assert.Equal((1, 1), (s.Sap.CreateAttempts, s.Sap.ConvertedDrafts.Count));
+    }
+
     /// <summary>H2: depois da gravação que falhou, o fornecedor do documento Pendente mudou (número, série e linhas iguais).</summary>
     [Fact]
     public async Task H2_note_of_another_supplier_is_never_adopted()

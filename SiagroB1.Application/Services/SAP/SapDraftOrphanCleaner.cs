@@ -302,7 +302,8 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
     /// <c>DeleteDraft</c> do ciclo) ainda é conferido pelo <c>draftKey</c> em OPCH: nota achada → o pedido de criação
     /// recebe esboço e nota com o aviso de conferência, e o ciclo segue aberto para a adoção. Nada → o pedido é marcado
     /// resolvido como na venda e, se a exclusão do ciclo ficou <c>Unknown</c> (conferência de depois do DELETE que
-    /// falhou), ela fecha <c>Succeeded</c>: o esboço sumiu sem virar nota, o ciclo fecha e a faixa do documento some.
+    /// falhou), ela fecha <c>Succeeded</c>: o esboço sumiu sem virar nota, o ciclo fecha e a faixa do documento some — só
+    /// quando o esboço é conhecido e a leitura por draftKey existe (sem isso o ciclo fica aberto).
     /// </summary>
     private async Task NothingLeftOfPurchaseDraftAsync(SapDocumentRequest request, SapMarketingDocument kind,
         CancellationToken ct)
@@ -325,7 +326,9 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
         await requests.CloseAsync(request.Key, request.Status,
             error: $"{ResolvedPrefix} nenhum esboço aberto nem nota com esta referência no SAP; nada a apagar.");
 
-        if (deletion is { Status: SapRequestStatus.Unknown })
+        // Só com prova (P5): o esboço conhecido E a leitura por draftKey disponível. Sem um dos dois, "nada pela referência"
+        // não prova que o esboço não virou nota — o DeleteDraft fica Unknown e o ciclo, para a sonda do Confirmar.
+        if (deletion is { Status: SapRequestStatus.Unknown } && draftEntry is not null && draftKeyLookup is not null)
             await requests.CloseAsync(deletion.Key, SapRequestStatus.Succeeded,
                 error: $"{ResolvedPrefix} conferido depois: o esboço {draftEntry} não existe mais e não virou nota no SAP.");
     }

@@ -122,7 +122,8 @@ public class PurchaseInvoicesDeleteSapTests
 
         var e = await Assert.ThrowsAsync<DefaultException>(() => s.DeleteAsync());
 
-        Assert.Equal(SapPurchaseInvoicePostService.UnconfirmedMessage, e.Message);
+        // P1: texto neutro (antes: UnconfirmedMessage, que mandava "confirmar de novo").
+        Assert.Equal(SapPurchaseInvoicePostService.LeftoverUnconfirmedMessage, e.Message);
         Assert.True(await ExistsAsync(s));
         Assert.Empty(s.Sap.DeletedDrafts);
 
@@ -159,6 +160,56 @@ public class PurchaseInvoicesDeleteSapTests
         Assert.Equal(s.Options.WriteBlockReason, e.Message);
         Assert.True(await ExistsAsync(s));
         Assert.Equal(0, s.Sap.DraftStateLookups);
+    }
+
+    // ---------- rodada de acabamento (P1, P2) ----------
+
+    /// <summary>P1: o SAP RECUSA o DELETE do esboço que sobrou → o motivo dele e "apague no SAP e exclua de novo".</summary>
+    [Fact]
+    public async Task P1_sap_refusing_the_leftover_draft_delete_says_why_and_to_delete_again()
+    {
+        var s = await ScenarioAsync();
+        await SeedLeftoverDraftAsync(s);
+        s.Sap.FailDeleteWith = new DefaultException("O SAP recusou: Documento bloqueado por outro usuário.");
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.DeleteAsync());
+
+        Assert.Equal(string.Format(SapPurchaseInvoicePostService.LeftoverDraftDeleteRefusedMessage, DraftEntry,
+            "O SAP recusou: Documento bloqueado por outro usuário", "exclua"), e.Message);
+        Assert.True(await ExistsAsync(s));
+        Assert.Equal(SapRequestStatus.Failed,
+            (await s.RequestsAsync()).Single(r => r.Operation == SapRequestOperation.DeleteDraft).Status);
+    }
+
+    /// <summary>P1: criação do esboço sem resposta e recente (nada achado ainda) → texto neutro, nada apagado.</summary>
+    [Fact]
+    public async Task P1_recent_uncertain_create_says_wait_and_try_again()
+    {
+        var s = await ScenarioAsync();
+        var create = await s.Log.OpenAsync(s.Key, SapRequestOperation.CreateDraft, Reference, "tester",
+            SapRequestDocumentType.PurchaseInvoice);
+        await s.Log.CloseAsync(create, SapRequestStatus.Unknown);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.DeleteAsync());
+
+        Assert.Equal(SapPurchaseInvoicePostService.LeftoverUnconfirmedMessage, e.Message);
+        Assert.True(await ExistsAsync(s));
+        Assert.Empty(s.Sap.DeletedDrafts);
+    }
+
+    /// <summary>P2: a leitura do SAP falha na sonda do Excluir → a recusa de leitura (nunca exclui às cegas).</summary>
+    [Fact]
+    public async Task P2_previous_attempt_that_cannot_be_read_refuses_with_the_read_message()
+    {
+        var s = await ScenarioAsync();
+        await SeedLeftoverDraftAsync(s);
+        s.Sap.FailDraftStateWith = new TimeoutException("Service Layer lenta");
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.DeleteAsync());
+
+        Assert.Equal(SapSalesInvoiceDraftService.SapReadFailedMessage, e.Message);
+        Assert.True(await ExistsAsync(s));
+        Assert.Empty(s.Sap.DeletedDrafts);
     }
 
     [Fact]

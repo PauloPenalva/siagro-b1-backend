@@ -116,6 +116,11 @@ public class PurchaseInvoicesConfirmService(
             throw new DefaultException(SapPurchaseInvoicePostService.AdoptOnlyNoLiveNoteMessage);
         if (!posts)
         {
+            // P7: o aviso de nota viva de uma tentativa anterior (filial desligada depois, confirmação recusada) não vale
+            // para o documento que o usuário confirma sem lançamento no ERP. Só os dois campos do aviso; no STANDALONE
+            // eles são sempre nulos.
+            if (SapPurchaseInvoiceSyncService.IsLiveNoteWarning(invoice.SapPendingReason))
+                PurchaseInvoiceSapTracking.ClearPending(invoice);
             await ApplyEffectsAsync(invoice, lines, userName);
             await db.SaveChangesAsync();
             return;

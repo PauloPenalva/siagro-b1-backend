@@ -31,7 +31,7 @@ public class PurchaseInvoicesItemsCreateService(
         item.ProducerInvoiceItemKey = null;
 
         // O código de imposto do SAP só é lido depois do lançamento (GAC-1226 fatia 3); o corpo nunca o escreve.
-        item.SapTaxCode = null;
+        PurchaseInvoiceSapLock.ResetSapLineFields(item);
 
         await PurchaseInvoiceLineGuard.EnsureParentIsPendingAsync(db, item.PurchaseInvoiceKey);
 
