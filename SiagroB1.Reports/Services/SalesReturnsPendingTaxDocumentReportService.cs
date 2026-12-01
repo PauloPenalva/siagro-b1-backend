@@ -93,9 +93,11 @@ public class SalesReturnsPendingTaxDocumentReportService(
 
             var (state, resolvedAt) = Classify(i);
             // Nota do cliente anterior à devolução não gera dias negativos.
+            // Resolvida sem data (nota informada sem emissão, NF-e sem data de autorização): 0 dia, nunca "aberta até hoje".
+            var resolvedRow = i.TaxDocumentIssuedByThirdParty || i.NfeStatus == NfeStatus.Authorized;
             var daysOpen = resolvedAt is { } resolved
                 ? Math.Max(0, (resolved.Date - date).Days)
-                : Math.Max(0, (today - date).Days);
+                : resolvedRow ? 0 : Math.Max(0, (today - date).Days);
 
             return new SalesReturnsPendingTaxDocumentRowDto
             {

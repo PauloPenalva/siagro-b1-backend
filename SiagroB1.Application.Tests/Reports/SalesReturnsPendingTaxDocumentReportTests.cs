@@ -240,6 +240,63 @@ public class SalesReturnsPendingTaxDocumentReportTests
     }
 
     [Fact]
+    public async Task DeniedIsShownAsRejectedAndVoidedAsPending()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var deniedWithReason = Return("DEN-MOTIVO");
+        deniedWithReason.NfeStatus = NfeStatus.Denied;
+        deniedWithReason.NfeStatusReason = "Irregularidade fiscal do destinatário";
+        db.Context.SalesInvoices.Add(deniedWithReason);
+        var denied = Return("DEN");
+        denied.NfeStatus = NfeStatus.Denied;
+        db.Context.SalesInvoices.Add(denied);
+        var voided = Return("INUT");
+        voided.NfeStatus = NfeStatus.Voided;
+        db.Context.SalesInvoices.Add(voided);
+        await Save(db);
+
+        var rows = (await Service(db).BuildRowsAsync(Request())).ToDictionary(r => r.InvoiceNumber);
+
+        Assert.Equal("Rejeitada: Irregularidade fiscal do destinatário", rows["DEN-MOTIVO"].State);
+        Assert.Equal("Rejeitada", rows["DEN"].State);
+        Assert.Equal("Pendente", rows["INUT"].State);
+    }
+
+    [Fact]
+    public async Task InformedWithoutIssueDateHasNoResolvedAtAndZeroDaysOpen()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var informed = Return("INFO", new DateTime(2026, 7, 10));
+        informed.TaxDocumentIssuedByThirdParty = true;
+        informed.TaxDocumentIssueDate = null;
+        db.Context.SalesInvoices.Add(informed);
+        await Save(db);
+        var request = Request();
+        request.IncludeResolved = true;
+
+        var row = Assert.Single(await Service(db).BuildRowsAsync(request));
+
+        Assert.Equal("Informada", row.State);
+        Assert.Null(row.ResolvedAt);
+        Assert.Equal(0, row.DaysOpen);
+    }
+
+    [Fact]
+    public async Task RowsRouteSerializesCamelCaseWithWebDefaults()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        db.Context.SalesInvoices.Add(Return("PEND"));
+        await Save(db);
+
+        var ok = Assert.IsType<OkObjectResult>(await Controller(db).Rows(Request()));
+        var json = System.Text.Json.JsonSerializer.Serialize(ok.Value,
+            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
+
+        foreach (var property in new[] { "invoiceNumber", "daysOpen", "resolvedAt", "originTaxDocumentNumber" })
+            Assert.Contains($"\"{property}\"", json);
+    }
+
+    [Fact]
     public async Task ControllerRowsRouteRefusesAnInvertedPeriodAndReturnsTheRows()
     {
         var db = TestDb.CreateUnitOfWork();
