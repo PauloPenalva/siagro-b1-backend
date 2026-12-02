@@ -725,6 +725,11 @@ public static class ODataConfigurations
         salesInvoicesRefreshSapStatus.Parameter<Guid>("Key");
         salesInvoicesRefreshSapStatus.Returns<NfeIssueOutcomeDto>();
 
+        // "Atualizar situação" do Documento de Entrada lançado no SAP (GAC-1226 fatia 3, SAPB1).
+        var purchaseInvoicesRefreshSapStatus = modelBuilder.Action("PurchaseInvoicesRefreshSapStatus");
+        purchaseInvoicesRefreshSapStatus.Parameter<Guid>("Key");
+        purchaseInvoicesRefreshSapStatus.Returns<SiagroB1.Domain.Dtos.Sap.PurchaseInvoiceSapStatusDto>();
+
         var salesInvoicesConsultNfe = modelBuilder.Action("SalesInvoicesConsultNfe");
         salesInvoicesConsultNfe.Parameter<Guid>("Key");
         salesInvoicesConsultNfe.Returns<NfeIssueOutcomeDto>();
@@ -2173,6 +2178,11 @@ public static class ODataConfigurations
         var salesInvoicesSapLastError = modelBuilder.Function("SalesInvoicesSapLastError");
         salesInvoicesSapLastError.Parameter<Guid>("Key");
         salesInvoicesSapLastError.Returns<string>();
+
+        // Último erro do SAP no Documento de Entrada (faixa da tela; vazio em STANDALONE). GAC-1226 fatia 3.
+        var purchaseInvoicesSapLastError = modelBuilder.Function("PurchaseInvoicesSapLastError");
+        purchaseInvoicesSapLastError.Parameter<Guid>("Key");
+        purchaseInvoicesSapLastError.Returns<string>();
 
         // Prévia do CFOP para a tela; a gravação continua sendo do serviço de criação.
         var salesInvoicesResolveCfop = modelBuilder.Function("SalesInvoicesResolveCfop");

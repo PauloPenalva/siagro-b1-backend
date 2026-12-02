@@ -47,6 +47,9 @@ public class PurchaseInvoicesCreateService(
         // O documento nunca nasce emitido, venha o que vier no corpo.
         PurchaseInvoiceNfeLock.ResetIssuanceFields(invoice);
 
+        // Nem lançado no SAP (GAC-1226 fatia 3): nota, esboço, aviso e imposto da linha só o servidor grava.
+        PurchaseInvoiceSapLock.ResetSapFields(invoice);
+
         // Os vínculos com as NF-e transportadas nascem só do XML (SeedFromXmlAsync); o que vier no corpo é descartado.
         invoice.TransportedDocuments = [];
 
@@ -120,6 +123,10 @@ public class PurchaseInvoicesCreateService(
                 itemService, item.ItemCode, item.ItemName,
                 otherPurchase: await taxApply.IsOtherPurchaseLineAsync(invoice, item));
         }
+
+        // BE-X1: em SAPB1 o nome da natureza vem do serviço de naturezas (o motor fiscal não roda).
+        foreach (var item in invoice.Items)
+            await taxApply.ResolveUsageNameAsync(item, codeChanged: true);
 
         // A natureza decide se a linha exige ou recusa o contrato (spec 2026-10-17 §1): antes da amarração, depois do nome.
         await taxApply.EnsureUsageContractRuleAsync(invoice, invoice.Items.ToList());

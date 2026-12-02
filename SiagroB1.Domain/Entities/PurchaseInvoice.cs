@@ -192,6 +192,25 @@ public class PurchaseInvoice : DocumentEntity, INfeDocument, IAccountingAssignme
     [Column(TypeName = "VARCHAR(500)")]
     public string? NfeCancellationError { get; set; }
 
+    // --- Nota de entrada lançada no SAP B1 (GAC-1226 fatia 3). Só o servidor grava: create e PATCH nunca
+    // (PurchaseInvoiceSapLock). Estornar, Cancelar e a sincronização decidem por SapDocEntry != null. ---
+
+    /// <summary>DocEntry do esboço (ODRF) que o Confirmar criou e que virou a nota. Nulo = sem esboço.</summary>
+    public int? SapDraftEntry { get; set; }
+
+    /// <summary>DocEntry da nota de entrada do SAP (OPCH) lançada por este documento. Nulo = não lançada pelo Siagro.</summary>
+    public int? SapDocEntry { get; set; }
+
+    /// <summary>DocNum da nota de entrada do SAP (exibição). Gravado junto com <see cref="SapDocEntry"/>.</summary>
+    public int? SapDocNum { get; set; }
+
+    /// <summary>Aviso da sincronização ou do lançamento no SAP, exibido no documento. Nulo = sem aviso.</summary>
+    [Column(TypeName = "VARCHAR(500)")]
+    public string? SapPendingReason { get; set; }
+
+    /// <summary>Quando o aviso de <see cref="SapPendingReason"/> foi detectado pela primeira vez, em hora local do servidor.</summary>
+    public DateTime? SapPendingAt { get; set; }
+
     /// <summary>O status desta entidade não é anulável; a interface comum o lê como na saída.</summary>
     InvoiceStatus? INfeDocument.InvoiceStatus => InvoiceStatus;
 

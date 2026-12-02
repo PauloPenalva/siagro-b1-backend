@@ -83,11 +83,23 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
     public static SapMarketingDocument DocumentKindOf(SalesInvoiceType invoiceType, bool isNfeReturn) =>
         KindOf(DocumentTypeOf(invoiceType, isNfeReturn));
 
-    public static SapMarketingDocument KindOf(SapRequestDocumentType type) =>
-        type == SapRequestDocumentType.SalesReturn ? SapMarketingDocument.CreditMemo : SapMarketingDocument.Invoice;
+    /// <summary>Documento do SAP de cada tipo de pedido; valor desconhecido é erro de programação.</summary>
+    public static SapMarketingDocument KindOf(SapRequestDocumentType type) => type switch
+    {
+        SapRequestDocumentType.SalesInvoice => SapMarketingDocument.Invoice,
+        SapRequestDocumentType.SalesReturn => SapMarketingDocument.CreditMemo,
+        SapRequestDocumentType.PurchaseInvoice => SapMarketingDocument.PurchaseInvoice,
+        _ => throw new ArgumentOutOfRangeException(nameof(type), type, null),
+    };
 
-    public static SapRequestDocumentType TypeOf(SapMarketingDocument kind) =>
-        kind == SapMarketingDocument.CreditMemo ? SapRequestDocumentType.SalesReturn : SapRequestDocumentType.SalesInvoice;
+    /// <summary>Inverso de <see cref="KindOf"/>.</summary>
+    public static SapRequestDocumentType TypeOf(SapMarketingDocument kind) => kind switch
+    {
+        SapMarketingDocument.Invoice => SapRequestDocumentType.SalesInvoice,
+        SapMarketingDocument.CreditMemo => SapRequestDocumentType.SalesReturn,
+        SapMarketingDocument.PurchaseInvoice => SapRequestDocumentType.PurchaseInvoice,
+        _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
+    };
 
     /// <param name="documentType">Em que entidade do SAP o documento nasce. As consultas por documento abaixo filtram
     /// pelo mesmo tipo: quem procura o pedido da nota de saída nunca acha o da nota de crédito, e vice-versa.</param>
@@ -146,6 +158,50 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
             .OrderByDescending(r => r.CreatedAt)
             .FirstOrDefaultAsync());
 
+    /// <summary>
+    /// Último pedido CreateDraft do documento cujo ciclo segue aberto: Status != Failed e sem pedido DeleteDraft ou
+    /// CancelInvoice Succeeded com a mesma referência e o mesmo documento.
+    /// </summary>
+    /// <remarks>
+    /// O ponteiro do esboço no documento não sobrevive ao rollback do Siagro; o pedido sobrevive (escopo próprio). É daqui
+    /// que a sonda da tentativa anterior do Confirmar da nota de entrada parte (GAC-1226 fatia 3).
+    /// </remarks>
+    public Task<SapDocumentRequest?> LastOpenCreateAsync(Guid documentKey, SapRequestDocumentType documentType) =>
+        RunAsync(db => OpenCreatesQuery(db, documentKey, documentType).FirstOrDefaultAsync());
+
+    /// <summary>Consulta de <see cref="LastOpenCreateAsync"/>, mais recente primeiro; estática para o teste de tradução.</summary>
+    internal static IQueryable<SapDocumentRequest> OpenCreatesQuery(AppDbContext db, Guid documentKey,
+        SapRequestDocumentType documentType) =>
+        OpenCycleCreatesQuery(db, documentType)
+            .Where(r => r.DocumentKey == documentKey && r.Status != SapRequestStatus.Failed)
+            .OrderByDescending(r => r.CreatedAt);
+
+    /// <summary>
+    /// Pedidos <c>CreateDraft</c> do tipo, de qualquer documento, cujo ciclo NÃO foi fechado: sem pedido
+    /// <c>DeleteDraft</c> ou <c>CancelInvoice</c> <c>Succeeded</c> com a mesma referência e o mesmo documento. A regra de
+    /// fechamento de ciclo num lugar só: <see cref="LastOpenCreateAsync"/> e a limpeza de órfãos da nota de entrada.
+    /// </summary>
+    internal static IQueryable<SapDocumentRequest> OpenCycleCreatesQuery(AppDbContext db,
+        SapRequestDocumentType documentType) =>
+        db.SapDocumentRequests.AsNoTracking()
+            .Where(r => r.DocumentType == documentType && r.Operation == SapRequestOperation.CreateDraft
+                && !db.SapDocumentRequests.Any(c => c.DocumentType == documentType && c.DocumentKey == r.DocumentKey
+                    && c.Reference == r.Reference && c.Status == SapRequestStatus.Succeeded
+                    && (c.Operation == SapRequestOperation.DeleteDraft || c.Operation == SapRequestOperation.CancelInvoice)));
+
+    /// <summary>Último pedido da operação com a referência <paramref name="reference"/> (o ciclo de um esboço).</summary>
+    public Task<SapDocumentRequest?> LastOfReferenceAsync(Guid documentKey, SapRequestOperation operation,
+        SapRequestDocumentType documentType, string reference) =>
+        RunAsync(db => OfReferenceQuery(db, documentKey, operation, documentType, reference).FirstOrDefaultAsync());
+
+    /// <summary>Consulta de <see cref="LastOfReferenceAsync"/>, mais recente primeiro; estática para o teste de tradução.</summary>
+    internal static IQueryable<SapDocumentRequest> OfReferenceQuery(AppDbContext db, Guid documentKey,
+        SapRequestOperation operation, SapRequestDocumentType documentType, string reference) =>
+        db.SapDocumentRequests.AsNoTracking()
+            .Where(r => r.DocumentType == documentType && r.DocumentKey == documentKey && r.Operation == operation
+                && r.Reference == reference)
+            .OrderByDescending(r => r.CreatedAt);
+
     public const string UnknownWithoutErrorMessage =
         "O SAP não confirmou a última operação deste documento. Use Atualizar situação.";
 
@@ -182,10 +238,24 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
         var last = await db.SapDocumentRequests.AsNoTracking()
             .Where(r => r.DocumentType == documentType && r.DocumentKey == documentKey)
             .OrderByDescending(r => r.CreatedAt)
-            .Select(r => new { r.Status, r.LastError })
+            .Select(r => new { r.Status, r.LastError, r.Operation, r.SapDocEntry })
             .FirstOrDefaultAsync();
 
         if (last is null || last.Status is not (SapRequestStatus.Failed or SapRequestStatus.Unknown))
+            return string.Empty;
+
+        // Nota de entrada (revisão final BE-T1b): efetivação incerta cuja nota JÁ é a do documento — o commit ambíguo do
+        // Confirmar (o banco gravou e o cliente recebeu erro). O documento está certo: o "não gravou" não vale mais.
+        if (documentType == SapRequestDocumentType.PurchaseInvoice
+            && last is { Operation: SapRequestOperation.ConvertDraft, Status: SapRequestStatus.Unknown, SapDocEntry: { } note }
+            && await PurchaseInvoicePointsToNoteQuery(db, documentKey, note).AnyAsync())
+            return string.Empty;
+
+        // RR2: o que a limpeza de órfãos registrou como resolvido não é erro para o usuário do documento de entrada; só o que
+        // pede conferência ("Precisa de ...") continua na faixa.
+        if (documentType == SapRequestDocumentType.PurchaseInvoice && last.LastError is { } cleanup
+            && cleanup.StartsWith(SapDraftOrphanCleaner.ResolvedPrefix, StringComparison.Ordinal)
+            && !cleanup.Contains("Precisa de", StringComparison.Ordinal))
             return string.Empty;
 
         if (!string.IsNullOrWhiteSpace(last.LastError))
@@ -193,6 +263,10 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
 
         return last.Status == SapRequestStatus.Unknown ? UnknownWithoutErrorMessage : FailedWithoutErrorMessage;
     }
+
+    /// <summary>O Documento de Entrada já aponta a nota <paramref name="docEntry"/>; estática para o teste de tradução.</summary>
+    internal static IQueryable<PurchaseInvoice> PurchaseInvoicePointsToNoteQuery(AppDbContext db, Guid documentKey, int docEntry) =>
+        db.PurchaseInvoices.AsNoTracking().Where(p => p.Key == documentKey && p.SapDocEntry == docEntry);
 
     private async Task<T> RunAsync<T>(Func<AppDbContext, Task<T>> work)
     {

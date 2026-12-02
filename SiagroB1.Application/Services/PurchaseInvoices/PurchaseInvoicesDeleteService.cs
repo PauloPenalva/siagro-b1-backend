@@ -18,12 +18,17 @@ namespace SiagroB1.Application.Services.PurchaseInvoices;
 /// opcional, e sem o RemoveRange elas ficariam órfãs com FK nula em vez de sumir. Tudo num único
 /// SaveChanges, então é atômico sem precisar de transação explícita.
 ///
-/// Não recebe userName: o registro deixa de existir, não há o que carimbar.
+/// O userName não carimba nada (o registro deixa de existir): só vai ao registro de pedidos ao SAP.
 /// </summary>
-public class PurchaseInvoicesDeleteService(IUnitOfWork db)
+public class PurchaseInvoicesDeleteService(IUnitOfWork db, IPurchaseInvoiceErpDocument? erp = null)
 {
-    public async Task ExecuteAsync(Guid key)
+    /// <param name="userName">Só para o registro de pedidos ao SAP (exclusão do esboço deixado por uma tentativa).</param>
+    public async Task ExecuteAsync(Guid key, string userName = "Unknown")
     {
+        // GAC-1226 fatia 3: a trava do documento (nfe:{Key}) ANTES de ler — um Confirmar em andamento pode estar lançando a
+        // nota no SAP. Sem ERP, nenhuma trava.
+        await using var held = erp is null ? null : await erp.LockAsync(key);
+
         var invoice = await db.Context.PurchaseInvoices
                           .Include(x => x.Items)
                           .FirstOrDefaultAsync(x => x.Key == key)
@@ -37,6 +42,11 @@ public class PurchaseInvoicesDeleteService(IUnitOfWork db)
         await InvoiceSettledFinancialGuard.EnsurePurchaseHasNoSettlementAsync(db.Context, invoice.Key, invoice.InvoiceNumber);
         await PurchaseInvoiceCounterNote.EnsureNotReferencedAsync(db.Context, invoice.Key);
         await StorageCustodyGuard.EnsurePurchaseHasNoLaterStepAsync(db.Context, invoice.Key);
+
+        // GAC-1226 fatia 3 (spec §6.4): o esboço que uma tentativa de confirmar deixou aberto no SAP sai junto; nota viva de
+        // uma tentativa anterior recusa (o documento continua). Depois das guardas do Siagro, antes de remover.
+        if (erp is not null)
+            await erp.DeleteLeftoverDraftAsync(invoice, userName);
 
         // A FK de PURCHASE_INVOICE_NFE_XMLS para o documento é NoAction: sem remover os XMLs (da NF-e
         // rejeitada) antes, o delete estoura 547 no banco real. O InMemory dos testes não acusaria.

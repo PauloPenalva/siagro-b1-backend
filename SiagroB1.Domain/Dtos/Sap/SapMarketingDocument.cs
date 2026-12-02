@@ -8,6 +8,9 @@ public enum SapMarketingDocument
 
     /// <summary>Nota de crédito (A/R credit memo, ORIN): a nota da devolução de venda.</summary>
     CreditMemo,
+
+    /// <summary>Nota de entrada de terceiro (A/P invoice, OPCH): a nota do fornecedor lançada no SAP (GAC-1226 fatia 3).</summary>
+    PurchaseInvoice,
 }
 
 /// <summary>Mapeamentos de <see cref="SapMarketingDocument"/> num lugar só.</summary>
@@ -18,6 +21,7 @@ public static class SapMarketingDocumentInfo
     {
         SapMarketingDocument.Invoice => "Invoices",
         SapMarketingDocument.CreditMemo => "CreditNotes",
+        SapMarketingDocument.PurchaseInvoice => "PurchaseInvoices",
         _ => throw new ArgumentOutOfRangeException(nameof(document)),
     };
 
@@ -26,14 +30,20 @@ public static class SapMarketingDocumentInfo
     {
         SapMarketingDocument.Invoice => "oInvoices",
         SapMarketingDocument.CreditMemo => "oCreditNotes",
+        SapMarketingDocument.PurchaseInvoice => "oPurchaseInvoices",
         _ => throw new ArgumentOutOfRangeException(nameof(document)),
     };
 
-    /// <summary>Tipo do documento no TaxPlus (e no <c>BaseType</c> do SAP): 13 nota de saída, 14 nota de crédito.</summary>
+    /// <summary>
+    /// Tipo do documento no TaxPlus (e no <c>BaseType</c> do SAP): 13 nota de saída, 14 nota de crédito. A nota de entrada
+    /// de terceiro não passa pelo TaxPlus (a NF-e é do fornecedor): pedir o tipo dela é erro de programação.
+    /// </summary>
     public static int TaxPlusDocType(SapMarketingDocument document) => document switch
     {
         SapMarketingDocument.Invoice => 13,
         SapMarketingDocument.CreditMemo => 14,
+        SapMarketingDocument.PurchaseInvoice =>
+            throw new NotSupportedException("A nota de entrada de terceiro não passa pelo TaxPlus."),
         _ => throw new ArgumentOutOfRangeException(nameof(document)),
     };
 
@@ -42,6 +52,7 @@ public static class SapMarketingDocumentInfo
     {
         "oInvoices" => SapMarketingDocument.Invoice,
         "oCreditNotes" => SapMarketingDocument.CreditMemo,
+        "oPurchaseInvoices" => SapMarketingDocument.PurchaseInvoice,
         _ => throw new ArgumentException($"DocObjectCode sem suporte: {docObjectCode}.", nameof(docObjectCode)),
     };
 }

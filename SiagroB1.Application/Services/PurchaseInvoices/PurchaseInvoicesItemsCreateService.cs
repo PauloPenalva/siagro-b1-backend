@@ -30,6 +30,9 @@ public class PurchaseInvoicesItemsCreateService(
         // O vínculo com a linha da escrituração só nasce no "Gerar contra-nota" (spec 2026-10-10 §4).
         item.ProducerInvoiceItemKey = null;
 
+        // O código de imposto do SAP só é lido depois do lançamento (GAC-1226 fatia 3); o corpo nunca o escreve.
+        PurchaseInvoiceSapLock.ResetSapLineFields(item);
+
         await PurchaseInvoiceLineGuard.EnsureParentIsPendingAsync(db, item.PurchaseInvoiceKey);
 
         var invoice = await db.Context.PurchaseInvoices.FirstAsync(x => x.Key == item.PurchaseInvoiceKey);
@@ -39,6 +42,9 @@ public class PurchaseInvoicesItemsCreateService(
             otherPurchase: await taxApply.IsOtherPurchaseLineAsync(invoice, item));
 
         PurchaseInvoiceNfeLock.EnsureLineCanBeAdded(invoice);
+
+        // BE-X1: em SAPB1 o nome da natureza vem do serviço de naturezas (o motor fiscal não roda).
+        await taxApply.ResolveUsageNameAsync(item, codeChanged: true);
 
         // Dimensões gerenciais: o que a linha não trouxe vem do cabeçalho, do fornecedor e da natureza; depois valida.
         // No-op fora do STANDALONE.

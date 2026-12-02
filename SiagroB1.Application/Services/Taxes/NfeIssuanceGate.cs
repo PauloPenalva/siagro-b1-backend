@@ -37,6 +37,26 @@ public class NfeIssuanceGate(IUnitOfWork db, IConfiguration configuration, IComp
         return await query.AnyAsync();
     }
 
+    /// <summary>
+    /// GAC-1226 fatia 3: a filial lança no SAP a NF-e de terceiro do Documento de Entrada? Só em SAPB1, na empresa padrão
+    /// do deploy, com a filial emitindo NF-e e o depósito do SAP preenchido. A sequência de NF (<c>SapNfSequenceCode</c>)
+    /// não é exigida: ela numera a emissão própria, e a nota de terceiro leva o número do fornecedor.
+    /// </summary>
+    public async Task<bool> IsThirdPartyEntryActiveAsync(string? branchCode)
+    {
+        if (string.IsNullOrWhiteSpace(branchCode) || !IsSapB1)
+            return false;
+
+        if (!string.Equals(company.CompanyCode, catalog.DefaultCompanyCode, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        return await ThirdPartyEntryBranches(db.Context.Branchs.AsNoTracking(), branchCode).AnyAsync();
+    }
+
+    /// <summary>Filial ligada para a entrada de terceiro no SAP. Separada para o teste de tradução para SQL Server.</summary>
+    internal static IQueryable<Branch> ThirdPartyEntryBranches(IQueryable<Branch> branches, string branchCode) =>
+        branches.Where(b => b.Code == branchCode && b.IssuesNfe && b.SapWarehouseCode != null && b.SapWarehouseCode != "");
+
     public async Task<bool> IsActiveForDocumentAsync(
         string? branchCode, Guid? shipmentLoadKey, SalesInvoiceType type, TaxDocumentKind kind, bool isNfeReturn)
     {

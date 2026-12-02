@@ -28,8 +28,17 @@ public class PurchaseInvoicesUpdateService(
     IItemService itemService,
     PurchaseInvoicesTaxApplyService taxApply,
     AccountingAssignmentValidator? dimensionValidator = null,
-    AccountingAssignmentDefaultsResolver? dimensionDefaults = null)
+    AccountingAssignmentDefaultsResolver? dimensionDefaults = null,
+    IPurchaseInvoiceErpDocument? erp = null)
 {
+    /// <summary>
+    /// Revisão final BE-M4 (GAC-1226 fatia 3): com uma tentativa de lançamento da nota de entrada ainda pendente no SAP (ex.:
+    /// a nota foi lançada e o Siagro não gravou), trocar emissor, tipo, modelo ou filial tiraria o documento do
+    /// acompanhamento — e o Confirmar confirmaria sem adotar a nota viva (RR1: <c>HasPendingAttemptAsync</c>).
+    /// </summary>
+    public const string OpenSapCycleMessage =
+        "Este documento tem uma tentativa de lançamento da nota de entrada no SAP em aberto: o emissor, o tipo, o modelo e a filial não podem ser trocados agora. Confirme o documento (a nota já lançada é adotada) ou use Atualizar situação.";
+
     public async Task ExecuteAsync(Guid key, PurchaseInvoice entity, string userName)
     {
         var existing = await db.Context.PurchaseInvoices
@@ -40,6 +49,13 @@ public class PurchaseInvoicesUpdateService(
         if (existing.InvoiceStatus != InvoiceStatus.Pending)
             throw new DefaultException(
                 "Somente documento pendente pode ser alterado. Estorne a confirmação antes.");
+
+        // BE-M4 / RR1: só quando um desses campos muda, e só se a tentativa mais recente ainda está pendente no ERP (a porta
+        // do ERP decide; no STANDALONE ela é a nula e nada é consultado).
+        if ((entity.IssuerType != existing.IssuerType || entity.InvoiceType != existing.InvoiceType
+             || entity.TaxDocumentKind != existing.TaxDocumentKind || entity.BranchCode != existing.BranchCode)
+            && erp is not null && await erp.HasPendingAttemptAsync(existing))
+            throw new DefaultException(OpenSapCycleMessage);
 
         // Capturado ANTES da cópia do corpo: é com isto que se sabe se a autorização da SEFAZ ficou velha.
         var storedAuthorizationScope = (Key: NormalizeKey(existing.ChaveNFe), existing.TaxDocumentKind, existing.IssuerType);
@@ -132,6 +148,8 @@ public class PurchaseInvoicesUpdateService(
         // cabeçalho que a identifica; emitido/em processamento tem o cabeçalho fiscal travado.
         var entry = db.Context.Entry(existing);
         PurchaseInvoiceNfeLock.RestoreIssuanceFields(entry);
+        // A nota de entrada do SAP (GAC-1226 fatia 3) é do servidor: o corpo nunca a escreve.
+        PurchaseInvoiceSapLock.RestoreSapFields(entry);
         PurchaseInvoiceNfeLock.RestoreReturnHeader(entry);
         PurchaseInvoiceNfeLock.RestoreCounterNoteHeader(entry);
         PurchaseInvoiceNfeLock.EnsureHeaderEditable(entry);
@@ -302,6 +320,9 @@ public class PurchaseInvoicesUpdateService(
                 await AccountingAssignmentWiring.ApplyAsync(dimensionDefaults, dimensionValidator, newLine, existing,
                     existing.CardCode, previous: null, documentDate: existing.PostingDate ?? existing.IssueDate, itemCode: newLine.ItemCode);
 
+                // BE-X1: em SAPB1 o nome da natureza vem do serviço de naturezas (o motor fiscal não roda).
+                await taxApply.ResolveUsageNameAsync(newLine, codeChanged: true);
+
                 db.Context.PurchaseInvoicesItems.Add(newLine);
 
                 continue;
@@ -333,7 +354,9 @@ public class PurchaseInvoicesUpdateService(
             current.SalesInvoiceItemKey = line.SalesInvoiceItemKey;
             current.PurchaseInvoiceItemOriginKey = line.PurchaseInvoiceItemOriginKey;
             current.PurchaseContractKey = line.PurchaseContractKey;
+            var usageChanged = current.UsageCode != line.UsageCode;
             current.UsageCode = line.UsageCode;
+            await taxApply.ResolveUsageNameAsync(current, usageChanged);
             current.FreightValue = line.FreightValue;
             current.InsuranceValue = line.InsuranceValue;
             current.DiscountValue = line.DiscountValue;
@@ -348,6 +371,7 @@ public class PurchaseInvoicesUpdateService(
 
             // Na devolução de compra só a quantidade e os quatro valores da linha mudam (a descrição re-resolvida também volta).
             var lineEntry = db.Context.Entry(current);
+            PurchaseInvoiceSapLock.RestoreSapLineFields(lineEntry);
             if (existing.IsNfeReturn)
             {
                 PurchaseInvoiceNfeLock.RestoreReturnLine(lineEntry);

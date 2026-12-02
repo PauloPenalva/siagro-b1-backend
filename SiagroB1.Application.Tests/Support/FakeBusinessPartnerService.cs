@@ -48,7 +48,12 @@ public sealed class FakeBusinessPartnerService(
     /// <summary>Códigos marcados como inativos no SAP (GAC-1196).</summary>
     public HashSet<string> Inactive { get; } = new();
 
-    public Task<BusinessPartnerModel?> GetByIdAsync(string code) => Task.FromResult(
+    /// <summary>Falha programada de <see cref="GetByIdAsync"/> (ex.: o banco do SAP sem resposta).</summary>
+    public Exception? FailGetByIdWith { get; set; }
+
+    public Task<BusinessPartnerModel?> GetByIdAsync(string code) => FailGetByIdWith is not null
+        ? throw FailGetByIdWith
+        : Task.FromResult(
         _names.TryGetValue(code, out var name)
             ? new BusinessPartnerModel
             {

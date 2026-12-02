@@ -46,25 +46,28 @@ public interface ISapServiceLayerClient
     /// </summary>
     Task CancelInvoiceAsync(int docEntry, CancellationToken ct = default);
 
-    // ---- Por tipo de documento (GAC-1226: nota de crédito). Sem implementação padrão (revisão final B-M6): toda
+    // ---- Por tipo de documento (GAC-1226: nota de crédito; fatia 3: nota de entrada de terceiro). Sem implementação padrão (revisão final B-M6): toda
     // implementação diz o que faz com a nota de crédito, em vez de lançar NotSupportedException em produção. ----
 
     /// <summary>
     /// Como <see cref="FindDraftByReferenceAsync(string, string?, CancellationToken)"/>, só esboços do tipo pedido
-    /// (<c>DocObjectCode</c>): a referência de uma venda nunca acha esboço de nota de crédito, e vice-versa.
+    /// (<c>DocObjectCode</c>): a referência de uma venda nunca acha esboço de nota de crédito nem de nota de entrada, e
+    /// vice-versa.
     /// </summary>
     Task<SapDocumentResult?> FindDraftByReferenceAsync(
         string reference, string? cardCode, SapMarketingDocument document, CancellationToken ct = default);
 
     /// <summary>
-    /// Como <see cref="FindInvoiceByReferenceAsync"/>, para o tipo pedido (<c>Invoices</c> ou <c>CreditNotes</c>). Nunca
+    /// Como <see cref="FindInvoiceByReferenceAsync"/>, para o tipo pedido (<c>Invoices</c>, <c>CreditNotes</c> ou
+    /// <c>PurchaseInvoices</c>). Nunca
     /// devolve o documento de cancelamento (<c>CancelStatus = csCancellation</c>).
     /// </summary>
     Task<SapDocumentResult?> FindDocumentByReferenceAsync(
         SapMarketingDocument document, string reference, string? cardCode, CancellationToken ct = default);
 
     /// <summary>
-    /// Como <see cref="CancelInvoiceAsync"/>, para o tipo pedido (<c>POST CreditNotes(n)/Cancel</c> na nota de crédito). A
+    /// Como <see cref="CancelInvoiceAsync"/>, para o tipo pedido (<c>POST CreditNotes(n)/Cancel</c> na nota de crédito,
+    /// <c>POST PurchaseInvoices(n)/Cancel</c> na nota de entrada). A
     /// regra "-5002 + <c>Cancelled = tYES</c> = já cancelada" é a mesma.
     /// </summary>
     Task CancelDocumentAsync(SapMarketingDocument document, int docEntry, CancellationToken ct = default);

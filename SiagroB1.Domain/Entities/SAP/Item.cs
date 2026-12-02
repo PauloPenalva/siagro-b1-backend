@@ -38,4 +38,8 @@ public class Item : ISapActivityFlags
 
     [Column("frozenTo")]
     public DateTime? FrozenTo { get; set; }
+
+    /// <summary>OITM.InvntryUom — unidade de estoque do item ("KG" para os grãos).</summary>
+    [Column("InvntryUom")]
+    public string? InventoryUom { get; set; }
 }
