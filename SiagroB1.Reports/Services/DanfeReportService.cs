@@ -55,8 +55,8 @@ public class DanfeReportService(IUnitOfWork db, IWebHostEnvironment env, ReportH
     }
 
     /// <summary>
-    /// DANFE de uma NF-e do histórico importado do legado (LEGACY_NFES), a partir do XML guardado. Sem logo: o
-    /// emitente pode ser qualquer uma das empresas do legado, e o logo da instância seria o de outra empresa.
+    /// DANFE de uma NF-e do histórico importado do legado (LEGACY_NFES), a partir do XML guardado. Logo só se o
+    /// emitente for filial desta instância: o legado pode ter notas de outras empresas.
     /// Nota sem XML (a importação nem sempre o traz) é 404, nunca 500.
     /// </summary>
     public async Task<(byte[] Pdf, string FileName)> GenerateLegacyPdfAsync(Guid legacyNfeKey)
@@ -67,8 +67,22 @@ public class DanfeReportService(IUnitOfWork db, IWebHostEnvironment env, ReportH
             .FirstOrDefaultAsync() ?? throw new NotFoundException("NF-e do histórico não encontrada.");
         if (string.IsNullOrWhiteSpace(nfe.Xml))
             throw new NotFoundException("A NF-e do histórico não tem XML guardado para gerar o DANFE.");
-        return Render(nfe.Xml, nfe.Status == LegacyNfeStatus.Cancelled, includeLogo: false);
+        return Render(nfe.Xml, nfe.Status == LegacyNfeStatus.Cancelled, includeLogo: await LegacyIssuerIsOwnBranchAsync(nfe.Xml));
     }
+
+    /// <summary>
+    /// O emitente da nota do legado é uma filial desta instância (CNPJ do XML igual ao de BRANCHS, com ou sem
+    /// máscara)? Só então o logo da instância vai no DANFE; nota de outra empresa do legado sai sem logo.
+    /// </summary>
+    internal async Task<bool> LegacyIssuerIsOwnBranchAsync(string xml)
+    {
+        var issuer = OnlyDigits(new nfeProc().CarregarDeXmlString(xml).NFe.infNFe.emit.CNPJ);
+        if (issuer.Length == 0) return false;
+        var taxIds = await db.Context.Branchs.AsNoTracking().Select(x => x.TaxId).ToListAsync();
+        return taxIds.Any(t => OnlyDigits(t) == issuer);
+    }
+
+    private static string OnlyDigits(string? value) => new((value ?? "").Where(char.IsDigit).ToArray());
 
     /// <summary>PDF de uma CC-e do documento de saída: procNFe autorizado + procEventoNFe da carta (NFeEvento.frx da Zeus).</summary>
     public async Task<(byte[] Pdf, string FileName)> GenerateCorrectionPdfAsync(Guid invoiceKey, int sequence)

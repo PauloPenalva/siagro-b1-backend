@@ -177,6 +177,48 @@ public class DanfeReportServiceTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Legacy_history_danfe_carries_the_logo_when_the_issuer_is_an_own_branch(bool masked)
+    {
+        var (service, xml, _, db) = LegacyDanfeSetup();
+        var cnpj = new NFe.Classes.nfeProc().CarregarDeXmlString(xml).NFe.infNFe.emit.CNPJ;
+        var taxId = masked ? $"{cnpj[..2]}.{cnpj[2..5]}.{cnpj[5..8]}/{cnpj[8..12]}-{cnpj[12..]}" : cnpj;
+        db.Context.Branchs.Add(new Branch { Code = "01", BranchName = "Matriz", TaxId = taxId });
+        await db.SaveChangesAsync();
+
+        Assert.True(await service.LegacyIssuerIsOwnBranchAsync(xml));
+    }
+
+    [Fact]
+    public async Task Legacy_history_danfe_pdf_embeds_the_logo_only_for_an_own_branch()
+    {
+        var (service, xml, accessKey, db) = LegacyDanfeSetup();
+        var key = Guid.NewGuid();
+        db.Context.LegacyNfes.Add(new LegacyNfe { Key = key, AccessKey = accessKey, Status = LegacyNfeStatus.Authorized, Xml = xml });
+        await db.SaveChangesAsync();
+        var (withoutBranch, _) = await service.GenerateLegacyPdfAsync(key);
+
+        var cnpj = new NFe.Classes.nfeProc().CarregarDeXmlString(xml).NFe.infNFe.emit.CNPJ;
+        db.Context.Branchs.Add(new Branch { Code = "01", BranchName = "Matriz", TaxId = cnpj });
+        await db.SaveChangesAsync();
+        var (withBranch, _) = await service.GenerateLegacyPdfAsync(key);
+
+        static int Images(byte[] pdf) => System.Text.RegularExpressions.Regex.Matches(System.Text.Encoding.Latin1.GetString(pdf), @"/Subtype\s*/Image").Count;
+        Assert.True(withBranch.Length > withoutBranch.Length + 1000, $"bytes: com filial {withBranch.Length}, sem {withoutBranch.Length}; imagens {Images(withBranch)}/{Images(withoutBranch)}");
+    }
+
+    [Fact]
+    public async Task Legacy_history_danfe_has_no_logo_when_the_issuer_is_another_company()
+    {
+        var (service, xml, _, db) = LegacyDanfeSetup();
+        db.Context.Branchs.Add(new Branch { Code = "01", BranchName = "Outra", TaxId = "11222333000181" });
+        await db.SaveChangesAsync();
+
+        Assert.False(await service.LegacyIssuerIsOwnBranchAsync(xml));
+    }
+
+    [Theory]
     [InlineData(null)]
     [InlineData("")]
     [InlineData("   ")]
