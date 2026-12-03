@@ -82,6 +82,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<StorageAddress> StorageAddresses { get; set; }
     public DbSet<StorageTransaction> StorageTransactions { get; set; }
     public DbSet<StorageTransactionLoadLink> StorageTransactionLoadLinks { get; set; }
+    public DbSet<SalesInvoiceListRow> SalesInvoiceListRows { get; set; }
     public DbSet<StorageTransactionQualityInspection> StorageTransactionQualityInspections { get; set; }
     public DbSet<LogisticRegion> LogisticRegions { get; set; }
     public DbSet<CostCenter> CostCenters { get; set; }
@@ -924,6 +925,18 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         // OData filtrar/ordenar as listas por LoadLink/LoadCode com um LEFT JOIN.
         modelBuilder.Entity<StorageTransactionLoadLink>()
             .ToView("STORAGE_TRANSACTIONS_LOAD_LINKS");
+
+        // Lista unificada de saídas (Siagro + legado): VIEW criada por migration com SQL à mão.
+        // As navegações são opcionais (LEFT JOIN): cada linha tem SalesInvoice OU LegacyNfe.
+        modelBuilder.Entity<SalesInvoiceListRow>(e =>
+        {
+            e.ToView("SALES_INVOICE_LIST_ROWS");
+            e.HasKey(x => x.Key);
+            e.Property(x => x.LegacyTotalAmount).HasPrecision(18, 2);
+            e.HasOne(x => x.Branch).WithMany().HasForeignKey(x => x.BranchCode).IsRequired(false);
+            e.HasOne(x => x.SalesInvoice).WithOne().HasForeignKey<SalesInvoiceListRow>(x => x.Key).IsRequired(false);
+            e.HasOne(x => x.LegacyNfe).WithOne().HasForeignKey<SalesInvoiceListRow>(x => x.Key).IsRequired(false);
+        });
 
         modelBuilder.Entity<StorageTransaction>()
             .HasOne(x => x.LoadLink)
