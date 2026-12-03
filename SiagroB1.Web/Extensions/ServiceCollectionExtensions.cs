@@ -111,6 +111,8 @@ public static class ServiceCollectionExtensions
             Application.Services.SAP.SapPurchaseInvoicePostService>();
         // A sincronização acompanha a nota lançada (cancelada no SAP, tentativa anterior); a rodada a chama se existir.
         services.AddScoped<Application.Services.SAP.SapPurchaseInvoiceSyncService>();
+        // Fatia 4: o retorno da NF-e da contra-nota emitida pelo SAP (ramo C da sincronização e "Atualizar situação").
+        services.AddScoped<Application.Services.SAP.SapCounterNoteStatusApplier>();
         return services;
     }
 

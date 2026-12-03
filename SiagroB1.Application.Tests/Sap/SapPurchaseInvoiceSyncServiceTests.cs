@@ -456,6 +456,37 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
         Assert.Equal((0, 0), (s.Lock.ReentrantRefusals, s.Lock.LocksHeld));
     }
 
+    /// <summary>Regra do produtor rural que não leu o grupo do parceiro no SAP (fatia 4): a recusa de leitura de sempre.</summary>
+    private sealed class UnreadableRuralRule(PurchaseInvoiceSapScenario s) : SapRuralProducerNoteRule(s.Counting,
+        TaxTestServices.IssuanceGate(s.Db, s.Erp), new SapPurchaseInvoiceReader(s.SapDb),
+        NullLogger<SapRuralProducerNoteRule>.Instance)
+    {
+        public override Task<bool> StaysInSiagroAsync(PurchaseInvoice invoice) =>
+            throw new DefaultException(SapSalesInvoiceDraftService.SapReadFailedMessage);
+    }
+
+    /// <summary>
+    /// Fatia 4 (P4): no ramo B, a recusa de leitura do SAP da regra do produtor rural (no <c>PostsOnConfirmAsync</c>) pula o
+    /// documento com um alerta — não é a falha genérica "Falha ao procurar a nota..." — e nada muda nele.
+    /// </summary>
+    [Fact]
+    public async Task Pending_document_whose_rural_rule_cannot_read_sap_is_skipped_with_a_warning()
+    {
+        var s = await PendingAsync();
+        await SeedPostedButNotSavedAsync(s, TimeSpan.FromMinutes(20));
+        var logger = new TestLogger<SapPurchaseInvoiceSyncService>();
+
+        await new Harness(s, rural: new UnreadableRuralRule(s)).Service(logger: logger).SyncAllAsync(CancellationToken.None);
+
+        var saved = await s.LoadAsync();
+        Assert.Equal((InvoiceStatus.Pending, (int?)null, (string?)null),
+            (saved.InvoiceStatus, saved.SapDocEntry, saved.SapPendingReason));
+        Assert.DoesNotContain(logger.Entries, e => e.Level >= Microsoft.Extensions.Logging.LogLevel.Error);
+        Assert.Contains(logger.Entries, e => e.Level == Microsoft.Extensions.Logging.LogLevel.Warning
+                                             && e.Message.Contains(SapSalesInvoiceDraftService.SapReadFailedMessage));
+        Assert.Empty(s.Sap.ConvertedDrafts);
+    }
+
     [Fact]
     public async Task Pending_document_with_live_note_and_refused_confirm_gets_a_visible_warning()
     {

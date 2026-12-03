@@ -119,6 +119,21 @@ public class TaxPlusApiFiscalDocumentSourceTests
         Assert.False(info.Cancelled);
         Assert.Equal("[O Certificado está vencido!]", info.StatusReason);
         Assert.Null(info.Protocol);
+        Assert.False(info.Denied);
+    }
+
+    /// <summary>GAC-1226 fatia 4: Uso Denegado (25) é rejeitada E denegada; o motivo é o da mesma situação.</summary>
+    [Fact]
+    public async Task Map_status_25_is_rejected_and_denied()
+    {
+        var document = await RealDocument("consultar-rejected.json",
+            json => json.Replace("\"statusId\":\"12\"", "\"statusId\":\"25\""));
+
+        var info = TaxPlusApiFiscalDocumentSource.Map(document);
+
+        Assert.True(info.Rejected);
+        Assert.True(info.Denied);
+        Assert.Equal("[O Certificado está vencido!]", info.StatusReason);
     }
 
     [Fact]

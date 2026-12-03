@@ -7,8 +7,11 @@ namespace SiagroB1.Domain.Interfaces;
 /// <param name="AuthorizedAt">Data/hora da autorização, quando a fonte a conhece.</param>
 /// <param name="CompanyScoped">A linha foi escolhida pela empresa do add-on ligada ao banco do SAP do Siagro (InvOne:
 /// SettingCompany), não pela regra antiga da filial: o par (empresa, DocEntry) identifica a nota mesmo sem chave.</param>
+/// <param name="Denied">Rejeitada por uso denegado (vem junto com <paramref name="Rejected"/>; GAC-1226 fatia 4, a
+/// contra-nota grava <c>NfeStatus.Denied</c>). Só a fonte que conhece o código de denegação preenche.</param>
 public record SapFiscalDocumentInfo(int DocEntry, string? AccessKey, bool Authorized, bool Cancelled, string? Protocol,
-    bool Rejected = false, string? StatusReason = null, DateTime? AuthorizedAt = null, bool CompanyScoped = false);
+    bool Rejected = false, string? StatusReason = null, DateTime? AuthorizedAt = null, bool CompanyScoped = false,
+    bool Denied = false);
 
 /// <summary>Invoice a consultar: DocEntry mais a filial (OINV.BPLId) que a identifica no add-on.</summary>
 public record SapInvoiceRef(int DocEntry, int? BranchId);

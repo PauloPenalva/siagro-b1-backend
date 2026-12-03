@@ -1098,21 +1098,28 @@ public class SapInvoiceSyncService(
     /// comparado como número (o documento guarda com zeros à esquerda); série (3 dígitos a partir da posição 23)
     /// conferida quando conhecida. Sem número conhecido, ou sem chave válida, nada se confirma.
     /// </summary>
-    private static bool BelongsToDocument(SapFiscalDocumentInfo info, LinkedInvoice item, SapInvoiceStatus row)
+    private static bool BelongsToDocument(SapFiscalDocumentInfo info, LinkedInvoice item, SapInvoiceStatus row) =>
+        BelongsToDocument(info,
+            !string.IsNullOrWhiteSpace(item.TaxDocumentNumber) ? item.TaxDocumentNumber : row.Serial?.ToString(),
+            !string.IsNullOrWhiteSpace(item.TaxDocumentSeries) ? item.TaxDocumentSeries : row.SeriesStr);
+
+    /// <summary>
+    /// A regra de <see cref="BelongsToDocument(SapFiscalDocumentInfo, LinkedInvoice, SapInvoiceStatus)"/> com o número e a
+    /// série já escolhidos por quem chama (também a contra-nota da nota de entrada, GAC-1226 fatia 4).
+    /// </summary>
+    internal static bool BelongsToDocument(SapFiscalDocumentInfo info, string? number, string? series)
     {
         var key = info.AccessKey?.Trim();
         if (key is not { Length: AccessKeyLength } || !key.All(char.IsAsciiDigit))
             return false;
 
-        var expectedNumber = !string.IsNullOrWhiteSpace(item.TaxDocumentNumber) ? item.TaxDocumentNumber : row.Serial?.ToString();
-        if (!long.TryParse(expectedNumber?.Trim(), out var number) || long.Parse(key.Substring(25, 9)) != number)
+        if (!long.TryParse(number?.Trim(), out var expectedNumber) || long.Parse(key.Substring(25, 9)) != expectedNumber)
             return false;
 
-        var expectedSeries = !string.IsNullOrWhiteSpace(item.TaxDocumentSeries) ? item.TaxDocumentSeries : row.SeriesStr;
-        if (string.IsNullOrWhiteSpace(expectedSeries))
+        if (string.IsNullOrWhiteSpace(series))
             return true;
 
-        return int.TryParse(expectedSeries.Trim(), out var series) && int.Parse(key.Substring(22, 3)) == series;
+        return int.TryParse(series.Trim(), out var expectedSeries) && int.Parse(key.Substring(22, 3)) == expectedSeries;
     }
 
     private async Task AuthorizeAsync(IServiceProvider sp, LinkedInvoice item, SapInvoiceStatus row,

@@ -42,6 +42,8 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
         services.AddScoped<SapDocumentRequestLog>();
         services.AddScoped<SapInvoiceDraftKeyLookup>();
         services.AddSingleton<ISapInvoiceSyncLock>(new InMemorySapInvoiceSyncLock());
+        // Como o Program nos dois modos (o add-on fiscal configurado sobrepõe em SAPB1).
+        services.AddScoped<ISapFiscalDocumentSource, NullSapFiscalDocumentSource>();
         mode(services);
         services.AddApplicationServices();
         // Depois do registro da aplicação: a trava de verdade abre conexão com o SQL Server.
@@ -195,5 +197,23 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
         using (var standalone = BuildProvider("STANDALONE", s => s.AddStandAloneServices()))
         using (var scope = standalone.CreateScope())
             Assert.Null(scope.ServiceProvider.GetService<SapPurchaseInvoiceSyncService>());
+    }
+
+    /// <summary>Fatia 4 (Task 11): o retorno da NF-e da contra-nota resolve em SAPB1 (com o que a rodada lhe passa) e não existe no STANDALONE.</summary>
+    [Theory]
+    [InlineData("SAPB1")]
+    [InlineData("STANDALONE")]
+    public void Counter_note_status_applier_exists_only_in_sapb1(string erp)
+    {
+        using var provider = erp == "SAPB1"
+            ? BuildProvider(erp, s => s.AddSapServices().AddSapPurchaseInvoiceDocument())
+            : BuildProvider(erp, s => s.AddStandAloneServices());
+        using var scope = provider.CreateScope();
+
+        var applier = scope.ServiceProvider.GetService<SapCounterNoteStatusApplier>();
+        if (erp == "SAPB1")
+            Assert.NotNull(applier);
+        else
+            Assert.Null(applier);
     }
 }

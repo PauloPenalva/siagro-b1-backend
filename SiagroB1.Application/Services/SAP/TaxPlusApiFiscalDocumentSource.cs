@@ -109,7 +109,7 @@ public class TaxPlusApiFiscalDocumentSource(ITaxPlusApiClient api, TaxPlusBatchR
         return new SapFiscalDocumentInfo(document.DocEntry, document.AccessKey, status == TaxPlusStatus.Authorized,
             TaxPlusStatus.IsCancelled(status), authorization?.Protocol, rejected, reason,
             authorization == null ? null : authorization.ReturnedAt ?? authorization.AddedAt,
-            CompanyScoped: true);
+            CompanyScoped: true, Denied: status == TaxPlusStatus.Denied);
     }
 
     /// <summary>

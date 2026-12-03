@@ -1,0 +1,554 @@
+using System.Globalization;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.PurchaseInvoices;
+using SiagroB1.Application.Services.SAP;
+using SiagroB1.Application.Tests.Support;
+using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Entities.SAP;
+using SiagroB1.Domain.Enums;
+using SiagroB1.Domain.Exceptions;
+using SiagroB1.Domain.Interfaces;
+using SiagroB1.Infra;
+using SiagroB1.Infra.Companies;
+using SiagroB1.Infra.Context;
+using SiagroB1.Infra.FiscalStock;
+using SiagroB1.Infra.Queries;
+
+namespace SiagroB1.Application.Tests.Sap;
+
+/// <summary>
+/// Retorno da NF-e da contra-nota emitida pelo SAP (GAC-1226 fatia 4, Task 11a, spec §6.5): o ramo C da rodada da
+/// sincronização de compra e o "Atualizar situação". A contra-nota já está no SAP (OPCH 139138, NF 4521 série 1) — o que a
+/// emissão da Task 9 deixa: Pendente, NF-e em processamento, retenção escolhida. A trava <c>nfe:{Key}</c> de teste é
+/// NÃO reentrante onde importa: a rodada a toma uma vez e confirma sem pedi-la de novo.
+/// </summary>
+public sealed class SapCounterNoteSyncTests
+{
+    private const int NoteDocEntry = 139138;
+    private const int NoteDocNum = 7001;
+    private const int NoteSerial = 4521;
+    private const int NoteDraftEntry = 131500;
+    private const string Reference = "C0A1B2C3D4E5";
+    private const string Protocol = "135260011017951";
+    private const string Withholding = "E008,E009,E010";
+    private const string AuthorizedText = "Cód. 100 - Autorizado o uso da NF-e";
+    private static readonly string AccessKey = SapPurchaseInvoiceTestData.Key("11222333000181", "1", "4521");
+    private static readonly DateTime AuthorizedOn = new(2026, 12, 1, 9, 30, 0);
+
+    // ---------- montagem ----------
+
+    /// <summary>A contra-nota no SAP, a fonte fiscal programável e os escopos de DI da sincronização.</summary>
+    private sealed class Harness
+    {
+        public Harness(CounterNoteSapScenario s, Guid noteKey)
+        {
+            S = s;
+            NoteKey = noteKey;
+            Provider = BuildProvider();
+        }
+
+        public CounterNoteSapScenario S { get; }
+        public PurchaseInvoiceSapScenario B => S.Base;
+        public Guid NoteKey { get; }
+        public FakeSapFiscalDocumentSource Fiscal { get; } = new();
+        public InMemorySapInvoiceSyncLock CompanyLock { get; } = new();
+        public TestLogger<SapPurchaseInvoiceSyncService> Logger { get; } = new();
+        public ServiceProvider Provider { get; }
+
+        private ServiceProvider BuildProvider()
+        {
+            var services = new ServiceCollection();
+            services.AddScoped(_ => new AppDbContext(TestDb.Options(B.DatabaseName)));
+            services.AddScoped(sp => new UnitOfWork(sp.GetRequiredService<AppDbContext>()));
+            services.AddScoped<IUnitOfWork>(sp => sp.GetRequiredService<UnitOfWork>());
+            services.AddScoped<ICompanyContext>(_ => new FakeCompanyContext());
+            services.AddScoped<IPurchaseInvoiceErpDocument>(sp => Erp(sp.GetRequiredService<UnitOfWork>()));
+            services.AddScoped(sp => Confirm(sp.GetRequiredService<UnitOfWork>(), sp.GetRequiredService<IPurchaseInvoiceErpDocument>()));
+            services.AddScoped(sp => new PurchaseInvoiceNfeResultHandler(sp.GetRequiredService<UnitOfWork>(),
+                sp.GetRequiredService<PurchaseInvoicesConfirmService>(), NullLogger<PurchaseInvoiceNfeResultHandler>.Instance));
+            services.AddScoped(sp =>
+            {
+                var db = sp.GetRequiredService<UnitOfWork>();
+                return new PurchaseInvoicesCancelService(db,
+                    FinancialDocumentTestServices.OtherPurchase(db, null, "SAPB1", new FakeBusinessPartnerService()),
+                    erp: sp.GetRequiredService<IPurchaseInvoiceErpDocument>());
+            });
+            services.AddScoped(sp => new SapCounterNoteStatusApplier(sp.GetRequiredService<UnitOfWork>(),
+                new SapPurchaseInvoiceReader(S.SapDb), Fiscal, B.Log, sp.GetRequiredService<PurchaseInvoiceNfeResultHandler>(),
+                sp.GetRequiredService<PurchaseInvoicesCancelService>(), B.Clock, NullLogger<SapCounterNoteStatusApplier>.Instance));
+            return services.BuildServiceProvider();
+        }
+
+        public SapPurchaseInvoicePostService Erp(UnitOfWork db) =>
+            new(db, TaxTestServices.IssuanceGate(db, "SAPB1"), B.Sap, B.Log, B.Options, new SapPurchaseInvoiceReader(S.SapDb),
+                PurchaseNfeTestSeed.Partners(), B.Lock, B.Clock, NullLogger<SapPurchaseInvoicePostService>.Instance,
+                new SapInvoiceDraftKeyLookup(S.SapDb));
+
+        public static PurchaseInvoicesConfirmService Confirm(UnitOfWork db, IPurchaseInvoiceErpDocument erp) =>
+            TaxTestServices.PurchaseConfirm(db, "SAPB1", PurchaseNfeTestSeed.Partners(), erpDocument: erp,
+                issuanceGate: TaxTestServices.IssuanceGate(db, "SAPB1"));
+
+        public SapPurchaseInvoiceSyncService Service()
+        {
+            S.Db.Context.ChangeTracker.Clear();
+            return new SapPurchaseInvoiceSyncService(new AppDbContext(TestDb.Options(B.DatabaseName)),
+                new SapPurchaseInvoiceReader(S.SapDb), Provider.GetRequiredService<IServiceScopeFactory>(), new FakeCompanyContext(),
+                CompanyLock, B.Clock, Logger, B.Log, B.Sap, B.Options);
+        }
+
+        public Task SyncAsync() => Service().SyncAllAsync(CancellationToken.None);
+
+        public Task<PurchaseInvoice> NoteAsync() => S.LoadAsync(NoteKey);
+
+        public void Answer(SapFiscalDocumentInfo info) => Fiscal.PurchaseInvoiceInfos[NoteDocEntry] = info;
+
+        /// <summary>A contra-nota cancelada no SAP: <c>'Y'</c> na nota e a linha de estorno <c>'C'</c> com outro DocEntry.</summary>
+        public void CancelInSap(DateTime? updateDate)
+        {
+            var note = S.SapDb.SapPurchaseInvoices.Single(n => n.DocEntry == NoteDocEntry);
+            note.Canceled = "Y";
+            note.UpdateDate = updateDate;
+            S.SapDb.SapPurchaseInvoices.Add(new SapPurchaseInvoice
+            {
+                DocEntry = NoteDocEntry + 1, DocNum = NoteDocNum + 1, DocDate = note.DocDate, CardCode = note.CardCode,
+                Canceled = "C", Serial = note.Serial, SeriesStr = note.SeriesStr, Model = note.Model, SequenceCode = note.SequenceCode,
+            });
+            S.SapDb.SaveChanges();
+        }
+
+        public bool LoggedErrors => Logger.Entries.Any(e => e.Level >= LogLevel.Error);
+    }
+
+    /// <summary>
+    /// A contra-nota gerada pelo "Gerar contra-nota" e emitida pelo SAP (o que a Task 9 grava): nota e esboço do SAP, número
+    /// e série da sequência, retenção escolhida e lida, ciclo do lançamento aberto (criação e efetivação Succeeded).
+    /// </summary>
+    private static async Task<Harness> SeedAsync(NfeStatus nfe = NfeStatus.Processing,
+        InvoiceStatus status = InvoiceStatus.Pending, Action<PurchaseInvoice>? tweak = null)
+    {
+        var s = await CounterNoteSapScenario.CreateAsync();
+        var created = await s.Service().ExecuteAsync(s.ProducerKey, "tester");
+        s.Db.Context.ChangeTracker.Clear();
+
+        var note = await s.Db.Context.PurchaseInvoices.SingleAsync(i => i.Key == created.Key);
+        note.SapDraftEntry = NoteDraftEntry;
+        note.SapDocEntry = NoteDocEntry;
+        note.SapDocNum = NoteDocNum;
+        note.TaxDocumentNumber = SapTaxDocumentFormat.Number(NoteSerial);
+        note.TaxDocumentSeries = SapTaxDocumentFormat.Series("1");
+        note.NfeStatus = nfe;
+        note.NfeStatusReason = SapSalesInvoiceIssueService.SentReason;
+        note.InvoiceStatus = status;
+        note.SapWithholdingCodes = Withholding;
+        note.SapWithheldAmount = 2.04m;
+        if (nfe == NfeStatus.Authorized)
+        {
+            note.ChaveNFe = AccessKey;
+            note.NfeProtocol = Protocol;
+            note.NfeAuthorizedAt = new DateTime(2026, 11, 30, 10, 0, 0);
+            note.NfeStatusReason = AuthorizedText;
+        }
+        tweak?.Invoke(note);
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+
+        var at = DateTime.Now.AddHours(-1);
+        s.Db.Context.SapDocumentRequests.AddRange(
+            new SapDocumentRequest
+            {
+                DocumentType = SapRequestDocumentType.PurchaseInvoice, DocumentKey = created.Key,
+                Operation = SapRequestOperation.CreateDraft, Reference = Reference, Status = SapRequestStatus.Succeeded,
+                SapDraftEntry = NoteDraftEntry, CreatedBy = "tester", CreatedAt = at, UpdatedAt = at,
+            },
+            new SapDocumentRequest
+            {
+                DocumentType = SapRequestDocumentType.PurchaseInvoice, DocumentKey = created.Key,
+                Operation = SapRequestOperation.ConvertDraft, Reference = Reference, Status = SapRequestStatus.Succeeded,
+                SapDraftEntry = NoteDraftEntry, SapDocEntry = NoteDocEntry, CreatedBy = "tester", CreatedAt = at.AddSeconds(1),
+                UpdatedAt = at.AddSeconds(1),
+            });
+        await s.Db.Context.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+
+        s.SapDb.SapPurchaseInvoices.Add(new SapPurchaseInvoice
+        {
+            DocEntry = NoteDocEntry, DocNum = NoteDocNum, CardCode = PurchaseNfeTestSeed.Supplier,
+            SequenceCode = CounterNoteSapScenario.SequenceCode, DocDate = new DateTime(2026, 12, 1), Canceled = "N",
+            Serial = NoteSerial, SeriesStr = "1", Model = SapPurchaseInvoiceReader.NfeModel, DraftKey = NoteDraftEntry,
+            DocTotal = 62_500m,
+        });
+        await s.SapDb.SaveChangesAsync();
+        return new Harness(s, created.Key);
+    }
+
+    private static SapFiscalDocumentInfo Authorized(string? accessKey = null) =>
+        new(NoteDocEntry, accessKey ?? AccessKey, true, false, Protocol, StatusReason: AuthorizedText, AuthorizedAt: AuthorizedOn,
+            CompanyScoped: true);
+
+    private static SapFiscalDocumentInfo Rejected(string? reason, bool denied = false) =>
+        new(NoteDocEntry, AccessKey, false, false, null, Rejected: true, StatusReason: reason, CompanyScoped: true,
+            Denied: denied);
+
+    private static SapFiscalDocumentInfo CancelledInAddon() =>
+        new(NoteDocEntry, AccessKey, false, true, Protocol, AuthorizedAt: AuthorizedOn, CompanyScoped: true);
+
+    private static async Task CloseStockMonthAsync(Harness h, PurchaseInvoice note, FiscalStockPeriodStatus status)
+    {
+        var date = FiscalStockPeriodGuard.StockDate(note)!.Value;
+        var context = h.S.Db.Context;
+        var period = await context.FiscalStockPeriods.FirstOrDefaultAsync(p =>
+            p.BranchCode == note.BranchCode && p.Year == date.Year && p.Month == date.Month);
+        if (period is null)
+            context.FiscalStockPeriods.Add(new FiscalStockPeriod
+                { BranchCode = note.BranchCode!, Year = date.Year, Month = date.Month, Status = status });
+        else
+            period.Status = status;
+        // A trava do mês só confere documento com linha que movimenta o estoque fiscal.
+        foreach (var line in await context.PurchaseInvoicesItems.Where(l => l.PurchaseInvoiceKey == note.Key).ToListAsync())
+            line.MovesFiscalInventory = true;
+        await h.S.Db.SaveChangesAsync();
+        context.ChangeTracker.Clear();
+    }
+
+    // ---------- autorizada ----------
+
+    [Fact]
+    public async Task Authorized_note_fills_the_nfe_and_confirms_without_taking_the_lock_twice()
+    {
+        var h = await SeedAsync();
+        h.B.Lock.NonReentrant = true;
+        var locksBefore = h.B.Lock.LockAttempts;
+        h.Answer(Authorized());
+
+        await h.SyncAsync();
+
+        var saved = await h.NoteAsync();
+        Assert.Equal((InvoiceStatus.Confirmed, NfeStatus.Authorized), (saved.InvoiceStatus, saved.NfeStatus));
+        Assert.Equal((AccessKey, Protocol, AuthorizedText), (saved.ChaveNFe, saved.NfeProtocol, saved.NfeStatusReason));
+        Assert.Equal(AuthorizedOn, saved.NfeAuthorizedAt);
+        Assert.Null(saved.NfeConfirmationError);
+        Assert.Equal(SapInvoiceSyncService.SyncUser, saved.ApprovedBy);
+        // Uma aquisição só (a da rodada), nenhuma recusa por reentrada, nada preso.
+        Assert.Equal((1, 0, 0), (h.B.Lock.LockAttempts - locksBefore, h.B.Lock.ReentrantRefusals, h.B.Lock.LocksHeld));
+        Assert.False(h.LoggedErrors);
+        Assert.Equal(1, h.Fiscal.PurchaseInvoiceCalls);
+    }
+
+    /// <summary>Número e série que faltarem vêm da OPCH (Serial/SeriesStr), como na venda.</summary>
+    [Fact]
+    public async Task Authorized_note_fills_a_missing_number_and_series_from_the_sap_note()
+    {
+        var h = await SeedAsync(tweak: n => (n.TaxDocumentNumber, n.TaxDocumentSeries) = (null, null));
+        h.Answer(Authorized());
+
+        await h.SyncAsync();
+
+        var saved = await h.NoteAsync();
+        Assert.Equal(("000004521", "001"), (saved.TaxDocumentNumber, saved.TaxDocumentSeries));
+        Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
+    }
+
+    /// <summary>
+    /// Review Focus 1: a confirmação recusada (mês fechado) deixa a NF-e Autorizada, o documento Pendente e o erro em
+    /// <c>NfeConfirmationError</c>; a rodada seguinte não insiste (P2); o "Concluir confirmação" de sempre confirma depois de
+    /// reabrir o mês.
+    /// </summary>
+    [Fact]
+    public async Task Review_focus_1_refused_confirmation_keeps_the_nfe_authorized_and_completes_later()
+    {
+        var h = await SeedAsync();
+        await CloseStockMonthAsync(h, await h.NoteAsync(), FiscalStockPeriodStatus.Closed);
+        h.Answer(Authorized());
+
+        await h.SyncAsync();
+
+        var refused = await h.NoteAsync();
+        Assert.Equal((NfeStatus.Authorized, InvoiceStatus.Pending), (refused.NfeStatus, refused.InvoiceStatus));
+        Assert.Contains("está fechado", refused.NfeConfirmationError);
+        Assert.Equal(AccessKey, refused.ChaveNFe);
+
+        // Com o erro gravado, a rodada não refaz a confirmação, nem com o mês já reaberto: o usuário conclui.
+        await CloseStockMonthAsync(h, refused, FiscalStockPeriodStatus.Open);
+        await h.SyncAsync();
+        Assert.Equal(InvoiceStatus.Pending, (await h.NoteAsync()).InvoiceStatus);
+
+        var db = h.S.Db;
+        db.Context.ChangeTracker.Clear();
+        var handler = new PurchaseInvoiceNfeResultHandler(db, Harness.Confirm(db, h.Erp(db)),
+            NullLogger<PurchaseInvoiceNfeResultHandler>.Instance);
+        await new PurchaseInvoicesNfeCompleteConfirmationService(db, handler).ExecuteAsync(h.NoteKey, "tester");
+
+        var completed = await h.NoteAsync();
+        Assert.Equal((InvoiceStatus.Confirmed, (string?)null), (completed.InvoiceStatus, completed.NfeConfirmationError));
+    }
+
+    /// <summary>Review Focus 1: documento com a trava tomada por outra operação — nada muda nesta rodada, sem erro no log; a seguinte trata.</summary>
+    [Fact]
+    public async Task Busy_document_is_left_for_the_next_round_without_an_error_log()
+    {
+        var h = await SeedAsync();
+        h.B.Lock.NonReentrant = true;
+        h.Answer(Authorized());
+        var held = await h.B.Lock.AcquireEmissionLockAsync(h.NoteKey);
+
+        await h.SyncAsync();
+
+        var untouched = await h.NoteAsync();
+        Assert.Equal((InvoiceStatus.Pending, NfeStatus.Processing), (untouched.InvoiceStatus, untouched.NfeStatus));
+        Assert.Equal(0, h.Fiscal.PurchaseInvoiceCalls);
+        Assert.False(h.LoggedErrors);
+
+        await held.DisposeAsync();
+        await h.SyncAsync();
+
+        Assert.Equal(InvoiceStatus.Confirmed, (await h.NoteAsync()).InvoiceStatus);
+    }
+
+    /// <summary>P2: Autorizada e Pendente SEM erro gravado (queda entre gravar a autorização e confirmar) → a rodada confirma.</summary>
+    [Fact]
+    public async Task Authorized_pending_without_a_confirmation_error_is_confirmed_by_the_round()
+    {
+        var h = await SeedAsync(NfeStatus.Authorized);
+        h.B.Lock.NonReentrant = true;
+
+        await h.SyncAsync();
+
+        var saved = await h.NoteAsync();
+        Assert.Equal((InvoiceStatus.Confirmed, NfeStatus.Authorized), (saved.InvoiceStatus, saved.NfeStatus));
+        Assert.Equal(0, h.B.Lock.ReentrantRefusals);
+    }
+
+    // ---------- rejeitada ----------
+
+    [Theory]
+    [InlineData("Cód. 539 - Rejeição: Duplicidade de NF-e", "Cód. 539 - Rejeição: Duplicidade de NF-e")]
+    [InlineData(null, SapInvoiceSyncService.RejectedWithoutReasonMessage)]
+    [InlineData("  ", SapInvoiceSyncService.RejectedWithoutReasonMessage)]
+    public async Task Rejected_note_keeps_pending_with_the_reason(string? reason, string expected)
+    {
+        var h = await SeedAsync();
+        h.Answer(Rejected(reason));
+
+        await h.SyncAsync();
+
+        var saved = await h.NoteAsync();
+        Assert.Equal((InvoiceStatus.Pending, NfeStatus.Rejected, expected),
+            (saved.InvoiceStatus, saved.NfeStatus, saved.NfeStatusReason));
+        Assert.Equal(NoteDocEntry, saved.SapDocEntry);
+    }
+
+    [Fact]
+    public async Task Denied_note_is_denied_with_the_reason()
+    {
+        var h = await SeedAsync();
+        h.Answer(Rejected("Cód. 301 - Uso Denegado: Irregularidade fiscal do emitente", denied: true));
+
+        await h.SyncAsync();
+
+        var saved = await h.NoteAsync();
+        Assert.Equal((NfeStatus.Denied, "Cód. 301 - Uso Denegado: Irregularidade fiscal do emitente"),
+            (saved.NfeStatus, saved.NfeStatusReason));
+        Assert.Equal(InvoiceStatus.Pending, saved.InvoiceStatus);
+    }
+
+    /// <summary>Corrigida e retransmitida pelo Fiscal no SAP: a autorização depois da rejeição confirma.</summary>
+    [Fact]
+    public async Task Authorized_after_rejected_confirms()
+    {
+        var h = await SeedAsync();
+        h.Answer(Rejected("Cód. 539 - Rejeição: Duplicidade de NF-e"));
+        await h.SyncAsync();
+        Assert.Equal(NfeStatus.Rejected, (await h.NoteAsync()).NfeStatus);
+
+        h.Answer(Authorized());
+        await h.SyncAsync();
+
+        var saved = await h.NoteAsync();
+        Assert.Equal((InvoiceStatus.Confirmed, NfeStatus.Authorized), (saved.InvoiceStatus, saved.NfeStatus));
+    }
+
+    // ---------- cancelada no SAP ----------
+
+    /// <summary>
+    /// Review Focus 5: rejeitada e abandonada (OPCH <c>'Y'</c>) → Pendente limpo, com o aviso e a retenção escolhida mantida,
+    /// e o ciclo do lançamento fechado (a sonda da próxima emissão não acha tentativa anterior). A Service Layer não é chamada.
+    /// </summary>
+    [Fact]
+    public async Task Review_focus_5_rejected_note_cancelled_in_sap_returns_to_a_clean_pending()
+    {
+        var h = await SeedAsync(NfeStatus.Rejected, tweak: n => n.NfeStatusReason = "Cód. 539 - Rejeição");
+        h.CancelInSap(new DateTime(2026, 12, 1, 8, 15, 0));
+
+        await h.SyncAsync();
+
+        var saved = await h.NoteAsync();
+        Assert.Equal(InvoiceStatus.Pending, saved.InvoiceStatus);
+        Assert.Equal(((int?)null, (int?)null, (int?)null), (saved.SapDocEntry, saved.SapDocNum, saved.SapDraftEntry));
+        Assert.Equal(((string?)null, (string?)null), (saved.TaxDocumentNumber, saved.TaxDocumentSeries));
+        Assert.Equal((NfeStatus.None, (string?)null), (saved.NfeStatus, saved.NfeStatusReason));
+        Assert.Equal("A contra-nota foi cancelada no SAP em 01/12/2026.", saved.SapPendingReason);
+        Assert.Equal(Withholding, saved.SapWithholdingCodes);
+        Assert.Null(saved.SapWithheldAmount);
+
+        Assert.Null(await h.B.Log.LastOpenCreateAsync(h.NoteKey, SapRequestDocumentType.PurchaseInvoice));
+        Assert.Null(await h.Erp(h.S.Db).ProbePreviousAttemptAsync(saved));
+        var closing = (await h.S.Db.Context.SapDocumentRequests.AsNoTracking()
+            .Where(r => r.DocumentKey == h.NoteKey && r.Operation == SapRequestOperation.CancelInvoice).ToListAsync()).Single();
+        Assert.Equal((SapRequestStatus.Succeeded, Reference, (int?)NoteDocEntry, SapPurchaseInvoiceSyncService.CancelledOutsideNote),
+            (closing.Status, closing.Reference, closing.SapDocEntry, closing.LastError));
+        Assert.Empty(h.B.Sap.CancelledPurchaseInvoices);
+    }
+
+    /// <summary>Sem <c>OPCH.UpdateDate</c>, a data do aviso é a do dia da detecção.</summary>
+    [Fact]
+    public async Task Cancelled_in_sap_without_update_date_uses_today()
+    {
+        var h = await SeedAsync(NfeStatus.Rejected);
+        h.CancelInSap(null);
+
+        await h.SyncAsync();
+
+        Assert.Equal(string.Format(CultureInfo.InvariantCulture, SapCounterNoteStatusApplier.CancelledInSapMessage,
+            h.B.Clock.GetLocalNow().Date), (await h.NoteAsync()).SapPendingReason);
+    }
+
+    [Fact]
+    public async Task Authorized_note_cancelled_outside_cancels_the_document()
+    {
+        var h = await SeedAsync(NfeStatus.Authorized, InvoiceStatus.Confirmed);
+        h.Answer(CancelledInAddon());
+
+        await h.SyncAsync();
+
+        var saved = await h.NoteAsync();
+        Assert.Equal((NfeStatus.Cancelled, InvoiceStatus.Cancelled), (saved.NfeStatus, saved.InvoiceStatus));
+        Assert.Equal(SapInvoiceSyncService.CancelledInSapReason, saved.NfeCancellationReason);
+        Assert.NotNull(saved.NfeCancelledAt);
+        Assert.Equal(SapInvoiceSyncService.SyncUser, saved.CanceledBy);
+    }
+
+    /// <summary>Título baixado: o cancelamento recusa, nada é gravado e o documento continua com o aviso do motivo (sem regravar).</summary>
+    [Fact]
+    public async Task Authorized_note_cancelled_outside_with_a_settled_title_keeps_the_document_with_the_reason()
+    {
+        var h = await SeedAsync(NfeStatus.Authorized, InvoiceStatus.Confirmed);
+        var note = await h.NoteAsync();
+        h.S.Db.Context.FinancialDocuments.Add(new FinancialDocument
+        {
+            Key = Guid.NewGuid(), Code = "CP000777", CardCode = note.CardCode!, BranchCode = note.BranchCode,
+            PurchaseInvoiceKey = note.Key, NetAmount = 100m, SettledAmount = 40m, Status = FinancialDocumentStatus.PartiallySettled,
+            Direction = FinancialDirection.Payable, DocumentDate = new DateTime(2026, 12, 1), DueDate = new DateTime(2026, 12, 31),
+        });
+        await h.S.Db.SaveChangesAsync();
+        h.S.Db.Context.ChangeTracker.Clear();
+        var refusal = await Assert.ThrowsAnyAsync<Exception>(() =>
+            InvoiceSettledFinancialGuard.EnsurePurchaseHasNoSettlementAsync(h.S.Db.Context, note.Key, note.InvoiceNumber));
+        h.Answer(CancelledInAddon());
+
+        await h.SyncAsync();
+
+        var kept = await h.NoteAsync();
+        Assert.Equal((NfeStatus.Authorized, InvoiceStatus.Confirmed), (kept.NfeStatus, kept.InvoiceStatus));
+        Assert.Equal(refusal.Message, kept.SapPendingReason);
+        var since = kept.SapPendingAt;
+
+        h.B.Clock.Advance(TimeSpan.FromHours(1));
+        await h.SyncAsync();
+        Assert.Equal((refusal.Message, since), ((await h.NoteAsync()).SapPendingReason, (await h.NoteAsync()).SapPendingAt));
+    }
+
+    /// <summary>A contra-nota Confirmada com a OPCH cancelada nunca passa pelo ramo A da fatia 3 (Estornar): segue o cancelamento da NF-e.</summary>
+    [Fact]
+    public async Task Confirmed_counter_note_cancelled_in_sap_never_goes_through_slice_3_branch_a()
+    {
+        var h = await SeedAsync(NfeStatus.Authorized, InvoiceStatus.Confirmed);
+        h.CancelInSap(new DateTime(2026, 12, 1));
+        await using (var context = new AppDbContext(TestDb.Options(h.B.DatabaseName)))
+            Assert.Empty(await SapPurchaseInvoiceSyncService.ConfirmedCandidatesQuery(context).ToListAsync());
+
+        await h.SyncAsync();
+
+        var saved = await h.NoteAsync();
+        Assert.Equal((NfeStatus.Cancelled, InvoiceStatus.Cancelled), (saved.NfeStatus, saved.InvoiceStatus));
+        Assert.Null(saved.SapPendingReason);
+        Assert.Equal(0, h.Fiscal.PurchaseInvoiceCalls);
+    }
+
+    // ---------- linhas que não valem e fonte sem nota de entrada ----------
+
+    [Fact]
+    public async Task Addon_line_with_the_key_of_another_note_is_ignored()
+    {
+        var h = await SeedAsync();
+        h.Answer(Authorized(SapPurchaseInvoiceTestData.Key("11222333000181", "1", "9999")));
+
+        await h.SyncAsync();
+
+        var saved = await h.NoteAsync();
+        Assert.Equal((InvoiceStatus.Pending, NfeStatus.Processing), (saved.InvoiceStatus, saved.NfeStatus));
+        Assert.Null(saved.ChaveNFe);
+    }
+
+    /// <summary>InvOne (não responde por nota de entrada): aviso uma vez, NF-e continua Processando, a fonte nem é perguntada.</summary>
+    [Fact]
+    public async Task Source_without_purchase_invoices_warns_once_and_keeps_processing()
+    {
+        var h = await SeedAsync();
+        h.Fiscal.KnowsPurchaseInvoices = false;
+
+        await h.SyncAsync();
+
+        var saved = await h.NoteAsync();
+        Assert.Equal((NfeStatus.Processing, SapCounterNoteStatusApplier.StatusUnavailableMessage),
+            (saved.NfeStatus, saved.SapPendingReason));
+        var since = saved.SapPendingAt;
+
+        h.B.Clock.Advance(TimeSpan.FromHours(1));
+        await h.SyncAsync();
+
+        Assert.Equal(since, (await h.NoteAsync()).SapPendingAt);
+        Assert.Equal(0, h.Fiscal.PurchaseInvoiceCalls);
+    }
+
+    // ---------- "Atualizar situação" ----------
+
+    [Fact]
+    public async Task Refresh_of_an_authorized_counter_note_confirms_it()
+    {
+        var h = await SeedAsync();
+        h.B.Lock.NonReentrant = true;
+        h.Answer(Authorized());
+
+        var dto = await h.Service().RefreshOneAsync(h.NoteKey);
+
+        Assert.Equal("Confirmed", dto.InvoiceStatus);
+        Assert.Equal(NoteDocEntry, dto.SapDocEntry);
+        Assert.Equal(InvoiceStatus.Confirmed, (await h.NoteAsync()).InvoiceStatus);
+    }
+
+    [Fact]
+    public async Task Refresh_of_a_busy_counter_note_is_refused_as_busy()
+    {
+        var h = await SeedAsync();
+        h.B.Lock.NonReentrant = true;
+        await using var held = await h.B.Lock.AcquireEmissionLockAsync(h.NoteKey);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => h.Service().RefreshOneAsync(h.NoteKey));
+
+        Assert.Equal(SapPurchaseInvoicePostService.BusyMessage, e.Message);
+    }
+
+    [Fact]
+    public async Task Refresh_of_an_own_note_without_producer_invoice_is_refused()
+    {
+        var h = await SeedAsync(tweak: n => n.ProducerInvoiceKey = null);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => h.Service().RefreshOneAsync(h.NoteKey));
+
+        Assert.Equal(SapPurchaseInvoiceSyncService.NotPostedBySiagroMessage, e.Message);
+    }
+}

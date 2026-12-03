@@ -225,6 +225,22 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[SapDocEntry] IS NULL", sql);
     }
 
+    /// <summary>Fatia 4 (Task 11): as contra-notas com nota no SAP que o ramo C da rodada acompanha.</summary>
+    [Fact]
+    public void Sync_counter_note_candidates_translate()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapPurchaseInvoiceSyncService.CounterNoteCandidatesQuery(db).ToQueryString();
+
+        Assert.Contains("[PURCHASE_INVOICES]", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("[ProducerInvoiceKey] IS NOT NULL", sql);
+        Assert.Contains("[SapDocEntry] IS NOT NULL", sql);
+        Assert.Contains("[NfeStatus] IN (", sql);
+        Assert.Contains("[InvoiceStatus] IN (", sql);
+        Assert.Contains("ORDER BY", sql);
+    }
+
     /// <summary>BE-T1b: a faixa do último erro confere se o documento já aponta a nota da efetivação incerta.</summary>
     [Fact]
     public void Document_points_to_note_lookup_translates()

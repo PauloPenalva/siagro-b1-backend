@@ -25,7 +25,10 @@ public static class TaxPlusStatus
 
     public static bool IsCancelled(int statusId) => statusId is 10 or 28;
 
-    public static bool IsRejected(int statusId) => statusId is 5 or 12 or 25;
+    public static bool IsRejected(int statusId) => statusId is 5 or 12 or Denied;
+
+    /// <summary>Uso Denegado (também conta como rejeitada em <see cref="IsRejected"/>).</summary>
+    public const int Denied = 25;
 }
 
 /// <summary>
