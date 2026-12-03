@@ -39,8 +39,12 @@ public class PurchaseInvoicesConfirmService(
     AccountingAssignmentGuard? dimensionGuard = null,
     IAccountingPostingService? accounting = null,
     IPurchaseInvoiceErpDocument? erp = null,
-    ILogger<PurchaseInvoicesConfirmService>? logger = null)
+    ILogger<PurchaseInvoicesConfirmService>? logger = null,
+    NfeIssuanceGate? issuanceGate = null)
 {
+    /// <summary>GAC-1226 fatia 4: em SAPB1 a contra-nota só confirma pela emissão da NF-e.</summary>
+    public const string SapCounterNoteIssueFirstMessage = "Confirme emitindo a NF-e.";
+
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
     /// <param name="adoptOnly">Só adoção (GAC-1226 fatia 3: sincronização e "Atualizar situação"): confirma apenas
@@ -82,6 +86,12 @@ public class PurchaseInvoicesConfirmService(
         if (invoice.IssuerType == DocumentIssuerType.Own && invoice.NfeStatus != NfeStatus.Authorized &&
             await gate.IsActiveAsync(invoice.BranchCode))
             throw new DefaultException("Na filial que emite NF-e pelo Siagro, confirme emitindo a NF-e.");
+
+        // GAC-1226 fatia 4: em SAPB1 a contra-nota do produtor da filial ligada nasce no SAP junto com a NF-e; confirmar
+        // sem a NF-e autorizada deixaria o documento confirmado sem nota. Vale também em ConfirmAfterNfeAsync (lá já Autorizada).
+        if (issuanceGate is { IsSapB1: true } && PurchaseInvoiceSapTracking.IsCounterNoteKind(invoice) &&
+            invoice.NfeStatus != NfeStatus.Authorized && await issuanceGate.IsActiveAsync(invoice.BranchCode))
+            throw new DefaultException(SapCounterNoteIssueFirstMessage);
 
         // Documento eletrônico de terceiro (spec terceiro-chave §7/§8): a chave é conferida de novo e, com a filial em
         // Produção, a NF-e do fornecedor precisa estar autorizada na SEFAZ. A recusa deixa o documento Pendente.

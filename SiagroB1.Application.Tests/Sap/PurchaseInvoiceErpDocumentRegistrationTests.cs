@@ -107,6 +107,22 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
         }
     }
 
+    /// <summary>Fatia 4 (Task 8): a porta de emissão da contra-nota resolve nos dois modos (Sefaz por ora; a Task 9 sobrepõe em SAPB1).</summary>
+    [Theory]
+    [InlineData("STANDALONE")]
+    [InlineData("SAPB1")]
+    public void Nfe_issuer_port_resolves_in_both_modes(string erp)
+    {
+        using var provider = BuildProvider(erp, s =>
+        {
+            if (erp == "SAPB1") s.AddSapServices().AddSapPurchaseInvoiceDocument();
+            else s.AddStandAloneServices();
+        });
+        using var scope = provider.CreateScope();
+
+        Assert.IsType<SefazPurchaseInvoiceNfeIssuer>(scope.ServiceProvider.GetRequiredService<IPurchaseInvoiceNfeIssuer>());
+    }
+
     private static object? Collaborator(PurchaseInvoicesCounterNoteCreateService service, Type type) =>
         typeof(PurchaseInvoicesCounterNoteCreateService).GetFields(System.Reflection.BindingFlags.Instance |
                 System.Reflection.BindingFlags.NonPublic).SingleOrDefault(f => f.FieldType == type)?.GetValue(service);

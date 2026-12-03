@@ -608,6 +608,8 @@ public static class ServiceCollectionExtensions
         services.AddScoped<PurchaseInvoicesNfeReturnableItemsService>();
         services.AddScoped<PurchaseInvoiceNfeResultHandler>();
         services.AddScoped<PurchaseInvoicesNfeIssueService>();
+        // "Emitir NF-e" da contra-nota: Sefaz nos dois modos até a Task 9 sobrepor em SAPB1 (GAC-1226 fatia 4).
+        services.AddScoped<IPurchaseInvoiceNfeIssuer, SefazPurchaseInvoiceNfeIssuer>();
         services.AddScoped<PurchaseInvoicesNfeConsultService>();
         services.AddScoped<PurchaseInvoicesNfeXmlDownloadService>();
         services.AddScoped<PurchaseInvoicesNfeCompleteConfirmationService>();
