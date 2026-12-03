@@ -7,6 +7,7 @@ using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Tests.Support;
+using SiagroB1.Domain.Dtos.Sap;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Entities.SAP;
 using SiagroB1.Domain.Enums;
@@ -84,6 +85,13 @@ public sealed class SapCounterNoteSyncTests
             services.AddScoped(sp => new SapCounterNoteStatusApplier(sp.GetRequiredService<UnitOfWork>(),
                 Reader, Fiscal, B.Log, sp.GetRequiredService<PurchaseInvoiceNfeResultHandler>(),
                 sp.GetRequiredService<PurchaseInvoicesCancelService>(), B.Clock, NullLogger<SapCounterNoteStatusApplier>.Instance));
+            services.AddScoped(sp =>
+            {
+                var db = sp.GetRequiredService<UnitOfWork>();
+                return new SapCounterNoteIssueService(db, TaxTestServices.IssuanceGate(db, "SAPB1"), B.Sap, B.Log, B.Options,
+                    new SapPurchaseInvoiceReader(S.SapDb), B.Lock, B.Clock, NullLogger<SapCounterNoteIssueService>.Instance,
+                    new SapInvoiceDraftKeyLookup(S.SapDb), sp.GetRequiredService<SapCounterNoteStatusApplier>());
+            });
             return services.BuildServiceProvider();
         }
 
@@ -205,6 +213,58 @@ public sealed class SapCounterNoteSyncTests
             Serial = NoteSerial, SeriesStr = "1", Model = SapPurchaseInvoiceReader.NfeModel, DraftKey = NoteDraftEntry,
             DocTotal = 62_500m,
         });
+        await s.SapDb.SaveChangesAsync();
+        return new Harness(s, created.Key);
+    }
+
+    /// <summary>Retenção E008+E009+E010 sobre R$ 62.500,00 (1,32% + 0,11% + 0,20%).</summary>
+    private const decimal WithheldTotal = 1_018.75m;
+
+    /// <summary>
+    /// A contra-nota cuja emissão ficou incerta (Task 9): Pendente, sem nota no SAP e NF-e não enviada no Siagro, com o ciclo
+    /// aberto — criação do esboço Succeeded e efetivação Unknown, há uma hora (já assentada) — e a nota VIVA no SAP pelo
+    /// <c>draftKey</c> do esboço, conferindo com o documento (fornecedor, chave do produtor, linha, total e retenção).
+    /// </summary>
+    private static async Task<Harness> SeedUncertainAsync()
+    {
+        var s = await CounterNoteSapScenario.CreateAsync();
+        var created = await s.Service().ExecuteAsync(s.ProducerKey, "tester");
+        s.Db.Context.ChangeTracker.Clear();
+        var note = await s.Db.Context.PurchaseInvoices.SingleAsync(i => i.Key == created.Key);
+        note.SapWithholdingCodes = Withholding;
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+
+        var at = s.Base.Clock.GetLocalNow().DateTime.AddHours(-1);
+        s.Db.Context.SapDocumentRequests.AddRange(
+            new SapDocumentRequest
+            {
+                DocumentType = SapRequestDocumentType.PurchaseInvoice, DocumentKey = created.Key,
+                Operation = SapRequestOperation.CreateDraft, Reference = Reference, Status = SapRequestStatus.Succeeded,
+                SapDraftEntry = NoteDraftEntry, CreatedBy = "tester", CreatedAt = at, UpdatedAt = at,
+            },
+            new SapDocumentRequest
+            {
+                DocumentType = SapRequestDocumentType.PurchaseInvoice, DocumentKey = created.Key,
+                Operation = SapRequestOperation.ConvertDraft, Reference = Reference, Status = SapRequestStatus.Unknown,
+                SapDraftEntry = NoteDraftEntry, CreatedBy = "tester", CreatedAt = at.AddSeconds(1), UpdatedAt = at.AddSeconds(1),
+            });
+        await s.Db.Context.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+
+        var producerKey = (await s.LoadAsync(s.ProducerKey)).ChaveNFe;
+        s.SapDb.SapPurchaseInvoices.Add(new SapPurchaseInvoice
+        {
+            DocEntry = NoteDocEntry, DocNum = NoteDocNum, CardCode = PurchaseNfeTestSeed.Supplier,
+            SequenceCode = CounterNoteSapScenario.SequenceCode, DocDate = new DateTime(2026, 12, 1), Canceled = "N",
+            Serial = NoteSerial, SeriesStr = "1", Model = SapPurchaseInvoiceReader.NfeModel, DraftKey = NoteDraftEntry,
+            DocTotal = 62_500m - WithheldTotal, WithheldTotal = WithheldTotal, AccessKey = producerKey,
+        });
+        s.Base.AddLine(NoteDocEntry, 0, "TRIGO", 62_500m, quantity: 500m);
+        s.SapDb.SapPurchaseInvoiceWithholdings.AddRange(
+            new SapPurchaseInvoiceWithholding { AbsEntry = NoteDocEntry, LineNum = 0, WTCode = "E008", WTAmnt = 825m },
+            new SapPurchaseInvoiceWithholding { AbsEntry = NoteDocEntry, LineNum = 1, WTCode = "E009", WTAmnt = 68.75m },
+            new SapPurchaseInvoiceWithholding { AbsEntry = NoteDocEntry, LineNum = 2, WTCode = "E010", WTAmnt = 125m });
         await s.SapDb.SaveChangesAsync();
         return new Harness(s, created.Key);
     }
@@ -430,6 +490,53 @@ public sealed class SapCounterNoteSyncTests
         Assert.Empty(h.B.Sap.CancelledPurchaseInvoices);
     }
 
+    /// <summary>
+    /// Review Focus 5 (resto): depois do Pendente limpo, o próximo "Emitir NF-e" cria OUTRO esboço, com referência nova — a
+    /// nota cancelada nunca é sondada nem adotada.
+    /// </summary>
+    [Fact]
+    public async Task Review_focus_5_after_the_clean_pending_the_next_issue_creates_another_draft_with_a_new_reference()
+    {
+        var h = await SeedAsync(NfeStatus.Rejected, tweak: n => n.NfeStatusReason = "Cód. 539 - Rejeição");
+        h.CancelInSap(new DateTime(2026, 12, 1, 8, 15, 0));
+        await h.SyncAsync();
+        Assert.Equal((NfeStatus.None, (int?)null), ((await h.NoteAsync()).NfeStatus, (await h.NoteAsync()).SapDocEntry));
+
+        const int newDraft = NoteDraftEntry + 10;
+        const int newDocEntry = NoteDocEntry + 10;
+        h.B.Sap.NextDraft = new SapDocumentResult(newDraft, null, 62_500m - WithheldTotal, null, null,
+            [new SapDocumentLineResult(null, null, 62_500m)], WTAmount: WithheldTotal);
+        h.B.Sap.PurchaseInvoiceAfterConvert = new SapDocumentResult(newDocEntry, NoteDocNum + 10, 62_500m - WithheldTotal,
+            NoteSerial + 1, "1", [], WTAmount: WithheldTotal);
+        h.B.Sap.BeforeConvert = draft =>
+        {
+            h.S.SapDb.SapPurchaseInvoices.Add(new SapPurchaseInvoice
+            {
+                DocEntry = newDocEntry, DocNum = NoteDocNum + 10, CardCode = PurchaseNfeTestSeed.Supplier,
+                SequenceCode = CounterNoteSapScenario.SequenceCode, DocDate = new DateTime(2026, 12, 1), Canceled = "N",
+                Serial = NoteSerial + 1, SeriesStr = "1", Model = SapPurchaseInvoiceReader.NfeModel, DraftKey = draft,
+                DocTotal = 62_500m - WithheldTotal, WithheldTotal = WithheldTotal,
+            });
+            h.B.AddLine(newDocEntry, 0, "TRIGO", 62_500m, quantity: 500m);
+            h.S.SapDb.SaveChanges();
+        };
+
+        h.S.Db.Context.ChangeTracker.Clear();
+        using (var scope = h.Provider.CreateScope())
+            await scope.ServiceProvider.GetRequiredService<SapCounterNoteIssueService>().IssueAsync(h.NoteKey, "tester", null);
+
+        Assert.Equal((1, 1), (h.B.Sap.CreateAttempts, h.B.Sap.ConvertedDrafts.Count));
+        Assert.Equal([newDraft], h.B.Sap.ConvertedDrafts);
+        var creates = await h.S.Db.Context.SapDocumentRequests.AsNoTracking()
+            .Where(r => r.DocumentKey == h.NoteKey && r.Operation == SapRequestOperation.CreateDraft).ToListAsync();
+        Assert.Equal(2, creates.Count);
+        var fresh = creates.Single(r => r.Reference != Reference);
+        Assert.Equal((SapRequestStatus.Succeeded, (int?)newDraft), (fresh.Status, fresh.SapDraftEntry));
+        var saved = await h.NoteAsync();
+        Assert.Equal(((int?)newDocEntry, (int?)newDraft, NfeStatus.Processing),
+            (saved.SapDocEntry, saved.SapDraftEntry, saved.NfeStatus));
+    }
+
     /// <summary>Sem <c>OPCH.UpdateDate</c>, a data do aviso é a do dia da detecção.</summary>
     [Fact]
     public async Task Cancelled_in_sap_without_update_date_uses_today()
@@ -630,6 +737,95 @@ public sealed class SapCounterNoteSyncTests
 
         Assert.Equal(since, (await h.NoteAsync()).SapPendingAt);
         Assert.Equal(0, h.Fiscal.PurchaseInvoiceCalls);
+    }
+
+    // ---------- emissão incerta: adoção pela rodada (Task 11b) ----------
+
+    /// <summary>
+    /// Review Focus 2: Pendente sem nota no SAP, efetivação Unknown antiga e a nota viva no SAP → a rodada a adota (sob a
+    /// trava, uma vez) e, autorizada no add-on, confirma na mesma rodada. Nada é criado nem efetivado de novo.
+    /// </summary>
+    [Fact]
+    public async Task Review_focus_2_round_adopts_the_uncertain_counter_note_and_confirms_it_in_the_same_round()
+    {
+        var h = await SeedUncertainAsync();
+        h.B.Lock.NonReentrant = true;
+        var locksBefore = h.B.Lock.LockAttempts;
+        h.Answer(Authorized());
+
+        await h.SyncAsync();
+
+        var saved = await h.NoteAsync();
+        Assert.Equal((InvoiceStatus.Confirmed, NfeStatus.Authorized), (saved.InvoiceStatus, saved.NfeStatus));
+        Assert.Equal(((int?)NoteDocEntry, (int?)NoteDocNum, (int?)NoteDraftEntry),
+            (saved.SapDocEntry, saved.SapDocNum, saved.SapDraftEntry));
+        Assert.Equal(("000004521", "001"), (saved.TaxDocumentNumber, saved.TaxDocumentSeries));
+        Assert.Equal((AccessKey, Protocol), (saved.ChaveNFe, saved.NfeProtocol));
+        Assert.Equal(WithheldTotal, saved.SapWithheldAmount);
+        Assert.Equal(((DateTime?)new DateTime(2026, 12, 1), (DateTime?)new DateTime(2026, 12, 1)),
+            (saved.IssueDate, saved.PostingDate));
+        Assert.Null(saved.NfeConfirmationError);
+        // Contagens exatas (P9): nenhum esboço criado, nenhum efetivado; uma trava, sem reentrada; uma pergunta ao add-on.
+        Assert.Equal((0, 0), (h.B.Sap.CreateAttempts, h.B.Sap.ConvertedDrafts.Count));
+        Assert.Equal((1, 0, 0), (h.B.Lock.LockAttempts - locksBefore, h.B.Lock.ReentrantRefusals, h.B.Lock.LocksHeld));
+        Assert.Equal(1, h.Fiscal.PurchaseInvoiceCalls);
+        var conversion = (await h.S.Db.Context.SapDocumentRequests.AsNoTracking()
+            .Where(r => r.DocumentKey == h.NoteKey && r.Operation == SapRequestOperation.ConvertDraft).ToListAsync()).Single();
+        Assert.Equal((SapRequestStatus.Succeeded, (int?)NoteDocEntry), (conversion.Status, conversion.SapDocEntry));
+        Assert.False(h.LoggedErrors);
+    }
+
+    /// <summary>Service Layer fora nesta rodada: a adoção fica para a próxima (nem a trava é pedida).</summary>
+    [Fact]
+    public async Task Uncertain_counter_note_waits_when_the_service_layer_is_down()
+    {
+        var h = await SeedUncertainAsync();
+        var locksBefore = h.B.Lock.LockAttempts;
+
+        await h.Service().SyncAllAsync(CancellationToken.None, serviceLayerDown: true);
+
+        var saved = await h.NoteAsync();
+        Assert.Equal(((int?)null, NfeStatus.None), (saved.SapDocEntry, saved.NfeStatus));
+        Assert.Equal(0, h.B.Lock.LockAttempts - locksBefore);
+    }
+
+    /// <summary>A nota viva já é de outro documento do Siagro: a rodada não adota, só registra no log (sem erro) e segue.</summary>
+    [Fact]
+    public async Task Round_never_adopts_a_note_linked_to_another_document()
+    {
+        var h = await SeedUncertainAsync();
+        var other = await h.S.Db.Context.PurchaseInvoices.AsNoTracking().SingleAsync(i => i.Key == h.NoteKey);
+        other.Key = Guid.NewGuid();
+        other.InvoiceNumber = "DE000999";
+        other.InvoiceStatus = InvoiceStatus.Confirmed;
+        other.SapDocEntry = NoteDocEntry;
+        h.S.Db.Context.PurchaseInvoices.Add(other);
+        await h.S.Db.SaveChangesAsync();
+        h.Answer(Authorized());
+
+        await h.SyncAsync();
+
+        var saved = await h.NoteAsync();
+        Assert.Equal(((int?)null, NfeStatus.None, InvoiceStatus.Pending), (saved.SapDocEntry, saved.NfeStatus, saved.InvoiceStatus));
+        Assert.Equal(0, h.Fiscal.PurchaseInvoiceCalls);
+        Assert.False(h.LoggedErrors);
+        Assert.Contains(h.Logger.Entries, e => e.Level == LogLevel.Warning
+            && e.Message.Contains(string.Format(SapCounterNoteIssueService.NoteOfAnotherDocumentMessage, NoteDocNum, "DE000999")));
+    }
+
+    /// <summary>"Atualizar situação" da contra-nota de emissão incerta: adota a nota viva (sem o tempo mínimo) e devolve a situação.</summary>
+    [Fact]
+    public async Task Refresh_adopts_the_uncertain_counter_note()
+    {
+        var h = await SeedUncertainAsync();
+        h.B.Lock.NonReentrant = true;
+        h.Answer(Authorized());
+
+        var dto = await h.Service().RefreshOneAsync(h.NoteKey);
+
+        Assert.Equal(("Confirmed", (int?)NoteDocEntry), (dto.InvoiceStatus, dto.SapDocEntry));
+        Assert.Equal((0, 0), (h.B.Sap.CreateAttempts, h.B.Sap.ConvertedDrafts.Count));
+        Assert.Equal(0, h.B.Lock.ReentrantRefusals);
     }
 
     // ---------- "Atualizar situação" ----------

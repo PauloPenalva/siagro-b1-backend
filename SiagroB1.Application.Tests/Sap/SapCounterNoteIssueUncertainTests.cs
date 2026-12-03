@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore;
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Dtos.Sap;
@@ -166,6 +167,72 @@ public class SapCounterNoteIssueUncertainTests
         Assert.Equal(string.Format(SapCounterNoteIssueService.NoteMismatchMessage, DocNum, DocTotal), e.Message);
         Assert.Equal((1, 1), (h.Sap.CreateAttempts, h.Sap.ConvertedDrafts.Count));
         await AssertNothingSavedAsync(h);
+    }
+
+    /// <summary>Revisão da Task 9 (1): a nota viva já vinculada a outro documento do Siagro nunca é adotada.</summary>
+    [Fact]
+    public async Task Live_note_already_linked_to_another_document_is_never_adopted()
+    {
+        var h = await CreateAsync(realClock: true);
+        await Assert.ThrowsAsync<DefaultException>(() => h.IssueAsync(new FailingSaveUnitOfWork(h.S.Db)));
+        h.NewRequest();
+        var other = await h.S.Db.Context.PurchaseInvoices.AsNoTracking().SingleAsync(i => i.Key == h.NoteKey);
+        other.Key = Guid.NewGuid();
+        other.InvoiceNumber = "DE000999";
+        other.InvoiceStatus = InvoiceStatus.Confirmed;
+        other.SapDocEntry = DocEntry;
+        other.SapDocNum = DocNum;
+        h.S.Db.Context.PurchaseInvoices.Add(other);
+        await h.S.Db.SaveChangesAsync();
+        h.NewRequest();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => h.IssueAsync());
+
+        Assert.Equal(string.Format(SapCounterNoteIssueService.NoteOfAnotherDocumentMessage, DocNum, "DE000999"), e.Message);
+        Assert.Equal((1, 1), (h.Sap.CreateAttempts, h.Sap.ConvertedDrafts.Count));
+        await AssertNothingSavedAsync(h);
+
+        // A rodada (só adoção) recusa igual.
+        h.NewRequest();
+        var round = await Assert.ThrowsAsync<DefaultException>(async () =>
+            await h.Service().AdoptPreviousAsync(await h.NoteAsync(), "sync"));
+        Assert.Equal(e.Message, round.Message);
+        await AssertNothingSavedAsync(h);
+    }
+
+    /// <summary>
+    /// Revisão da Task 9 (2): a nota adotada leva a data DELA (OPCH.DocDate) como emissão e lançamento, e é o mês dessa data
+    /// que precisa estar aberto — não o de hoje.
+    /// </summary>
+    [Fact]
+    public async Task Adopted_note_takes_the_sap_note_date_and_checks_that_month()
+    {
+        var h = await CreateAsync(realClock: true);
+        await Assert.ThrowsAsync<DefaultException>(() => h.IssueAsync(new FailingSaveUnitOfWork(h.S.Db)));
+        h.NewRequest(); // a gravação que caiu deixou a nota rastreada no contexto compartilhado
+        var noteDate = new DateTime(2026, 11, 28);
+        var opch = h.S.SapDb.SapPurchaseInvoices.Single(n => n.DocEntry == DocEntry);
+        opch.DocDate = noteDate;
+        await h.S.SapDb.SaveChangesAsync();
+        h.S.Db.Context.FiscalStockPeriods.Add(new FiscalStockPeriod
+            { BranchCode = "01", Year = 2026, Month = 11, Status = FiscalStockPeriodStatus.Closed });
+        await h.S.Db.SaveChangesAsync();
+        h.NewRequest();
+
+        var refused = await Assert.ThrowsAsync<DefaultException>(() => h.IssueAsync());
+        Assert.Contains("está fechado", refused.Message);
+        await AssertNothingSavedAsync(h);
+
+        var period = await h.S.Db.Context.FiscalStockPeriods.SingleAsync(p => p.Year == 2026 && p.Month == 11);
+        period.Status = FiscalStockPeriodStatus.Open;
+        await h.S.Db.SaveChangesAsync();
+        h.NewRequest();
+        await h.IssueAsync();
+
+        await AssertIssuedWithAsync(h, DocEntry, DraftEntry);
+        var saved = await h.NoteAsync();
+        Assert.Equal(((DateTime?)noteDate, (DateTime?)noteDate), (saved.IssueDate, saved.PostingDate));
+        Assert.Equal((1, 1), (h.Sap.CreateAttempts, h.Sap.ConvertedDrafts.Count));
     }
 
     // ---------- só adoção (para a rodada, Task 11b) ----------

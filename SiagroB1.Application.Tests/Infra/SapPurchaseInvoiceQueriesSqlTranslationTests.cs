@@ -225,6 +225,23 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[SapDocEntry] IS NULL", sql);
     }
 
+    /// <summary>Fatia 4 (Task 11b): as contra-notas Pendentes sem nota com ciclo aberto, que a rodada tenta adotar.</summary>
+    [Fact]
+    public void Sync_counter_note_pending_cycle_candidates_translate()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapPurchaseInvoiceSyncService.CounterNotePendingCycleQuery(db, new DateTime(2026, 12, 1, 9, 0, 0))
+            .ToQueryString();
+
+        Assert.Contains("[PURCHASE_INVOICES]", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("[SAP_DOCUMENT_REQUESTS]", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("[ProducerInvoiceKey] IS NOT NULL", sql);
+        Assert.Contains("[SapDocEntry] IS NULL", sql);
+        Assert.Contains("COALESCE", sql);
+        Assert.Contains("NOT EXISTS", sql);
+    }
+
     /// <summary>Fatia 4 (Task 11): as contra-notas com nota no SAP que o ramo C da rodada acompanha.</summary>
     [Fact]
     public void Sync_counter_note_candidates_translate()

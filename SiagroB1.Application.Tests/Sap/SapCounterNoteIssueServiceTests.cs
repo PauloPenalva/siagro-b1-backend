@@ -97,7 +97,8 @@ public class SapCounterNoteIssueServiceTests
         var h = await CreateAsync();
         await h.UpdateNoteAsync(n => n.NfeStatus = NfeStatus.Rejected);
 
-        await AssertRefusedAsync(h, string.Format(SapCounterNoteIssueService.AlreadyInSapMessage, (int?)null));
+        // Revisão da Task 9 (3): sem nota no SAP o texto não traz número (nada de "(nota de entrada )").
+        await AssertRefusedAsync(h, SapCounterNoteIssueService.NfeAlreadyStartedMessage);
     }
 
     [Fact]
