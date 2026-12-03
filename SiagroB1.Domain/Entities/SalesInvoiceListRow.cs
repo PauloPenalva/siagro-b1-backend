@@ -26,7 +26,7 @@ public class SalesInvoiceListRow
 
     public string? InvoiceNumber { get; set; }
 
-    public DateTime InvoiceDate { get; set; }
+    public DateTime? InvoiceDate { get; set; }
 
     public DateTime SortDate { get; set; }
 

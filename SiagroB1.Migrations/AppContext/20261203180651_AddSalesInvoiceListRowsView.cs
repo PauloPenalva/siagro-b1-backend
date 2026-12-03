@@ -29,9 +29,10 @@ namespace SiagroB1.Migrations.AppContext
                    CAST('Siagro' AS varchar(10)) AS Origin,
                    S.BranchCode,
                    S.InvoiceNumber,
-                   COALESCE(S.InvoiceDate, S.CreatedAt) AS InvoiceDate,
+                   S.InvoiceDate AS InvoiceDate,
                    COALESCE(S.InvoiceDate, S.CreatedAt) AS SortDate,
                    S.RowId,
+                   -- status nulo no Siagro aparece como Pendente (0), como na lista antiga
                    COALESCE(S.InvoiceStatus, 0) AS InvoiceStatus,
                    S.NfeStatus,
                    S.CardCode,
@@ -49,7 +50,9 @@ namespace SiagroB1.Migrations.AppContext
                    L.IssueDate,
                    L.IssueDate,
                    NULL,
+                   -- legado: 1 autorizada = Confirmed; qualquer outro (cancelada/inutilizada) = Cancelled
                    CASE L.Status WHEN 1 THEN 1 ELSE 2 END,
+                   -- ELSE 0: status desconhecido do legado fica como NfeStatus 0 (não autorizada)
                    CASE L.Status WHEN 1 THEN 2 WHEN 2 THEN 5 WHEN 3 THEN 6 ELSE 0 END,
                    BP.CardCode,
                    L.RecipientName,
