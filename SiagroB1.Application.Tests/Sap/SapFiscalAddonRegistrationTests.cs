@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Application.Services.SalesContracts;
 using SiagroB1.Application.Services.SalesInvoices;
 using SiagroB1.Application.Services.SalesShipmentReleases;
@@ -162,6 +163,13 @@ public class SapFiscalAddonRegistrationTests
         services.AddScoped<SalesInvoiceTaxDocumentDuplicateGuard>();
         services.AddScoped<SalesInvoicesCancelService>();
         services.AddScoped<SalesInvoicesChangeLogService>();
+        // Task 14: o cancelamento do Documento de Entrada que o "Cancelar NF-e" da contra-nota usa depois da NF-e.
+        services.AddScoped(sp =>
+        {
+            var db = sp.GetRequiredService<IUnitOfWork>();
+            return new PurchaseInvoicesCancelService(db,
+                FinancialDocumentTestServices.OtherPurchase(db, null, "SAPB1", new FakeBusinessPartnerService()));
+        });
 
         services.AddSapFiscalAddon(configuration);
         return services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
@@ -189,5 +197,42 @@ public class SapFiscalAddonRegistrationTests
 
         Assert.IsType(source, scope.ServiceProvider.GetRequiredService<ISapFiscalDocumentSource>());
         Assert.IsType<UnavailableSalesInvoiceNfeCanceller>(scope.ServiceProvider.GetRequiredService<ISalesInvoiceNfeCanceller>());
+    }
+
+    // ---------- Task 14: "Cancelar NF-e" da contra-nota ----------
+
+    private static Type? PurchaseCanceller(IServiceCollection services) =>
+        services.Single(d => d.ServiceType == typeof(IPurchaseInvoiceNfeCanceller)).ImplementationType;
+
+    [Fact]
+    public void TaxPlusApi_resolves_the_sap_purchase_cancel_service()
+    {
+        using var provider = BuildProvider(Config("TaxPlusApi"));
+        using var scope = provider.CreateScope();
+
+        Assert.IsType<SapPurchaseInvoiceCancelService>(
+            scope.ServiceProvider.GetRequiredService<IPurchaseInvoiceNfeCanceller>());
+        // A rodada o resolve pela classe concreta (opcional: só existe neste modo).
+        Assert.NotNull(scope.ServiceProvider.GetRequiredService<SapPurchaseInvoiceCancelService>());
+    }
+
+    [Theory]
+    [InlineData("InvOne", "Server=x;Database=y")]
+    [InlineData("InvOne", null)]
+    [InlineData(null, null)]
+    public void Other_addons_resolve_the_refusing_purchase_canceller(string? addon, string? addonDb)
+    {
+        using var provider = BuildProvider(Config(addon, sapFiscalAddonDb: addonDb));
+        using var scope = provider.CreateScope();
+
+        Assert.IsType<UnavailablePurchaseInvoiceNfeCanceller>(
+            scope.ServiceProvider.GetRequiredService<IPurchaseInvoiceNfeCanceller>());
+        Assert.Null(scope.ServiceProvider.GetService<SapPurchaseInvoiceCancelService>());
+    }
+
+    [Fact]
+    public void Standalone_registers_the_sefaz_purchase_canceller()
+    {
+        Assert.Equal(typeof(SefazPurchaseInvoiceNfeCanceller), PurchaseCanceller(new ServiceCollection().AddStandAloneServices()));
     }
 }

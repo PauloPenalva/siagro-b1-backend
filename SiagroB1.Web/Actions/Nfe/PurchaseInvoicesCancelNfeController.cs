@@ -6,7 +6,11 @@ using SiagroB1.Domain.Exceptions;
 
 namespace SiagroB1.Web.Actions.Nfe;
 
-public class PurchaseInvoicesCancelNfeController(PurchaseInvoicesNfeCancelService service) : ODataController
+/// <summary>
+/// "Cancelar NF-e" do Documento de Entrada: SEFAZ no STANDALONE; em SAPB1, só a contra-nota emitida pelo SAP, pelo TaxPlus
+/// e depois a nota de entrada no SAP (GAC-1226 fatia 4).
+/// </summary>
+public class PurchaseInvoicesCancelNfeController(IPurchaseInvoiceNfeCanceller canceller) : ODataController
 {
     [HttpPost("odata/PurchaseInvoicesCancelNfe")]
     public async Task<IActionResult> PostAsync([FromBody] ODataActionParameters parameters)
@@ -19,7 +23,7 @@ public class PurchaseInvoicesCancelNfeController(PurchaseInvoicesNfeCancelServic
 
         try
         {
-            return Ok(await service.ExecuteAsync(key, justificationObj as string, User.Identity?.Name ?? "Unknown"));
+            return Ok(await canceller.CancelAsync(key, justificationObj as string, User.Identity?.Name ?? "Unknown"));
         }
         catch (NotFoundException e)
         {

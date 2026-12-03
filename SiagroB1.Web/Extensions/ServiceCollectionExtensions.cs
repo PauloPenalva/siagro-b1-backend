@@ -144,6 +144,8 @@ public static class ServiceCollectionExtensions
         services.AddScoped<Application.Services.Nfe.ISalesInvoiceNfeIssuer, Application.Services.Nfe.SefazSalesInvoiceNfeIssuer>();
         // "Cancelar NF-e": o Siagro envia o evento à SEFAZ (GAC-1226; em SAPB1, pelo TaxPlus — ver AddSapFiscalAddon).
         services.AddScoped<Application.Services.Nfe.ISalesInvoiceNfeCanceller, Application.Services.Nfe.SefazSalesInvoiceNfeCanceller>();
+        // "Cancelar NF-e" do Documento de Entrada: evento à SEFAZ (GAC-1226 fatia 4; em SAPB1, ver AddSapFiscalAddon).
+        services.AddScoped<Application.Services.Nfe.IPurchaseInvoiceNfeCanceller, Application.Services.Nfe.SefazPurchaseInvoiceNfeCanceller>();
 
         return services;
     }

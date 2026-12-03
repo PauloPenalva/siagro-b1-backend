@@ -570,6 +570,27 @@ public sealed class SapCounterNoteSyncTests
         Assert.Equal(SapInvoiceSyncService.SyncUser, saved.CanceledBy);
     }
 
+    /// <summary>
+    /// Task 14: com o "Cancelar NF-e" do Siagro em aberto (NF-e já cancelada, nota do SAP ainda devida), o add-on mostra a
+    /// NF-e cancelada, mas a rodada da contra-nota não cancela o documento por outro caminho: a OPCH ficaria viva. Quem
+    /// conclui é a continuação do pedido (<see cref="SapPurchaseInvoiceCancelService.ContinueInRoundAsync"/>).
+    /// </summary>
+    [Fact]
+    public async Task Authorized_note_with_an_open_siagro_cancellation_is_left_to_the_cancellation()
+    {
+        var h = await SeedAsync(NfeStatus.Authorized, InvoiceStatus.Confirmed);
+        var request = await h.B.Log.OpenAsync(h.NoteKey, SapRequestOperation.CancelNfe, SapDocumentRequestLog.NewReference(),
+            "tester", SapRequestDocumentType.PurchaseInvoice);
+        await h.B.Log.CloseAsync(request, SapRequestStatus.Succeeded);
+        h.Answer(CancelledInAddon());
+
+        await h.SyncAsync();
+
+        var saved = await h.NoteAsync();
+        Assert.Equal((NfeStatus.Authorized, InvoiceStatus.Confirmed), (saved.NfeStatus, saved.InvoiceStatus));
+        Assert.Empty(h.B.Sap.CancelledPurchaseInvoices);
+    }
+
     /// <summary>Título baixado: o cancelamento recusa, nada é gravado e o documento continua com o aviso do motivo (sem regravar).</summary>
     [Fact]
     public async Task Authorized_note_cancelled_outside_with_a_settled_title_keeps_the_document_with_the_reason()

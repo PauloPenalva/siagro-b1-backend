@@ -260,6 +260,22 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("ORDER BY", sql);
     }
 
+    /// <summary>Fatia 4 (Task 14): os "Cancelar NF-e" da contra-nota que a rodada continua.</summary>
+    [Fact]
+    public void Counter_note_open_cancellation_requests_translate()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapPurchaseInvoiceCancelService.OpenRequestsQuery(db).ToQueryString();
+
+        Assert.Contains("[SAP_DOCUMENT_REQUESTS]", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("[PURCHASE_INVOICES]", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("JOIN", sql);
+        Assert.Contains("[SapDocEntry] IS NOT NULL", sql);
+        Assert.Contains("[InvoiceStatus] IN (", sql);
+        Assert.Contains("[DocumentType] = ", sql);
+    }
+
     /// <summary>BE-T1b: a faixa do último erro confere se o documento já aponta a nota da efetivação incerta.</summary>
     [Fact]
     public void Document_points_to_note_lookup_translates()
