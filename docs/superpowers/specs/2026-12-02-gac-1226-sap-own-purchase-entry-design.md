@@ -100,8 +100,9 @@ Sondagem com gravação (autorizada, documentos "TESTE SIAGRO GAC-1226"):
   remessa (56) precisa de `"WTLiable": "tNO"`, senão leva E009 e o total fica negativo. `WTAmount` e
   `TaxableAmount` mandados são aceitos sem conferência; `Rate` é ignorado. Mandando só os códigos, **o esboço já
   volta com a retenção calculada** (E008+E009+E010 sobre R$ 125: `WTAmount` 2,04, `DocTotal` 122,96). Efetivada,
-  a `PCH5` é gravada pelo SAP como numa nota digitada (OPCH 139139: E008 1,32% base 125,00 valor 1,65; E009 0,20%
-  base 125,00 valor 0,25; `Category` I, `BaseType` G).
+  a `PCH5` é gravada pelo SAP como numa nota digitada (OPCH 139138, NF 198247: E008 1,32% base 125,00 valor 1,65;
+  E009 0,20% valor 0,25; E010 0,11% valor 0,14; `Category` I, `BaseType` G; chave da `PCH5` = `AbsEntry` +
+  `LineNum`). O documento de cancelamento (139139, `CANCELED = 'C'`) copia a `PCH5` com `BaseAbsEnt` = 139138.
 - XML autorizado: finNFe 1, tpNF 0, `refNFe` = chave do produtor, natOp do SAP, CST ICMS 51.
 - Códigos de imposto atuais das utilizações de compra (1102-F01, 1501-F01 ...) não têm IBS/CBS e a homologação
   rejeita (1115); a produção ainda autoriza. Os `RTE-*` têm.
