@@ -2567,6 +2567,11 @@ public static class ODataConfigurations
         salesInvoicesSapDanfe.Parameter<Guid>("Key");
         salesInvoicesSapDanfe.Returns<IActionResult>();
 
+        // DANFE em PDF da contra-nota emitida pelo SAP, lido da API do TaxPlus (só SAPB1 com TaxPlusApi).
+        var purchaseInvoicesSapDanfe = modelBuilder.Function("PurchaseInvoicesSapDanfe");
+        purchaseInvoicesSapDanfe.Parameter<Guid>("Key");
+        purchaseInvoicesSapDanfe.Returns<IActionResult>();
+
         var purchaseInvoicesNfeXml = modelBuilder.Function("PurchaseInvoicesNfeXml");
         purchaseInvoicesNfeXml.Parameter<Guid>("Key");
         purchaseInvoicesNfeXml.Returns<IActionResult>();

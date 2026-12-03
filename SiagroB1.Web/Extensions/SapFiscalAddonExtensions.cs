@@ -45,6 +45,7 @@ public static class SapFiscalAddonExtensions
             services.AddScoped<TaxPlusSalesInvoiceLocator>();
             services.AddScoped<ISapFiscalDocumentSource, TaxPlusApiFiscalDocumentSource>();
             services.AddScoped<SapSalesInvoiceFiscalFilesService>();
+            services.AddScoped<SapPurchaseInvoiceFiscalFilesService>();
             // Cancelamento pelo Siagro (pede ao TaxPlus, depois cancela a nota no SAP). Também pela classe (sem estado):
             // a rotina e o "Atualizar situação" o resolvem como opcional, pois só existe neste modo.
             services.AddScoped<ISalesInvoiceNfeCanceller, SapSalesInvoiceCancelService>();

@@ -108,6 +108,15 @@ public class SapIssuanceEdmTests
     }
 
     [Fact]
+    public void PurchaseInvoicesSapDanfe_is_a_function_taking_the_invoice_key()
+    {
+        var function = Model().SchemaElements.OfType<IEdmFunction>().Single(f => f.Name == "PurchaseInvoicesSapDanfe");
+
+        Assert.Equal("Edm.Guid", function.Parameters.Single(p => p.Name == "Key").Type.FullName());
+        Assert.False(function.IsBound);
+    }
+
+    [Fact]
     public void SapSupplierGroups_and_SapWithholdingCodes_are_parameterless_functions_returning_collections()
     {
         foreach (var name in new[] { "SapSupplierGroups", "SapWithholdingCodes" })
