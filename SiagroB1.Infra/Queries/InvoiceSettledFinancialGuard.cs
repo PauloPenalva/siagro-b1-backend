@@ -35,21 +35,29 @@ public static class InvoiceSettledFinancialGuard
         Refuse(titleCode, invoiceNumber);
     }
 
-    public static async Task EnsureSalesHasNoSettlementAsync(AppDbContext context, Guid invoiceKey, string? invoiceNumber)
+    /// <param name="exemptReturnAutoNetting">Cancelamento da devolução (rodada residual R2): a compensação automática do
+    /// título da devolução contra o firme da venda de origem (<see cref="SalesReturnAutoNetting"/>) não conta como baixa —
+    /// o cancelamento a desfaz. O que sobrar baixado (recebimento, outra compensação) continua recusando.</param>
+    public static async Task EnsureSalesHasNoSettlementAsync(AppDbContext context, Guid invoiceKey, string? invoiceNumber,
+        bool exemptReturnAutoNetting = false)
     {
         var lineKeys = await context.SalesInvoicesItems.AsNoTracking()
             .Where(x => x.SalesInvoiceKey == invoiceKey && x.Key != null)
             .Select(x => x.Key!.Value)
             .ToListAsync();
 
-        var titleCode = await context.FinancialDocuments.AsNoTracking()
+        var settled = await context.FinancialDocuments.AsNoTracking()
             .Where(x => x.Status != FinancialDocumentStatus.Canceled && x.SettledAmount != 0m &&
                         (x.SalesInvoiceKey == invoiceKey ||
                          (x.OriginKey != null && lineKeys.Contains(x.OriginKey.Value))))
-            .Select(x => x.Code)
-            .FirstOrDefaultAsync();
+            .Select(x => new { x.Key, x.Code, x.SettledAmount })
+            .ToListAsync();
 
-        Refuse(titleCode, invoiceNumber);
+        var exempt = exemptReturnAutoNetting && settled.Count > 0
+            ? await SalesReturnAutoNetting.AmountsByTitleAsync(context, invoiceKey)
+            : [];
+
+        Refuse(settled.FirstOrDefault(x => x.SettledAmount - exempt.GetValueOrDefault(x.Key) != 0m)?.Code, invoiceNumber);
     }
 
     private static void Refuse(string? titleCode, string? invoiceNumber)

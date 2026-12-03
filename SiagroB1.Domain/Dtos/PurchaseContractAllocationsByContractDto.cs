@@ -51,6 +51,8 @@ public class PurchaseContractAllocationsByContractDto
     /// pela aprovação da Conferência de Saldo de Armazém, GAC-1164), <c>DischargeLoss</c>/
     /// <c>DischargeGain</c> (quebra/sobra de descarga gerada pela Conferência de Entregas, troca
     /// nota). O tipo continua Compra/Dev.Compra/Quebra Descarga/Sobra Descarga conforme o caso.
+    /// <c>TransshipmentExit</c> (GAC-1233) é a saída pela liberação de transbordo: linha só informativa,
+    /// com Volume zero, porque o contrato já foi baixado pela Compra na saída do fornecedor.
     /// </summary>
     [JsonPropertyName("Origin")]
     public string? Origin { get; set; }
@@ -81,6 +83,17 @@ public class PurchaseContractAllocationsByContractDto
 
     [JsonPropertyName("ItemCode")]
     public string? ItemCode { get; set; }
+
+    /// <summary>
+    /// GAC-1233: chaves dos romaneios de COMPRA que baixaram o contrato pelo volume desta saída de transbordo,
+    /// separadas por vírgula e na mesma ordem de <see cref="OriginPurchaseCodes"/>. Nulo nas demais linhas.
+    /// </summary>
+    [JsonPropertyName("OriginPurchaseKeys")]
+    public string? OriginPurchaseKeys { get; set; }
+
+    /// <summary>GAC-1233: códigos dos romaneios de compra de origem, separados por vírgula.</summary>
+    [JsonPropertyName("OriginPurchaseCodes")]
+    public string? OriginPurchaseCodes { get; set; }
 
     /// <summary>Conciliação fiscal (spec 2026-10-13 §7): NFs do fornecedor vinculadas ao ROMANEIO inteiro.</summary>
     [JsonPropertyName("SupplierInvoiceNumbers")]

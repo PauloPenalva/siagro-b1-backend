@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.Accounting.Postings;
 using SiagroB1.Application.Services.Financials;
 using SiagroB1.Application.Services.Nfe;
@@ -21,15 +22,34 @@ public class PurchaseInvoicesReverseConfirmService(
     IUnitOfWork db,
     FinancialDocumentsOtherPurchaseService otherPurchaseTitles,
     FiscalStockPeriodGuard? periodGuard = null,
-    IAccountingPostingService? accounting = null)
+    IAccountingPostingService? accounting = null,
+    IPurchaseInvoiceErpDocument? erp = null,
+    ILogger<PurchaseInvoicesReverseConfirmService>? logger = null)
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
-    public async Task ExecuteAsync(Guid key, string userName)
+    /// <param name="sapAlreadyCancelled">A nota já está cancelada no SAP (sincronização, GAC-1226 fatia 3): as mesmas regras e
+    /// efeitos, sem chamar o SAP.</param>
+    /// <param name="expectedSapDocEntry">Revisão final BE-I1: a nota que quem chama viu cancelada (sincronização). Lido o
+    /// documento sob a trava, se ele já não aponta essa nota (o usuário estornou e confirmou de novo nesse meio tempo),
+    /// nada é feito.</param>
+    /// <returns>true quando estornou; false só quando o documento já não aponta <paramref name="expectedSapDocEntry"/>.</returns>
+    public async Task<bool> ExecuteAsync(Guid key, string userName, bool sapAlreadyCancelled = false,
+        int? expectedSapDocEntry = null)
     {
+        // GAC-1226 fatia 3: a trava do documento (nfe:{Key}) ANTES de ler, como no Confirmar. Sem ERP, nenhuma trava.
+        await using var held = erp is null ? null : await erp.LockAsync(key);
+
         var invoice = await db.Context.PurchaseInvoices
                           .FirstOrDefaultAsync(x => x.Key == key)
                       ?? throw new NotFoundException("Documento de entrada não encontrado.");
+
+        // BE-I1: lido sob a trava — estornar outra nota (viva) com o passo do SAP pulado deixaria nota viva sem documento.
+        if (expectedSapDocEntry is not null && invoice.SapDocEntry != expectedSapDocEntry)
+            return false;
+
+        // GAC-1226 fatia 4 (spec §6.6): a contra-nota com nota no SAP só se desfaz no SAP.
+        PurchaseInvoiceSapLock.EnsureNoCounterNoteInSap(invoice);
 
         // NF-e emitida continua valendo na SEFAZ: desfazer a confirmação deixaria a nota
         // sem efeito no sistema. O caminho é o cancelamento da NF-e.
@@ -46,6 +66,24 @@ public class PurchaseInvoicesReverseConfirmService(
         await PurchaseInvoiceCounterNote.EnsureNoValidAsync(db.Context, invoice.Key, "estornar a confirmação");
 
         await otherPurchaseTitles.EnsureCanUndoAsync(invoice.Key);
+
+        // GAC-1226 fatia 3 (spec §6.3): só o documento com nota no SAP fala com o SAP. O confirmado antes de a filial ser
+        // ligada (sem SapDocEntry) estorna como sempre, num SaveChanges só, sem transação.
+        if (erp is null || invoice.SapDocEntry is null)
+        {
+            await ApplyEffectsAsync(invoice, userName);
+            await db.SaveChangesAsync();
+            return true;
+        }
+
+        await PurchaseInvoiceErpCancellation.RunAsync(db, erp, invoice, userName, sapAlreadyCancelled,
+            () => ApplyEffectsAsync(invoice, userName), logger);
+        return true;
+    }
+
+    /// <summary>Os efeitos do estorno no Siagro (títulos, contabilidade, situação), sem gravar.</summary>
+    private async Task ApplyEffectsAsync(Domain.Entities.PurchaseInvoice invoice, string userName)
+    {
         otherPurchaseTitles.EnqueueUndo(invoice.Key, userName);
 
         // Estorno da contabilização (655 itens / 665 total); sem lançamento da confirmação, não faz nada.
@@ -63,7 +101,5 @@ public class PurchaseInvoicesReverseConfirmService(
         invoice.ApprovedBy = null;
         invoice.UpdatedAt = DateTime.Now;
         invoice.UpdatedBy = userName;
-
-        await db.SaveChangesAsync();
     }
 }

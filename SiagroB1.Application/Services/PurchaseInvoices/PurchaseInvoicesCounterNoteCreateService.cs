@@ -1,6 +1,8 @@
+using System.Data.Common;
 using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Services.Taxes;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
@@ -19,8 +21,19 @@ public class PurchaseInvoicesCounterNoteCreateService(
     TaxCalculationGate gate,
     PurchaseInvoicesCreateService createService,
     Func<DateTimeOffset>? clock = null,
-    TimeZoneInfo? storageZone = null)
+    TimeZoneInfo? storageZone = null,
+    NfeIssuanceGate? issuanceGate = null,
+    SapPurchaseInvoiceReader? sapReader = null,
+    SapCounterNoteWithholdingSuggestion? withholdingSuggestion = null)
 {
+    public const string ProducerNotePostedInSapMessage =
+        "Esta nota já está lançada no SAP (nota de entrada {0}): a contra-nota duplicaria a entrada.";
+
+    public const string SapUnitMismatchMessage =
+        "Linha {0} ({1}): a unidade {2} da nota do produtor é diferente da unidade de estoque do item no SAP ({3}): a contra-nota não converte unidade.";
+
+    public const string SapBranchOffMessage = "A filial {0} não emite contra-nota de produtor pelo Siagro.";
+
     private readonly Func<DateTimeOffset> _now = clock ?? NfeIssueInputAssembler.BrasiliaNow;
 
     // Mesmo fuso em que o OData grava as datas (o do servidor): a emissão o converte de volta para Brasília.
@@ -33,7 +46,13 @@ public class PurchaseInvoicesCounterNoteCreateService(
                        ?? throw new NotFoundException("Documento de entrada não encontrado.");
 
         // TODA a validação antes de qualquer escrita.
-        if (!await gate.IsActiveAsync(producer.BranchCode))
+        var sap = issuanceGate?.IsSapB1 == true;
+        if (sap)
+        {
+            if (!await issuanceGate!.IsActiveAsync(producer.BranchCode) || !await IssuesCounterNoteAsync(producer.BranchCode))
+                throw new DefaultException(string.Format(SapBranchOffMessage, producer.BranchCode));
+        }
+        else if (!await gate.IsActiveAsync(producer.BranchCode))
             throw new DefaultException($"A filial {producer.BranchCode} não emite NF-e pelo Siagro.");
 
         if (producer.IssuerType != DocumentIssuerType.ThirdParty || producer.InvoiceType != PurchaseInvoiceType.Normal ||
@@ -42,11 +61,34 @@ public class PurchaseInvoicesCounterNoteCreateService(
             throw new DefaultException(
                 "A contra-nota parte da escrituração de uma NF-e de produtor: documento de terceiro, Normal, confirmado e com a chave de 44 dígitos.");
 
-        await EnsureUsagesAllowAsync(producer);
-        EnsureProducerUnits(producer);
+        if (sap)
+        {
+            // Lançada no SAP, a contra-nota duplicaria a entrada.
+            if (producer.SapDocEntry is { } docEntry)
+                throw new DefaultException(string.Format(ProducerNotePostedInSapMessage, producer.SapDocNum ?? docEntry));
+
+            // Sem restrição por utilização nem CFOP em SAPB1 (spec §6.2): só a linha sem natureza continua recusada.
+            if (NfeItemNumbering.Ordered(producer.Items).FirstOrDefault(l => l.UsageCode is null) is { } noUsage)
+                throw new DefaultException($"O item {noUsage.ItemCode} da escrituração está sem natureza de operação.");
+
+            EnsureProducerUnits(producer);
+            await EnsureSapUnitsAsync(producer);
+        }
+        else
+        {
+            await EnsureUsagesAllowAsync(producer);
+            EnsureProducerUnits(producer);
+        }
 
         if (await PurchaseInvoiceCounterNote.FindValidAsync(db.Context, producer.Key) is { } existing)
             throw new DefaultException($"A escrituração já tem a contra-nota {existing.InvoiceNumber}.");
+
+        // Nota do produtor confirmada antes do deploy (ou com a filial desligada) fica sem SapDocEntry mesmo quando o Fiscal
+        // já digitou a contra-nota (ou uma nota avulsa) no SAP com a chave dela: a contra-nota duplicaria a entrada.
+        if (sap)
+            await SapCounterNoteIssueService.EnsureNoLiveNoteWithProducerKeyAsync(
+                sapReader ?? throw new InvalidOperationException("Leitor do SAP não registrado."), producer.CardCode,
+                producer.ChaveNFe);
 
         var today = TimeZoneInfo.ConvertTime(_now(), _storageZone).DateTime;
 
@@ -102,9 +144,42 @@ public class PurchaseInvoicesCounterNoteCreateService(
         // A contra-nota não tem Funrural (D7): o TaxSnapshot.Copy não copia os campos de Funrural e o motor de impostos
         // pula a contra-nota (IsActiveForAsync), então nada é recalculado. O create só dá o número interno e grava tudo
         // num SaveChanges só.
+        if (sap && withholdingSuggestion is not null)
+            note.SapWithholdingCodes = await withholdingSuggestion.SuggestAsync(producer.CardCode);
+
         await createService.ExecuteAsync(note, userName, counterNote: true);
 
         return note;
+    }
+
+    private Task<bool> IssuesCounterNoteAsync(string? branchCode) =>
+        db.Context.Branchs.AsNoTracking().AnyAsync(b => b.Code == branchCode && b.IssuesProducerCounterNote);
+
+    /// <summary>Unidade da linha = unidade de estoque do item no SAP (sem caixa, aparada); item ausente ou sem unidade = diferente.</summary>
+    private async Task EnsureSapUnitsAsync(PurchaseInvoice producer)
+    {
+        var ordered = NfeItemNumbering.Ordered(producer.Items);
+        IReadOnlyDictionary<string, string?> uoms;
+        try
+        {
+            uoms = await (sapReader ?? throw new InvalidOperationException("Leitor do SAP não registrado."))
+                .InventoryUomsAsync(ordered.Select(l => (l.ItemCode ?? string.Empty).Trim()).Distinct().ToList());
+        }
+        catch (Exception e) when (e is DbException or TimeoutException)
+        {
+            throw new DefaultException(SapSalesInvoiceDraftService.SapReadFailedMessage);
+        }
+
+        for (var i = 0; i < ordered.Count; i++)
+        {
+            var itemCode = (ordered[i].ItemCode ?? string.Empty).Trim();
+            var lineUom = ordered[i].UnitOfMeasureCode?.Trim() ?? string.Empty;
+            uoms.TryGetValue(itemCode, out var sapUom);
+            var stockUom = sapUom?.Trim() ?? string.Empty;
+            if (stockUom.Length == 0 || !string.Equals(lineUom, stockUom, StringComparison.OrdinalIgnoreCase))
+                throw new DefaultException(string.Format(SapUnitMismatchMessage, i + 1, itemCode,
+                    lineUom.Length == 0 ? "não cadastrada" : lineUom, stockUom.Length == 0 ? "não cadastrada" : stockUom));
+        }
     }
 
     private async Task EnsureUsagesAllowAsync(PurchaseInvoice producer)

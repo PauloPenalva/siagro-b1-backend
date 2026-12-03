@@ -78,11 +78,11 @@ public class FiscalStockLedgerLoader(IUnitOfWork db)
             .Where(a => excludeAdjustmentKey == null || a.Key != excludeAdjustmentKey)
             .ToListAsync();
 
-        var sales = await BookableInvoiceLines.Sales(db.Context.SalesInvoicesItems
+        // Pela data fiscal: a devolução marcada para nota entra no estoque fiscal na data da nota (GAC-1226 §6.6).
+        var sales = await SalesInvoiceFiscalDate.Between(BookableInvoiceLines.Sales(db.Context.SalesInvoicesItems
                 .AsNoTracking()
-                .Include(i => i.SalesInvoice))
+                .Include(i => i.SalesInvoice)), baseExclusive, toExclusive)
             .Where(i => i.SalesInvoice!.BranchCode == branchCode)
-            .Where(i => i.SalesInvoice!.InvoiceDate < toExclusive && i.SalesInvoice.InvoiceDate >= baseExclusive)
             .Where(i => i.SalesInvoice!.InvoiceType != SalesInvoiceType.IcmsComplement)
             .Where(i => i.MovesFiscalInventory && i.ItemCode != null && i.ItemCode != "")
             .Where(i => item == null || i.ItemCode == item)
@@ -167,7 +167,8 @@ public class FiscalStockLedgerLoader(IUnitOfWork db)
         var origin = kind == InventoryMovementKind.SalesReturn ? i.SalesInvoiceItemOriginKey : null;
         var value = direction == "E" ? i.GrandTotal - i.IcmsValue : 0m;
 
-        return new InventoryMovement(i.Key ?? Guid.Empty, (invoice.InvoiceDate ?? default).Date, 0, kind, i.Quantity, value, origin,
+        var date = SalesInvoiceFiscalDate.Of(invoice) ?? invoice.InvoiceDate ?? default;
+        return new InventoryMovement(i.Key ?? Guid.Empty, date.Date, 0, kind, i.Quantity, value, origin,
             i.UnitOfMeasureCode,
             new FiscalStockLineSource(invoice.InvoiceNumber ?? "", DocumentNumber(invoice.TaxDocumentNumber, invoice.TaxDocumentSeries, invoice.InvoiceNumber),
                 Partner(invoice.CardCode, invoice.CardName), i.Cfop ?? "", i.UsageName ?? "", i.GrandTotal, i.ItemName,

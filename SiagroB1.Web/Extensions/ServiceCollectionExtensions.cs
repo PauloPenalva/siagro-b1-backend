@@ -75,10 +75,52 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ICostCenterService, Application.Services.SAP.CostCenterService>();
         services.AddScoped<ILedgerAccountService, Application.Services.SAP.LedgerAccountService>();
         services.AddScoped<IUsage, Application.Services.SAP.UsageService>();
+        services.AddScoped<IPaymentConditionLookup, Application.Services.SAP.SapPaymentConditionLookup>();
 
         return services;
     }
     
+    /// <summary>
+    /// SAPB1 (GAC-1226 fatia 2): "Transmitir NF-e" efetiva o esboço no SAP, e o "Informar Nota Fiscal" da devolução lança a
+    /// nota do cliente como nota de crédito de sequência externa pelo MESMO núcleo de efetivação — por isso o serviço do
+    /// "Transmitir" também é registrado pela classe concreta (uma instância por escopo para as duas entradas).
+    /// </summary>
+    public static IServiceCollection AddSapSalesReturnTaxDocument(this IServiceCollection services)
+    {
+        services.AddScoped<Application.Services.SAP.SapSalesInvoiceIssueService>();
+        services.AddScoped<Application.Services.Nfe.ISalesInvoiceNfeIssuer>(sp =>
+            sp.GetRequiredService<Application.Services.SAP.SapSalesInvoiceIssueService>());
+        services.AddScoped<Application.Services.SalesInvoices.ISalesReturnErpTaxDocument,
+            Application.Services.SAP.SapSalesReturnTaxDocumentService>();
+        return services;
+    }
+
+    /// <summary>
+    /// SAPB1 (GAC-1226 fatia 3): confirmar o Documento de Entrada acompanhado lança a nota do fornecedor no SAP como nota
+    /// de entrada (A/P invoice), lendo OPCH/PCH1/PCH4 pelo banco da empresa. Depende do <c>SapErpDbContext</c>, da Service
+    /// Layer e do registro de pedidos, registrados no bloco SAPB1 do Program.
+    /// </summary>
+    public static IServiceCollection AddSapPurchaseInvoiceDocument(this IServiceCollection services)
+    {
+        services.AddScoped<Application.Services.SAP.SapPurchaseInvoiceReader>();
+        // Produtor rural na filial com contra-nota fica só no Siagro (fatia 4): o lançamento consulta a regra.
+        services.AddScoped<Application.Services.SAP.SapRuralProducerNoteRule>();
+        // "Gerar contra-nota" em SAPB1: sugere a retenção pela última contra-nota do produtor no SAP.
+        services.AddScoped<Application.Services.SAP.SapCounterNoteWithholdingSuggestion>();
+        services.AddScoped<Application.Services.PurchaseInvoices.IPurchaseInvoiceErpDocument,
+            Application.Services.SAP.SapPurchaseInvoicePostService>();
+        // A sincronização acompanha a nota lançada (cancelada no SAP, tentativa anterior); a rodada a chama se existir.
+        services.AddScoped<Application.Services.SAP.SapPurchaseInvoiceSyncService>();
+        // Fatia 4: o retorno da NF-e da contra-nota emitida pelo SAP (ramo C da sincronização e "Atualizar situação").
+        services.AddScoped<Application.Services.SAP.SapCounterNoteStatusApplier>();
+        // Fatia 4: "Emitir NF-e" da contra-nota cria a nota de entrada no SAP (o add-on transmite). Sobrepõe o emissor
+        // Sefaz, que AddApplicationServices registra com TryAdd (só vale no STANDALONE).
+        services.AddScoped<Application.Services.SAP.SapCounterNoteIssueService>();
+        services.AddScoped<IPurchaseInvoiceNfeIssuer>(sp =>
+            sp.GetRequiredService<Application.Services.SAP.SapCounterNoteIssueService>());
+        return services;
+    }
+
     public static IServiceCollection AddStandAloneServices(this IServiceCollection services)
     {
         services.AddScoped<IBusinessPartnerService, Application.Services.BusinessPartnerService>();
@@ -95,12 +137,29 @@ public static class ServiceCollectionExtensions
         services.AddScoped<Application.Services.LegacyNfes.LegacyNfeGetService>();
         // Carga de títulos e baixas do legado: só STANDALONE (e ainda ligada por Migration:LegacyImportEnabled).
         services.AddScoped<Application.Services.Financials.LegacyImport.FinancialLegacyImportService>();
+        services.AddScoped<IPaymentConditionLookup, Application.Services.PaymentConditions.LocalPaymentConditionLookup>();
+        // Sem ERP: o documento de saída não tem esboço de nota em lugar nenhum (GAC-1226 parte B).
+        services.AddScoped<Application.Services.SalesInvoices.ISalesInvoiceErpDraft, Application.Services.SalesInvoices.NullSalesInvoiceErpDraft>();
+        // Sem ERP: a nota que o cliente emitiu para a devolução só fica no Siagro (GAC-1226 §6.4).
+        services.AddScoped<Application.Services.SalesInvoices.ISalesReturnErpTaxDocument, Application.Services.SalesInvoices.NullSalesReturnErpTaxDocument>();
+        // Sem ERP: confirmar o Documento de Entrada não lança nota em lugar nenhum (GAC-1226 fatia 3).
+        services.AddScoped<Application.Services.PurchaseInvoices.IPurchaseInvoiceErpDocument, Application.Services.PurchaseInvoices.NullPurchaseInvoiceErpDocument>();
+        // "Transmitir NF-e": o Siagro assina e envia à SEFAZ (GAC-1226 parte B; em SAPB1, efetiva o esboço no SAP).
+        services.AddScoped<Application.Services.Nfe.ISalesInvoiceNfeIssuer, Application.Services.Nfe.SefazSalesInvoiceNfeIssuer>();
+        // "Cancelar NF-e": o Siagro envia o evento à SEFAZ (GAC-1226; em SAPB1, pelo TaxPlus — ver AddSapFiscalAddon).
+        services.AddScoped<Application.Services.Nfe.ISalesInvoiceNfeCanceller, Application.Services.Nfe.SefazSalesInvoiceNfeCanceller>();
+        // "Cancelar NF-e" do Documento de Entrada: evento à SEFAZ (GAC-1226 fatia 4; em SAPB1, ver AddSapFiscalAddon).
+        services.AddScoped<Application.Services.Nfe.IPurchaseInvoiceNfeCanceller, Application.Services.Nfe.SefazPurchaseInvoiceNfeCanceller>();
 
         return services;
     }
     
     public static IServiceCollection AddApplicationServices(this IServiceCollection services)
     {
+        // "Informar Nota Fiscal" da devolução (GAC-1226 §6.4): nos dois modos; o registro no ERP (ISalesReturnErpTaxDocument)
+        // é do modo — nulo no STANDALONE, nota de crédito no SAP (AddSapSalesReturnTaxDocument).
+        services.AddScoped<Application.Services.SalesInvoices.SalesReturnInformTaxDocumentService>();
+
         // websocket da balança rodoviária
         // Janela de 3 s com no mínimo 5 amostras; sem leitura por 2 s a balança é dada como offline.
         services.AddSingleton(new LiveReadingStore(
@@ -466,6 +525,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<NfeOptions>();
         services.AddScoped<BranchNfeSettingsService>();
         services.AddScoped<IEmailSettingsService, EmailSettingsService>();
+        services.AddScoped<SiagroB1.Application.Services.SAP.SapIntegrationSettingsService>();
         services.AddScoped<INfeEmailOutboxService, NfeEmailOutboxService>();
         services.AddScoped<NfeEmailSendService>();
         services.AddScoped<NfeEmailMessagesGetService>();
@@ -561,6 +621,9 @@ public static class ServiceCollectionExtensions
         services.AddScoped<PurchaseInvoicesNfeReturnableItemsService>();
         services.AddScoped<PurchaseInvoiceNfeResultHandler>();
         services.AddScoped<PurchaseInvoicesNfeIssueService>();
+        // "Emitir NF-e" da contra-nota: Sefaz no STANDALONE. TryAdd: em SAPB1 AddSapPurchaseInvoiceDocument (chamado antes)
+        // já registrou a emissão pelo SAP (GAC-1226 fatia 4).
+        services.TryAddScoped<IPurchaseInvoiceNfeIssuer, SefazPurchaseInvoiceNfeIssuer>();
         services.AddScoped<PurchaseInvoicesNfeConsultService>();
         services.AddScoped<PurchaseInvoicesNfeXmlDownloadService>();
         services.AddScoped<PurchaseInvoicesNfeCompleteConfirmationService>();
@@ -585,6 +648,7 @@ public static class ServiceCollectionExtensions
         // Sem estado: uma instância serve a todos (a configuração da Zeus é criada por chamada).
         services.AddSingleton<INfeSefazClient, ZeusNfeSefazClient>();
         services.AddScoped<TaxCalculationGate>();
+        services.AddScoped<NfeIssuanceGate>();
         services.AddScoped<SalesInvoicesTaxApplyService>();
         services.AddScoped<SalesInvoicesFiscalComplementApplier>();
         services.AddScoped<PurchaseInvoicesTaxApplyService>();
@@ -602,6 +666,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<SalesInvoicesReturnableShipmentsService>();
         services.AddScoped<SalesInvoicesReturnService>();
         services.AddScoped<SalesInvoicesConfirmService>();
+        services.AddScoped<SalesInvoiceTaxDocumentDuplicateGuard>();
         services.AddScoped<SalesInvoicesSetDocumentNumberService>();
         services.AddScoped<SalesInvoicesReverseConfirmService>();
         services.AddScoped<SalesInvoicesChangeLogService>();
@@ -636,6 +701,7 @@ public static class ServiceCollectionExtensions
 
         // shipment billing
         services.AddScoped<ShipmentBillingCreateSalesInvoiceService>();
+        services.AddScoped<SalesInvoiceLoadRemarksService>();
         services.AddScoped<ShipmentBillingTransactionGuardService>();
         services.AddScoped<ShippingTransactionsReverseService>();
         services.AddScoped<ShippingTransactionsChangeReleaseService>();
@@ -694,6 +760,8 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ShipmentLoadsReopenService>();
         services.AddScoped<ShipmentLoadRefusalEffectsService>();
         services.AddScoped<ShipmentLoadRefusalCompleteService>();
+        services.AddScoped<ShipmentLoadRefusalReopenService>();
+        services.AddScoped<RefusalTaxDocumentRule>();
         services.AddScoped<ShipmentLoadsRefuseService>();
         services.AddScoped<ShipmentLoadsCancelRefusalService>();
         services.AddScoped<ShipmentLoadsRefusableDocumentsService>();
@@ -767,6 +835,7 @@ public static class ServiceCollectionExtensions
         // storage transactions
         services.AddScoped<StorageTransactionsCancelService>();
         services.AddScoped<StorageTransactionsConfirmedService>();
+        services.AddScoped<StorageTransactionsConfirmWithTransshipmentService>();
         services.AddScoped<StorageTransactionsCopyService>();
         services.AddScoped<StorageTransactionsCreateService>();
         services.AddScoped<StorageTransactionsGetService>();

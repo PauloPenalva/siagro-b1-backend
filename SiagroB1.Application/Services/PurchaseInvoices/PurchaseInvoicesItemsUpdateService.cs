@@ -33,6 +33,10 @@ public class PurchaseInvoicesItemsUpdateService(
 
         await PurchaseInvoiceLineGuard.EnsureParentIsPendingAsync(db, existing.PurchaseInvoiceKey);
 
+        // GAC-1226 fatia 4 (spec §6.6): contra-nota com nota no SAP não tem a linha editada no Siagro.
+        PurchaseInvoiceSapLock.EnsureNoCounterNoteInSap(
+            await db.Context.PurchaseInvoices.AsNoTracking().FirstAsync(x => x.Key == existing.PurchaseInvoiceKey));
+
         // Frete, seguro, desconto e outras despesas da linha (spec 2026-10-05 §5): antes de qualquer cópia.
         InvoiceLineChargeRules.Ensure(entity);
 
@@ -77,7 +81,9 @@ public class PurchaseInvoicesItemsUpdateService(
         existing.SalesInvoiceItemKey = entity.SalesInvoiceItemKey;
         existing.PurchaseInvoiceItemOriginKey = entity.PurchaseInvoiceItemOriginKey;
         existing.PurchaseContractKey = entity.PurchaseContractKey;
+        var usageChanged = existing.UsageCode != entity.UsageCode;
         existing.UsageCode = entity.UsageCode;
+        await taxApply.ResolveUsageNameAsync(existing, usageChanged);
         existing.FreightValue = entity.FreightValue;
         existing.InsuranceValue = entity.InsuranceValue;
         existing.DiscountValue = entity.DiscountValue;
@@ -114,6 +120,8 @@ public class PurchaseInvoicesItemsUpdateService(
 
         // Travas da NF-e: devolução de compra só muda a quantidade e os quatro valores; emitido/em processamento trava a linha.
         var entry = db.Context.Entry(existing);
+        // O código de imposto do SAP (GAC-1226 fatia 3) é do servidor.
+        PurchaseInvoiceSapLock.RestoreSapLineFields(entry);
         if (invoice.IsNfeReturn)
         {
             PurchaseInvoiceNfeLock.RestoreReturnLine(entry);

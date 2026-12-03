@@ -4,6 +4,7 @@ using SiagroB1.Application.Services.StorageCustody;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
 using SiagroB1.Application.Services.Financials;
+using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.SalesContracts;
 using SiagroB1.Application.Services.SalesShipmentReleases;
 using SiagroB1.Application.Services.ShipmentLoads;
@@ -35,12 +36,59 @@ public class SalesInvoicesConfirmService(
     FinancialDocumentsSalesNoContractService? salesNoContract = null,
     FiscalStockPeriodGuard? periodGuard = null,
     AccountingAssignmentGuard? dimensionGuard = null,
-    SiagroB1.Application.Services.Accounting.Postings.IAccountingPostingService? accounting = null)
+    SiagroB1.Application.Services.Accounting.Postings.IAccountingPostingService? accounting = null,
+    SiagroB1.Infra.Context.SapErpDbContext? sapErp = null,
+    NfeIssuanceGate? issuanceGate = null,
+    ISalesInvoiceErpDraft? erpDraft = null)
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
+    public const string LegacyPendingRefusalMessage =
+        "Esta devolução pertence a uma recusa de carga pendente: transmita a NF-e para concluir a recusa ou cancele a recusa.";
+
     /// <summary>Tolerância de fechamento, a mesma casa decimal das quantidades.</summary>
     private const decimal Tolerance = 0.001m;
+
+    /// <summary>
+    /// Só com o contexto do SAP (modo SAPB1) e documento vinculado. Fora do ar, recusa com a mesma mensagem da listagem
+    /// de NFs vinculáveis: confirmar sem conseguir olhar a NF deixaria passar uma cancelada.
+    /// </summary>
+    private async Task EnsureSapInvoiceStillValidAsync(SalesInvoice invoice)
+    {
+        if (sapErp is null || invoice.SapDocEntry is not { } docEntry)
+            return;
+
+        bool exists;
+        string? canceled;
+        try
+        {
+            (exists, canceled) = await FindSapInvoiceAsync(sapErp, docEntry);
+        }
+        catch (Exception e) when (e is System.Data.Common.DbException or TimeoutException)
+        {
+            throw new DefaultException("Não foi possível consultar as notas fiscais no SAP. Tente novamente em instantes.");
+        }
+
+        if (!exists)
+            throw new DefaultException("A NF do SAP vinculada não foi encontrada. Exclua este documento.");
+
+        if (canceled != "N")
+            throw new DefaultException("A NF do SAP vinculada foi cancelada. Exclua este documento.");
+    }
+
+    /// <summary>
+    /// A leitura da invoice no SAP é <c>protected virtual</c> só para o teste simular o banco fora do ar
+    /// (<c>DbException</c>/<c>TimeoutException</c>), que o provider InMemory não reproduz.
+    /// </summary>
+    protected virtual async Task<(bool Exists, string? Canceled)> FindSapInvoiceAsync(
+        SiagroB1.Infra.Context.SapErpDbContext sap, int docEntry)
+    {
+        var row = await sap.SapInvoices.AsNoTracking()
+            .Where(x => x.DocEntry == docEntry)
+            .Select(x => new { x.Canceled })
+            .FirstOrDefaultAsync();
+        return (row is not null, row?.Canceled);
+    }
 
     /// <param name="commitMode">
     /// <c>Auto</c> abre e comita transação própria. <c>Deferred</c> compõe dentro da transação
@@ -51,6 +99,12 @@ public class SalesInvoicesConfirmService(
     /// transação alheia, este serviço comitaria a transação DO CHAMADOR no meio da operação —
     /// tudo o que viesse depois rodaria sem proteção e o commit final estouraria NRE.
     /// É o que <c>ShipmentLoadsRefuseService</c> precisa evitar ao confirmar N devoluções.
+    /// </para>
+    /// <para>
+    /// ⚠️ Em <c>Deferred</c> a devolução marcada para nota confirma SEM o esboço do SAP (GAC-1226 §7.1): o dono da
+    /// transação chama <see cref="ISalesInvoiceErpDraft.CreateAsync"/> para ela imediatamente antes do commit dele e
+    /// <see cref="ISalesInvoiceErpDraft.CompensateAsync"/> se a transação falhar (recusa de carga e substituta da
+    /// reabertura fazem assim).
     /// </para>
     /// </param>
     /// <param name="shipmentOutcomes">
@@ -71,6 +125,12 @@ public class SalesInvoicesConfirmService(
     /// no destino armazém creditaria o grão duas vezes.
     /// </para>
     /// </param>
+    /// <remarks>
+    /// GAC-1226 (spec 2026-11-30 §6.3): a devolução marcada para nota (<c>IsNfeReturn</c>) também confirma por aqui,
+    /// ANTES da nota — é a confirmação que movimenta carga, contrato, armazém e a quantidade devolvida da venda; a
+    /// nota (emitida ou informada) vem depois e não movimenta de novo. O Confirmar da tela, a recusa de carga e o
+    /// retorno autorizado da SEFAZ da devolução ainda Pendente usam esta mesma entrada.
+    /// </remarks>
     public virtual async Task ExecuteAsync(
         Guid key,
         string userName,
@@ -95,6 +155,10 @@ public class SalesInvoicesConfirmService(
                 "Invoice is not pending.");
         }
 
+        // Documento vinculado a uma NF do SAP (GAC-1226): a NF pode ter sido cancelada no SAP enquanto o documento
+        // esteve Pendente (após estornar a confirmação). A primeira confirmação do vínculo não passa por aqui.
+        await EnsureSapInvoiceStillValidAsync(invoice);
+
         // A saída cai no estoque fiscal na InvoiceDate: mês fechado recusa.
         await _periodGuard.EnsureOpenAsync(invoice);
 
@@ -117,16 +181,28 @@ public class SalesInvoicesConfirmService(
         if (!icmsComplement)
             await StorageCustodyGuard.EnsureSalesAsync(db.Context, invoice, invoice.Items.ToList());
 
-        // NF-e STANDALONE: na filial com a regra ativa, a devolução própria só confirma com a NF-e autorizada — é a
-        // emissão que chama esta confirmação. O documento Normal confirma aqui e transmite a NF-e depois (spec
-        // 2026-10-06 D1); as demais devoluções seguem como sempre. Sem o gate (os testes antigos constroem o serviço
-        // sem ele) a regra fica inativa.
-        if (gate is not null &&
-            invoice.IsNfeReturn &&
-            invoice.NfeStatus != NfeStatus.Authorized &&
-            await gate.IsActiveAsync(invoice.BranchCode))
+        // Devolução marcada para nota (GAC-1226): confirma antes da NF-e, como o documento Normal (spec 2026-10-06 D1).
+        // Com a NF-e na SEFAZ é o retorno dela que confirma — confirmar à mão no meio confirmaria duas vezes; com a NF-e
+        // denegada ou cancelada a nota não sai mais e confirmar devolveria saldo por ela.
+        if (invoice.IsNfeReturn)
         {
-            throw new DefaultException("Na filial que emite NF-e pelo Siagro, confirme emitindo a NF-e.");
+            if (invoice.NfeStatus == NfeStatus.Processing)
+                throw new DefaultException(NfeLockRules.ProcessingMessage);
+
+            if (invoice.NfeStatus is NfeStatus.Denied or NfeStatus.Cancelled)
+                throw new DefaultException("A NF-e deste documento foi denegada ou cancelada: cancele o documento.");
+
+            // Recusa Pendente LEGADA (dois tempos, de antes da GAC-1226): segue só pelo código de sempre — conclui quando
+            // a NF-e autoriza (o retorno da SEFAZ chama esta confirmação com a NF-e Autorizada) ou é cancelada pelo
+            // "Cancelar recusa", que desfaria pelo cancelamento genérico uma devolução confirmada sem NF-e. A recusa
+            // nova nasce Concluída antes de confirmar as devoluções dela e não passa aqui.
+            if (invoice.NfeStatus != NfeStatus.Authorized &&
+                invoice.ShipmentLoadRefusalKey is { } refusalKey &&
+                await db.Context.ShipmentLoadRefusals.AsNoTracking()
+                    .AnyAsync(r => r.Key == refusalKey && r.Status == ShipmentLoadRefusalStatus.Pending))
+            {
+                throw new DefaultException(LegacyPendingRefusalMessage);
+            }
         }
 
         // Complemento de ICMS (spec 2026-10-18 S7): como a devolução própria, só confirma pela NF-e autorizada — o
@@ -140,7 +216,9 @@ public class SalesInvoicesConfirmService(
         if (gate is not null &&
             invoice.InvoiceType == SalesInvoiceType.Normal &&
             invoice.NfeStatus is NfeStatus.Denied or NfeStatus.Cancelled &&
-            await gate.IsActiveAsync(invoice.BranchCode))
+            (issuanceGate is not null
+                ? await issuanceGate.IsActiveForDocumentAsync(invoice)
+                : await gate.IsActiveAsync(invoice.BranchCode)))
         {
             throw new DefaultException("A NF-e deste documento foi denegada ou cancelada: cancele o documento.");
         }
@@ -157,6 +235,12 @@ public class SalesInvoicesConfirmService(
         if (commitMode == CommitMode.Auto)
             await db.BeginTransactionAsync();
 
+        // Esboço da nota no SAP (GAC-1226 parte B), como no faturamento: só no documento de carga/romaneio e na devolução
+        // marcada para nota (ramos abaixo), só com transação própria (em Deferred quem comita é outro) e nunca no
+        // vínculo manual antigo (SapDocEntry sem esboço espelha uma nota que já existe no SAP). Fora de escopo, o próprio
+        // serviço não faz nada.
+        var draftsInErp = false;
+
         try
         {
             var affectedReleaseKeys = new HashSet<Guid>();
@@ -168,6 +252,13 @@ public class SalesInvoicesConfirmService(
             }
             else if (invoice.InvoiceType == SalesInvoiceType.Return)
             {
+                // Devolução marcada para nota em SAPB1 (GAC-1226 fatia 2, spec §7.1): esboço da nota de crédito, pela
+                // mesma regra do documento de carga (ramo seguinte). Só com transação própria: em Deferred (recusa de carga,
+                // substituta da reabertura) quem cria o esboço é o dono da transação, imediatamente antes do commit
+                // dele, e quem o compensa se a transação falhar. STANDALONE nunca chama o ERP.
+                draftsInErp = erpDraft is not null && commitMode == CommitMode.Auto && invoice.IsNfeReturn &&
+                              invoice.SapDocEntry is null && issuanceGate is { IsSapB1: true };
+
                 await ProcessReturnInvoiceAsync(
                     invoice,
                     userName,
@@ -187,6 +278,8 @@ public class SalesInvoicesConfirmService(
             // silêncio, e só por Estornar Confirmação -> Confirmar.
             else if (SalesInvoiceOriginResolver.ConsumesShipments(invoice))
             {
+                draftsInErp = erpDraft is not null && commitMode == CommitMode.Auto && invoice.SapDocEntry is null;
+
                 await ProcessNormalInvoiceAsync(
                     invoice,
                     userName);
@@ -221,14 +314,10 @@ public class SalesInvoicesConfirmService(
             invoice.ApprovedAt = DateTime.Now;
 
             // Contabilização on-line (610 itens / 620 total), na mesma transação: LP com erro recusa a confirmação.
+            // Devolução marcada para nota sem nota não lança (decisão do cliente em 30/11/2026): quem lança é a
+            // autorização da NF-e ou a nota informada. Confirmada pela autorização (fluxo antigo), lança aqui.
             if (accounting is not null)
-            {
-                var (itemsCtx, documentCtx) = await Accounting.Postings.SalesInvoicePostingContext.BuildAsync(db, invoice,
-                    invoice.Items.ToList(), Accounting.Postings.SalesInvoicePostingContext.ConfirmEvent,
-                    invoice.InvoiceDate ?? DateTime.Today);
-                await accounting.PostAsync("610", itemsCtx, userName);
-                await accounting.PostAsync("620", documentCtx, userName);
-            }
+                await SalesInvoiceAccountingPosting.PostAsync(db, accounting, invoice, invoice.Items.ToList(), userName);
 
             // GAC-1171 (rateio): a quantidade devolvida da ORIGEM nasce aqui, com a devolução já
             // Confirmada no rastreador. A Recusa de carga passa por este ponto, e o recálculo da
@@ -293,11 +382,19 @@ public class SalesInvoicesConfirmService(
                 await db.SaveChangesAsync();
             }
 
+            // Por último, imediatamente antes do commit: recusa do SAP desfaz a confirmação. Usa a natureza/complemento
+            // que o documento já carrega; o que o esboço não suporta recusa a confirmação com a mensagem do builder.
+            if (draftsInErp) await erpDraft!.CreateAsync(invoice, userName);
+
             if (commitMode == CommitMode.Auto)
                 await db.CommitAsync();
         }
         catch
         {
+            // Antes do rollback: esboço criado nesta confirmação e transação que falhou depois dele (ex.: commit) —
+            // apaga-o no SAP. Melhor esforço, nunca lança; o que sobrar fica para a limpeza de órfãos.
+            if (draftsInErp) await erpDraft!.CompensateAsync(invoice, userName);
+
             // Em Deferred o rollback é do dono da transação: chamá-lo aqui derrubaria trabalho
             // dele que não tem nada a ver com esta nota.
             if (commitMode == CommitMode.Auto)

@@ -679,6 +679,22 @@ public static class ODataConfigurations
         emailSettingsSendTest.Parameter<string>("To");
         emailSettingsSendTest.Returns<EmailSendResult>();
 
+        // Integração SAP (SAPB1, ADMIN): sincronização do cancelamento das invoices vinculadas (GAC-1226).
+        // InvoiceSyncLastRunAt é só leitura: o servidor ignora o que vier do cliente.
+        var sapIntegrationSettingsGet = modelBuilder.Function("SapIntegrationSettingsGet");
+        sapIntegrationSettingsGet.Returns<SapIntegrationSettingsModel>();
+
+        var sapIntegrationSettingsSave = modelBuilder.Action("SapIntegrationSettingsSave");
+        sapIntegrationSettingsSave.Parameter<bool>("InvoiceSyncEnabled");
+        sapIntegrationSettingsSave.Parameter<int>("InvoiceSyncIntervalMinutes");
+        sapIntegrationSettingsSave.Parameter<string>("RuralProducerGroupCodes").Optional();
+        sapIntegrationSettingsSave.Returns<SapIntegrationSettingsModel>();
+
+        // "Sincronizar agora": roda a sincronização da empresa corrente sem esperar o intervalo e devolve a
+        // configuração atualizada (a tela mostra a nova "última execução").
+        var sapInvoiceSyncRunNow = modelBuilder.Action("SapInvoiceSyncRunNow");
+        sapInvoiceSyncRunNow.Returns<SapIntegrationSettingsModel>();
+
         // E-mail da NF-e (STANDALONE): reenvio manual, destinatários padrão do diálogo e histórico (somente leitura).
         foreach (var prefix in new[] { "SalesInvoices", "PurchaseInvoices" })
         {
@@ -706,8 +722,20 @@ public static class ODataConfigurations
 
         var salesInvoicesIssueNfe = modelBuilder.Action("SalesInvoicesIssueNfe");
         salesInvoicesIssueNfe.Parameter<Guid>("Key");
-        salesInvoicesIssueNfe.Parameter<int>("Series");
+        // Opcional desde GAC-1226 parte B: em SAPB1 a série vem da sequência do SAP; o controller a exige em STANDALONE.
+        salesInvoicesIssueNfe.Parameter<int>("Series").Optional();
         salesInvoicesIssueNfe.Returns<NfeIssueOutcomeDto>();
+
+        // "Atualizar situação" (GAC-1226 parte B, SAPB1): a sincronização com o SAP só deste documento; mesmo desfecho
+        // do "Transmitir NF-e".
+        var salesInvoicesRefreshSapStatus = modelBuilder.Action("SalesInvoicesRefreshSapStatus");
+        salesInvoicesRefreshSapStatus.Parameter<Guid>("Key");
+        salesInvoicesRefreshSapStatus.Returns<NfeIssueOutcomeDto>();
+
+        // "Atualizar situação" do Documento de Entrada lançado no SAP (GAC-1226 fatia 3, SAPB1).
+        var purchaseInvoicesRefreshSapStatus = modelBuilder.Action("PurchaseInvoicesRefreshSapStatus");
+        purchaseInvoicesRefreshSapStatus.Parameter<Guid>("Key");
+        purchaseInvoicesRefreshSapStatus.Returns<SiagroB1.Domain.Dtos.Sap.PurchaseInvoiceSapStatusDto>();
 
         var salesInvoicesConsultNfe = modelBuilder.Action("SalesInvoicesConsultNfe");
         salesInvoicesConsultNfe.Parameter<Guid>("Key");
@@ -720,7 +748,8 @@ public static class ODataConfigurations
         // NF-e de entrada própria (spec 2026-10-05).
         var purchaseInvoicesIssueNfe = modelBuilder.Action("PurchaseInvoicesIssueNfe");
         purchaseInvoicesIssueNfe.Parameter<Guid>("Key");
-        purchaseInvoicesIssueNfe.Parameter<int>("Series");
+        // Opcional desde GAC-1226 fatia 4: na contra-nota do SAP a série vem da sequência do SAP; o controller a exige em STANDALONE.
+        purchaseInvoicesIssueNfe.Parameter<int>("Series").Optional();
         purchaseInvoicesIssueNfe.Returns<NfeIssueOutcomeDto>();
 
         var purchaseInvoicesConsultNfe = modelBuilder.Action("PurchaseInvoicesConsultNfe");
@@ -765,6 +794,19 @@ public static class ODataConfigurations
         salesInvoicesCreateNfeReturn.CollectionParameter<double>("Quantities");
         salesInvoicesCreateNfeReturn.Parameter<string>("Reason");
         salesInvoicesCreateNfeReturn.Returns<Guid>();
+
+        // Informar/remover a nota que o cliente emitiu para a devolução (GAC-1226 §6.4).
+        var salesReturnsInformTaxDocument = modelBuilder.Action("SalesReturnsInformTaxDocument");
+        salesReturnsInformTaxDocument.Parameter<Guid>("Key");
+        salesReturnsInformTaxDocument.Parameter<string>("Number");
+        salesReturnsInformTaxDocument.Parameter<string>("Series");
+        salesReturnsInformTaxDocument.Parameter<string>("AccessKey");
+        salesReturnsInformTaxDocument.Parameter<DateTime>("IssueDate");
+        salesReturnsInformTaxDocument.Returns<NfeIssueOutcomeDto>();
+
+        var salesReturnsRemoveTaxDocument = modelBuilder.Action("SalesReturnsRemoveTaxDocument");
+        salesReturnsRemoveTaxDocument.Parameter<Guid>("Key");
+        salesReturnsRemoveTaxDocument.Returns<NfeIssueOutcomeDto>();
 
         // Complemento de ICMS (spec 2026-10-18 S2): cria o complemento Pendente a partir da venda autorizada.
         // IcmsBases/IcmsValues em double, paralelos a OriginItemKeys, pelo mesmo motivo das Quantities acima.
@@ -1020,6 +1062,7 @@ public static class ODataConfigurations
         modelBuilder.EntitySet<SalesInvoiceChangeLog>("SalesInvoicesChangeLogs");
         // Histórico de CC-e: somente leitura; o XML do evento sai do EDM (download pela function).
         modelBuilder.EntitySet<SalesInvoiceNfeCorrection>("SalesInvoicesNfeCorrections");
+        modelBuilder.EntitySet<SalesInvoiceDivergence>("SalesInvoiceDivergences");
         modelBuilder.EntityType<SalesInvoiceNfeCorrection>().Ignore(x => x.ProcEventXml);
         modelBuilder.EntitySet<SalesInvoiceComment>("SalesInvoicesComments");
 
@@ -1610,6 +1653,8 @@ public static class ODataConfigurations
         // devolve 400 sem nomear o campo.
         shipmentLoadsCreate.Parameter<double>("FreightPrice").Optional();
         shipmentLoadsCreate.Parameter<string>("Comments").Optional();
+        // GAC-1226 parte B: placas das carretas, texto livre (até 60). Ausente no update mantém o gravado.
+        shipmentLoadsCreate.Parameter<string>("TrailerPlates").Optional();
         shipmentLoadsCreate.Returns<IActionResult>();
 
         var shipmentLoadsUpdate = modelBuilder.Action("ShipmentLoadsUpdate");
@@ -1631,6 +1676,8 @@ public static class ODataConfigurations
         shipmentLoadsUpdate.Parameter<bool>("HasExcess").Optional();
         shipmentLoadsUpdate.Parameter<double>("FreightPrice").Optional();
         shipmentLoadsUpdate.Parameter<string>("Comments").Optional();
+        // GAC-1226 parte B: placas das carretas, texto livre (até 60). Ausente no update mantém o gravado.
+        shipmentLoadsUpdate.Parameter<string>("TrailerPlates").Optional();
         shipmentLoadsUpdate.Returns<IActionResult>();
 
         var shipmentLoadsAttach = modelBuilder.Action("ShipmentLoadsAttachTransactions");
@@ -1656,6 +1703,21 @@ public static class ODataConfigurations
         shipmentLoadsShip.Parameter<string>("RoyaltySituation").Optional();
         shipmentLoadsShip.Parameter<string>("RoyaltyTestCode").Optional();
         shipmentLoadsShip.Returns<IActionResult>();
+
+        // GAC-1226: vincula NFs do SAP à carga. SapDocEntries é Collection(Edm.Int32) (DocEntry do OINV);
+        // rodada 2: uma ou mais NFs, um documento de saída por NF, tudo ou nada.
+        var shipmentLoadsLinkSapInvoice = modelBuilder.Action("ShipmentLoadsLinkSapInvoice");
+        shipmentLoadsLinkSapInvoice.Parameter<Guid>("Key");
+        shipmentLoadsLinkSapInvoice.CollectionParameter<int>("SapDocEntries");
+        shipmentLoadsLinkSapInvoice.Parameter<Guid>("SalesShipmentReleaseKey");
+        // GAC-1226: o usuário aceitou o alerta de divergência; ausente = falso.
+        shipmentLoadsLinkSapInvoice.Parameter<bool>("ConfirmDivergence").Optional();
+        shipmentLoadsLinkSapInvoice.Returns<IActionResult>();
+
+        // GAC-1226: desfaz o vínculo cancelando todos os documentos da carga ligados a NFs do SAP.
+        var shipmentLoadsUnlinkSapInvoices = modelBuilder.Action("ShipmentLoadsUnlinkSapInvoices");
+        shipmentLoadsUnlinkSapInvoices.Parameter<Guid>("Key");
+        shipmentLoadsUnlinkSapInvoices.Returns<IActionResult>();
 
         var shipmentLoadsDetach = modelBuilder.Action("ShipmentLoadsDetachTransactions");
         shipmentLoadsDetach.Parameter<Guid>("Key");
@@ -1867,6 +1929,19 @@ public static class ODataConfigurations
         var shipmentLoadsGetRefusableDocuments = modelBuilder.Function("ShipmentLoadsGetRefusableDocuments");
         shipmentLoadsGetRefusableDocuments.Parameter<Guid>("Key");
         shipmentLoadsGetRefusableDocuments.ReturnsCollection<ShipmentLoadRefusableDocumentDto>();
+
+        var shipmentLoadsGetLinkableSapInvoices = modelBuilder.Function("ShipmentLoadsGetLinkableSapInvoices");
+        shipmentLoadsGetLinkableSapInvoices.Parameter<Guid>("Key");
+        shipmentLoadsGetLinkableSapInvoices.Parameter<string>("DateFrom");
+        shipmentLoadsGetLinkableSapInvoices.Parameter<string>("DateTo");
+        shipmentLoadsGetLinkableSapInvoices.ReturnsCollection<SapLinkableInvoiceDto>();
+
+        // GAC-1226: prévia do vínculo (tipo e alerta de divergência). SapDocEntries = DocEntry separados por vírgula.
+        var shipmentLoadsGetSapLinkPreview = modelBuilder.Function("ShipmentLoadsGetSapLinkPreview");
+        shipmentLoadsGetSapLinkPreview.Parameter<Guid>("Key");
+        shipmentLoadsGetSapLinkPreview.Parameter<Guid>("SalesShipmentReleaseKey");
+        shipmentLoadsGetSapLinkPreview.Parameter<string>("SapDocEntries");
+        shipmentLoadsGetSapLinkPreview.Returns<SapLinkPreviewDto>();
 
         var shipmentLoadsGetPendingRefusal = modelBuilder.Function("ShipmentLoadsGetPendingRefusal");
         shipmentLoadsGetPendingRefusal.Parameter<Guid>("Key");
@@ -2089,6 +2164,36 @@ public static class ODataConfigurations
         var taxCalculationIsActive = modelBuilder.Function("TaxCalculationIsActive");
         taxCalculationIsActive.Parameter<string>("BranchCode");
         taxCalculationIsActive.Returns<bool>();
+
+        // Emissão de NF-e pelo fluxo do Siagro (vale também em SAPB1; difere do portão de tributos).
+        var nfeIssuanceIsActive = modelBuilder.Function("NfeIssuanceIsActive");
+        nfeIssuanceIsActive.Parameter<string>("BranchCode");
+        nfeIssuanceIsActive.Returns<bool>();
+
+        // Listas do SAP para a filial (sequência de NF e depósito); só SAPB1.
+        modelBuilder.ComplexType<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
+        // Condições de pagamento para o complemento fiscal, nos dois modos (local ou OCTG do SAP).
+        modelBuilder.Function("PaymentConditionOptions").ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
+        modelBuilder.ComplexType<SiagroB1.Domain.Dtos.Sap.SapWithholdingOptionDto>();
+        modelBuilder.Function("SapSupplierGroups").ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
+        modelBuilder.Function("SapWithholdingCodes").ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapWithholdingOptionDto>();
+        modelBuilder.Function("SapNfSequences").ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
+        var sapNfSequencesOfBranch = modelBuilder.Function("SapNfSequencesOfBranch");
+        sapNfSequencesOfBranch.Parameter<string>("BranchCode");
+        sapNfSequencesOfBranch.ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
+        var sapWarehouses = modelBuilder.Function("SapWarehouses");
+        sapWarehouses.Parameter<string>("BranchCode");
+        sapWarehouses.ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
+
+        // Último erro do SAP no documento de saída (faixa da tela; vazio em STANDALONE). GAC-1226 parte B.
+        var salesInvoicesSapLastError = modelBuilder.Function("SalesInvoicesSapLastError");
+        salesInvoicesSapLastError.Parameter<Guid>("Key");
+        salesInvoicesSapLastError.Returns<string>();
+
+        // Último erro do SAP no Documento de Entrada (faixa da tela; vazio em STANDALONE). GAC-1226 fatia 3.
+        var purchaseInvoicesSapLastError = modelBuilder.Function("PurchaseInvoicesSapLastError");
+        purchaseInvoicesSapLastError.Parameter<Guid>("Key");
+        purchaseInvoicesSapLastError.Returns<string>();
 
         // Prévia do CFOP para a tela; a gravação continua sendo do serviço de criação.
         var salesInvoicesResolveCfop = modelBuilder.Function("SalesInvoicesResolveCfop");
@@ -2463,6 +2568,16 @@ public static class ODataConfigurations
         var salesInvoicesNfeXml = modelBuilder.Function("SalesInvoicesNfeXml");
         salesInvoicesNfeXml.Parameter<Guid>("Key");
         salesInvoicesNfeXml.Returns<IActionResult>();
+
+        // DANFE em PDF da nota autorizada, lido da API do TaxPlus (só SAPB1 com TaxPlusApi).
+        var salesInvoicesSapDanfe = modelBuilder.Function("SalesInvoicesSapDanfe");
+        salesInvoicesSapDanfe.Parameter<Guid>("Key");
+        salesInvoicesSapDanfe.Returns<IActionResult>();
+
+        // DANFE em PDF da contra-nota emitida pelo SAP, lido da API do TaxPlus (só SAPB1 com TaxPlusApi).
+        var purchaseInvoicesSapDanfe = modelBuilder.Function("PurchaseInvoicesSapDanfe");
+        purchaseInvoicesSapDanfe.Parameter<Guid>("Key");
+        purchaseInvoicesSapDanfe.Returns<IActionResult>();
 
         var purchaseInvoicesNfeXml = modelBuilder.Function("PurchaseInvoicesNfeXml");
         purchaseInvoicesNfeXml.Parameter<Guid>("Key");

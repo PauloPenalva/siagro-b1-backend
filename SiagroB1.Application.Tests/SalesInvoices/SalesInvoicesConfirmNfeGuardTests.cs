@@ -17,8 +17,9 @@ using SiagroB1.Infra;
 namespace SiagroB1.Application.Tests.SalesInvoices;
 
 /// <summary>
-/// Com a regra ativa, o documento Normal confirma pelo Confirmar e transmite a NF-e depois (spec 2026-10-06 D1); só a
-/// devolução própria confirma com a NF-e autorizada. SAPB1 e STANDALONE sem a chave confirmam como sempre.
+/// Com a regra ativa, o documento Normal confirma pelo Confirmar e transmite a NF-e depois (spec 2026-10-06 D1); a
+/// devolução própria também (GAC-1226, spec 2026-11-30 §6.3), salvo com a NF-e em processamento, denegada ou
+/// cancelada. SAPB1 e STANDALONE sem a chave confirmam como sempre.
 /// </summary>
 public class SalesInvoicesConfirmNfeGuardTests
 {
@@ -159,14 +160,43 @@ public class SalesInvoicesConfirmNfeGuardTests
         Assert.Equal(InvoiceStatus.Confirmed, await StatusAsync(db, invoice.Key));
     }
 
-    [Fact]
-    public async Task Rule_active_refuses_direct_confirmation_of_an_own_return()
+    /// <summary>GAC-1226 fatia 3: a devolução própria confirma primeiro e a NF-e vem depois (spec 2026-11-30 §6.3).</summary>
+    [Theory]
+    [InlineData(NfeStatus.None)]
+    [InlineData(NfeStatus.Rejected)]
+    public async Task Rule_active_confirms_an_own_return_before_its_nfe(NfeStatus nfe)
     {
-        var (db, invoice) = await SeedAsync(type: SalesInvoiceType.Return, nfeReturn: true);
+        var (db, invoice) = await SeedAsync(type: SalesInvoiceType.Return, nfeReturn: true, nfe: nfe);
+
+        await Confirm(db, "STANDALONE").ExecuteAsync(invoice.Key, "tester");
+
+        Assert.Equal(InvoiceStatus.Confirmed, await StatusAsync(db, invoice.Key));
+    }
+
+    /// <summary>Com a NF-e na SEFAZ, é o retorno dela que confirma: confirmar à mão no meio confirmaria duas vezes.</summary>
+    [Fact]
+    public async Task Own_return_with_the_nfe_in_processing_is_not_confirmed()
+    {
+        var (db, invoice) = await SeedAsync(type: SalesInvoiceType.Return, nfeReturn: true, nfe: NfeStatus.Processing);
 
         var ex = await Assert.ThrowsAsync<DefaultException>(() => Confirm(db, "STANDALONE").ExecuteAsync(invoice.Key, "tester"));
 
-        Assert.Equal("Na filial que emite NF-e pelo Siagro, confirme emitindo a NF-e.", ex.Message);
+        Assert.Equal("A NF-e deste documento está em processamento na SEFAZ: aguarde e use Consultar situação.", ex.Message);
+        Assert.Equal(InvoiceStatus.Pending, await StatusAsync(db, invoice.Key));
+    }
+
+    /// <summary>NF-e denegada ou cancelada não sai mais: confirmar devolveria saldo por uma nota morta.</summary>
+    [Theory]
+    [InlineData(NfeStatus.Denied)]
+    [InlineData(NfeStatus.Cancelled)]
+    public async Task Own_return_with_a_dead_nfe_is_not_confirmed(NfeStatus nfe)
+    {
+        var (db, invoice) = await SeedAsync(type: SalesInvoiceType.Return, nfeReturn: true, nfe: nfe);
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => Confirm(db, "STANDALONE").ExecuteAsync(invoice.Key, "tester"));
+
+        Assert.Equal("A NF-e deste documento foi denegada ou cancelada: cancele o documento.", ex.Message);
+        Assert.Equal(InvoiceStatus.Pending, await StatusAsync(db, invoice.Key));
     }
 
     [Fact]

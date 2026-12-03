@@ -41,11 +41,15 @@ public abstract class NfeResultHandlerBase<TDocument>(
     /// Confirma o documento da NF-e autorizada. Falhou: a NF-e (já gravada) é a verdade; o erro
     /// vai para <c>NfeConfirmationError</c> e "Concluir confirmação" tenta de novo.
     /// </summary>
-    public async Task<NfeIssueOutcomeDto> ConfirmAsync(Guid key, string userName)
+    public Task<NfeIssueOutcomeDto> ConfirmAsync(Guid key, string userName) =>
+        ConfirmWithAsync(key, () => ConfirmDocumentAsync(key, userName));
+
+    /// <summary>O try/catch de <see cref="ConfirmAsync"/> (falha → <c>NfeConfirmationError</c>) com a confirmação passada por quem chama.</summary>
+    protected async Task<NfeIssueOutcomeDto> ConfirmWithAsync(Guid key, Func<Task> confirmDocument)
     {
         try
         {
-            await ConfirmDocumentAsync(key, userName);
+            await confirmDocument();
         }
         catch (Exception e)
         {
@@ -75,6 +79,13 @@ public abstract class NfeResultHandlerBase<TDocument>(
 
     /// <summary>A confirmação do documento (estoque, saldo, financeiro) — a de cada tipo de documento.</summary>
     protected abstract Task ConfirmDocumentAsync(Guid key, string userName);
+
+    /// <summary>
+    /// Documento já confirmado que ainda tem o que fazer quando a NF-e é autorizada: passa por
+    /// <see cref="ConfirmAsync"/> (falha vai para <c>NfeConfirmationError</c>) e o <see cref="ConfirmDocumentAsync"/>
+    /// do tipo decide o que fazer. Padrão: nada.
+    /// </summary>
+    protected virtual bool CompletesAfterAuthorization(TDocument document) => false;
 
     private async Task<NfeIssueOutcomeDto> ApplyAsync(
         TDocument invoice, IReadOnlyList<string> signedXmls, NfeSefazResult result, string userName, bool fromConsult)
@@ -117,8 +128,9 @@ public abstract class NfeResultHandlerBase<TDocument>(
             await NfeEmailTriggers.SaveFiscalAsync(db, logger);
 
             // Só confirma o documento que ainda está Pendente (spec 2026-10-06 T3): o documento de saída Normal foi
-            // confirmado antes de transmitir, e confirmar de novo duplicaria a alocação no contrato.
-            if (invoice.InvoiceStatus != InvoiceStatus.Pending)
+            // confirmado antes de transmitir, e confirmar de novo duplicaria a alocação no contrato. O que o documento
+            // já confirmado ainda espera da NF-e (ex.: a contabilização da devolução) segue o mesmo caminho do erro.
+            if (invoice.InvoiceStatus != InvoiceStatus.Pending && !CompletesAfterAuthorization(invoice))
                 return NfeIssueOutcomeDto.From(invoice);
 
             return await ConfirmAsync(invoice.Key, userName);

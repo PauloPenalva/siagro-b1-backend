@@ -42,8 +42,13 @@ public class ShipmentLoadsBillingGuardService(AppDbContext context)
     /// (<c>CarrierCardCode</c>): são campos com nomes diferentes para o mesmo conceito e nada
     /// no fluxo os copia um para o outro.
     /// </param>
+    /// <param name="allowExcess">
+    /// GAC-1226: o vínculo de NF do SAP com divergência confirmada pode faturar acima do saldo (a diferença
+    /// vira o termo de divergência da carga). Pula SÓ o teste de quantidade; as travas de situação e de
+    /// transportadora continuam valendo.
+    /// </param>
     public async Task EnsureCanBillAsync(
-        Guid shipmentLoadKey, decimal quantity, string? truckingCompanyCode)
+        Guid shipmentLoadKey, decimal quantity, string? truckingCompanyCode, bool allowExcess = false)
     {
         if (quantity <= decimal.Zero)
             throw new ApplicationException("Informe uma quantidade a faturar maior que zero.");
@@ -115,20 +120,14 @@ public class ShipmentLoadsBillingGuardService(AppDbContext context)
                 $"transportadora da carga {load.Code} (({load.CarrierCardCode}) {load.CarrierName}). " +
                 "Ajuste antes de faturar.");
 
-        var invoiced = await ShipmentLoadsRecalculateInvoicedService.CalculateInvoicedAsync(
-            context, shipmentLoadKey, excludedInvoiceKeys: null);
+        if (allowExcess)
+            return;
 
-        var returned = await ShipmentLoadsRecalculateReturnedService
-            .CalculateReturnedToWarehouseAsync(context, shipmentLoadKey);
-
-        var transshipped = await ShipmentLoadsRecalculateTransshippedService
-            .CalculateTransshippedAsync(context, shipmentLoadKey);
-
-        var transitLoss = await ShipmentLoadsRecalculateTransitLossService
-            .CalculateTransitLossAsync(context, shipmentLoadKey);
-
-        var available = ShipmentLoad.CalculateAvailableQuantity(
-            load.TotalQuantity, invoiced, returned, transshipped, transitLoss);
+        var balance = await CalculateBalanceAsync(shipmentLoadKey, load.TotalQuantity);
+        var available = balance.Available;
+        var invoiced = balance.Invoiced;
+        var returned = balance.Returned;
+        var transitLoss = balance.TransitLoss;
 
         if (quantity > available + Tolerance)
             throw new ApplicationException(
@@ -136,5 +135,47 @@ public class ShipmentLoadsBillingGuardService(AppDbContext context)
                 $"({available:N3}). Total da carga: {load.TotalQuantity:N3}, já faturado: {invoiced:N3}" +
                 (returned > decimal.Zero ? $", devolvido ao armazém: {returned:N3}" : string.Empty) +
                 (transitLoss > decimal.Zero ? $", quebra de trajeto: {transitLoss:N3}" : string.Empty) + ".");
+    }
+
+    /// <summary>
+    /// Saldo físico recalculado da carga (total − faturado − devolvido − transbordado − quebra −
+    /// divergência de NF),
+    /// o mesmo que <see cref="EnsureCanBillAsync"/> usa para decidir. Não valida situação da
+    /// carga: quem chama decide o que fazer com o número. Carga inexistente devolve zero.
+    /// </summary>
+    public async Task<decimal> CalculateAvailableAsync(Guid loadKey)
+    {
+        var totalQuantity = await context.ShipmentLoads
+            .AsNoTracking()
+            .Where(x => x.Key == loadKey)
+            .Select(x => x.TotalQuantity)
+            .FirstOrDefaultAsync();
+
+        return (await CalculateBalanceAsync(loadKey, totalQuantity)).Available;
+    }
+
+    private sealed record LoadBalance(decimal Available, decimal Invoiced, decimal Returned, decimal TransitLoss);
+
+    private async Task<LoadBalance> CalculateBalanceAsync(Guid loadKey, decimal totalQuantity)
+    {
+        var invoiced = await ShipmentLoadsRecalculateInvoicedService.CalculateInvoicedAsync(
+            context, loadKey, excludedInvoiceKeys: null);
+
+        var returned = await ShipmentLoadsRecalculateReturnedService
+            .CalculateReturnedToWarehouseAsync(context, loadKey);
+
+        var transshipped = await ShipmentLoadsRecalculateTransshippedService
+            .CalculateTransshippedAsync(context, loadKey);
+
+        var transitLoss = await ShipmentLoadsRecalculateTransitLossService
+            .CalculateTransitLossAsync(context, loadKey);
+
+        var invoiceDivergence = await ShipmentLoadsRecalculateDivergenceService
+            .CalculateAsync(context, loadKey, excludedInvoiceKeys: null);
+
+        var available = ShipmentLoad.CalculateAvailableQuantity(
+            totalQuantity, invoiced, returned, transshipped, transitLoss, invoiceDivergence);
+
+        return new LoadBalance(available, invoiced, returned, transitLoss);
     }
 }

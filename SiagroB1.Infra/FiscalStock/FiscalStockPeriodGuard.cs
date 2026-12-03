@@ -9,7 +9,8 @@ namespace SiagroB1.Infra.FiscalStock;
 /// <summary>
 /// Trava do mês fechado do estoque fiscal: nenhum lançamento que mexe no estoque fiscal pode cair
 /// (entrar, sair ou ser desfeito) num mês fechado da filial. A data conferida é a data de entrada no
-/// estoque: entrada = PostingDate ?? IssueDate; saída = InvoiceDate; saldo inicial = BalanceDate. Recusa toda
+/// estoque: entrada = PostingDate ?? IssueDate; saída = data fiscal (InvoiceDate; na devolução marcada para nota, a data
+/// da nota); saldo inicial = BalanceDate. Recusa toda
 /// data anterior ao 1º dia aberto (o mês seguinte ao último fechado), não só a do mês fechado.
 /// </summary>
 public class FiscalStockPeriodGuard(IUnitOfWork db)
@@ -55,13 +56,17 @@ public class FiscalStockPeriodGuard(IUnitOfWork db)
         await EnsureOpenAsync(invoice.BranchCode, stockDate.Value, ct);
     }
 
-    /// <summary>Confere o documento de saída (InvoiceDate) só se alguma linha movimenta o estoque fiscal.</summary>
+    /// <summary>
+    /// Confere o documento de saída na data fiscal (<see cref="SalesInvoiceFiscalDate"/>; InvoiceDate no documento comum)
+    /// só se alguma linha movimenta o estoque fiscal. A devolução marcada para nota ainda sem nota não tem efeito fiscal
+    /// (GAC-1226 §6.6): não confere — quem confere é a transmissão (data de hoje) ou a nota informada (data de emissão).
+    /// </summary>
     public async Task EnsureOpenAsync(SalesInvoice invoice, CancellationToken ct = default)
     {
-        if (string.IsNullOrEmpty(invoice.BranchCode) || invoice.InvoiceDate == null) return;
-        if (!await db.Context.SalesInvoicesItems.AnyAsync(
-                l => l.SalesInvoiceKey == invoice.Key && l.MovesFiscalInventory, ct)) return;
-        await EnsureOpenAsync(invoice.BranchCode, invoice.InvoiceDate.Value, ct);
+        var stockDate = SalesInvoiceFiscalDate.Of(invoice);
+        if (string.IsNullOrEmpty(invoice.BranchCode) || stockDate == null) return;
+        if (!await SalesMovesStockAsync(invoice.Key, ct)) return;
+        await EnsureOpenAsync(invoice.BranchCode, stockDate.Value, ct);
     }
 
     /// <summary>Confere filial + data quando as duas existem (documento sem filial/data não conta).</summary>

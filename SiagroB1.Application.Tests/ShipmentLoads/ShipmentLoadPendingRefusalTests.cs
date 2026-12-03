@@ -8,16 +8,17 @@ using SiagroB1.Web.ODataConfig;
 
 namespace SiagroB1.Application.Tests.ShipmentLoads;
 
+/// <summary>Lista da recusa Pendente — só a do LEGADO (GAC-1226 fatia 2: recusa nova nasce concluída).</summary>
 public class ShipmentLoadPendingRefusalTests
 {
     [Fact]
     public async Task Lists_the_returns_of_the_pending_refusal()
     {
         var s = await NfeLoadRefusalTestSeed.SeedAsync(documents: 2);
-        await NfeLoadRefusalTestSeed.RefuseService(s.Db).ExecuteAsync(
+        await NfeLoadRefusalTestSeed.RegisterLegacyPendingRefusalAsync(
+            s.Db,
             new RefusalRequest(s.Load.Key, s.SaleKeys.Select(k => new RefusalLine(k, 5_000m)).ToList(),
-                RefusalDestination.Warehouse, NfeLoadRefusalTestSeed.DestinationWarehouse, "Recusado"),
-            "tester");
+                RefusalDestination.Warehouse, NfeLoadRefusalTestSeed.DestinationWarehouse, "Recusado"));
 
         var rows = await new ShipmentLoadsPendingRefusalService(s.Db).ExecuteAsync(s.Load.Key);
 
@@ -38,10 +39,10 @@ public class ShipmentLoadPendingRefusalTests
     {
         // O 2b cancelou a NF-e de uma das devoluções; a outra segue pendente e a recusa também.
         var s = await NfeLoadRefusalTestSeed.SeedAsync(documents: 2);
-        await NfeLoadRefusalTestSeed.RefuseService(s.Db).ExecuteAsync(
+        await NfeLoadRefusalTestSeed.RegisterLegacyPendingRefusalAsync(
+            s.Db,
             new RefusalRequest(s.Load.Key, s.SaleKeys.Select(k => new RefusalLine(k, 5_000m)).ToList(),
-                RefusalDestination.Rebilling, null, "Recusado"),
-            "tester");
+                RefusalDestination.Rebilling, null, "Recusado"));
         var cancelled = await s.Db.Context.SalesInvoices
             .Where(i => i.InvoiceType == SalesInvoiceType.Return).OrderBy(i => i.InvoiceNumber).FirstAsync();
         cancelled.InvoiceStatus = InvoiceStatus.Cancelled;

@@ -116,6 +116,13 @@ public class PurchaseInvoiceItem : INfeTaxedLine, IAccountingAssignment
     [Column(TypeName = "VARCHAR(8)")]
     public string? Ncm { get; set; }
 
+    /// <summary>
+    /// Código de imposto da linha da nota de entrada do SAP (<c>PCH1.TaxCode</c>), lido depois do lançamento
+    /// (GAC-1226 fatia 3). Só o servidor grava: create e PATCH nunca (<c>PurchaseInvoiceSapLock</c>).
+    /// </summary>
+    [Column(TypeName = "VARCHAR(8)")]
+    public string? SapTaxCode { get; set; }
+
     [Column(TypeName = "VARCHAR(3)")]
     public string? CstIcms { get; set; }
 

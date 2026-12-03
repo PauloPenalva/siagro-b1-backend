@@ -6,6 +6,8 @@ namespace SiagroB1.Installer.Core.Settings;
 /// <summary>Traduz as respostas do assistente para as chaves de cada serviço, e o caminho inverso.</summary>
 public static class ServiceSettingsMapper
 {
+    public const string DefaultFiscalAddon = "TaxPlusApi";
+
     private const string BackendAddress = "ReverseProxy:Clusters:backend:Destinations:odata-destination:Address";
     private const string ReportsAddress = "ReverseProxy:Clusters:reports:Destinations:reports-destination:Address";
 
@@ -46,6 +48,8 @@ public static class ServiceSettingsMapper
                 if (s.IsSapB1)
                 {
                     edits["SAPB1:ServiceLayerUrl"] = s.SapServiceLayerUrl;
+                    AddServiceLayerLogin(edits, s);
+                    AddFiscalAddon(edits, s);
                 }
                 edits["Reports:InternalBaseUrl"] = $"http://localhost:{s.ReportsPort}";
                 edits["Reports:InternalApiKey"] = s.ReportsInternalApiKey;
@@ -112,6 +116,17 @@ public static class ServiceSettingsMapper
 
         s.ErpMode = string.Equals(First("Erp"), "SAPB1", StringComparison.OrdinalIgnoreCase) ? "SAPB1" : "STANDALONE";
         s.SapServiceLayerUrl = First("SAPB1:ServiceLayerUrl") ?? "";
+        s.SapCompanyDb = First("SAPB1:CompanyDB") ?? "";
+        s.SapUserName = First("SAPB1:UserName") ?? "";
+        s.SapPassword = First("SAPB1:Password") ?? "";
+        s.SapAllowUntrustedCertificate = bool.TryParse(First("SAPB1:AllowUntrustedCertificate"), out var untrusted) && untrusted;
+        // Padrão do assistente: a API do TaxPlus. Valor gravado (InvOne ou TaxPlusApi) é respeitado; só
+        // ausente/vazio (instalação nova ou antiga sem add-on) cai no padrão. No STANDALONE o valor é
+        // inerte: ToEdits e a validação da página só olham o add-on com IsSapB1.
+        var storedAddon = First("SAPB1:FiscalAddon");
+        s.SapFiscalAddon = string.IsNullOrWhiteSpace(storedAddon) ? DefaultFiscalAddon : storedAddon;
+        s.TaxPlusApiUrl = First("SAPB1:TaxPlusApi:Url") ?? "";
+        s.TaxPlusApiToken = First("SAPB1:TaxPlusApi:Token") ?? "";
         s.CompanyName = First("CompanyName") ?? "";
         s.PublicBaseUrl = (gateway is null ? null : Read(gateway, "Security:AppBaseUrl"))
                           ?? First("Notifications:AppBaseUrl") ?? "";
@@ -124,6 +139,54 @@ public static class ServiceSettingsMapper
         }
 
         return s;
+    }
+
+    /// <summary>
+    /// Login da Service Layer: só o que foi preenchido. Em branco, a chave fica de fora do arquivo do
+    /// cliente e o assistente a oferece em "Configurações novas desta versão" (vem do padrão do pacote).
+    /// </summary>
+    private static void AddServiceLayerLogin(Dictionary<string, JsonNode?> edits, InstallSettings s)
+    {
+        var any = false;
+        foreach (var (path, value) in new[]
+                 {
+                     ("SAPB1:CompanyDB", s.SapCompanyDb),
+                     ("SAPB1:UserName", s.SapUserName),
+                     ("SAPB1:Password", s.SapPassword)
+                 })
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                edits[path] = value;
+                any = true;
+            }
+        }
+
+        if (any || s.SapAllowUntrustedCertificate)
+        {
+            edits["SAPB1:AllowUntrustedCertificate"] = s.SapAllowUntrustedCertificate;
+        }
+    }
+
+    /// <summary>
+    /// Add-on fiscal e API do TaxPlus: só o que foi preenchido. Em branco, a chave não é tocada: numa
+    /// reinstalação o valor do arquivo do cliente (inclusive o token e o InvOne) permanece, e numa
+    /// instalação nova vale o padrão do pacote. A connection string do InvOne não passa pelo assistente.
+    /// </summary>
+    private static void AddFiscalAddon(Dictionary<string, JsonNode?> edits, InstallSettings s)
+    {
+        foreach (var (path, value) in new[]
+                 {
+                     ("SAPB1:FiscalAddon", s.SapFiscalAddon),
+                     ("SAPB1:TaxPlusApi:Url", s.TaxPlusApiUrl),
+                     ("SAPB1:TaxPlusApi:Token", s.TaxPlusApiToken)
+                 })
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                edits[path] = value.Trim();
+            }
+        }
     }
 
     private static string ConnectionString(InstallSettings s, string name, string database)

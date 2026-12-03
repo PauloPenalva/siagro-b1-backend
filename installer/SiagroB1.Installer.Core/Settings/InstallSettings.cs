@@ -23,6 +23,19 @@ public sealed class InstallSettings
     public string SapCommonDatabase { get; set; } = "";
     public string SapServiceLayerUrl { get; set; } = "";
 
+    // Login da Service Layer (gravação no SAP, GAC-1226). CompanyDB deve ser o mesmo banco do SapDB,
+    // senão o Web recusa gravar. A senha nunca vai para tela, resumo ou log (SecretMasker).
+    public string SapCompanyDb { get; set; } = "";
+    public string SapUserName { get; set; } = "";
+    public string SapPassword { get; set; } = "";
+    public bool SapAllowUntrustedCertificate { get; set; }
+
+    // Add-on fiscal do SAP (GAC-1226): "" (nenhum), "InvOne" ou "TaxPlusApi". A URL e o token só valem
+    // com TaxPlusApi; o token nunca vai para resumo ou log (SecretMasker pelo nome "Token").
+    public string SapFiscalAddon { get; set; } = "";
+    public string TaxPlusApiUrl { get; set; } = "";
+    public string TaxPlusApiToken { get; set; } = "";
+
     public string CompanyName { get; set; } = "";
     public int GatewayPort { get; set; } = DefaultGatewayPort;
     public int WebPort { get; set; } = DefaultWebPort;

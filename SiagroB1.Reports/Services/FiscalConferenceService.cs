@@ -242,11 +242,11 @@ public class FiscalConferenceService(IUnitOfWork db)
         var toExclusive = from.AddMonths(1);
         var branch = string.IsNullOrWhiteSpace(request.BranchCode) ? null : request.BranchCode;
 
-        IQueryable<SalesInvoiceItem> SalesOfPeriod() => db.Context.SalesInvoicesItems
-            .AsNoTracking()
-            .Include(i => i.SalesInvoice)
-            .Where(i => i.SalesInvoice != null)
-            .Where(i => i.SalesInvoice!.InvoiceDate >= from && i.SalesInvoice.InvoiceDate < toExclusive)
+        // Período pela data fiscal: a devolução marcada para nota conta no mês da nota, não no da confirmação.
+        IQueryable<SalesInvoiceItem> SalesOfPeriod() => SalesInvoiceFiscalDate.Between(db.Context.SalesInvoicesItems
+                .AsNoTracking()
+                .Include(i => i.SalesInvoice)
+                .Where(i => i.SalesInvoice != null), from, toExclusive)
             .Where(i => branch == null || i.SalesInvoice!.BranchCode == branch);
 
         IQueryable<PurchaseInvoiceItem> PurchasesOfPeriod() => db.Context.PurchaseInvoicesItems
@@ -280,51 +280,61 @@ public class FiscalConferenceService(IUnitOfWork db)
         .ThenBy(l => l.ItemCode, StringComparer.Ordinal)
         .ToList();
 
-    private static FiscalDocumentLineDto SaleLine(SalesInvoiceItem item, SalesInvoice invoice) => new()
+    /// <summary>
+    /// Linha de saída. A devolução com a nota do CLIENTE informada (GAC-1226, spec 2026-11-30 §6.6) é emissão de
+    /// terceiros (IND_EMIT 1): chave, número e série informados (já gravados nos campos da NF-e), data de emissão
+    /// informada e os valores que o Siagro calculou para a devolução.
+    /// </summary>
+    private static FiscalDocumentLineDto SaleLine(SalesInvoiceItem item, SalesInvoice invoice)
     {
-        Direction = DirectionOf(item.Cfop, "S"),
-        Date = invoice.InvoiceDate ?? default,
-        Model = ModelOf(invoice.TaxDocumentKind),
-        Series = invoice.TaxDocumentSeries ?? "",
-        Number = invoice.TaxDocumentNumber ?? invoice.InvoiceNumber ?? "",
-        InternalNumber = invoice.InvoiceNumber ?? "",
-        AccessKey = invoice.ChaveNFe,
-        Partner = Partner(invoice.CardCode, invoice.CardName),
-        ItemCode = item.ItemCode,
-        ItemName = item.ItemName ?? "",
-        Cfop = item.Cfop ?? "",
-        CstIcms = item.CstIcms ?? "",
-        OperationValue = item.GrandTotal,
-        IcmsBase = item.IcmsBase,
-        IcmsRate = item.IcmsRate,
-        IcmsValue = item.IcmsValue,
-        UsageCode = item.UsageCode,
-        CstPis = item.CstPis ?? "",
-        PisValue = item.PisValue,
-        CstCofins = item.CstCofins ?? "",
-        CofinsValue = item.CofinsValue,
-        DocumentType = "Saída",
-        DocumentKey = invoice.Key,
-        IsReturn = invoice.InvoiceType == SalesInvoiceType.Return,
-        IcmsDeferredValue = item.IcmsDeferredValue,
-        IssuerType = "0",
-        CardCode = invoice.CardCode,
-        IssueDate = invoice.InvoiceDate,
-        Quantity = item.Quantity,
-        UnitOfMeasureCode = item.UnitOfMeasureCode ?? "",
-        UnitPrice = item.UnitPrice,
-        DiscountValue = item.DiscountValue,
-        FreightValue = item.FreightValue,
-        InsuranceValue = item.InsuranceValue,
-        OtherExpensesValue = item.OtherExpensesValue,
-        PisBase = item.PisBase,
-        PisRate = item.PisRate,
-        CofinsBase = item.CofinsBase,
-        CofinsRate = item.CofinsRate,
-        NfeItemNumber = item.NfeItemNumber,
-        FreightTerms = invoice.FreightTerms,
-        IsComplement = item.ComplementedItemKey != null || invoice.InvoiceType == SalesInvoiceType.IcmsComplement,
-    };
+        var informed = invoice.IsNfeReturn && invoice.TaxDocumentIssuedByThirdParty;
+        var date = SalesInvoiceFiscalDate.Of(invoice) ?? invoice.InvoiceDate;
+        return new FiscalDocumentLineDto
+        {
+            Direction = DirectionOf(item.Cfop, "S"),
+            Date = date ?? default,
+            Model = informed ? "55" : ModelOf(invoice.TaxDocumentKind),
+            Series = invoice.TaxDocumentSeries ?? "",
+            Number = invoice.TaxDocumentNumber ?? invoice.InvoiceNumber ?? "",
+            InternalNumber = invoice.InvoiceNumber ?? "",
+            AccessKey = invoice.ChaveNFe,
+            Partner = Partner(invoice.CardCode, invoice.CardName),
+            ItemCode = item.ItemCode,
+            ItemName = item.ItemName ?? "",
+            Cfop = item.Cfop ?? "",
+            CstIcms = item.CstIcms ?? "",
+            OperationValue = item.GrandTotal,
+            IcmsBase = item.IcmsBase,
+            IcmsRate = item.IcmsRate,
+            IcmsValue = item.IcmsValue,
+            UsageCode = item.UsageCode,
+            CstPis = item.CstPis ?? "",
+            PisValue = item.PisValue,
+            CstCofins = item.CstCofins ?? "",
+            CofinsValue = item.CofinsValue,
+            DocumentType = "Saída",
+            DocumentKey = invoice.Key,
+            IsReturn = invoice.InvoiceType == SalesInvoiceType.Return,
+            IcmsDeferredValue = item.IcmsDeferredValue,
+            IssuerType = informed ? "1" : "0",
+            CardCode = invoice.CardCode,
+            IssueDate = date,
+            Quantity = item.Quantity,
+            UnitOfMeasureCode = item.UnitOfMeasureCode ?? "",
+            UnitPrice = item.UnitPrice,
+            DiscountValue = item.DiscountValue,
+            FreightValue = item.FreightValue,
+            InsuranceValue = item.InsuranceValue,
+            OtherExpensesValue = item.OtherExpensesValue,
+            PisBase = item.PisBase,
+            PisRate = item.PisRate,
+            CofinsBase = item.CofinsBase,
+            CofinsRate = item.CofinsRate,
+            NfeItemNumber = item.NfeItemNumber,
+            FreightTerms = invoice.FreightTerms,
+            IsComplement = item.ComplementedItemKey != null || invoice.InvoiceType == SalesInvoiceType.IcmsComplement,
+        };
+    }
 
     private static FiscalDocumentLineDto PurchaseLine(PurchaseInvoiceItem item, PurchaseInvoice invoice) => new()
     {

@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.Financials;
 using SiagroB1.Application.Services.SalesContracts;
@@ -7,7 +8,9 @@ using SiagroB1.Application.Services.SalesShipmentReleases;
 using SiagroB1.Application.Services.ShipmentLoads;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
+using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
+using SiagroB1.Infra.Enums;
 using SiagroB1.Infra.FiscalStock;
 
 namespace SiagroB1.Application.Services.ShipmentBilling;
@@ -47,13 +50,51 @@ public class ShipmentBillingCreateSalesInvoiceService(
     ShipmentLoadsMovementLogService movementLog,
     ILogger<ShipmentBillingCreateSalesInvoiceService> logger,
     FinancialDocumentsSalesFirmSyncService? salesFirmSync = null,
-    FiscalStockPeriodGuard? periodGuard = null)
+    FiscalStockPeriodGuard? periodGuard = null,
+    IConfiguration? configuration = null,
+    SalesInvoiceLoadRemarksService? loadRemarks = null,
+    ISalesInvoiceErpDraft? erpDraft = null)
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
-    public async Task ExecuteAsync(SalesInvoice salesInvoice, string username)
+    /// <param name="sapLink">
+    /// Invoice de saída do SAP a espelhar (GAC-1226). Só o fluxo de vínculo passa; o controller público
+    /// nunca. Fora do SAPB1 é recusado: o vínculo não existe lá.
+    /// </param>
+    /// <param name="commitMode">
+    /// <see cref="CommitMode.Deferred"/>: quem chama já abriu a transação e decide commit/rollback — é o
+    /// vínculo de várias NFs do SAP (GAC-1226 rodada 2), tudo ou nada. Todos os efeitos (alocação, saldo da
+    /// liberação, títulos, recálculo da carga, log) continuam aqui, gravados dentro dessa transação; não há
+    /// trabalho pós-commit. O faturamento manual usa o padrão (<see cref="CommitMode.Auto"/>).
+    /// </param>
+    /// <param name="allowLoadExcess">
+    /// GAC-1226: só o vínculo de NF do SAP com divergência confirmada passa <c>true</c> — a NF pode passar do
+    /// saldo da carga. Pula só o teste de quantidade do guard da carga.
+    /// </param>
+    public async Task ExecuteAsync(
+        SalesInvoice salesInvoice, string username, SapInvoiceLink? sapLink = null,
+        CommitMode commitMode = CommitMode.Auto, bool allowLoadExcess = false)
     {
         Validate(salesInvoice);
+
+        var isSapB1 = ErpMode.IsSapB1(configuration);
+
+        if (sapLink is not null && !isSapB1)
+            throw new DefaultException("Vínculo com nota fiscal do SAP disponível somente com integração SAP Business One.");
+
+        if (isSapB1 && sapLink is not null)
+        {
+            // Com vínculo, o documento espelha a NF-e do SAP e o vínculo vence. Sem vínculo, o faturamento
+            // manual segue o payload: em SAPB1 o documento nasce sem número e recebe a NF pelo "Informar
+            // Nota Fiscal" (GAC-1226 fatia 0).
+            salesInvoice.TaxDocumentKind = TaxDocumentKind.Nfe;
+            salesInvoice.WithoutTaxDocument = false;
+        }
+        else if (isSapB1 && salesInvoice.TaxDocumentKind == TaxDocumentKind.Other)
+        {
+            // A tela só manda o tipo ("Outros / Sem NF"); a flag acompanha. Nfe segue como recebido.
+            salesInvoice.WithoutTaxDocument = true;
+        }
 
         var releaseKey = salesInvoice.Items
             .First(i => i.SalesShipmentReleaseKey != null).SalesShipmentReleaseKey!.Value;
@@ -66,7 +107,8 @@ public class ShipmentBillingCreateSalesInvoiceService(
         {
             // Saldo FÍSICO da carga, decidido sobre o recalculado. Antes de qualquer escrita:
             // uma tentativa recusada não pode deixar efeito no banco.
-            await loadGuard.EnsureCanBillAsync(loadKey.Value, quantity, salesInvoice.TruckingCompanyCode);
+            await loadGuard.EnsureCanBillAsync(
+                loadKey.Value, quantity, salesInvoice.TruckingCompanyCode, allowLoadExcess);
         }
         else
         {
@@ -81,14 +123,27 @@ public class ShipmentBillingCreateSalesInvoiceService(
         // Bloqueia faturar contra liberação finalizada/cancelada/pausada.
         await movementGuard.EnsureCanBillAsync(releaseKey);
 
+        // Dados da carga nas observações da nota (GAC-1226 parte B). ANTES da transação: o limite de 5000
+        // caracteres recusa sem ter gravado nada, e o texto do contrato entra na frente na criação
+        // (contrato | operador | bloco). O vínculo de NF do SAP não passa por aqui: a nota já existe lá.
+        if (loadRemarks is not null && sapLink is null)
+            await loadRemarks.ApplyAsync(salesInvoice);
+
+        var draftsInErp = erpDraft is not null && sapLink is null && commitMode == CommitMode.Auto;
+
         try
         {
             // Tudo numa transação só: sem ela o RollbackAsync abaixo era no-op e uma falha
             // depois do primeiro SaveChanges deixava invoice e vínculo gravados, mas com
             // erro na tela — convidando o usuário a refaturar.
-            await db.BeginTransactionAsync();
+            if (commitMode == CommitMode.Auto) await db.BeginTransactionAsync();
 
             await salesInvoicesCreateService.ExecuteAsync(salesInvoice, username);
+
+            // DEPOIS da criação: ela zera os campos do SAP (ResetIssuanceFields) e apaga o CFOP da linha quando
+            // a tributação está inativa. O SaveChanges do Confirmado, logo abaixo, grava o vínculo.
+            if (sapLink is not null)
+                ApplySapLink(salesInvoice, sapLink);
 
             // Grava Confirmado direto (sem o SalesInvoicesConfirmService): a trava do mês fechado vale aqui também.
             await _periodGuard.EnsureOpenAsync(salesInvoice);
@@ -137,13 +192,61 @@ public class ShipmentBillingCreateSalesInvoiceService(
                 await db.SaveChangesAsync();
             }
 
-            await db.CommitAsync();
+            // Esboço da nota no SAP (GAC-1226 parte B): por último, imediatamente antes do commit, para que uma
+            // recusa do SAP desfaça tudo e para que entre a resposta do SAP e o commit só haja a gravação do
+            // esboço no documento e o fechamento do pedido. Só no faturamento manual: com Deferred quem decide o commit é outro, e o
+            // vínculo de NF do SAP espelha uma nota que já existe lá.
+            if (draftsInErp) await erpDraft!.CreateAsync(salesInvoice, username);
+
+            if (commitMode == CommitMode.Auto) await db.CommitAsync();
         }
         catch (Exception e)
         {
-            await db.RollbackAsync();
+            // Antes do rollback: se o esboço já foi criado e a transação falhou (ex.: no commit), apaga-o no SAP.
+            // Melhor esforço, nunca lança; o que sobrar fica para a limpeza de órfãos.
+            if (draftsInErp) await erpDraft!.CompensateAsync(salesInvoice, username);
+            if (commitMode == CommitMode.Auto) await db.RollbackAsync();
             logger.LogError(e, e.Message);
-            throw new ApplicationException(e.Message);
+            throw new ApplicationException(e.Message, e);
+        }
+    }
+
+    internal static void ApplySapLink(SalesInvoice salesInvoice, SapInvoiceLink sapLink)
+    {
+        salesInvoice.SapDocEntry = sapLink.DocEntry;
+        salesInvoice.SapDocNum = sapLink.DocNum;
+        salesInvoice.SapLinkType = sapLink.LinkType;
+
+        ApplySapFiscalFields(
+            salesInvoice, sapLink.TaxDocumentNumber, sapLink.TaxDocumentSeries, sapLink.AccessKey, sapLink.Cfop,
+            sapLink.UsageCode, sapLink.UsageName);
+    }
+
+    /// <summary>
+    /// Número, série, chave, CFOP e natureza da nota do SAP, gravados como espelho. Hoje só a invoice de venda
+    /// (<see cref="ApplySapLink"/>) passa por aqui; separado para a futura conciliação fiscal reaproveitar.
+    /// </summary>
+    internal static void ApplySapFiscalFields(
+        SalesInvoice salesInvoice, string taxDocumentNumber, string taxDocumentSeries, string? accessKey,
+        string? cfop, int? sapUsageCode, string? sapUsageName)
+    {
+        salesInvoice.TaxDocumentNumber = taxDocumentNumber;
+        salesInvoice.TaxDocumentSeries = taxDocumentSeries;
+        salesInvoice.ChaveNFe = accessKey;
+
+        foreach (var item in salesInvoice.Items)
+        {
+            item.Cfop = cfop ?? item.Cfop; // SAP sem CFOP na linha: fica o resolvido pela natureza.
+
+            // Natureza da linha da invoice do SAP, gravada como espelho (igual ao CFOP). Entra AQUI, depois da
+            // criação, e não no item entregue a ela: o guard de natureza recusa a que não tem efeito configurado
+            // em USAGE_EFFECTS — o caso normal das naturezas do OUSG — e o vínculo inteiro falharia. O efeito
+            // no contrato deste caminho vem da origem do documento (carga), não da natureza.
+            if (sapUsageCode is { } usageCode)
+            {
+                item.UsageCode = usageCode;
+                item.UsageName = sapUsageName;
+            }
         }
     }
 

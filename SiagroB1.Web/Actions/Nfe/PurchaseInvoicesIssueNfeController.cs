@@ -10,18 +10,25 @@ namespace SiagroB1.Web.Actions.Nfe;
 /// "Emitir NF-e". Rejeição, denegação e falta de resposta voltam 200 com o desfecho; pré-condição
 /// e prontidão voltam 400 com a mensagem.
 /// </summary>
-public class PurchaseInvoicesIssueNfeController(PurchaseInvoicesNfeIssueService service) : ODataController
+/// <remarks>
+/// GAC-1226 fatia 4: quem transmite depende do modo (<see cref="IPurchaseInvoiceNfeIssuer"/>). A série só é exigida
+/// quando o emissor a usa (STANDALONE).
+/// </remarks>
+public class PurchaseInvoicesIssueNfeController(IPurchaseInvoiceNfeIssuer issuer) : ODataController
 {
     [HttpPost("odata/PurchaseInvoicesIssueNfe")]
     public async Task<IActionResult> PostAsync([FromBody] ODataActionParameters parameters)
     {
-        if (parameters is null || !parameters.TryGetValue("Key", out var keyObj) || !Guid.TryParse(keyObj?.ToString(), out var key) ||
-            NfeReturnActionParameters.Series(parameters) is not { } series)
+        if (parameters is null || !parameters.TryGetValue("Key", out var keyObj) || !Guid.TryParse(keyObj?.ToString(), out var key))
+            return BadRequest("Parâmetros obrigatórios: Key, Series.");
+
+        var series = NfeReturnActionParameters.Series(parameters);
+        if (issuer.RequiresSeries && series is null)
             return BadRequest("Parâmetros obrigatórios: Key, Series.");
 
         try
         {
-            return Ok(await service.ExecuteAsync(key, User.Identity?.Name ?? "Unknown", series));
+            return Ok(await issuer.IssueAsync(key, User.Identity?.Name ?? "Unknown", series));
         }
         catch (NotFoundException e)
         {

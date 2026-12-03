@@ -207,6 +207,18 @@ public sealed class ErpPageViewModel(WizardState state, WizardServices services)
     public string SapDatabase { get => S.SapDatabase; set { S.SapDatabase = value; OnPropertyChanged(); } }
     public string SapCommonDatabase { get => S.SapCommonDatabase; set { S.SapCommonDatabase = value; OnPropertyChanged(); } }
     public string SapServiceLayerUrl { get => S.SapServiceLayerUrl; set { S.SapServiceLayerUrl = value; OnPropertyChanged(); } }
+    public string SapCompanyDb { get => S.SapCompanyDb; set { S.SapCompanyDb = value; OnPropertyChanged(); } }
+    public string SapUserName { get => S.SapUserName; set { S.SapUserName = value; OnPropertyChanged(); } }
+    public string SapPassword { get => S.SapPassword; set { S.SapPassword = value; OnPropertyChanged(); } }
+    public string SapFiscalAddon
+    {
+        get => S.SapFiscalAddon;
+        set { S.SapFiscalAddon = value ?? ""; OnPropertyChanged(); OnPropertyChanged(nameof(IsTaxPlusApi)); }
+    }
+    public bool IsTaxPlusApi => string.Equals(S.SapFiscalAddon, "TaxPlusApi", StringComparison.Ordinal);
+    public string TaxPlusApiUrl { get => S.TaxPlusApiUrl; set { S.TaxPlusApiUrl = value; OnPropertyChanged(); } }
+    public string TaxPlusApiToken { get => S.TaxPlusApiToken; set { S.TaxPlusApiToken = value; OnPropertyChanged(); } }
+    public bool SapAllowUntrustedCertificate { get => S.SapAllowUntrustedCertificate; set { S.SapAllowUntrustedCertificate = value; OnPropertyChanged(); } }
 
     public override IReadOnlyList<string> Validate()
     {
@@ -215,6 +227,24 @@ public sealed class ErpPageViewModel(WizardState state, WizardServices services)
         if (string.IsNullOrWhiteSpace(SapDatabase)) errors.Add("Informe o banco da empresa no SAP.");
         if (string.IsNullOrWhiteSpace(SapCommonDatabase)) errors.Add("Informe o banco SBO-COMMON.");
         if (!Uri.TryCreate(SapServiceLayerUrl, UriKind.Absolute, out _)) errors.Add("Informe a URL do Service Layer.");
+        // Login da Service Layer é opcional (sem ele o SiagroB1 só não grava no SAP); preenchido, o
+        // banco tem de ser o mesmo do SapDB, senão o Web recusa toda gravação.
+        if (!string.IsNullOrWhiteSpace(SapCompanyDb) && !string.IsNullOrWhiteSpace(SapDatabase)
+            && !string.Equals(SapCompanyDb.Trim(), SapDatabase.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            errors.Add($"O banco do login da Service Layer ({SapCompanyDb}) tem de ser o banco da empresa no SAP ({SapDatabase}).");
+        }
+        // Com a API do TaxPlus o Web recusa subir sem endereço e token; o token já gravado volta
+        // preenchido na reinstalação, então o campo só fica vazio se nunca foi informado.
+        if (IsTaxPlusApi)
+        {
+            if (!Uri.TryCreate(TaxPlusApiUrl, UriKind.Absolute, out var taxPlusUri)
+                || (taxPlusUri.Scheme != Uri.UriSchemeHttp && taxPlusUri.Scheme != Uri.UriSchemeHttps))
+            {
+                errors.Add("Informe o endereço da API do TaxPlus.");
+            }
+            if (string.IsNullOrWhiteSpace(TaxPlusApiToken)) errors.Add("Informe o token da API do TaxPlus.");
+        }
         return errors;
     }
 
@@ -223,6 +253,10 @@ public sealed class ErpPageViewModel(WizardState state, WizardServices services)
         if (IsSapB1 && string.IsNullOrWhiteSpace(SapCommonDatabase))
         {
             SapCommonDatabase = "SBO-COMMON";
+        }
+        if (IsSapB1 && string.IsNullOrWhiteSpace(SapCompanyDb) && !string.IsNullOrWhiteSpace(SapDatabase))
+        {
+            SapCompanyDb = SapDatabase;
         }
     }
 }

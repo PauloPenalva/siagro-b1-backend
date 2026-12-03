@@ -3,7 +3,9 @@ using SiagroB1.Application.Services.Accounting.Postings;
 using SiagroB1.Application.Services.Financials;
 using SiagroB1.Application.Services.StorageCustody;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Services.Taxes;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
@@ -35,11 +37,39 @@ public class PurchaseInvoicesConfirmService(
     PurchaseInvoicesTaxApplyService taxApply,
     FiscalStockPeriodGuard? periodGuard = null,
     AccountingAssignmentGuard? dimensionGuard = null,
-    IAccountingPostingService? accounting = null)
+    IAccountingPostingService? accounting = null,
+    IPurchaseInvoiceErpDocument? erp = null,
+    ILogger<PurchaseInvoicesConfirmService>? logger = null,
+    NfeIssuanceGate? issuanceGate = null)
 {
+    /// <summary>GAC-1226 fatia 4: em SAPB1 a contra-nota só confirma pela emissão da NF-e.</summary>
+    public const string SapCounterNoteIssueFirstMessage = "Confirme emitindo a NF-e.";
+
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
-    public async Task ExecuteAsync(Guid key, string userName, bool enforceAccountingAssignment = false)
+    /// <param name="adoptOnly">Só adoção (GAC-1226 fatia 3: sincronização e "Atualizar situação"): confirma apenas
+    /// adotando a nota viva de uma tentativa anterior no ERP; sem ela, recusa sem lançar nada. O Confirmar do usuário não
+    /// usa.</param>
+    public async Task ExecuteAsync(Guid key, string userName, bool enforceAccountingAssignment = false,
+        bool adoptOnly = false)
+    {
+        // GAC-1226 fatia 3: a trava do documento (nfe:{Key}) ANTES de ler — a segunda requisição de um duplo clique leria o
+        // documento ainda Pendente e lançaria a nota de novo no SAP. Sem ERP (STANDALONE), nenhuma trava.
+        await using var held = erp is null ? null : await erp.LockAsync(key);
+
+        await ConfirmCoreAsync(key, userName, enforceAccountingAssignment, adoptOnly, postsToErp: true);
+    }
+
+    /// <summary>
+    /// Para quem JÁ detém nfe:{Key} (rodada da sincronização, emissão): as mesmas regras e efeitos do
+    /// <see cref="ExecuteAsync"/>, sem <c>erp.LockAsync</c> (a trava de sessão não é reentrante) e sem lançar nada no ERP
+    /// (<c>PostsOnConfirmAsync</c> não é consultado). Pressupõe NfeStatus Authorized.
+    /// </summary>
+    public Task ConfirmAfterNfeAsync(Guid key, string userName) =>
+        ConfirmCoreAsync(key, userName, enforceAccountingAssignment: false, adoptOnly: false, postsToErp: false);
+
+    private async Task ConfirmCoreAsync(Guid key, string userName, bool enforceAccountingAssignment, bool adoptOnly,
+        bool postsToErp)
     {
         var invoice = await db.Context.PurchaseInvoices
                           .FirstOrDefaultAsync(x => x.Key == key)
@@ -56,6 +86,12 @@ public class PurchaseInvoicesConfirmService(
         if (invoice.IssuerType == DocumentIssuerType.Own && invoice.NfeStatus != NfeStatus.Authorized &&
             await gate.IsActiveAsync(invoice.BranchCode))
             throw new DefaultException("Na filial que emite NF-e pelo Siagro, confirme emitindo a NF-e.");
+
+        // GAC-1226 fatia 4: em SAPB1 a contra-nota do produtor da filial ligada nasce no SAP junto com a NF-e; confirmar
+        // sem a NF-e autorizada deixaria o documento confirmado sem nota. Vale também em ConfirmAfterNfeAsync (lá já Autorizada).
+        if (issuanceGate is { IsSapB1: true } && PurchaseInvoiceSapTracking.IsCounterNoteKind(invoice) &&
+            invoice.NfeStatus != NfeStatus.Authorized && await issuanceGate.IsActiveAsync(invoice.BranchCode))
+            throw new DefaultException(SapCounterNoteIssueFirstMessage);
 
         // Documento eletrônico de terceiro (spec terceiro-chave §7/§8): a chave é conferida de novo e, com a filial em
         // Produção, a NF-e do fornecedor precisa estar autorizada na SEFAZ. A recusa deixa o documento Pendente.
@@ -95,6 +131,64 @@ public class PurchaseInvoicesConfirmService(
         if (invoice.InvoiceType == PurchaseInvoiceType.IcmsComplement)
             await taxApply.EnsureComplementAsync(invoice, lines);
 
+        // GAC-1226 fatia 3 (spec §6.2): o documento acompanhado lança a nota no SAP. Regras do lançamento e duplicidade no
+        // SAP DEPOIS das validações do Siagro e ANTES de qualquer efeito; a transação só existe para ele (o resto confirma
+        // como sempre, num SaveChanges só).
+        var posts = postsToErp && erp is not null && await erp.PostsOnConfirmAsync(invoice);
+        // Só adoção sem lançamento no ERP (filial desligada, STANDALONE): confirmar sem a nota não é adotar.
+        if (adoptOnly && !posts)
+            throw new DefaultException(SapPurchaseInvoicePostService.AdoptOnlyNoLiveNoteMessage);
+        if (!posts)
+        {
+            // P7: o aviso de nota viva de uma tentativa anterior (filial desligada depois, confirmação recusada) não vale
+            // para o documento que o usuário confirma sem lançamento no ERP. Só os dois campos do aviso; no STANDALONE
+            // eles são sempre nulos.
+            if (SapPurchaseInvoiceSyncService.IsLiveNoteWarning(invoice.SapPendingReason))
+                PurchaseInvoiceSapTracking.ClearPending(invoice);
+            await ApplyEffectsAsync(invoice, lines, userName);
+            await db.SaveChangesAsync();
+            return;
+        }
+
+        await erp!.EnsureCanPostAsync(invoice, lines, adoptOnly);
+
+        await db.BeginTransactionAsync();
+        try
+        {
+            await ApplyEffectsAsync(invoice, lines, userName);
+
+            // Por último: o SAP não desfaz a nota com o rollback do Siagro — nada do Siagro pode recusar depois dela.
+            await erp.PostAsync(invoice, lines, userName, adoptOnly);
+
+            await db.SaveChangesAsync();
+            await db.CommitAsync();
+        }
+        catch (Exception e)
+        {
+            var posted = await erp.PostNotSavedAsync(invoice, e);
+            try
+            {
+                await db.RollbackAsync();
+            }
+            catch (Exception rollback)
+            {
+                // A falha do rollback não esconde o erro original (nem a nota já lançada).
+                logger?.LogError(rollback, "Rollback da confirmação do documento de entrada {Key} falhou.", invoice.Key);
+            }
+
+            // A nota já está no ERP e o Siagro não gravou: a mensagem de negócio (a próxima confirmação a adota). O erro
+            // original foi registrado no log e no pedido por PostNotSavedAsync.
+            if (posted)
+                throw new DefaultException(SapPurchaseInvoicePostService.SaveFailedMessage);
+            throw;
+        }
+
+        await erp.PostSavedAsync(invoice);
+    }
+
+    /// <summary>Os efeitos da confirmação no Siagro (títulos, situação, contabilidade), sem gravar.</summary>
+    private async Task ApplyEffectsAsync(PurchaseInvoice invoice, List<PurchaseInvoiceItem> lines, string userName)
+    {
         // Spec 2026-10-13 D11: o complemento de valor cria os títulos firmes aqui, no MESMO SaveChanges da confirmação.
         await firmSync.EnqueueForValueComplementAsync(invoice, lines, userName);
 
@@ -114,7 +208,5 @@ public class PurchaseInvoicesConfirmService(
             await accounting.PostAsync("650", itemsCtx, userName);
             await accounting.PostAsync("660", documentCtx, userName);
         }
-
-        await db.SaveChangesAsync();
     }
 }

@@ -96,6 +96,90 @@ public class PageValidationTests : IDisposable
     }
 
     [Fact]
+    public void Erp_Sapb1_TaxPlusApiRequiresAbsoluteUrlAndToken()
+    {
+        var vm = new ErpPageViewModel(State(), Services())
+        {
+            IsSapB1 = true,
+            SapDatabase = "SBO_X",
+            SapCommonDatabase = "SBO-COMMON",
+            SapServiceLayerUrl = "https://sap:50000/b1s/v2/",
+            SapFiscalAddon = "TaxPlusApi"
+        };
+
+        var errors = vm.Validate();
+        Assert.Contains("Informe o endereço da API do TaxPlus.", errors);
+        Assert.Contains("Informe o token da API do TaxPlus.", errors);
+
+        vm.TaxPlusApiUrl = "servidor:5000";
+        Assert.Contains("Informe o endereço da API do TaxPlus.", vm.Validate());
+
+        vm.TaxPlusApiUrl = "ftp://servidor";
+        Assert.Contains("Informe o endereço da API do TaxPlus.", vm.Validate());
+
+        vm.TaxPlusApiUrl = "http://servidor:5000";
+        vm.TaxPlusApiToken = "abc";
+        Assert.Empty(vm.Validate());
+
+        vm.SapFiscalAddon = "InvOne";
+        vm.TaxPlusApiToken = "";
+        Assert.Empty(vm.Validate());
+    }
+
+    [Fact]
+    public void Erp_NewSapb1Install_OpensWithTaxPlusApiSelectedAndRequiresUrlAndToken()
+    {
+        var state = State();
+        state.Settings = ServiceSettingsMapper.FromClientFiles(null, null, null);
+        var vm = new ErpPageViewModel(state, Services())
+        {
+            IsSapB1 = true,
+            SapDatabase = "SBO_X",
+            SapCommonDatabase = "SBO-COMMON",
+            SapServiceLayerUrl = "https://sap:50000/b1s/v2/"
+        };
+
+        Assert.Equal("TaxPlusApi", vm.SapFiscalAddon);
+        Assert.True(vm.IsTaxPlusApi);
+        Assert.Contains("Informe o token da API do TaxPlus.", vm.Validate());
+
+        vm.SapFiscalAddon = "";
+        Assert.Empty(vm.Validate());
+    }
+
+    [Fact]
+    public void Erp_StandaloneWithDefaultFiscalAddon_DoesNotValidateTaxPlus()
+    {
+        var state = State();
+        state.Settings = ServiceSettingsMapper.FromClientFiles(null, null, null);
+        var vm = new ErpPageViewModel(state, Services());
+
+        Assert.Empty(vm.Validate());
+    }
+
+    [Fact]
+    public void Erp_Sapb1_ServiceLayerLoginMustUseTheSapDatabase()
+    {
+        var state = State();
+        var vm = new ErpPageViewModel(state, Services())
+        {
+            IsSapB1 = true,
+            SapDatabase = "SBO_YOKOTOBI_PRD",
+            SapCommonDatabase = "SBO-COMMON",
+            SapServiceLayerUrl = "https://sap:50000/b1s/v2/",
+            SapCompanyDb = "SBO_YOKOTOBI_YJ_TST"
+        };
+
+        Assert.Contains(vm.Validate(), e => e.Contains("SBO_YOKOTOBI_YJ_TST") && e.Contains("SBO_YOKOTOBI_PRD"));
+
+        vm.SapCompanyDb = "sbo_yokotobi_prd";
+        Assert.Empty(vm.Validate());
+
+        vm.SapCompanyDb = "";
+        Assert.Empty(vm.Validate());
+    }
+
+    [Fact]
     public void CompanyPorts_UsesPortChecker()
     {
         var state = State();

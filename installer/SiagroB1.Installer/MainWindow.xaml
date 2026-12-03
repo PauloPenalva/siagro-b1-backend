@@ -69,6 +69,26 @@
                     <TextBox Text="{Binding SapCommonDatabase, UpdateSourceTrigger=PropertyChanged}" />
                     <TextBlock Style="{StaticResource Label}" Text="URL do Service Layer (ex.: https://servidor:50000/b1s/v2/)" />
                     <TextBox Text="{Binding SapServiceLayerUrl, UpdateSourceTrigger=PropertyChanged}" />
+                    <TextBlock Style="{StaticResource Label}" Text="Login da Service Layer (opcional; sem ele o SiagroB1 não grava notas no SAP)" />
+                    <TextBlock Style="{StaticResource Label}" Text="Banco do login (tem de ser o mesmo banco da empresa no SAP)" />
+                    <TextBox Text="{Binding SapCompanyDb, UpdateSourceTrigger=PropertyChanged}" />
+                    <TextBlock Style="{StaticResource Label}" Text="Usuário do SAP" />
+                    <TextBox Text="{Binding SapUserName, UpdateSourceTrigger=PropertyChanged}" />
+                    <TextBlock Style="{StaticResource Label}" Text="Senha do usuário do SAP" />
+                    <PasswordBox local:PasswordBoxHelper.BoundPassword="{Binding SapPassword}" />
+                    <CheckBox Content="Aceitar certificado autoassinado da Service Layer" IsChecked="{Binding SapAllowUntrustedCertificate}" Margin="0,8,0,0" />
+                    <TextBlock Style="{StaticResource Label}" Text="Add-on fiscal" />
+                    <ComboBox SelectedValuePath="Tag" SelectedValue="{Binding SapFiscalAddon}">
+                        <ComboBoxItem Tag="TaxPlusApi" Content="API do TaxPlus (padrão)" />
+                        <ComboBoxItem Tag="InvOne" Content="InvOne" />
+                        <ComboBoxItem Tag="" Content="Nenhum" />
+                    </ComboBox>
+                    <StackPanel Visibility="{Binding IsTaxPlusApi, Converter={StaticResource Visible}}">
+                        <TextBlock Style="{StaticResource Label}" Text="Endereço da API do TaxPlus (ex.: http://servidor:5000)" />
+                        <TextBox Text="{Binding TaxPlusApiUrl, UpdateSourceTrigger=PropertyChanged}" />
+                        <TextBlock Style="{StaticResource Label}" Text="Token da API do TaxPlus" />
+                        <PasswordBox local:PasswordBoxHelper.BoundPassword="{Binding TaxPlusApiToken}" />
+                    </StackPanel>
                 </StackPanel>
             </StackPanel>
         </DataTemplate>

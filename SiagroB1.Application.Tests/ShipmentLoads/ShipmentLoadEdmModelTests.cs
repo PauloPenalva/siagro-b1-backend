@@ -35,6 +35,19 @@ public class ShipmentLoadEdmModelTests
     }
 
     [Fact]
+    public void ShipmentLoads_exposes_the_trailer_plates_and_the_actions_accept_them()
+    {
+        var properties = EntityType(nameof(ShipmentLoad)).Properties().Select(p => p.Name).ToArray();
+        Assert.Contains(nameof(ShipmentLoad.TrailerPlates), properties);
+
+        foreach (var name in new[] { "ShipmentLoadsCreate", "ShipmentLoadsUpdate" })
+        {
+            var action = Model().SchemaElements.OfType<IEdmAction>().Single(a => a.Name == name);
+            Assert.Contains(action.Parameters, p => p.Name == "TrailerPlates");
+        }
+    }
+
+    [Fact]
     public void ShipmentLoads_exposes_the_derived_balance()
     {
         // [NotMapped] tira a propriedade do banco E do EDM — o ODataConventionModelBuilder
@@ -237,6 +250,45 @@ public class ShipmentLoadEdmModelTests
             function.Parameters.Single(p => p.Name == "Key").Type.Definition.FullTypeName());
 
         Assert.True(function.ReturnType.IsCollection());
+    }
+
+    /// <summary>GAC-1226 — lista de invoices do SAP vinculáveis à carga.</summary>
+    [Fact]
+    public void ShipmentLoadsGetLinkableSapInvoices_is_a_function_returning_a_collection()
+    {
+        var function = Model()
+            .SchemaElements
+            .OfType<IEdmFunction>()
+            .Single(f => f.Name == "ShipmentLoadsGetLinkableSapInvoices");
+
+        Assert.Equal(
+            "Edm.Guid",
+            function.Parameters.Single(p => p.Name == "Key").Type.Definition.FullTypeName());
+        // Datas como string aaaa-mm-dd: mesmo padrão de PurchaseDischargesList, sem fuso.
+        Assert.Equal(
+            "Edm.String",
+            function.Parameters.Single(p => p.Name == "DateFrom").Type.Definition.FullTypeName());
+        Assert.Equal(
+            "Edm.String",
+            function.Parameters.Single(p => p.Name == "DateTo").Type.Definition.FullTypeName());
+        Assert.True(function.ReturnType.IsCollection());
+        Assert.Equal(
+            "SiagroB1.Domain.Dtos.SapLinkableInvoiceDto",
+            function.ReturnType.AsCollection().ElementType().FullName());
+    }
+
+    /// <summary>GAC-1226 — ação que vincula a NF do SAP à carga.</summary>
+    [Fact]
+    public void ShipmentLoadsLinkSapInvoice_is_an_action_with_key_doc_entries_and_release()
+    {
+        var action = Model().SchemaElements.OfType<IEdmAction>().Single(a => a.Name == "ShipmentLoadsLinkSapInvoice");
+
+        Assert.Equal("Edm.Guid", action.Parameters.Single(p => p.Name == "Key").Type.FullName());
+        var entries = action.Parameters.Single(p => p.Name == "SapDocEntries").Type;
+        Assert.True(entries.IsCollection());
+        Assert.Equal("Edm.Int32", entries.AsCollection().ElementType().FullName());
+        Assert.DoesNotContain(action.Parameters, p => p.Name == "SapDocEntry");
+        Assert.Equal("Edm.Guid", action.Parameters.Single(p => p.Name == "SalesShipmentReleaseKey").Type.FullName());
     }
 
     [Fact]

@@ -411,4 +411,19 @@ public class SalesInvoicesNfeCancelServiceTests
         Assert.Contains("detalhe técnico", ex.Message);
         Assert.Equal(NfeStatus.Authorized, (await scenario.Db.Context.SalesInvoices.AsNoTracking().SingleAsync()).NfeStatus);
     }
+
+    [Fact]
+    public async Task Document_issued_through_sap_is_not_cancelled_at_sefaz_by_siagro()
+    {
+        var (scenario, sefaz) = await AuthorizedAsync();
+        (await scenario.Db.Context.SalesInvoices.SingleAsync(x => x.Key == scenario.InvoiceKey)).SapDraftEntry = 77;
+        await scenario.Db.SaveChangesAsync();
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            SalesCancel(scenario.Db, sefaz).ExecuteAsync(scenario.InvoiceKey, Reason, "tester"));
+
+        Assert.Equal("A NF-e deste documento foi emitida pelo SAP: cancele ou corrija a nota no SAP.", ex.Message);
+        Assert.Empty(sefaz.CancelRequests);
+        Assert.Equal(NfeStatus.Authorized, (await scenario.Db.Context.SalesInvoices.AsNoTracking().SingleAsync()).NfeStatus);
+    }
 }

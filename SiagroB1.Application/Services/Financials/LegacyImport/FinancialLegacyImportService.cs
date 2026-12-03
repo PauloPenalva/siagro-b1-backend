@@ -158,6 +158,8 @@ public class FinancialLegacyImportService(IUnitOfWork db, IConfiguration configu
             var account = !string.IsNullOrWhiteSpace(s.FinancialAccountCode) && accountCodes.Contains(s.FinancialAccountCode.Trim())
                 ? s.FinancialAccountCode.Trim()
                 : FallbackAccountCode;
+            // [settlement-posting: not applicable] baixa histórica do legado (Caché): não gera lançamento contábil;
+            // o saldo das contas é acertado por ajuste na virada (runbook 2026-atacadao-virada).
             context.FinancialSettlements.Add(new FinancialSettlement
             {
                 Key = Guid.NewGuid(),

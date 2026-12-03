@@ -1,0 +1,269 @@
+using Microsoft.EntityFrameworkCore;
+using SiagroB1.Infra.Context;
+
+namespace SiagroB1.Application.Services.SAP;
+
+/// <summary>Nota de entrada do SAP (OPCH) no formato que o lançamento da entrada de terceiro consulta.</summary>
+/// <param name="CardCode">Fornecedor da nota (a adoção confere com o do documento).</param>
+/// <param name="AccessKey">Chave de acesso (OPCH.U_ChaveAcesso), quando a nota tem uma.</param>
+/// <param name="DocDate">Data de lançamento da nota (OPCH.DocDate): a contra-nota adotada leva esta data.</param>
+public sealed record SapPurchaseInvoiceRef(int DocEntry, int DocNum, string? Canceled, DateTime? UpdateDate,
+    decimal? DocTotal, int? DraftKey, int? Serial, string? SeriesStr, string? CardCode = null, string? AccessKey = null,
+    decimal? WithheldTotal = null, DateTime? DocDate = null)
+{
+    /// <summary>Não cancelada. 'Y' é a nota cancelada; 'C' é a linha de estorno, que nunca é "a nota".</summary>
+    public bool IsLive => Canceled is null or "N";
+}
+
+/// <summary>Retenções lidas da PCH5: códigos (ordem alfabética) e soma de WTAmnt.</summary>
+public sealed record SapWithholdingRead(IReadOnlyList<string> Codes, decimal Amount);
+
+/// <summary>Linha da nota de entrada do SAP (PCH1) com o que a adoção confere contra o documento.</summary>
+public sealed record SapPurchaseLineAmount(int LineNum, string? ItemCode, decimal? Quantity, decimal? LineTotal);
+
+/// <summary>Base, alíquota e valor de um imposto numa linha da nota do SAP.</summary>
+public readonly record struct SapTaxAmount(decimal Base, decimal Rate, decimal Value);
+
+/// <summary>Linha da nota de entrada do SAP (PCH1) com o ICMS, o PIS e o COFINS calculados pelo SAP (PCH4).</summary>
+/// <param name="Quantity">PCH1.Quantity: com <paramref name="LineTotal"/>, casa o imposto pelo conteúdo quando a posição não
+/// bate (revisão final BE-I3b).</param>
+public sealed record SapPurchaseLineTaxes(int LineNum, string? ItemCode, string? TaxCode, string? Cfop,
+    string? CstIcms, string? CstPis, string? CstCofins, SapTaxAmount Icms, SapTaxAmount Pis, SapTaxAmount Cofins,
+    decimal? Quantity = null, decimal? LineTotal = null);
+
+/// <summary>
+/// Leitura da nota de entrada do SAP (OPCH/PCH1/PCH4) e do cadastro que o lançamento consulta (OUSG, OITM), por SQL no
+/// banco da própria empresa (<see cref="SapErpDbContext"/>), sem Service Layer (GAC-1226 fatia 3).
+/// </summary>
+/// <remarks>
+/// As consultas ficam em métodos estáticos para o teste com o provedor SqlServer (<c>ToQueryString</c>): o InMemory
+/// aceitaria LINQ que o SQL Server recusa.
+/// </remarks>
+public class SapPurchaseInvoiceReader(SapErpDbContext sap)
+{
+    /// <summary>Modelo do documento fiscal no SAP para a NF-e modelo 55.</summary>
+    public const string NfeModel = "39";
+
+    /// <summary>Tamanho do lote de DocEntry por consulta (parâmetros do SQL Server).</summary>
+    public const int BatchSize = 1_000;
+
+    /// <summary>
+    /// Nota VIVA do fornecedor com o mesmo número, série e modelo "39", por DocEntry. Ignora 'Y' e 'C'. A série é
+    /// comparada sem zeros à esquerda dos dois lados (filtra por CardCode + Serial + Model no SQL; a série, em memória).
+    /// </summary>
+    public virtual async Task<IReadOnlyList<SapPurchaseInvoiceRef>> FindLiveBySupplierNoteAsync(string cardCode, int number,
+        string series, CancellationToken ct = default)
+    {
+        var wanted = NormalizeSeries(series);
+        var rows = await SupplierNoteQuery(sap, cardCode, number).ToListAsync(ct);
+        return rows.Where(r => NormalizeSeries(r.SeriesStr) == wanted).OrderBy(r => r.DocEntry).ToList();
+    }
+
+    /// <summary>A nota pelo DocEntry, viva ou não, ou nulo.</summary>
+    public virtual Task<SapPurchaseInvoiceRef?> FindByDocEntryAsync(int docEntry, CancellationToken ct = default) =>
+        ByDocEntryQuery(sap, docEntry).FirstOrDefaultAsync(ct);
+
+    /// <summary>As notas pelos DocEntry, vivas ou não, em lotes de <see cref="BatchSize"/>. DocEntry inexistente fica de fora.</summary>
+    public virtual async Task<IReadOnlyList<SapPurchaseInvoiceRef>> FindByDocEntriesAsync(IReadOnlyCollection<int> docEntries,
+        CancellationToken ct = default)
+    {
+        var result = new List<SapPurchaseInvoiceRef>();
+        foreach (var batch in docEntries.Distinct().Chunk(BatchSize))
+            result.AddRange(await ByDocEntriesQuery(sap, batch).ToListAsync(ct));
+        return result;
+    }
+
+    /// <summary>
+    /// PCH1 + PCH4 da nota, por LineNum. Imposto classificado pelo nome do tipo (OSTT.Name), comparação exata sem caixa:
+    /// "ICMS", "PIS", "COFINS"; os demais (IPI, ST...) ficam de fora. Mais de uma linha do mesmo tipo: soma base e valor,
+    /// alíquota da primeira. Linha sem imposto: três zeros.
+    /// </summary>
+    public virtual async Task<IReadOnlyList<SapPurchaseLineTaxes>> ReadLineTaxesAsync(int docEntry, CancellationToken ct = default)
+    {
+        var lines = await LinesQuery(sap, docEntry).ToListAsync(ct);
+        if (lines.Count == 0)
+            return [];
+
+        var taxes = (await LineTaxesQuery(sap, docEntry).ToListAsync(ct))
+            .OrderBy(t => t.LineNum).ThenBy(t => t.StaType).ThenBy(t => t.StaCode, StringComparer.Ordinal)
+            .ToLookup(t => t.LineNum);
+
+        return lines.OrderBy(l => l.LineNum).Select(l =>
+        {
+            var lineTaxes = taxes[l.LineNum].ToList();
+            return new SapPurchaseLineTaxes(l.LineNum, l.ItemCode, l.TaxCode, l.CfopCode, l.CstCode, l.CstPis, l.CstCofins,
+                Sum(lineTaxes, "ICMS"), Sum(lineTaxes, "PIS"), Sum(lineTaxes, "COFINS"), l.Quantity, l.LineTotal);
+        }).ToList();
+    }
+
+    /// <summary>Utilizações sem cobrança (OUSG.FreeChrgBP = 'Y') entre as pedidas.</summary>
+    public virtual async Task<IReadOnlySet<int>> FreeOfChargeUsagesAsync(IReadOnlyCollection<int> usageCodes,
+        CancellationToken ct = default)
+    {
+        if (usageCodes.Count == 0)
+            return new HashSet<int>();
+        return (await FreeOfChargeUsagesQuery(sap, usageCodes.Distinct().ToList()).ToListAsync(ct)).ToHashSet();
+    }
+
+    /// <summary>Unidade de estoque (OITM.InvntryUom) por item; item inexistente não aparece no dicionário.</summary>
+    public virtual async Task<IReadOnlyDictionary<string, string?>> InventoryUomsAsync(IReadOnlyCollection<string> itemCodes,
+        CancellationToken ct = default)
+    {
+        var result = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        if (itemCodes.Count == 0)
+            return result;
+
+        foreach (var row in await InventoryUomsQuery(sap, itemCodes.Distinct().ToList()).ToListAsync(ct))
+            result[row.ItemCode] = row.InventoryUom;
+        return result;
+    }
+
+    /// <summary>Grupo do parceiro (OCRD.GroupCode); parceiro inexistente ou sem grupo = nulo.</summary>
+    public virtual async Task<short?> PartnerGroupAsync(string cardCode, CancellationToken ct = default) =>
+        await PartnerGroupQuery(sap, cardCode).FirstOrDefaultAsync(ct);
+
+    /// <summary>Retenções (PCH5) da nota: códigos em ordem alfabética e soma de WTAmnt. Sem linhas: ([], 0).</summary>
+    public virtual async Task<SapWithholdingRead> ReadWithholdingAsync(int docEntry, CancellationToken ct = default) =>
+        ToRead(await WithholdingQuery(sap, docEntry).ToListAsync(ct));
+
+    /// <summary>
+    /// Última contra-nota VIVA (CANCELED = 'N') do CardCode numa das sequências: maior DocDate e depois DocEntry; os códigos
+    /// da PCH5 dela. Sem contra-nota = nulo; contra-nota sem PCH5 = ([], 0).
+    /// </summary>
+    public virtual async Task<SapWithholdingRead?> LastCounterNoteWithholdingAsync(string cardCode,
+        IReadOnlyCollection<int> sequenceCodes, CancellationToken ct = default)
+    {
+        if (sequenceCodes.Count == 0)
+            return null;
+
+        // OPCH.SeqCode é smallint: a lista vai como short para o EF não emitir CAST([SeqCode] AS int) e perder o índice.
+        var shortCodes = sequenceCodes.Where(c => c is >= short.MinValue and <= short.MaxValue)
+            .Select(c => (short)c).Distinct().ToList();
+        if (shortCodes.Count == 0)
+            return null;
+
+        var docEntry = await LastCounterNoteQuery(sap, cardCode, shortCodes).FirstOrDefaultAsync(ct);
+        return docEntry is null ? null : await ReadWithholdingAsync(docEntry.Value, ct);
+    }
+
+    /// <summary>
+    /// Nota VIVA (CANCELED = 'N') do fornecedor com a chave de acesso em <c>U_ChaveAcesso</c>, a de menor DocEntry, ou nulo.
+    /// A contra-nota leva a chave da NF-e do produtor: achar uma é saber que a entrada já existe no SAP, digitada por fora
+    /// do Siagro ou não. <paramref name="exceptDocEntry"/> fica de fora (a nota do próprio documento).
+    /// </summary>
+    public virtual Task<SapPurchaseInvoiceRef?> LiveByAccessKeyAsync(string cardCode, string accessKey,
+        int? exceptDocEntry = null, CancellationToken ct = default) =>
+        LiveByAccessKeyQuery(sap, cardCode, accessKey, exceptDocEntry).FirstOrDefaultAsync(ct);
+
+    /// <summary>Códigos ativos (Inactive diferente de 'Y') do OWHT entre os pedidos.</summary>
+    public virtual async Task<IReadOnlySet<string>> ActiveWithholdingCodesAsync(IReadOnlyCollection<string> codes,
+        CancellationToken ct = default)
+    {
+        if (codes.Count == 0)
+            return new HashSet<string>();
+        return (await ActiveWithholdingCodesQuery(sap, codes.Distinct().ToList()).ToListAsync(ct)).ToHashSet();
+    }
+
+    // ---------- consultas (estáticas para o teste de tradução) ----------
+
+    internal static IQueryable<SapPurchaseInvoiceRef> SupplierNoteQuery(SapErpDbContext sap, string cardCode, int number) =>
+        ToRef(sap.SapPurchaseInvoices.AsNoTracking()
+            .Where(i => i.CardCode == cardCode && i.Serial == number && i.Model == NfeModel
+                        && (i.Canceled == null || i.Canceled == "N")));
+
+    internal static IQueryable<SapPurchaseInvoiceRef> ByDocEntryQuery(SapErpDbContext sap, int docEntry) =>
+        ToRef(sap.SapPurchaseInvoices.AsNoTracking().Where(i => i.DocEntry == docEntry));
+
+    internal static IQueryable<SapPurchaseInvoiceRef> ByDocEntriesQuery(SapErpDbContext sap, IReadOnlyCollection<int> docEntries) =>
+        ToRef(sap.SapPurchaseInvoices.AsNoTracking().Where(i => docEntries.Contains(i.DocEntry)));
+
+    /// <summary>Item, quantidade e total de cada linha da nota (PCH1), por LineNum.</summary>
+    public virtual async Task<IReadOnlyList<SapPurchaseLineAmount>> ReadLineAmountsAsync(int docEntry,
+        CancellationToken ct = default) =>
+        (await LineAmountsQuery(sap, docEntry).ToListAsync(ct)).OrderBy(l => l.LineNum).ToList();
+
+    internal static IQueryable<SapPurchaseLineAmount> LineAmountsQuery(SapErpDbContext sap, int docEntry) =>
+        sap.SapPurchaseInvoiceLines.AsNoTracking()
+            .Where(l => l.DocEntry == docEntry)
+            .Select(l => new SapPurchaseLineAmount(l.LineNum, l.ItemCode, l.Quantity, l.LineTotal));
+
+    internal static IQueryable<LineRow> LinesQuery(SapErpDbContext sap, int docEntry) =>
+        sap.SapPurchaseInvoiceLines.AsNoTracking()
+            .Where(l => l.DocEntry == docEntry)
+            .Select(l => new LineRow(l.LineNum, l.ItemCode, l.TaxCode, l.CfopCode, l.CstCode, l.CstPis, l.CstCofins,
+                l.Quantity, l.LineTotal));
+
+    internal static IQueryable<TaxRow> LineTaxesQuery(SapErpDbContext sap, int docEntry) =>
+        from t in sap.SapPurchaseInvoiceLineTaxes.AsNoTracking()
+        join type in sap.SapSalesTaxTypes.AsNoTracking() on t.StaType equals type.AbsId
+        where t.DocEntry == docEntry
+        select new TaxRow(t.LineNum, t.StaType, t.StaCode, type.Name, t.BaseSum, t.TaxRate, t.TaxSum);
+
+    internal static IQueryable<int> FreeOfChargeUsagesQuery(SapErpDbContext sap, IReadOnlyCollection<int> usageCodes) =>
+        sap.Usages.AsNoTracking()
+            .Where(u => usageCodes.Contains(u.Code) && u.FreeOfChargeBP == "Y")
+            .Select(u => u.Code);
+
+    internal static IQueryable<UomRow> InventoryUomsQuery(SapErpDbContext sap, IReadOnlyCollection<string> itemCodes) =>
+        sap.Items.AsNoTracking()
+            .Where(i => itemCodes.Contains(i.ItemCode))
+            .Select(i => new UomRow(i.ItemCode, i.InventoryUom));
+
+    internal static IQueryable<short?> PartnerGroupQuery(SapErpDbContext sap, string cardCode) =>
+        sap.BusinessPartners.AsNoTracking().Where(p => p.CardCode == cardCode).Select(p => p.GroupCode);
+
+    internal static IQueryable<WithholdingRow> WithholdingQuery(SapErpDbContext sap, int docEntry) =>
+        sap.SapPurchaseInvoiceWithholdings.AsNoTracking()
+            .Where(w => w.AbsEntry == docEntry)
+            .Select(w => new WithholdingRow(w.WTCode, w.WTAmnt));
+
+    /// <summary>DocEntry da última contra-nota viva (exclui 'Y' cancelada e 'C' estorno).</summary>
+    internal static IQueryable<int?> LastCounterNoteQuery(SapErpDbContext sap, string cardCode,
+        IReadOnlyCollection<short> sequenceCodes) =>
+        sap.SapPurchaseInvoices.AsNoTracking()
+            .Where(i => i.CardCode == cardCode && i.Canceled == "N" && i.SequenceCode != null
+                        && sequenceCodes.Contains(i.SequenceCode.Value))
+            .OrderByDescending(i => i.DocDate).ThenByDescending(i => i.DocEntry)
+            .Select(i => (int?)i.DocEntry);
+
+    internal static IQueryable<SapPurchaseInvoiceRef> LiveByAccessKeyQuery(SapErpDbContext sap, string cardCode,
+        string accessKey, int? exceptDocEntry) =>
+        ToRef(sap.SapPurchaseInvoices.AsNoTracking()
+            .Where(i => i.CardCode == cardCode && i.Canceled == "N" && i.AccessKey == accessKey
+                        && (exceptDocEntry == null || i.DocEntry != exceptDocEntry))
+            .OrderBy(i => i.DocEntry));
+
+    internal static IQueryable<string> ActiveWithholdingCodesQuery(SapErpDbContext sap, IReadOnlyCollection<string> codes) =>
+        sap.SapWithholdingTaxCodes.AsNoTracking()
+            .Where(w => codes.Contains(w.WTCode) && (w.Inactive == null || w.Inactive != "Y"))
+            .Select(w => w.WTCode);
+
+    internal sealed record WithholdingRow(string WTCode, decimal? WTAmnt);
+
+    private static SapWithholdingRead ToRead(IReadOnlyList<WithholdingRow> rows) =>
+        new(rows.Select(r => r.WTCode.Trim()).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList(),
+            rows.Sum(r => r.WTAmnt ?? 0m));
+
+    internal sealed record LineRow(int LineNum, string? ItemCode, string? TaxCode, string? CfopCode, string? CstCode,
+        string? CstPis, string? CstCofins, decimal? Quantity, decimal? LineTotal);
+
+    internal sealed record TaxRow(int LineNum, int StaType, string? StaCode, string? TypeName, decimal? BaseSum,
+        decimal? TaxRate, decimal? TaxSum);
+
+    internal sealed record UomRow(string ItemCode, string? InventoryUom);
+
+    private static IQueryable<SapPurchaseInvoiceRef> ToRef(IQueryable<SiagroB1.Domain.Entities.SAP.SapPurchaseInvoice> query) =>
+        query.Select(i => new SapPurchaseInvoiceRef(i.DocEntry, i.DocNum, i.Canceled, i.UpdateDate, i.DocTotal, i.DraftKey,
+            i.Serial, i.SeriesStr, i.CardCode, i.AccessKey, i.WithheldTotal, i.DocDate));
+
+    private static SapTaxAmount Sum(IReadOnlyList<TaxRow> taxes, string typeName)
+    {
+        var rows = taxes.Where(t => string.Equals(t.TypeName?.Trim(), typeName, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (rows.Count == 0)
+            return default;
+        return new SapTaxAmount(rows.Sum(t => t.BaseSum ?? 0m), rows[0].TaxRate ?? 0m, rows.Sum(t => t.TaxSum ?? 0m));
+    }
+
+    /// <summary>Série sem espaços e sem zeros à esquerda ("007" e "7" são a mesma; nula vira vazia).</summary>
+    private static string NormalizeSeries(string? series) => (series ?? "").Trim().TrimStart('0');
+}

@@ -51,6 +51,32 @@ public class ShipmentLoadsCreateServiceTests
         Comments = "Carga do dia",
     };
 
+    [Theory]
+    [InlineData("  aaa1b23/ccc4d56 ", "AAA1B23/CCC4D56")]
+    [InlineData("   ", null)]
+    [InlineData(null, null)]
+    public async Task Trailer_plates_are_trimmed_upper_cased_and_blank_becomes_null(string? typed, string? expected)
+    {
+        var form = Form();
+        form.TrailerPlates = typed;
+
+        var load = await Service().ExecuteAsync(form, "tester");
+
+        Assert.Equal(expected, (await _db.Context.ShipmentLoads.AsNoTracking().SingleAsync(x => x.Key == load.Key)).TrailerPlates);
+    }
+
+    [Fact]
+    public async Task Trailer_plates_over_60_characters_are_refused_before_writing()
+    {
+        var form = Form();
+        form.TrailerPlates = new string('A', 61);
+
+        var e = await Assert.ThrowsAsync<SiagroB1.Domain.Exceptions.DefaultException>(() => Service().ExecuteAsync(form, "tester"));
+
+        Assert.Contains("60", e.Message);
+        Assert.Empty(_db.Context.ShipmentLoads);
+    }
+
     [Fact]
     public async Task A_new_load_is_born_planned_and_empty()
     {

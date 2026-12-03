@@ -160,6 +160,15 @@ public class SalesInvoice : DocumentEntity, INfeDocument, IAccountingAssignment
     public bool IsNfeReturn { get; set; }
 
     /// <summary>
+    /// Nota da devolução emitida pelo CLIENTE e apenas informada aqui (GAC-1226). Verdadeiro = há nota informada
+    /// (chave, série e número já gravados nos campos da NF-e) e a NF-e própria não se transmite.
+    /// </summary>
+    public bool TaxDocumentIssuedByThirdParty { get; set; }
+
+    /// <summary>Data de emissão da nota informada pelo cliente. Nula quando a nota é emitida pela empresa.</summary>
+    public DateTime? TaxDocumentIssueDate { get; set; }
+
+    /// <summary>
     /// Recusa de carga que gerou esta devolução (spec 2026-10-09). Só a recusa em dois tempos grava; a criação
     /// pela API zera e o PATCH restaura (<c>SalesInvoiceNfeLock</c>). Sem navegação de propósito: não expõe a
     /// recusa no EDM do documento.
@@ -173,6 +182,45 @@ public class SalesInvoice : DocumentEntity, INfeDocument, IAccountingAssignment
     /// "Documento(s)" do Comments). Nasce na recusa e nunca muda pela API (<c>SalesInvoiceNfeLock</c>).
     /// </summary>
     public Guid? RefusalStorageTransactionKey { get; set; }
+
+    /// <summary>
+    /// DocEntry da invoice de venda (OINV) do SAP B1 vinculada a este documento (GAC-1226). Nulo = sem vínculo.
+    /// Gravam a ação de vincular (vínculo manual antigo) e, no documento emitido pelo Siagro (parte B), o "Transmitir
+    /// NF-e" e a adoção pela sincronização; create e PATCH da API nunca (<c>SalesInvoiceNfeLock</c>).
+    /// </summary>
+    public int? SapDocEntry { get; set; }
+
+    /// <summary>
+    /// DocEntry do rascunho de invoice criado no SAP pela Service Layer (GAC-1226 parte B). Nulo = sem rascunho.
+    /// Só o serviço de emissão grava; create e PATCH da API nunca (<c>SalesInvoiceNfeLock</c>).
+    /// </summary>
+    public int? SapDraftEntry { get; set; }
+
+    /// <summary>
+    /// Tipo do vínculo com a invoice do SAP (GAC-1226): normal ou divergente em valor / quantidade e valor.
+    /// Nulo = sem vínculo.
+    /// </summary>
+    public SapLinkType? SapLinkType { get; set; }
+
+    /// <summary>DocNum da invoice do SAP vinculada (exibição). Gravado junto com <see cref="SapDocEntry"/>.</summary>
+    public int? SapDocNum { get; set; }
+
+    /// <summary>A invoice vinculada foi cancelada no SAP e o documento aguarda decisão do usuário.</summary>
+    public bool SapCancelPending { get; set; }
+
+    /// <summary>Motivo exibido ao usuário quando <see cref="SapCancelPending"/> é verdadeiro.</summary>
+    [Column(TypeName = "VARCHAR(500)")]
+    public string? SapCancelPendingReason { get; set; }
+
+    /// <summary>
+    /// Quando o cancelamento no SAP foi detectado, em horário local do servidor
+    /// (o mesmo critério de <c>SapIntegrationSettings.InvoiceSyncLastRunAt</c>).
+    /// </summary>
+    public DateTime? SapCancelDetectedAt { get; set; }
+
+    /// <summary>Documento vinculado a uma invoice de venda do SAP. Derivado; não entra no banco nem no EDM.</summary>
+    [NotMapped]
+    public bool IsSapLinked => SapDocEntry != null;
 
     /// <summary>
     /// Tipo do documento fiscal (spec 2026-10-06 D3). Só tem efeito no documento Normal da filial que emite NF-e pelo

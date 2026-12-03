@@ -32,6 +32,51 @@ namespace SiagroB1.Infra.Context
         /// <summary>Cadastro de usuários do SAP (OUSR), espelhado em USERS quando Erp = SAPB1.</summary>
         public DbSet<SapUser> SapUsers { get; set; }
 
+        /// <summary>A/R Invoice do SAP (OINV), somente leitura.</summary>
+        public DbSet<SapInvoice> SapInvoices { get; set; }
+
+        /// <summary>Linhas da A/R Invoice (INV1), somente leitura.</summary>
+        public DbSet<SapInvoiceLine> SapInvoiceLines { get; set; }
+
+        /// <summary>Transporte da A/R Invoice (INV12), somente leitura.</summary>
+        public DbSet<SapInvoiceTransport> SapInvoiceTransports { get; set; }
+
+        /// <summary>A/R Credit Memo do SAP (ORIN): NF de devolução de venda. Somente leitura.</summary>
+        public DbSet<SapCreditMemo> SapCreditMemos { get; set; }
+
+        /// <summary>Linhas do A/R Credit Memo (RIN1), somente leitura.</summary>
+        public DbSet<SapCreditMemoLine> SapCreditMemoLines { get; set; }
+
+        /// <summary>A/P Invoice do SAP (OPCH): nota de entrada de terceiro (GAC-1226 fatia 3). Somente leitura.</summary>
+        public DbSet<SapPurchaseInvoice> SapPurchaseInvoices { get; set; }
+
+        /// <summary>Linhas da A/P Invoice (PCH1), somente leitura.</summary>
+        public DbSet<SapPurchaseInvoiceLine> SapPurchaseInvoiceLines { get; set; }
+
+        /// <summary>Imposto por linha da A/P Invoice (PCH4), somente leitura.</summary>
+        public DbSet<SapPurchaseInvoiceLineTax> SapPurchaseInvoiceLineTaxes { get; set; }
+
+        /// <summary>Grupos de parceiros (OCRG), somente leitura.</summary>
+        public DbSet<SapPartnerGroup> SapPartnerGroups { get; set; }
+
+        /// <summary>Códigos de retenção de imposto (OWHT), somente leitura.</summary>
+        public DbSet<SapWithholdingTaxCode> SapWithholdingTaxCodes { get; set; }
+
+        /// <summary>Retenções da A/P Invoice (PCH5), somente leitura.</summary>
+        public DbSet<SapPurchaseInvoiceWithholding> SapPurchaseInvoiceWithholdings { get; set; }
+
+        /// <summary>Tipos de imposto (OSTT), somente leitura.</summary>
+        public DbSet<SapSalesTaxType> SapSalesTaxTypes { get; set; }
+
+        /// <summary>Sequências de numeração de NF (NFN1), somente leitura, sem chave.</summary>
+        public DbSet<SapNfSequence> NfSequences { get; set; }
+
+        /// <summary>Depósitos de estoque do SAP (OWHS), somente leitura.</summary>
+        public DbSet<SapStockWarehouse> StockWarehouses { get; set; }
+
+        /// <summary>Condições de pagamento do SAP (OCTG), somente leitura.</summary>
+        public DbSet<SapPaymentTerm> PaymentTerms { get; set; }
+
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
             modelBuilder.Entity<Address>()
@@ -44,6 +89,36 @@ namespace SiagroB1.Infra.Context
                 .HasOne(a => a.BusinessPartner)
                 .WithMany(bp => bp.Addresses)
                 .HasForeignKey(a => a.CardCode);
+
+            modelBuilder.Entity<SapInvoiceLine>()
+                .HasKey(l => new { l.DocEntry, l.LineNum });
+
+            modelBuilder.Entity<SapInvoiceLine>()
+                .HasOne(l => l.Invoice)
+                .WithMany(i => i.Lines)
+                .HasForeignKey(l => l.DocEntry);
+
+            modelBuilder.Entity<SapCreditMemoLine>()
+                .HasKey(l => new { l.DocEntry, l.LineNum });
+
+            modelBuilder.Entity<SapCreditMemoLine>()
+                .HasOne(l => l.CreditMemo)
+                .WithMany(c => c.Lines)
+                .HasForeignKey(l => l.DocEntry);
+
+            modelBuilder.Entity<SapPurchaseInvoiceLine>()
+                .HasKey(l => new { l.DocEntry, l.LineNum });
+
+            modelBuilder.Entity<SapPurchaseInvoiceLineTax>()
+                .HasKey(t => new { t.DocEntry, t.LineNum, t.StaType });
+
+            modelBuilder.Entity<SapPurchaseInvoiceWithholding>()
+                .HasKey(w => new { w.AbsEntry, w.LineNum });
+
+            modelBuilder.Entity<SapInvoiceTransport>()
+                .HasOne(t => t.Invoice)
+                .WithOne(i => i.Transport)
+                .HasForeignKey<SapInvoiceTransport>(t => t.DocEntry);
         }
 
     }

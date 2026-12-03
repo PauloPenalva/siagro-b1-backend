@@ -29,7 +29,9 @@ public static class SalesInvoicesRefusalLink
 
     /// <summary>
     /// A devolução que concluiu a recusa já gerou os efeitos do destino (entrada no armazém, liberações, transbordo):
-    /// cancelar a NF-e dela pelo Siagro deixaria esses efeitos para trás. Barrada antes de falar com a SEFAZ.
+    /// cancelar a devolução sem desfazê-los os deixaria para trás. Quem desfaz é <c>ShipmentLoadRefusalReopenService</c>,
+    /// pelo cancelamento da NF-e ou pelo "Cancelar" da devolução Confirmada com a nota pendente (GAC-1226 §6.5); esta
+    /// trava vale para os demais caminhos.
     /// </summary>
     public static async Task EnsureNotInCompletedRefusalAsync(AppDbContext context, SalesInvoice invoice)
     {
@@ -41,8 +43,18 @@ public static class SalesInvoicesRefusalLink
             .Select(r => r.ShipmentLoad!.Code)
             .FirstOrDefaultAsync();
 
-        if (loadCode is not null)
+        if (loadCode is null)
+            return;
+
+        // Pendente dentro de recusa concluída = a substituta de uma devolução cuja NF-e foi cancelada com os efeitos
+        // da recusa mantidos (ShipmentLoadRefusalReopenService): sem ela o romaneio fica sem documento fiscal. Desde a
+        // GAC-1226 a substituta nasce Confirmada; esta trava fica para as Pendentes gravadas antes.
+        if (invoice.InvoiceStatus == InvoiceStatus.Pending)
             throw new DefaultException(
-                $"Esta devolução concluiu a recusa da carga {loadCode}: a NF-e não pode ser cancelada pelo Siagro.");
+                $"Esta devolução substitui a NF-e cancelada da recusa da carga {loadCode}: corrija o documento e " +
+                "transmita a NF-e. Ela não pode ser cancelada nem excluída.");
+
+        throw new DefaultException(
+            $"Esta devolução concluiu a recusa da carga {loadCode}: a NF-e não pode ser cancelada pelo Siagro.");
     }
 }

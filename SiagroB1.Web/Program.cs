@@ -1,4 +1,4 @@
-﻿using System.Data;
+using System.Data;
 using System.Text.Json.Serialization;
 using Hangfire;
 using Microsoft.AspNetCore.Authentication;
@@ -128,11 +128,52 @@ switch (erp.ToUpper().Trim())
         // SapErpDbContext registrado logo acima.
         builder.Services.AddScoped<SapUserSyncService>();
         builder.Services.AddScoped<ISapUserSyncJob, SapUserSyncJob>();
+
+        // Lista de invoices vinculáveis a uma carga (GAC-1226): lê o SAP, então só existe neste modo.
+        builder.Services.AddScoped<SiagroB1.Application.Services.SAP.SapLinkableInvoicesService>();
+        builder.Services.AddScoped<SiagroB1.Application.Services.ShipmentLoads.ShipmentLoadsLinkSapInvoiceService>();
+        builder.Services.AddScoped<SiagroB1.Application.Services.ShipmentLoads.ShipmentLoadsUnlinkSapInvoicesService>();
+
+        // Sincronização do cancelamento das invoices vinculadas (GAC-1226): também lê o SAP.
+        builder.Services.AddScoped<SiagroB1.Application.Services.SAP.SapInvoiceSyncService>();
+        builder.Services.AddScoped<SiagroB1.Application.Services.SAP.SapIssuanceLookupService>();
+        // Nota do esboço pelo OINV.draftKey (R24): segunda fonte da sincronização, do Transmitir e do estorno.
+        builder.Services.AddScoped<SiagroB1.Application.Services.SAP.SapInvoiceDraftKeyLookup>();
+        builder.Services.AddScoped<SiagroB1.Application.Services.SAP.ISapInvoiceSyncLock, SiagroB1.Application.Services.SAP.SqlServerSapInvoiceSyncLock>();
+        builder.Services.AddScoped<SiagroB1.Application.Jobs.SapInvoiceSyncJob>();
+
+        // Gravação no SAP pela Service Layer (GAC-1226 parte B). Singleton: o B1SLayer exige uma
+        // única conexão por empresa/usuário. A guarda de ambiente (CompanyDB = banco do SapDB) é
+        // conferida a cada gravação, não na subida: sem senha o app sobe e só a gravação recusa.
+        builder.Services.AddSingleton(SiagroB1.Infra.Sap.SapServiceLayerOptions.From(builder.Configuration));
+        builder.Services.AddSingleton<SiagroB1.Domain.Interfaces.ISapServiceLayerClient, SiagroB1.Infra.Sap.B1SLayerServiceLayerClient>();
+
+        // Esboço da nota de saída no SAP ao faturar (GAC-1226 parte B). O registro de pedidos grava por escopo
+        // próprio (sobrevive ao rollback do faturamento), repetindo a empresa do escopo corrente.
+        builder.Services.AddScoped<SiagroB1.Application.Services.SAP.SapDocumentRequestLog>();
+
+        // Limpeza dos esboços órfãos no SAP: a sincronização a chama no fim de cada rodada (a sincronização recebe a
+        // Service Layer e o registro de pedidos pelos parâmetros opcionais do construtor, registrados aqui).
+        builder.Services.AddScoped<SiagroB1.Application.Services.SAP.SapDraftOrphanCleaner>();
+        builder.Services.AddScoped<SiagroB1.Application.Services.SalesInvoices.ISalesInvoiceErpDraft,
+            SiagroB1.Application.Services.SAP.SapSalesInvoiceDraftService>();
+
+        // "Transmitir NF-e" em SAPB1: efetiva o esboço em nota no SAP; o add-on fiscal do SAP transmite à SEFAZ. E o
+        // "Informar Nota Fiscal" da devolução: a nota do cliente vira nota de crédito no SAP pelo mesmo núcleo.
+        builder.Services.AddSapSalesReturnTaxDocument();
+
+        // Confirmar o Documento de Entrada acompanhado lança a nota do fornecedor no SAP (GAC-1226 fatia 3).
+        builder.Services.AddSapPurchaseInvoiceDocument();
+
+        // Add-on fiscal do cliente (chave de acesso e status da NF-e das invoices do SAP): TaxPlusApi, InvOne ou nenhum.
+        builder.Services.AddSapFiscalAddon(builder.Configuration);
         break;
     
     case "STANDALONE":
         
         builder.Services.AddStandAloneServices();
+        builder.Services.AddScoped<SiagroB1.Domain.Interfaces.ISapFiscalDocumentSource,
+            SiagroB1.Application.Services.SAP.NullSapFiscalDocumentSource>();
         break;
     
     default:
@@ -379,6 +420,20 @@ else
     // Trocar o modo de integração não pode deixar um job órfão tentando ler um banco do SAP
     // que não está mais configurado.
     RecurringJob.RemoveIfExists("sap-user-sync");
+}
+
+// GAC-1226: a cada minuto o Hangfire chama o runner; o serviço de cada empresa só executa quando o intervalo
+// configurado na tela "Integração SAP" venceu. Só SAPB1 (depende do SapErpDbContext).
+if (ErpMode.IsSapB1(app.Configuration))
+{
+    RecurringJob.AddOrUpdate<CompanyScopedJobRunner>(
+        CompanyScopedJobRunner.SapInvoiceSync,
+        runner => runner.RunForAllCompaniesNonOverlappingAsync(CompanyScopedJobRunner.SapInvoiceSync, CancellationToken.None),
+        SiagroB1.Application.Jobs.SapInvoiceSyncJob.CronExpression);
+}
+else
+{
+    RecurringJob.RemoveIfExists(CompanyScopedJobRunner.SapInvoiceSync);
 }
 
 // Rede de segurança do webhook do D4Sign — só faz sentido rodar com a assinatura habilitada.

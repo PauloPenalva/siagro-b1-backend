@@ -8,16 +8,19 @@ using SiagroB1.Domain.Exceptions;
 
 namespace SiagroB1.Application.Tests.ShipmentLoads;
 
-/// <summary>"Cancelar recusa" e a trava da devolução avulsa (spec 2026-10-09 §5.4).</summary>
+/// <summary>
+/// "Cancelar recusa" e a trava da devolução avulsa (spec 2026-10-09 §5.4), sobre a recusa Pendente do LEGADO
+/// (<see cref="NfeLoadRefusalTestSeed.RegisterLegacyPendingRefusalAsync"/>): recusa nova não fica mais pendente.
+/// </summary>
 public class ShipmentLoadsCancelRefusalTests
 {
     private static async Task<(NfeLoadRefusalScenario S, List<Guid> Returns)> RefuseAsync(int documents = 2)
     {
         var s = await NfeLoadRefusalTestSeed.SeedAsync(documents);
-        await NfeLoadRefusalTestSeed.RefuseService(s.Db).ExecuteAsync(
+        await NfeLoadRefusalTestSeed.RegisterLegacyPendingRefusalAsync(
+            s.Db,
             new RefusalRequest(s.Load.Key, s.SaleKeys.Select(k => new RefusalLine(k, 10_000m)).ToList(),
-                RefusalDestination.Rebilling, null, "Recusado"),
-            "tester");
+                RefusalDestination.Rebilling, null, "Recusado"));
         var returns = await s.Db.Context.SalesInvoices.AsNoTracking()
             .Where(i => i.InvoiceType == SalesInvoiceType.Return).Select(i => i.Key).ToListAsync();
         s.Db.Context.ChangeTracker.Clear();
