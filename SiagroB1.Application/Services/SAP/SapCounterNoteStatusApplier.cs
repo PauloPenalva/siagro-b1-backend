@@ -73,8 +73,14 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
 
         // "Cancelar NF-e" do Siagro em aberto (GAC-1226 Task 14): quem conclui é a continuação do pedido, que cancela a nota
         // no SAP antes do documento. Seguir aqui o cancelamento visto no add-on cancelaria o documento com a OPCH viva.
-        if (invoice.NfeStatus == NfeStatus.Authorized && await HasOpenSiagroCancellationAsync(invoice))
+        if (invoice.NfeStatus == NfeStatus.Authorized
+            && await SapPurchaseInvoiceCancelService.HasOpenRequestAsync(log, invoice.Key, invoice.InvoiceStatus))
+        {
+            logger.LogInformation(
+                "Contra-nota {Key} com cancelamento da NF-e pedido pelo Siagro em aberto: o retorno fica para a continuação do pedido.",
+                invoice.Key);
             return;
+        }
 
         if (opch!.Canceled == "Y")
         {
@@ -110,12 +116,6 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
             await AuthorizeAsync(invoice, opch, authorized);
         else if (rejected is not null && invoice.NfeStatus == NfeStatus.Processing)
             await RejectAsync(invoice, rejected);
-    }
-
-    private async Task<bool> HasOpenSiagroCancellationAsync(PurchaseInvoice invoice)
-    {
-        var last = await log.LastAsync(invoice.Key, SapRequestOperation.CancelNfe, SapRequestDocumentType.PurchaseInvoice);
-        return SapSalesInvoiceCancelService.IsRequestOpen(last?.Status, invoice.InvoiceStatus);
     }
 
     // ---------- autorizada ----------

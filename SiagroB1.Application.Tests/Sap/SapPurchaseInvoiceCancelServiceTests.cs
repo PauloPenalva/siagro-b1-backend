@@ -64,6 +64,17 @@ public class SapPurchaseInvoiceCancelServiceTests
                 FinancialDocumentTestServices.OtherPurchase(db, null, "SAPB1", new FakeBusinessPartnerService()));
         });
         services.AddScoped<ICompanyContext>(_ => new FakeCompanyContext());
+        // "Atualizar situação" da contra-nota: a trava pela porta do ERP e o retorno da NF-e (sem nada a fazer aqui).
+        services.AddScoped<IPurchaseInvoiceErpDocument, NullPurchaseInvoiceErpDocument>();
+        services.AddScoped(sp =>
+        {
+            var db = sp.GetRequiredService<UnitOfWork>();
+            return new SapCounterNoteStatusApplier(db, new SapPurchaseInvoiceReader(_sap), new FakeSapFiscalDocumentSource(),
+                sp.GetRequiredService<SapDocumentRequestLog>(),
+                new PurchaseInvoiceNfeResultHandler(db, TaxTestServices.PurchaseConfirm(db, "SAPB1"),
+                    NullLogger<PurchaseInvoiceNfeResultHandler>.Instance),
+                sp.GetRequiredService<PurchaseInvoicesCancelService>(), _clock, NullLogger<SapCounterNoteStatusApplier>.Instance);
+        });
         services.AddSingleton<TimeProvider>(_clock);
         services.AddSingleton<SapErpDbContext>(_sap);
         services.AddSingleton<ITaxPlusApiClient>(_api);
@@ -406,6 +417,50 @@ public class SapPurchaseInvoiceCancelServiceTests
 
         Assert.Empty(_serviceLayer.CancelledPurchaseInvoices);
         Assert.Equal(InvoiceStatus.Confirmed, (await ReloadAsync(key)).InvoiceStatus);
+    }
+
+    // ---------- "Atualizar situação" da contra-nota ----------
+
+    private Task<Domain.Dtos.Sap.PurchaseInvoiceSapStatusDto> RefreshAsync(Guid key) =>
+        new SapPurchaseInvoiceSyncService(new AppDbContext(TestDb.Options(_dbName)), new SapPurchaseInvoiceReader(_sap),
+                _provider.GetRequiredService<IServiceScopeFactory>(), new FakeCompanyContext(), new InMemorySapInvoiceSyncLock(),
+                _clock, NullLogger<SapPurchaseInvoiceSyncService>.Instance,
+                new SapDocumentRequestLog(_provider.GetRequiredService<IServiceScopeFactory>(), new FakeCompanyContext()),
+                _serviceLayer, _serviceLayerOptions)
+            .RefreshOneAsync(key);
+
+    [Fact]
+    public async Task Refresh_continues_the_open_cancellation_and_cancels_the_sap_note()
+    {
+        var key = await SeedAsync();
+        _api.Answer(Cancelled);
+        _serviceLayer.FailCancelPurchaseInvoiceWith = new DefaultException("Período contábil fechado");
+        await Assert.ThrowsAsync<DefaultException>(() => CancelAsync(key));
+        _serviceLayer.FailCancelPurchaseInvoiceWith = null;
+
+        var status = await RefreshAsync(key);
+
+        Assert.Equal(nameof(InvoiceStatus.Cancelled), status.InvoiceStatus);
+        Assert.Equal([DocEntry], _serviceLayer.CancelledPurchaseInvoices);
+        Assert.Equal((InvoiceStatus.Cancelled, NfeStatus.Cancelled),
+            ((await ReloadAsync(key)).InvoiceStatus, (await ReloadAsync(key)).NfeStatus));
+    }
+
+    [Fact]
+    public async Task Refresh_with_the_cancellation_still_waiting_keeps_the_document_authorized()
+    {
+        var key = await SeedAsync();
+        _api.Answer(Requested);
+        await CancelAsync(key);
+        var queries = _api.DocumentQueries;
+
+        await RefreshAsync(key);
+
+        Assert.True(_api.DocumentQueries > queries); // o passo do TaxPlus foi consultado de novo
+        Assert.Empty(_serviceLayer.CancelledPurchaseInvoices);
+        var saved = await ReloadAsync(key);
+        Assert.Equal((InvoiceStatus.Confirmed, NfeStatus.Authorized), (saved.InvoiceStatus, saved.NfeStatus));
+        Assert.Equal(SapSalesInvoiceCancelService.RequestedReason, saved.NfeStatusReason);
     }
 
     // ---------- registro (porta do "Cancelar NF-e") ----------

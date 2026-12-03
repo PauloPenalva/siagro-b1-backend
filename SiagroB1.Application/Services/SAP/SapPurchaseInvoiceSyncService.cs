@@ -925,6 +925,13 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
                 // rodada; recusa da adoção sobe ao usuário).
                 try
                 {
+                    // Task 14: "Cancelar NF-e" do Siagro em aberto continua primeiro (a máquina toma a trava nfe:{Key}
+                    // sozinha; ocupada, recusa com a mensagem de documento em uso). Ainda aberto, o retorno abaixo não mexe.
+                    if (document.SapDocEntry is not null && requests is not null
+                        && await SapPurchaseInvoiceCancelService.HasOpenRequestAsync(requests, purchaseInvoiceKey,
+                            document.Status))
+                        await ContinueSiagroCancellationAsync(purchaseInvoiceKey, ct);
+
                     if (document.SapDocEntry is not null)
                         await ApplyCounterNoteAsync(purchaseInvoiceKey, interactive: true, ct);
                     else if (document.Status == InvoiceStatus.Pending)
@@ -976,6 +983,17 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
         var current = await LoadStatusAsync(purchaseInvoiceKey, ct);
         return new PurchaseInvoiceSapStatusDto(current.Status?.ToString() ?? string.Empty, current.SapDocEntry,
             current.SapDocNum, current.SapPendingReason);
+    }
+
+    /// <summary>
+    /// Continua o "Cancelar NF-e" da contra-nota pelo <see cref="SapPurchaseInvoiceCancelService"/> do escopo (opcional:
+    /// só existe com a API do TaxPlus), com o SAP só se a Service Layer pode ser usada.
+    /// </summary>
+    private Task ContinueSiagroCancellationAsync(Guid key, CancellationToken ct)
+    {
+        var callSap = serviceLayer is not null && requests is not null && serviceLayerOptions?.WriteBlockReason is null;
+        return RunInCompanyScopeAsync(sp =>
+            sp.GetService<SapPurchaseInvoiceCancelService>()?.ContinueInRoundAsync(key, callSap, ct) ?? Task.CompletedTask);
     }
 
     /// <param name="Tracked">Terceiro acompanhado (fatia 3) ou contra-nota do produtor (fatia 4).</param>

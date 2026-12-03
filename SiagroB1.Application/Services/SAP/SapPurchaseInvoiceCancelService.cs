@@ -61,6 +61,16 @@ public class SapPurchaseInvoiceCancelService(
     public Task<SiagroCancellationContinuation> ContinueInRoundAsync(Guid key, bool callSap, CancellationToken ct = default) =>
         Core.ContinueInRoundAsync(key, callSap, ct);
 
+    /// <summary>
+    /// A contra-nota tem "Cancelar NF-e" do Siagro em aberto (<see cref="SapSalesInvoiceCancelService.IsRequestOpen"/>)?
+    /// Leitura sem a trava, para o retorno da NF-e e o "Atualizar situação" decidirem quem continua.
+    /// </summary>
+    public static async Task<bool> HasOpenRequestAsync(SapDocumentRequestLog log, Guid key, InvoiceStatus? invoiceStatus)
+    {
+        var last = await log.LastAsync(key, SapRequestOperation.CancelNfe, SapRequestDocumentType.PurchaseInvoice);
+        return SapSalesInvoiceCancelService.IsRequestOpen(last?.Status, invoiceStatus);
+    }
+
     /// <summary>Contra-notas vivas com pedido em aberto (<see cref="SapSalesInvoiceCancelService.IsRequestOpen"/>), para a rotina.</summary>
     public virtual async Task<IReadOnlyList<Guid>> FindOpenRequestsAsync(CancellationToken ct = default)
     {
