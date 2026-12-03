@@ -360,3 +360,23 @@ Frontend (só SAPB1, Documento de Entrada)
   lançada no SAP pela fatia 3 e não admite contra-nota. A configuração (filiais e grupos) entra no checklist do
   deploy, antes de liberar o uso.
 - Documento Próprio confirmado antes do deploy não é tocado.
+
+## 11. Teste real (03/12/2026, SAP de teste `SBO_YOKOTOBI_YJ_TST`)
+
+Siagro em SAPB1 com cópia local (`IDX_SIAGRO_DEV_GAC1226`), filial 3 marcada e grupos 112/113/114; prints em
+`integracao nfe sap/teste-2026-12-03-contranota-sapb1`.
+- Nota do produtor (F004181, grupo 113) confirmada **sem** OPCH nova.
+- "Gerar contra-nota" → DE000018 Próprio Pendente com retenção sugerida E009 = PCH5 da última contra-nota do
+  produtor (OPCH 139071).
+- "Emitir NF-e" (sem série) → OPCH 139143, sequência 44, NF 198251, `TaxDate` 30/11, `U_ChaveAcesso` do produtor,
+  `Comments` "SIAGRO … DOC DE000018. REF. A NF 198241 DO DIA 30/11/2026.", E009 por linha, PCH5 R$ 0,25,
+  DocTotal 124,75; faixa "Nota enviada ao SAP. Aguardando autorização.".
+- Homologação rejeitou com 1115 (sem IBS/CBS no código 1501-F01, como previsto na seção 10) → "Rejeitada" com o motivo.
+- OPCH cancelada no SAP → "Atualizar situação" → Pendente limpo com "A contra-nota foi cancelada no SAP em
+  03/12/2026.", retenção mantida; nova emissão → outra OPCH (139145) com outra referência.
+- Chave do produtor com OPCH viva no SAP (139140) → "Gerar contra-nota" recusado com a nota do SAP.
+- Remessa (56) → OPCH 139146 com `WtLiable` N, DocTotal 0, sem PCH5.
+- Não testado: autorização, XML/DANFE e "Cancelar NF-e" de nota autorizada — dependem dos códigos `RTE-*`
+  (consultoria). Ao final nenhuma OPCH deste teste ficou viva (139143/139145/139146 canceladas).
+- Observação: as OPCH 139140–139142 (F008055, payload de exemplo da seção 7) foram criadas no SAP de teste em
+  02/12 às 17h33–17h49 pelo usuário manager, fora do Siagro; continuam vivas.
