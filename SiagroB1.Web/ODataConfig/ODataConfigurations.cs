@@ -1005,6 +1005,7 @@ public static class ODataConfigurations
         modelBuilder.StructuralTypes.First(t => t.ClrType == typeof(SalesShipmentRelease))
             .AddProperty(typeof(SalesShipmentRelease).GetProperty(nameof(SalesShipmentRelease.ReturnedToContractQuantity)));
         modelBuilder.EntitySet<SalesInvoice>("SalesInvoices");
+        modelBuilder.EntitySet<SalesInvoiceListRow>("SalesInvoiceListRows");
         modelBuilder.StructuralTypes.First(t => t.ClrType == typeof(SalesInvoice))
             .AddProperty(typeof(SalesInvoice).GetProperty(nameof(SalesInvoice.TotalInvoiceItems)));
         modelBuilder.StructuralTypes.First(t => t.ClrType == typeof(SalesInvoice))

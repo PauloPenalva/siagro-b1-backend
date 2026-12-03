@@ -8416,6 +8416,64 @@ namespace SiagroB1.Migrations.AppContext
                     b.ToTable("SALES_INVOICES_ITEMS");
                 });
 
+            modelBuilder.Entity("SiagroB1.Domain.Entities.SalesInvoiceListRow", b =>
+                {
+                    b.Property<Guid>("Key")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("BranchCode")
+                        .HasColumnType("VARCHAR(14)");
+
+                    b.Property<string>("CardCode")
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<string>("CardName")
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<string>("ChaveNFe")
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<DateTime>("InvoiceDate")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("InvoiceNumber")
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<int>("InvoiceStatus")
+                        .HasColumnType("int");
+
+                    b.Property<decimal?>("LegacyTotalAmount")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("decimal(18,2)");
+
+                    b.Property<int>("NfeStatus")
+                        .HasColumnType("int");
+
+                    b.Property<string>("Origin")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<int?>("RowId")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime>("SortDate")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("TaxDocumentNumber")
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<string>("TaxDocumentSeries")
+                        .HasColumnType("nvarchar(max)");
+
+                    b.HasKey("Key");
+
+                    b.HasIndex("BranchCode");
+
+                    b.ToTable((string)null);
+
+                    b.ToView("SALES_INVOICE_LIST_ROWS", (string)null);
+                });
+
             modelBuilder.Entity("SiagroB1.Domain.Entities.SalesInvoiceNfeCorrection", b =>
                 {
                     b.Property<Guid>("Key")
@@ -14064,6 +14122,30 @@ namespace SiagroB1.Migrations.AppContext
                     b.Navigation("SalesInvoiceItemOrigin");
 
                     b.Navigation("SalesShipmentRelease");
+                });
+
+            modelBuilder.Entity("SiagroB1.Domain.Entities.SalesInvoiceListRow", b =>
+                {
+                    b.HasOne("SiagroB1.Domain.Entities.Branch", "Branch")
+                        .WithMany()
+                        .HasForeignKey("BranchCode")
+                        .OnDelete(DeleteBehavior.NoAction);
+
+                    b.HasOne("SiagroB1.Domain.Entities.LegacyNfe", "LegacyNfe")
+                        .WithOne()
+                        .HasForeignKey("SiagroB1.Domain.Entities.SalesInvoiceListRow", "Key")
+                        .OnDelete(DeleteBehavior.NoAction);
+
+                    b.HasOne("SiagroB1.Domain.Entities.SalesInvoice", "SalesInvoice")
+                        .WithOne()
+                        .HasForeignKey("SiagroB1.Domain.Entities.SalesInvoiceListRow", "Key")
+                        .OnDelete(DeleteBehavior.NoAction);
+
+                    b.Navigation("Branch");
+
+                    b.Navigation("LegacyNfe");
+
+                    b.Navigation("SalesInvoice");
                 });
 
             modelBuilder.Entity("SiagroB1.Domain.Entities.SalesInvoiceNfeCorrection", b =>
