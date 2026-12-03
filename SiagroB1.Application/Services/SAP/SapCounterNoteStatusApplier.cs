@@ -55,13 +55,20 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
             return;
 
         var opch = await reader.FindByDocEntryAsync(docEntry);
-        if (!IsNoteOf(invoice, opch))
+        if (!SapPurchaseInvoiceSyncService.IsNoteOf(invoice.CardCode, opch))
         {
             // Ausente, de outro fornecedor ou a linha de estorno ('C'): não é a nota nem cancelamento. Só avisa.
             logger.LogWarning("Nota de entrada {DocEntry} da contra-nota {Key} não foi encontrada no SAP (achada: {Found}).",
                 docEntry, invoice.Key, opch is null ? "nada" : $"fornecedor {opch.CardCode}, CANCELED = '{opch.Canceled}'");
             await WarnAsync(invoice, string.Format(SapPurchaseInvoiceSyncService.NoteNotFoundMessage, invoice.SapDocNum ?? docEntry));
             return;
+        }
+
+        // A nota voltou a ser achada: o aviso de nota não achada sai (como no ramo A da fatia 3).
+        if (SapPurchaseInvoiceSyncService.IsNoteNotFoundWarning(invoice.SapPendingReason))
+        {
+            PurchaseInvoiceSapTracking.ClearPending(invoice);
+            await db.SaveChangesAsync();
         }
 
         if (opch!.Canceled == "Y")
@@ -259,11 +266,6 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
                 opch.DocEntry, all[0].AccessKey, number, series, invoice.Key);
         return (all, mine);
     }
-
-    /// <summary>A linha de OPCH é a nota da contra-nota: existe, não é linha de estorno e é do mesmo fornecedor.</summary>
-    private static bool IsNoteOf(PurchaseInvoice invoice, SapPurchaseInvoiceRef? opch) =>
-        opch is { Canceled: null or "N" or "Y" }
-        && string.Equals(opch.CardCode?.Trim(), invoice.CardCode?.Trim(), StringComparison.OrdinalIgnoreCase);
 
     private Task<PurchaseInvoice?> LoadAsync(Guid key) =>
         db.Context.PurchaseInvoices.FirstOrDefaultAsync(i => i.Key == key);

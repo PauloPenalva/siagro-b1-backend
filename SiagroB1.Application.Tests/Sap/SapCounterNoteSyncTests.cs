@@ -54,6 +54,10 @@ public sealed class SapCounterNoteSyncTests
         public CounterNoteSapScenario S { get; }
         public PurchaseInvoiceSapScenario B => S.Base;
         public Guid NoteKey { get; }
+
+        /// <summary>Leitor do banco do SAP da rodada e do applier, que conta as leituras de OPCH por documento.</summary>
+        public CountingReader Reader => _reader ??= new CountingReader(S.SapDb);
+        private CountingReader? _reader;
         public FakeSapFiscalDocumentSource Fiscal { get; } = new();
         public InMemorySapInvoiceSyncLock CompanyLock { get; } = new();
         public TestLogger<SapPurchaseInvoiceSyncService> Logger { get; } = new();
@@ -78,7 +82,7 @@ public sealed class SapCounterNoteSyncTests
                     erp: sp.GetRequiredService<IPurchaseInvoiceErpDocument>());
             });
             services.AddScoped(sp => new SapCounterNoteStatusApplier(sp.GetRequiredService<UnitOfWork>(),
-                new SapPurchaseInvoiceReader(S.SapDb), Fiscal, B.Log, sp.GetRequiredService<PurchaseInvoiceNfeResultHandler>(),
+                Reader, Fiscal, B.Log, sp.GetRequiredService<PurchaseInvoiceNfeResultHandler>(),
                 sp.GetRequiredService<PurchaseInvoicesCancelService>(), B.Clock, NullLogger<SapCounterNoteStatusApplier>.Instance));
             return services.BuildServiceProvider();
         }
@@ -96,7 +100,7 @@ public sealed class SapCounterNoteSyncTests
         {
             S.Db.Context.ChangeTracker.Clear();
             return new SapPurchaseInvoiceSyncService(new AppDbContext(TestDb.Options(B.DatabaseName)),
-                new SapPurchaseInvoiceReader(S.SapDb), Provider.GetRequiredService<IServiceScopeFactory>(), new FakeCompanyContext(),
+                Reader, Provider.GetRequiredService<IServiceScopeFactory>(), new FakeCompanyContext(),
                 CompanyLock, B.Clock, Logger, B.Log, B.Sap, B.Options);
         }
 
@@ -121,6 +125,26 @@ public sealed class SapCounterNoteSyncTests
         }
 
         public bool LoggedErrors => Logger.Entries.Any(e => e.Level >= LogLevel.Error);
+    }
+
+    /// <summary>Conta as leituras de OPCH: por documento (<see cref="SingleReads"/>) e em lote (<see cref="BatchReads"/>).</summary>
+    private sealed class CountingReader(SapErpDbContext sap) : SapPurchaseInvoiceReader(sap)
+    {
+        public int SingleReads { get; private set; }
+        public int BatchReads { get; private set; }
+
+        public override Task<SapPurchaseInvoiceRef?> FindByDocEntryAsync(int docEntry, CancellationToken ct = default)
+        {
+            SingleReads++;
+            return base.FindByDocEntryAsync(docEntry, ct);
+        }
+
+        public override Task<IReadOnlyList<SapPurchaseInvoiceRef>> FindByDocEntriesAsync(IReadOnlyCollection<int> docEntries,
+            CancellationToken ct = default)
+        {
+            BatchReads++;
+            return base.FindByDocEntriesAsync(docEntries, ct);
+        }
     }
 
     /// <summary>
@@ -236,6 +260,9 @@ public sealed class SapCounterNoteSyncTests
         Assert.Equal((1, 0, 0), (h.B.Lock.LockAttempts - locksBefore, h.B.Lock.ReentrantRefusals, h.B.Lock.LocksHeld));
         Assert.False(h.LoggedErrors);
         Assert.Equal(1, h.Fiscal.PurchaseInvoiceCalls);
+        // Confirmar depois da NF-e não lança nada no SAP.
+        Assert.Equal(0, h.B.Sap.CreateAttempts);
+        Assert.Empty(h.B.Sap.ConvertedDrafts);
     }
 
     /// <summary>Número e série que faltarem vêm da OPCH (Serial/SeriesStr), como na venda.</summary>
@@ -420,10 +447,12 @@ public sealed class SapCounterNoteSyncTests
     public async Task Authorized_note_cancelled_outside_cancels_the_document()
     {
         var h = await SeedAsync(NfeStatus.Authorized, InvoiceStatus.Confirmed);
+        h.B.Lock.NonReentrant = true; // o cancelamento depois da NF-e não pede a trava de novo
         h.Answer(CancelledInAddon());
 
         await h.SyncAsync();
 
+        Assert.Equal(0, h.B.Lock.ReentrantRefusals);
         var saved = await h.NoteAsync();
         Assert.Equal((NfeStatus.Cancelled, InvoiceStatus.Cancelled), (saved.NfeStatus, saved.InvoiceStatus));
         Assert.Equal(SapInvoiceSyncService.CancelledInSapReason, saved.NfeCancellationReason);
@@ -436,6 +465,7 @@ public sealed class SapCounterNoteSyncTests
     public async Task Authorized_note_cancelled_outside_with_a_settled_title_keeps_the_document_with_the_reason()
     {
         var h = await SeedAsync(NfeStatus.Authorized, InvoiceStatus.Confirmed);
+        h.B.Lock.NonReentrant = true;
         var note = await h.NoteAsync();
         h.S.Db.Context.FinancialDocuments.Add(new FinancialDocument
         {
@@ -465,7 +495,10 @@ public sealed class SapCounterNoteSyncTests
     [Fact]
     public async Task Confirmed_counter_note_cancelled_in_sap_never_goes_through_slice_3_branch_a()
     {
-        var h = await SeedAsync(NfeStatus.Authorized, InvoiceStatus.Confirmed);
+        // Autorizada há muito (fora da janela do add-on): a OPCH cancelada é vista assim mesmo, pela leitura em lote.
+        var h = await SeedAsync(NfeStatus.Authorized, InvoiceStatus.Confirmed,
+            n => n.NfeAuthorizedAt = new DateTime(2026, 10, 1));
+        h.B.Lock.NonReentrant = true;
         h.CancelInSap(new DateTime(2026, 12, 1));
         await using (var context = new AppDbContext(TestDb.Options(h.B.DatabaseName)))
             Assert.Empty(await SapPurchaseInvoiceSyncService.ConfirmedCandidatesQuery(context).ToListAsync());
@@ -476,6 +509,91 @@ public sealed class SapCounterNoteSyncTests
         Assert.Equal((NfeStatus.Cancelled, InvoiceStatus.Cancelled), (saved.NfeStatus, saved.InvoiceStatus));
         Assert.Null(saved.SapPendingReason);
         Assert.Equal(0, h.Fiscal.PurchaseInvoiceCalls);
+        Assert.Equal(0, h.B.Lock.ReentrantRefusals);
+    }
+
+    /// <summary>Ruling: a denegada cuja OPCH o Fiscal cancela também volta a Pendente limpo (spec §6.5, sem NF-e autorizada).</summary>
+    [Fact]
+    public async Task Denied_note_cancelled_in_sap_returns_to_a_clean_pending()
+    {
+        var h = await SeedAsync(NfeStatus.Denied, tweak: n => n.NfeStatusReason = "Cód. 301 - Uso Denegado");
+        h.CancelInSap(new DateTime(2026, 12, 1, 8, 15, 0));
+
+        await h.SyncAsync();
+
+        var saved = await h.NoteAsync();
+        Assert.Equal((InvoiceStatus.Pending, (int?)null, NfeStatus.None),
+            (saved.InvoiceStatus, saved.SapDocEntry, saved.NfeStatus));
+        Assert.Equal("A contra-nota foi cancelada no SAP em 01/12/2026.", saved.SapPendingReason);
+        Assert.Null(await h.B.Log.LastOpenCreateAsync(h.NoteKey, SapRequestDocumentType.PurchaseInvoice));
+    }
+
+    /// <summary>
+    /// Important 1: a Confirmada autorizada antiga (fora da janela do add-on) com a OPCH viva não pede a trava nem é relida por
+    /// documento — só entra na leitura em lote. O mesmo para a denegada com a nota viva.
+    /// </summary>
+    [Theory]
+    [InlineData(NfeStatus.Authorized, InvoiceStatus.Confirmed)]
+    [InlineData(NfeStatus.Denied, InvoiceStatus.Pending)]
+    public async Task Settled_counter_note_with_a_live_sap_note_takes_no_lock_nor_per_document_read(NfeStatus nfe,
+        InvoiceStatus status)
+    {
+        var h = await SeedAsync(nfe, status, n => n.NfeAuthorizedAt = nfe == NfeStatus.Authorized ? new DateTime(2026, 10, 1) : null);
+        h.Answer(CancelledInAddon()); // nem perguntada: fora da janela
+        var locksBefore = h.B.Lock.LockAttempts;
+
+        await h.SyncAsync();
+
+        Assert.Equal((0, 0, 1), (h.B.Lock.LockAttempts - locksBefore, h.Reader.SingleReads, h.Reader.BatchReads));
+        Assert.Equal(0, h.Fiscal.PurchaseInvoiceCalls);
+        var saved = await h.NoteAsync();
+        Assert.Equal((nfe, status), (saved.NfeStatus, saved.InvoiceStatus));
+    }
+
+    /// <summary>Dentro da janela a autorizada Confirmada ainda é acompanhada no add-on (trava e leitura por documento).</summary>
+    [Fact]
+    public async Task Recently_authorized_counter_note_is_still_followed()
+    {
+        var h = await SeedAsync(NfeStatus.Authorized, InvoiceStatus.Confirmed);
+        var locksBefore = h.B.Lock.LockAttempts;
+
+        await h.SyncAsync();
+
+        Assert.Equal((1, 1), (h.B.Lock.LockAttempts - locksBefore, h.Reader.SingleReads));
+        Assert.Equal(1, h.Fiscal.PurchaseInvoiceCalls);
+    }
+
+    /// <summary>OPCH sumida: só o aviso de nota não achada (nada é limpo nem cancelado).</summary>
+    [Fact]
+    public async Task Missing_sap_note_only_warns()
+    {
+        var h = await SeedAsync(NfeStatus.Authorized, InvoiceStatus.Confirmed, n => n.NfeAuthorizedAt = new DateTime(2026, 10, 1));
+        h.S.SapDb.SapPurchaseInvoices.Remove(h.S.SapDb.SapPurchaseInvoices.Single(n => n.DocEntry == NoteDocEntry));
+        await h.S.SapDb.SaveChangesAsync();
+
+        await h.SyncAsync();
+
+        var saved = await h.NoteAsync();
+        Assert.Equal((InvoiceStatus.Confirmed, NfeStatus.Authorized, (int?)NoteDocEntry),
+            (saved.InvoiceStatus, saved.NfeStatus, saved.SapDocEntry));
+        Assert.Equal(string.Format(SapPurchaseInvoiceSyncService.NoteNotFoundMessage, NoteDocNum), saved.SapPendingReason);
+    }
+
+    /// <summary>O aviso de nota não achada sai quando a OPCH volta a ser achada (como no ramo A da fatia 3).</summary>
+    [Fact]
+    public async Task Note_not_found_warning_is_cleared_when_the_sap_note_is_found_again()
+    {
+        var h = await SeedAsync(tweak: n =>
+        {
+            n.SapPendingReason = string.Format(SapPurchaseInvoiceSyncService.NoteNotFoundMessage, NoteDocNum);
+            n.SapPendingAt = new DateTime(2026, 11, 30);
+        });
+
+        await h.SyncAsync();
+
+        var saved = await h.NoteAsync();
+        Assert.Equal(((string?)null, (DateTime?)null), (saved.SapPendingReason, saved.SapPendingAt));
+        Assert.Equal(NfeStatus.Processing, saved.NfeStatus);
     }
 
     // ---------- linhas que não valem e fonte sem nota de entrada ----------

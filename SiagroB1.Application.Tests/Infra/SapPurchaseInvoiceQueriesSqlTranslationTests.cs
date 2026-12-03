@@ -238,6 +238,8 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[SapDocEntry] IS NOT NULL", sql);
         Assert.Contains("[NfeStatus] IN (", sql);
         Assert.Contains("[InvoiceStatus] IN (", sql);
+        Assert.Contains("[NfeConfirmationError]", sql);
+        Assert.Contains("[NfeAuthorizedAt]", sql);
         Assert.Contains("ORDER BY", sql);
     }
 

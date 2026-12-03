@@ -127,21 +127,49 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             .OrderBy(p => p.Key)
             .Select(p => p.Key);
 
+    /// <summary>Contra-nota com nota no SAP, como o ramo C a lê antes de decidir se pede a trava.</summary>
+    internal sealed record CounterNoteRow(Guid Key, int DocEntry, InvoiceStatus Status, NfeStatus NfeStatus,
+        bool HasConfirmationError, DateTime? NfeAuthorizedAt, string? CardCode, string? SapPendingReason);
+
     /// <summary>
     /// Contra-notas do produtor (GAC-1226 fatia 4, <see cref="PurchaseInvoiceSapTracking.IsCounterNoteKind"/>) com nota no
-    /// SAP, Pendentes ou Confirmadas, com a NF-e em processamento, rejeitada ou autorizada (a autorizada é acompanhada até
-    /// ser cancelada no SAP). Estática para o teste de tradução.
+    /// SAP, Pendentes ou Confirmadas, com a NF-e em processamento, rejeitada, denegada (a OPCH cancelada pelo Fiscal a
+    /// devolve a Pendente) ou autorizada (acompanhada até ser cancelada). Estática para o teste de tradução.
     /// </summary>
-    internal static IQueryable<Guid> CounterNoteCandidatesQuery(AppDbContext db) =>
+    internal static IQueryable<CounterNoteRow> CounterNoteCandidatesQuery(AppDbContext db) =>
         db.PurchaseInvoices.AsNoTracking()
             .Where(p => p.IssuerType == DocumentIssuerType.Own && p.InvoiceType == PurchaseInvoiceType.Normal
                         && p.TaxDocumentKind == TaxDocumentKind.Nfe && p.ProducerInvoiceKey != null
                         && p.SapDocEntry != null
                         && (p.InvoiceStatus == InvoiceStatus.Pending || p.InvoiceStatus == InvoiceStatus.Confirmed)
                         && (p.NfeStatus == NfeStatus.Processing || p.NfeStatus == NfeStatus.Rejected
-                            || p.NfeStatus == NfeStatus.Authorized))
+                            || p.NfeStatus == NfeStatus.Denied || p.NfeStatus == NfeStatus.Authorized))
             .OrderBy(p => p.SapDocEntry)
-            .Select(p => p.Key);
+            .Select(p => new CounterNoteRow(p.Key, p.SapDocEntry!.Value, p.InvoiceStatus, p.NfeStatus,
+                p.NfeConfirmationError != null && p.NfeConfirmationError != "", p.NfeAuthorizedAt, p.CardCode,
+                p.SapPendingReason));
+
+    /// <summary>
+    /// A contra-nota precisa da trava e do <see cref="SapCounterNoteStatusApplier"/> nesta rodada? Lida a OPCH em lote antes:
+    /// sim para OPCH ausente/de outro fornecedor/cancelada, aviso de nota não achada a tirar, NF-e em processamento ou
+    /// rejeitada, autorizada e Pendente sem erro de confirmação (P2) e autorizada dentro da janela do add-on
+    /// (<see cref="SapInvoiceSyncService.PerDocumentAuthorizedWindowDays"/>). A Confirmada autorizada antiga com a nota viva,
+    /// e a denegada com a nota viva, ficam sem trava e sem leitura por documento.
+    /// </summary>
+    internal static bool CounterNoteNeedsAction(CounterNoteRow row, SapPurchaseInvoiceRef? note, DateTime now)
+    {
+        if (!IsNoteOf(row.CardCode, note) || note!.Canceled == "Y" || IsNoteNotFoundWarning(row.SapPendingReason))
+            return true;
+
+        return row.NfeStatus switch
+        {
+            NfeStatus.Processing or NfeStatus.Rejected => true,
+            NfeStatus.Authorized => (row.Status == InvoiceStatus.Pending && !row.HasConfirmationError)
+                                    || row.NfeAuthorizedAt is null
+                                    || row.NfeAuthorizedAt >= now.AddDays(-SapInvoiceSyncService.PerDocumentAuthorizedWindowDays),
+            _ => false,
+        };
+    }
 
     /// <summary>Chamado pela rodada, que já tem a trava da empresa.</summary>
     /// <param name="serviceLayerDown">A rodada já achou a Service Layer fora nesta execução (BE-M3): o ramo B, que adota
@@ -401,9 +429,15 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
     }
 
     /// <summary>A linha de OPCH é a nota do documento: existe, não é linha de estorno e é do mesmo fornecedor (K4).</summary>
-    private static bool IsNoteOf(ConfirmedRow row, SapPurchaseInvoiceRef? note) =>
+    private static bool IsNoteOf(ConfirmedRow row, SapPurchaseInvoiceRef? note) => IsNoteOf(row.CardCode, note);
+
+    /// <summary>A mesma regra pelo fornecedor do documento (também a contra-nota, <see cref="SapCounterNoteStatusApplier"/>).</summary>
+    internal static bool IsNoteOf(string? cardCode, SapPurchaseInvoiceRef? note) =>
         note is { Canceled: null or "N" or "Y" }
-        && string.Equals(note.CardCode?.Trim(), row.CardCode?.Trim(), StringComparison.OrdinalIgnoreCase);
+        && string.Equals(note.CardCode?.Trim(), cardCode?.Trim(), StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>O aviso <see cref="NoteNotFoundMessage"/> (qualquer número): sai quando a nota volta a ser achada.</summary>
+    internal static bool IsNoteNotFoundWarning(string? reason) => MatchesTemplate(reason, NoteNotFoundMessage);
 
     private Task<string?> OpenCycleReferenceAsync(Guid key) => OpenCycleReferenceAsync(requests, key, logger);
 
@@ -469,12 +503,33 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
 
     private async Task SyncCounterNotesAsync(CancellationToken ct)
     {
-        var keys = await CounterNoteCandidatesQuery(context).ToListAsync(ct);
+        var rows = await CounterNoteCandidatesQuery(context).ToListAsync(ct);
+        if (rows.Count == 0)
+            return;
+
+        // OPCH em lote (o leitor divide em blocos) ANTES de qualquer trava: só quem tem o que fazer pede a trava e é relido.
+        Dictionary<int, SapPurchaseInvoiceRef> notes;
+        try
+        {
+            notes = (await reader.FindByDocEntriesAsync(rows.Select(r => r.DocEntry).ToList(), ct))
+                .ToDictionary(n => n.DocEntry);
+        }
+        catch (Exception e) when (e is DbException or TimeoutException)
+        {
+            logger.LogWarning(e, "Notas de entrada do SAP não lidas: {Count} contra-nota(s) ficam para a próxima rodada.",
+                rows.Count);
+            return;
+        }
+
+        var now = clock.GetLocalNow().DateTime;
+        var keys = rows.Where(r => CounterNoteNeedsAction(r, notes.GetValueOrDefault(r.DocEntry), now))
+            .Select(r => r.Key).ToList();
         for (var i = 0; i < keys.Count; i++)
         {
             ct.ThrowIfCancellationRequested();
             try
             {
+                // O applier relê a OPCH sob a trava: a leitura em lote só decide quem entra.
                 await ApplyCounterNoteAsync(keys[i], interactive: false, ct);
             }
             catch (Exception e) when (IsSapUnavailable(e))
