@@ -44,6 +44,13 @@ namespace SiagroB1.Domain.Entities
         /// </summary>
         public bool IssuesNfe { get; set; }
 
+        /// <summary>
+        /// Filial só histórica (ex.: empresas desativadas trazidas do legado). Não pode ser ESCOLHIDA em
+        /// registro novo nem em troca de filial (<c>InactiveBranchGuardInterceptor</c>); o que já aponta para ela
+        /// continua consultável e editável, e os filtros de consulta seguem mostrando.
+        /// </summary>
+        public bool Inactive { get; set; }
+
         /// <summary>Produto padrão do CT-e importado: a importação ainda não conhece a natureza do frete.</summary>
         [Column(TypeName = "VARCHAR(50)")]
         public string? FreightServiceItemCode { get; set; }

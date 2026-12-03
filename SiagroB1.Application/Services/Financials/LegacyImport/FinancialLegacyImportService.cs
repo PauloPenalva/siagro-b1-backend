@@ -1,3 +1,4 @@
+using SiagroB1.Infra.Interceptors;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using SiagroB1.Domain.Dtos.LegacyImport;
@@ -30,6 +31,8 @@ public class FinancialLegacyImportService(IUnitOfWork db, IConfiguration configu
         if (batch.Count > MaxBatchSize)
             throw new DefaultException($"O lote excede {MaxBatchSize} títulos.");
 
+        // Filiais históricas (inativas) recebem títulos do legado de propósito: a trava de filial inativa não vale aqui.
+        using var inactiveBranchScope = InactiveBranchGuardInterceptor.Suppress();
         var result = new LegacyImportResult();
         var context = db.Context;
 

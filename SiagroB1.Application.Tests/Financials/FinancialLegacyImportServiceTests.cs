@@ -219,6 +219,26 @@ public class FinancialLegacyImportServiceTests
     }
 
     [Fact]
+    public async Task Imports_into_an_inactive_historical_branch()
+    {
+        // Filiais 03/05 do Atacadão são inativas (só históricas) e recebem os títulos antigos pela carga.
+        var db = TestDb.CreateUnitOfWork(new SiagroB1.Infra.Interceptors.InactiveBranchGuardInterceptor());
+        db.Context.Branchs.Add(new Branch { Code = "03", BranchName = "Histórica", ShortName = "H", TaxId = "1", Inactive = true });
+        db.Context.BusinessPartners.Add(new BusinessPartner { CardCode = "F0001", CardName = "Fornecedor" });
+        await db.Context.SaveChangesAsync();
+        var service = new FinancialLegacyImportService(db, new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["Migration:LegacyImportEnabled"] = "true" }).Build());
+
+        var title = Title("LEG-CP-1", settlements: Alloc(100m, "B1"));
+        title.BranchCode = "03";
+        var result = await service.ImportAsync([title]);
+
+        Assert.Empty(result.Errors);
+        Assert.Equal(1, result.Created);
+        Assert.Equal("03", (await db.Context.FinancialDocuments.AsNoTracking().SingleAsync()).BranchCode);
+    }
+
+    [Fact]
     public async Task Long_reference_is_idempotent_on_rerun()
     {
         await SeedAsync();

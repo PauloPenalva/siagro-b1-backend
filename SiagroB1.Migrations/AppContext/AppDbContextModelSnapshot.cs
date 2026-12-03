@@ -207,6 +207,9 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<string>("FreightServiceItemCode")
                         .HasColumnType("VARCHAR(50)");
 
+                    b.Property<bool>("Inactive")
+                        .HasColumnType("bit");
+
                     b.Property<bool>("IssuesNfe")
                         .HasColumnType("bit");
 

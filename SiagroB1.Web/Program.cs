@@ -70,6 +70,7 @@ builder.Services.AddCompanyContext();
 // de interceptor por escopo mudaria o hash das opções e faria o EF montar um service provider
 // interno por requisição (ManyServiceProvidersCreatedWarning).
 builder.Services.AddSingleton<FinishedContractMutationGuardInterceptor>();
+builder.Services.AddSingleton<InactiveBranchGuardInterceptor>();
 builder.Services.AddSingleton(new PurchaseFiscalReconciliationCleanupInterceptor(ErpMode.IsStandalone(builder.Configuration)));
 
 // A connection string vem da EMPRESA do escopo (sessão ou job); sem empresa resolvida cai em
@@ -85,6 +86,7 @@ builder.Services.AddDbContext<AppDbContext>((sp, options) =>
             });
         options.AddInterceptors(
             sp.GetRequiredService<FinishedContractMutationGuardInterceptor>(),
+            sp.GetRequiredService<InactiveBranchGuardInterceptor>(),
             sp.GetRequiredService<PurchaseFiscalReconciliationCleanupInterceptor>());
         options.EnableSensitiveDataLogging();
     }
