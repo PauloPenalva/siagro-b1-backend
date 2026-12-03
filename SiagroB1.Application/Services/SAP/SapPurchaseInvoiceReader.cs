@@ -135,7 +135,13 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
         if (sequenceCodes.Count == 0)
             return null;
 
-        var docEntry = await LastCounterNoteQuery(sap, cardCode, sequenceCodes.Distinct().ToList()).FirstOrDefaultAsync(ct);
+        // OPCH.SeqCode é smallint: a lista vai como short para o EF não emitir CAST([SeqCode] AS int) e perder o índice.
+        var shortCodes = sequenceCodes.Where(c => c is >= short.MinValue and <= short.MaxValue)
+            .Select(c => (short)c).Distinct().ToList();
+        if (shortCodes.Count == 0)
+            return null;
+
+        var docEntry = await LastCounterNoteQuery(sap, cardCode, shortCodes).FirstOrDefaultAsync(ct);
         return docEntry is null ? null : await ReadWithholdingAsync(docEntry.Value, ct);
     }
 
@@ -203,7 +209,7 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
 
     /// <summary>DocEntry da última contra-nota viva (exclui 'Y' cancelada e 'C' estorno).</summary>
     internal static IQueryable<int?> LastCounterNoteQuery(SapErpDbContext sap, string cardCode,
-        IReadOnlyCollection<int> sequenceCodes) =>
+        IReadOnlyCollection<short> sequenceCodes) =>
         sap.SapPurchaseInvoices.AsNoTracking()
             .Where(i => i.CardCode == cardCode && i.Canceled == "N" && i.SequenceCode != null
                         && sequenceCodes.Contains(i.SequenceCode.Value))

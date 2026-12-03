@@ -244,7 +244,7 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
 
         var group = SapPurchaseInvoiceReader.PartnerGroupQuery(sap, "F008055").ToQueryString();
         var withholding = SapPurchaseInvoiceReader.WithholdingQuery(sap, 139139).ToQueryString();
-        var last = SapPurchaseInvoiceReader.LastCounterNoteQuery(sap, "F008055", [44, 52]).ToQueryString();
+        var last = SapPurchaseInvoiceReader.LastCounterNoteQuery(sap, "F008055", [(short)44, (short)52]).ToQueryString();
         var active = SapPurchaseInvoiceReader.ActiveWithholdingCodesQuery(sap, ["E008", "E009"]).ToQueryString();
         var groups = SapIssuanceLookupService.SupplierGroupsQuery(sap).ToQueryString();
         var codes = SapIssuanceLookupService.WithholdingCodesQuery(sap).ToQueryString();
@@ -256,6 +256,13 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[OPCH]", last);
         Assert.Contains("[SeqCode]", last);
         Assert.Contains("[CANCELED]", last);
+        // A coluna é smallint: sem CAST([SeqCode] AS int), que impediria o uso do índice na OPCH grande.
+        // (o CAST dos parâmetros em smallint nos DECLARE é esperado; o que não pode é CAST da coluna.)
+        Assert.DoesNotContain("CAST([", last);
+        Assert.Contains("[SeqCode] IN (", last);
+        Assert.Contains("[CANCELED] = 'N'", last);
+        Assert.Contains("ORDER BY", last);
+        Assert.Contains("DESC", last);
         Assert.Contains("[OWHT]", active);
         Assert.Contains("[OCRG]", groups);
         Assert.Contains("[OWHT]", codes);
