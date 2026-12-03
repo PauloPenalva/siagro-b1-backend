@@ -48,7 +48,8 @@ namespace SiagroB1.Application.Services.SAP;
 public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate, ISapServiceLayerClient sap,
     SapDocumentRequestLog log, SapServiceLayerOptions options, SapPurchaseInvoiceReader reader,
     IBusinessPartnerService partners, NfeNumberReservationService emissionLock, TimeProvider clock,
-    ILogger<SapPurchaseInvoicePostService> logger, SapInvoiceDraftKeyLookup? draftKeyLookup = null)
+    ILogger<SapPurchaseInvoicePostService> logger, SapInvoiceDraftKeyLookup? draftKeyLookup = null,
+    SapRuralProducerNoteRule? ruralProducers = null)
     : IPurchaseInvoiceErpDocument
 {
     public const string BusyMessage = "Este documento está sendo lançado ou estornado no SAP. Aguarde e tente de novo.";
@@ -208,9 +209,15 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         }
     }
 
+    /// <summary>
+    /// Lança no SAP? O Terceiro de produtor rural na filial que emite contra-nota fica só no Siagro (fatia 4, spec §6.1).
+    /// A exclusão está aqui e não em <c>IsTrackedKind</c>: este é estático e a sincronização o usa para documentos que já
+    /// têm nota no SAP, que continuam acompanhados mesmo que o grupo do parceiro mude depois.
+    /// </summary>
     public async Task<bool> PostsOnConfirmAsync(PurchaseInvoice invoice) =>
         gate.IsSapB1 && PurchaseInvoiceSapTracking.IsTrackedKind(invoice)
-                     && await gate.IsThirdPartyEntryActiveAsync(invoice.BranchCode);
+                     && await gate.IsThirdPartyEntryActiveAsync(invoice.BranchCode)
+                     && !(ruralProducers is not null && await ruralProducers.StaysInSiagroAsync(invoice));
 
     public async Task EnsureCanPostAsync(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> lines,
         bool adoptOnly = false)

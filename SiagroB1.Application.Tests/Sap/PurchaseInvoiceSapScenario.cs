@@ -148,10 +148,10 @@ internal sealed class PurchaseInvoiceSapScenario
 
     /// <summary>O serviço do lançamento, com o leitor do banco do SAP (ou um de teste).</summary>
     public SapPurchaseInvoicePostService Service(SapPurchaseInvoiceReader? reader = null,
-        SiagroB1.Domain.Interfaces.IBusinessPartnerService? partners = null) =>
+        SiagroB1.Domain.Interfaces.IBusinessPartnerService? partners = null, SapRuralProducerNoteRule? rural = null) =>
         new(Counting, TaxTestServices.IssuanceGate(Db, Erp), Sap, Log, Options, reader ?? new SapPurchaseInvoiceReader(SapDb),
             partners ?? PurchaseNfeTestSeed.Partners(), Lock, Clock, NullLogger<SapPurchaseInvoicePostService>.Instance,
-            new SapInvoiceDraftKeyLookup(SapDb));
+            new SapInvoiceDraftKeyLookup(SapDb), rural);
 
     /// <summary>Confirmar pelo serviço de sempre, com a porta do ERP e a unidade de trabalho que conta as transações.</summary>
     public Task ConfirmAsync(IPurchaseInvoiceErpDocument? erp = null) =>

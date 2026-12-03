@@ -103,6 +103,8 @@ public static class ServiceCollectionExtensions
     public static IServiceCollection AddSapPurchaseInvoiceDocument(this IServiceCollection services)
     {
         services.AddScoped<Application.Services.SAP.SapPurchaseInvoiceReader>();
+        // Produtor rural na filial com contra-nota fica só no Siagro (fatia 4): o lançamento consulta a regra.
+        services.AddScoped<Application.Services.SAP.SapRuralProducerNoteRule>();
         services.AddScoped<Application.Services.PurchaseInvoices.IPurchaseInvoiceErpDocument,
             Application.Services.SAP.SapPurchaseInvoicePostService>();
         // A sincronização acompanha a nota lançada (cancelada no SAP, tentativa anterior); a rodada a chama se existir.

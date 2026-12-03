@@ -69,6 +69,20 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
         Assert.NotNull(scope.ServiceProvider.GetRequiredService<PurchaseInvoicesConfirmService>());
     }
 
+    /// <summary>Fatia 4: em SAPB1 o DI resolve a regra do produtor rural e a entrega à porta SAP.</summary>
+    [Fact]
+    public void Sapb1_resolves_the_rural_producer_rule_and_hands_it_to_the_posting()
+    {
+        using var provider = BuildProvider("SAPB1", s => s.AddSapServices().AddSapPurchaseInvoiceDocument());
+        using var scope = provider.CreateScope();
+
+        Assert.NotNull(scope.ServiceProvider.GetRequiredService<SapRuralProducerNoteRule>());
+        var posting = (SapPurchaseInvoicePostService)scope.ServiceProvider.GetRequiredService<IPurchaseInvoiceErpDocument>();
+        var field = typeof(SapPurchaseInvoicePostService).GetFields(System.Reflection.BindingFlags.Instance |
+            System.Reflection.BindingFlags.NonPublic).Single(f => f.FieldType == typeof(SapRuralProducerNoteRule));
+        Assert.NotNull(field.GetValue(posting));
+    }
+
     /// <summary>
     /// Estornar, Cancelar e Excluir (Task 8) recebem a porta pelo DI: em SAPB1 tomam a trava do documento antes de ler
     /// (prova de que a porta SAP chegou); no STANDALONE, nenhuma trava.
