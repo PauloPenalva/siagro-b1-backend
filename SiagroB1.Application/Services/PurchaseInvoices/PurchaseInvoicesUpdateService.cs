@@ -67,6 +67,13 @@ public class PurchaseInvoicesUpdateService(
         // O "antes" das dimensões do cabeçalho, capturado antes da cópia do corpo.
         var previousDims = AccountingAssignmentSnapshot.FromOriginal(n => db.Context.Entry(existing).OriginalValues[n]);
 
+        // Retenção do SAP (GAC-1226 fatia 4): editável só Pendente e ainda sem nota no SAP; depois disso volta ao gravado.
+        // Normaliza antes de qualquer cópia: o código inválido recusa sem tocar o documento.
+        var storedWithholding = (string?)db.Context.Entry(existing).OriginalValues[nameof(PurchaseInvoice.SapWithholdingCodes)];
+        var withholdingLocked = db.Context.Entry(existing).OriginalValues[nameof(PurchaseInvoice.SapDocEntry)] is not null
+            || existing.InvoiceStatus != InvoiceStatus.Pending;
+        var newWithholding = withholdingLocked ? storedWithholding : PurchaseInvoiceSapWithholding.Normalize(entity.SapWithholdingCodes);
+
         existing.InvoiceType = entity.InvoiceType;
         existing.IssuerType = entity.IssuerType;
         existing.TaxDocumentKind = existing.IssuerType == DocumentIssuerType.Own ? TaxDocumentKind.Nfe : entity.TaxDocumentKind;
@@ -150,6 +157,7 @@ public class PurchaseInvoicesUpdateService(
         PurchaseInvoiceNfeLock.RestoreIssuanceFields(entry);
         // A nota de entrada do SAP (GAC-1226 fatia 3) é do servidor: o corpo nunca a escreve.
         PurchaseInvoiceSapLock.RestoreSapFields(entry);
+        existing.SapWithholdingCodes = newWithholding;
         PurchaseInvoiceNfeLock.RestoreReturnHeader(entry);
         PurchaseInvoiceNfeLock.RestoreCounterNoteHeader(entry);
         PurchaseInvoiceNfeLock.EnsureHeaderEditable(entry);

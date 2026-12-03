@@ -9,4 +9,7 @@ public class SapIntegrationSettingsModel
     public bool InvoiceSyncEnabled { get; set; } = true;
     public int InvoiceSyncIntervalMinutes { get; set; } = 15;
     public DateTime? InvoiceSyncLastRunAt { get; set; }
+
+    /// <summary>Grupos de parceiro do SAP que são produtor rural, separados por vírgula ("112,113,114").</summary>
+    public string? RuralProducerGroupCodes { get; set; }
 }

@@ -14,7 +14,7 @@ public static class PurchaseInvoiceSapLock
     private static readonly string[] HeaderFields =
     [
         nameof(PurchaseInvoice.SapDraftEntry), nameof(PurchaseInvoice.SapDocEntry), nameof(PurchaseInvoice.SapDocNum),
-        nameof(PurchaseInvoice.SapPendingReason), nameof(PurchaseInvoice.SapPendingAt),
+        nameof(PurchaseInvoice.SapPendingReason), nameof(PurchaseInvoice.SapPendingAt), nameof(PurchaseInvoice.SapWithheldAmount),
     ];
 
     private static readonly string[] LineFields = [nameof(PurchaseInvoiceItem.SapTaxCode)];
@@ -30,7 +30,7 @@ public static class PurchaseInvoiceSapLock
     /// <summary>Linha nova (POST da linha): o código de imposto do SAP só é lido depois do lançamento, nunca vem do corpo.</summary>
     public static void ResetSapLineFields(PurchaseInvoiceItem item) => item.SapTaxCode = null;
 
-    /// <summary>PATCH/PUT: os cinco campos do cabeçalho voltam ao gravado.</summary>
+    /// <summary>PATCH/PUT: os campos do cabeçalho voltam ao gravado.</summary>
     public static void RestoreSapFields(EntityEntry<PurchaseInvoice> entry) => NfeLockRules.Restore(entry, HeaderFields);
 
     /// <summary>PATCH/PUT da linha: o código de imposto lido do SAP volta ao gravado.</summary>
@@ -71,5 +71,6 @@ public static class PurchaseInvoiceSapLock
         invoice.SapDocNum = null;
         invoice.SapPendingReason = null;
         invoice.SapPendingAt = null;
+        invoice.SapWithheldAmount = null;
     }
 }

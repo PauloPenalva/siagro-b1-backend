@@ -681,6 +681,7 @@ public static class ODataConfigurations
         var sapIntegrationSettingsSave = modelBuilder.Action("SapIntegrationSettingsSave");
         sapIntegrationSettingsSave.Parameter<bool>("InvoiceSyncEnabled");
         sapIntegrationSettingsSave.Parameter<int>("InvoiceSyncIntervalMinutes");
+        sapIntegrationSettingsSave.Parameter<string>("RuralProducerGroupCodes").Optional();
         sapIntegrationSettingsSave.Returns<SapIntegrationSettingsModel>();
 
         // "Sincronizar agora": roda a sincronização da empresa corrente sem esperar o intervalo e devolve a

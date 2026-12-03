@@ -29,4 +29,8 @@ public class SapIntegrationSettings
     /// <c>SalesInvoice.SapCancelDetectedAt</c>). Só o serviço grava.
     /// </summary>
     public DateTime? InvoiceSyncLastRunAt { get; set; }
+
+    /// <summary>Grupos de parceiro do SAP (OCRG.GroupCode) que são produtor rural, separados por vírgula ("112,113,114").</summary>
+    [Column(TypeName = "VARCHAR(200)")]
+    public string? RuralProducerGroupCodes { get; set; }
 }

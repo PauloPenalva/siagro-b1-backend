@@ -104,5 +104,8 @@ namespace SiagroB1.Domain.Entities
         /// <summary>Depósito do SAP usado nas linhas da nota de venda desta filial (GAC-1226 parte B).</summary>
         [Column(TypeName = "VARCHAR(8)")]
         public string? SapWarehouseCode { get; set; }
+
+        /// <summary>Emite contra-nota de produtor (só SAPB1, GAC-1226 fatia 4). Padrão false.</summary>
+        public bool IssuesProducerCounterNote { get; set; }
     }
 }

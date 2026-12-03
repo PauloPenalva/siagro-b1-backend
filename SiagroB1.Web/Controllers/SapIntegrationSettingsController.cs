@@ -60,6 +60,8 @@ public class SapIntegrationSettingsController(
             {
                 InvoiceSyncEnabled = Convert.ToBoolean(enabled),
                 InvoiceSyncIntervalMinutes = Convert.ToInt32(interval),
+                // Opcional: ausente ou nulo mantém o gravado.
+                RuralProducerGroupCodes = parameters.TryGetValue("RuralProducerGroupCodes", out var groups) ? groups as string : null,
             }));
         }
         catch (DefaultException e)

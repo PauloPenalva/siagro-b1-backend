@@ -210,6 +210,9 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<bool>("IssuesNfe")
                         .HasColumnType("bit");
 
+                    b.Property<bool>("IssuesProducerCounterNote")
+                        .HasColumnType("bit");
+
                     b.Property<string>("LegalName")
                         .HasColumnType("VARCHAR(60)");
 
@@ -5891,6 +5894,12 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<string>("SapPendingReason")
                         .HasColumnType("VARCHAR(500)");
 
+                    b.Property<decimal?>("SapWithheldAmount")
+                        .HasColumnType("DECIMAL(18,2)");
+
+                    b.Property<string>("SapWithholdingCodes")
+                        .HasColumnType("VARCHAR(100)");
+
                     b.Property<DateTime?>("SupplierNfeCheckedAt")
                         .HasColumnType("datetime2");
 
@@ -8392,6 +8401,9 @@ namespace SiagroB1.Migrations.AppContext
 
                     b.Property<DateTime?>("InvoiceSyncLastRunAt")
                         .HasColumnType("datetime2");
+
+                    b.Property<string>("RuralProducerGroupCodes")
+                        .HasColumnType("VARCHAR(200)");
 
                     b.HasKey("Key");
 
