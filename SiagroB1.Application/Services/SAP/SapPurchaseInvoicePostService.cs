@@ -186,7 +186,8 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
 
     /// <summary>Os textos do Terceiro ("confirme de novo") no ciclo.</summary>
     private static readonly SapPurchaseInvoiceCycleTexts CycleTexts = new(UnconfirmedMessage, NoDraftMessage,
-        CreateUnconfirmedMessage, SaveFailedMessage, CancelledNoteMessage, DraftDeleteRefusedMessage, AdoptOnlyNoLiveNoteMessage);
+        CreateUnconfirmedMessage, SaveFailedMessage, CancelledNoteMessage, DraftDeleteRefusedMessage, AdoptOnlyNoLiveNoteMessage,
+        CancelUnconfirmedMessage);
 
     /// <summary>Os textos do Excluir/Cancelar do documento Pendente do Terceiro.</summary>
     private static readonly SapPurchaseInvoiceCycleLeftoverTexts LeftoverTexts = new(LiveNoteOnDeleteMessage,
@@ -272,7 +273,7 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         var branch = await _cycle.BranchAsync(invoice.BranchCode);
         var vehicleState = await _cycle.VehicleStateAsync(invoice.TruckCode);
         var freeOfCharge = await _cycle.FreeOfChargeAsync(ordered);
-        var target = TargetOf(invoice);
+        var target = _cycle.TargetOf(invoice);
 
         // A tentativa anterior (resultado incerto ou gravação do Siagro que falhou) decide antes de criar outro esboço.
         var previous = await ProbePreviousAttemptAsync(invoice);
@@ -338,10 +339,6 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
     }
 
     // ---------- tentativa anterior (resultado incerto) ----------
-
-    private static SapDraftTarget TargetOf(PurchaseInvoice invoice) =>
-        new(invoice.Key, invoice.CardCode, SapMarketingDocument.PurchaseInvoice, NoDraftMessage, UnconfirmedMessage,
-            BusinessErrorOnly: true);
 
     /// <summary>
     /// O que a tentativa anterior deixou no SAP (<see cref="SapPurchaseInvoiceDocumentCycle.ProbePreviousAttemptAsync"/>):

@@ -113,6 +113,11 @@ public static class ServiceCollectionExtensions
         services.AddScoped<Application.Services.SAP.SapPurchaseInvoiceSyncService>();
         // Fatia 4: o retorno da NF-e da contra-nota emitida pelo SAP (ramo C da sincronização e "Atualizar situação").
         services.AddScoped<Application.Services.SAP.SapCounterNoteStatusApplier>();
+        // Fatia 4: "Emitir NF-e" da contra-nota cria a nota de entrada no SAP (o add-on transmite). Sobrepõe o emissor
+        // Sefaz, que AddApplicationServices registra com TryAdd (só vale no STANDALONE).
+        services.AddScoped<Application.Services.SAP.SapCounterNoteIssueService>();
+        services.AddScoped<IPurchaseInvoiceNfeIssuer>(sp =>
+            sp.GetRequiredService<Application.Services.SAP.SapCounterNoteIssueService>());
         return services;
     }
 
@@ -610,8 +615,9 @@ public static class ServiceCollectionExtensions
         services.AddScoped<PurchaseInvoicesNfeReturnableItemsService>();
         services.AddScoped<PurchaseInvoiceNfeResultHandler>();
         services.AddScoped<PurchaseInvoicesNfeIssueService>();
-        // "Emitir NF-e" da contra-nota: Sefaz nos dois modos até a Task 9 sobrepor em SAPB1 (GAC-1226 fatia 4).
-        services.AddScoped<IPurchaseInvoiceNfeIssuer, SefazPurchaseInvoiceNfeIssuer>();
+        // "Emitir NF-e" da contra-nota: Sefaz no STANDALONE. TryAdd: em SAPB1 AddSapPurchaseInvoiceDocument (chamado antes)
+        // já registrou a emissão pelo SAP (GAC-1226 fatia 4).
+        services.TryAddScoped<IPurchaseInvoiceNfeIssuer, SefazPurchaseInvoiceNfeIssuer>();
         services.AddScoped<PurchaseInvoicesNfeConsultService>();
         services.AddScoped<PurchaseInvoicesNfeXmlDownloadService>();
         services.AddScoped<PurchaseInvoicesNfeCompleteConfirmationService>();

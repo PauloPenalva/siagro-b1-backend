@@ -109,11 +109,14 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
         }
     }
 
-    /// <summary>Fatia 4 (Task 8): a porta de emissão da contra-nota resolve nos dois modos (Sefaz por ora; a Task 9 sobrepõe em SAPB1).</summary>
+    /// <summary>
+    /// Fatia 4 (Tasks 8 e 9): a porta de emissão da contra-nota é do modo — Sefaz no STANDALONE; em SAPB1 a emissão pelo
+    /// SAP, que recebe o retorno da NF-e (leitura logo depois de emitir) pelo DI.
+    /// </summary>
     [Theory]
-    [InlineData("STANDALONE")]
-    [InlineData("SAPB1")]
-    public void Nfe_issuer_port_resolves_in_both_modes(string erp)
+    [InlineData("STANDALONE", typeof(SefazPurchaseInvoiceNfeIssuer))]
+    [InlineData("SAPB1", typeof(SapCounterNoteIssueService))]
+    public void Nfe_issuer_port_resolves_the_issuer_of_the_mode(string erp, Type expected)
     {
         using var provider = BuildProvider(erp, s =>
         {
@@ -122,7 +125,15 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
         });
         using var scope = provider.CreateScope();
 
-        Assert.IsType<SefazPurchaseInvoiceNfeIssuer>(scope.ServiceProvider.GetRequiredService<IPurchaseInvoiceNfeIssuer>());
+        var issuer = scope.ServiceProvider.GetRequiredService<IPurchaseInvoiceNfeIssuer>();
+        Assert.IsType(expected, issuer);
+        if (issuer is SapCounterNoteIssueService sap)
+        {
+            Assert.Same(sap, scope.ServiceProvider.GetRequiredService<SapCounterNoteIssueService>());
+            var applier = typeof(SapCounterNoteIssueService).GetFields(System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic).Single(f => f.FieldType == typeof(SapCounterNoteStatusApplier));
+            Assert.NotNull(applier.GetValue(sap));
+        }
     }
 
     private static object? Collaborator(PurchaseInvoicesCounterNoteCreateService service, Type type) =>

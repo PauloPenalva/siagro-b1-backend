@@ -15,7 +15,7 @@ namespace SiagroB1.Application.Services.SAP;
 
 /// <summary>Textos que mudam entre o Terceiro ("confirme de novo") e a contra-nota ("emita de novo").</summary>
 internal sealed record SapPurchaseInvoiceCycleTexts(string Unconfirmed, string NoDraft, string CreateUnconfirmed,
-    string SaveFailed, string CancelledNote, string DraftDeleteRefused, string AdoptOnlyNoLiveNote);
+    string SaveFailed, string CancelledNote, string DraftDeleteRefused, string AdoptOnlyNoLiveNote, string CancelUnconfirmed);
 
 /// <summary>
 /// Textos do Excluir/Cancelar do documento Pendente (<see cref="SapPurchaseInvoiceDocumentCycle.ClearLeftoverAsync"/>):
@@ -86,7 +86,8 @@ internal sealed class SapPurchaseInvoiceDocumentCycle(IUnitOfWork db, ISapServic
 
     private sealed record Cancelled(Guid RequestKey, int DocEntry, int? DocNum);
 
-    private SapDraftTarget TargetOf(PurchaseInvoice invoice) =>
+    /// <summary>O documento visto pelo núcleo da efetivação, com os textos de quem usa o ciclo.</summary>
+    internal SapDraftTarget TargetOf(PurchaseInvoice invoice) =>
         new(invoice.Key, invoice.CardCode, SapMarketingDocument.PurchaseInvoice, texts.NoDraft, texts.Unconfirmed,
             BusinessErrorOnly: true);
 
@@ -578,7 +579,7 @@ internal sealed class SapPurchaseInvoiceDocumentCycle(IUnitOfWork db, ISapServic
     /// (<see cref="SapDocumentRequestLog.LastOpenCreateAsync"/>, a mesma que a sonda do Confirmar lê): Succeeded, ele
     /// ENCERRA o ciclo e o próximo Confirmar nunca sonda a nota cancelada. Recusa do SAP (título pago, período fechado):
     /// Failed com a mensagem do SAP, relança. Sem resposta: relê OPCH — cancelada (<c>'Y'</c>) vale como sucesso; viva ou
-    /// ilegível → Unknown e <see cref="SapPurchaseInvoicePostService.CancelUnconfirmedMessage"/>. A resposta "-5002 já
+    /// ilegível → Unknown e <see cref="SapPurchaseInvoiceCycleTexts.CancelUnconfirmed"/>. A resposta "-5002 já
     /// cancelada" o cliente da Service Layer só aceita depois de reler <c>Cancelled = tYES</c>; aqui ela chega como sucesso
     /// (a próxima tentativa depois de uma gravação do Siagro que falhou cai nela).
     /// </summary>
@@ -614,8 +615,8 @@ internal sealed class SapPurchaseInvoiceDocumentCycle(IUnitOfWork db, ISapServic
             {
                 // BR-C1b: a faixa mostra só a mensagem de negócio; a exceção foi para o log acima.
                 await _core.CloseQuietlyAsync(requestKey, SapRequestStatus.Unknown, docEntry: docEntry,
-                    error: SapPurchaseInvoicePostService.CancelUnconfirmedMessage);
-                throw new DefaultException(SapPurchaseInvoicePostService.CancelUnconfirmedMessage);
+                    error: texts.CancelUnconfirmed);
+                throw new DefaultException(texts.CancelUnconfirmed);
             }
         }
 
