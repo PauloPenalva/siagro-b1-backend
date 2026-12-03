@@ -236,4 +236,28 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[PURCHASE_INVOICES]", sql);
         Assert.Contains("[SapDocEntry] = @", sql);
     }
+
+    [Fact]
+    public void Counter_note_queries_translate_to_sql_server()
+    {
+        using var sap = SqlServer();
+
+        var group = SapPurchaseInvoiceReader.PartnerGroupQuery(sap, "F008055").ToQueryString();
+        var withholding = SapPurchaseInvoiceReader.WithholdingQuery(sap, 139139).ToQueryString();
+        var last = SapPurchaseInvoiceReader.LastCounterNoteQuery(sap, "F008055", [44, 52]).ToQueryString();
+        var active = SapPurchaseInvoiceReader.ActiveWithholdingCodesQuery(sap, ["E008", "E009"]).ToQueryString();
+        var groups = SapIssuanceLookupService.SupplierGroupsQuery(sap).ToQueryString();
+        var codes = SapIssuanceLookupService.WithholdingCodesQuery(sap).ToQueryString();
+
+        Assert.Contains("[OCRD]", group);
+        Assert.Contains("[GroupCode]", group);
+        Assert.Contains("[PCH5]", withholding);
+        Assert.Contains("[WTAmnt]", withholding);
+        Assert.Contains("[OPCH]", last);
+        Assert.Contains("[SeqCode]", last);
+        Assert.Contains("[CANCELED]", last);
+        Assert.Contains("[OWHT]", active);
+        Assert.Contains("[OCRG]", groups);
+        Assert.Contains("[OWHT]", codes);
+    }
 }

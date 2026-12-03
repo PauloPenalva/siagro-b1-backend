@@ -76,4 +76,37 @@ public class SapIssuanceLookupServiceTests
 
         Assert.Equal(["1", "44", "50"], result.Select(s => s.Code));
     }
+
+    [Fact]
+    public async Task Supplier_groups_keep_only_supplier_type_ordered_by_code()
+    {
+        var sap = SapLookupTestContext.Create();
+        sap.SapPartnerGroups.AddRange(
+            new SapPartnerGroup { GroupCode = 112, GroupName = "PRODUTOR RURAL", GroupType = "S" },
+            new SapPartnerGroup { GroupCode = 101, GroupName = "FORNECEDOR", GroupType = "S" },
+            new SapPartnerGroup { GroupCode = 100, GroupName = "CLIENTE", GroupType = "C" });
+        await sap.SaveChangesAsync();
+
+        var result = await new SapIssuanceLookupService(sap).SupplierGroupsAsync();
+
+        Assert.Equal(["101", "112"], result.Select(g => g.Code));
+        Assert.Equal("PRODUTOR RURAL", result[1].Name);
+    }
+
+    [Fact]
+    public async Task Withholding_codes_keep_only_active_ones_with_the_rate()
+    {
+        var sap = SapLookupTestContext.Create();
+        sap.SapWithholdingTaxCodes.AddRange(
+            new SapWithholdingTaxCode { WTCode = "E009", WTName = "SENAR", Rate = 0.2m, Inactive = "N" },
+            new SapWithholdingTaxCode { WTCode = "E008", WTName = "FUNRURAL", Rate = 1.32m, Inactive = null },
+            new SapWithholdingTaxCode { WTCode = "E026", WTName = "VELHO", Rate = 1m, Inactive = "Y" });
+        await sap.SaveChangesAsync();
+
+        var result = await new SapIssuanceLookupService(sap).WithholdingCodesAsync();
+
+        Assert.Equal(["E008", "E009"], result.Select(w => w.Code));
+        Assert.Equal(1.32m, result[0].Rate);
+        Assert.Equal("FUNRURAL", result[0].Name);
+    }
 }

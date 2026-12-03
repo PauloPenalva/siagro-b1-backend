@@ -7,11 +7,15 @@ namespace SiagroB1.Application.Services.SAP;
 /// <param name="CardCode">Fornecedor da nota (a adoção confere com o do documento).</param>
 /// <param name="AccessKey">Chave de acesso (OPCH.U_ChaveAcesso), quando a nota tem uma.</param>
 public sealed record SapPurchaseInvoiceRef(int DocEntry, int DocNum, string? Canceled, DateTime? UpdateDate,
-    decimal? DocTotal, int? DraftKey, int? Serial, string? SeriesStr, string? CardCode = null, string? AccessKey = null)
+    decimal? DocTotal, int? DraftKey, int? Serial, string? SeriesStr, string? CardCode = null, string? AccessKey = null,
+    decimal? WithheldTotal = null)
 {
     /// <summary>Não cancelada. 'Y' é a nota cancelada; 'C' é a linha de estorno, que nunca é "a nota".</summary>
     public bool IsLive => Canceled is null or "N";
 }
+
+/// <summary>Retenções lidas da PCH5: códigos (ordem alfabética) e soma de WTAmnt.</summary>
+public sealed record SapWithholdingRead(IReadOnlyList<string> Codes, decimal Amount);
 
 /// <summary>Linha da nota de entrada do SAP (PCH1) com o que a adoção confere contra o documento.</summary>
 public sealed record SapPurchaseLineAmount(int LineNum, string? ItemCode, decimal? Quantity, decimal? LineTotal);
@@ -113,6 +117,37 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
         return result;
     }
 
+    /// <summary>Grupo do parceiro (OCRD.GroupCode); parceiro inexistente ou sem grupo = nulo.</summary>
+    public virtual async Task<short?> PartnerGroupAsync(string cardCode, CancellationToken ct = default) =>
+        await PartnerGroupQuery(sap, cardCode).FirstOrDefaultAsync(ct);
+
+    /// <summary>Retenções (PCH5) da nota: códigos em ordem alfabética e soma de WTAmnt. Sem linhas: ([], 0).</summary>
+    public virtual async Task<SapWithholdingRead> ReadWithholdingAsync(int docEntry, CancellationToken ct = default) =>
+        ToRead(await WithholdingQuery(sap, docEntry).ToListAsync(ct));
+
+    /// <summary>
+    /// Última contra-nota VIVA (CANCELED = 'N') do CardCode numa das sequências: maior DocDate e depois DocEntry; os códigos
+    /// da PCH5 dela. Sem contra-nota = nulo; contra-nota sem PCH5 = ([], 0).
+    /// </summary>
+    public virtual async Task<SapWithholdingRead?> LastCounterNoteWithholdingAsync(string cardCode,
+        IReadOnlyCollection<int> sequenceCodes, CancellationToken ct = default)
+    {
+        if (sequenceCodes.Count == 0)
+            return null;
+
+        var docEntry = await LastCounterNoteQuery(sap, cardCode, sequenceCodes.Distinct().ToList()).FirstOrDefaultAsync(ct);
+        return docEntry is null ? null : await ReadWithholdingAsync(docEntry.Value, ct);
+    }
+
+    /// <summary>Códigos ativos (Inactive diferente de 'Y') do OWHT entre os pedidos.</summary>
+    public virtual async Task<IReadOnlySet<string>> ActiveWithholdingCodesAsync(IReadOnlyCollection<string> codes,
+        CancellationToken ct = default)
+    {
+        if (codes.Count == 0)
+            return new HashSet<string>();
+        return (await ActiveWithholdingCodesQuery(sap, codes.Distinct().ToList()).ToListAsync(ct)).ToHashSet();
+    }
+
     // ---------- consultas (estáticas para o teste de tradução) ----------
 
     internal static IQueryable<SapPurchaseInvoiceRef> SupplierNoteQuery(SapErpDbContext sap, string cardCode, int number) =>
@@ -158,6 +193,34 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
             .Where(i => itemCodes.Contains(i.ItemCode))
             .Select(i => new UomRow(i.ItemCode, i.InventoryUom));
 
+    internal static IQueryable<short?> PartnerGroupQuery(SapErpDbContext sap, string cardCode) =>
+        sap.BusinessPartners.AsNoTracking().Where(p => p.CardCode == cardCode).Select(p => p.GroupCode);
+
+    internal static IQueryable<WithholdingRow> WithholdingQuery(SapErpDbContext sap, int docEntry) =>
+        sap.SapPurchaseInvoiceWithholdings.AsNoTracking()
+            .Where(w => w.AbsEntry == docEntry)
+            .Select(w => new WithholdingRow(w.WTCode, w.WTAmnt));
+
+    /// <summary>DocEntry da última contra-nota viva (exclui 'Y' cancelada e 'C' estorno).</summary>
+    internal static IQueryable<int?> LastCounterNoteQuery(SapErpDbContext sap, string cardCode,
+        IReadOnlyCollection<int> sequenceCodes) =>
+        sap.SapPurchaseInvoices.AsNoTracking()
+            .Where(i => i.CardCode == cardCode && i.Canceled == "N" && i.SequenceCode != null
+                        && sequenceCodes.Contains(i.SequenceCode.Value))
+            .OrderByDescending(i => i.DocDate).ThenByDescending(i => i.DocEntry)
+            .Select(i => (int?)i.DocEntry);
+
+    internal static IQueryable<string> ActiveWithholdingCodesQuery(SapErpDbContext sap, IReadOnlyCollection<string> codes) =>
+        sap.SapWithholdingTaxCodes.AsNoTracking()
+            .Where(w => codes.Contains(w.WTCode) && (w.Inactive == null || w.Inactive != "Y"))
+            .Select(w => w.WTCode);
+
+    internal sealed record WithholdingRow(string WTCode, decimal? WTAmnt);
+
+    private static SapWithholdingRead ToRead(IReadOnlyList<WithholdingRow> rows) =>
+        new(rows.Select(r => r.WTCode.Trim()).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList(),
+            rows.Sum(r => r.WTAmnt ?? 0m));
+
     internal sealed record LineRow(int LineNum, string? ItemCode, string? TaxCode, string? CfopCode, string? CstCode,
         string? CstPis, string? CstCofins, decimal? Quantity, decimal? LineTotal);
 
@@ -168,7 +231,7 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
 
     private static IQueryable<SapPurchaseInvoiceRef> ToRef(IQueryable<SiagroB1.Domain.Entities.SAP.SapPurchaseInvoice> query) =>
         query.Select(i => new SapPurchaseInvoiceRef(i.DocEntry, i.DocNum, i.Canceled, i.UpdateDate, i.DocTotal, i.DraftKey,
-            i.Serial, i.SeriesStr, i.CardCode, i.AccessKey));
+            i.Serial, i.SeriesStr, i.CardCode, i.AccessKey, i.WithheldTotal));
 
     private static SapTaxAmount Sum(IReadOnlyList<TaxRow> taxes, string typeName)
     {

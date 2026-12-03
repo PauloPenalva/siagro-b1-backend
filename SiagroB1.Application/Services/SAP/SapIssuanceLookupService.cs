@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using SiagroB1.Domain.Dtos.Sap;
+using SiagroB1.Domain.Entities.SAP;
 using SiagroB1.Infra.Context;
 
 namespace SiagroB1.Application.Services.SAP;
@@ -29,6 +30,27 @@ public class SapIssuanceLookupService(SapErpDbContext sap)
 
         return rows.Select(s => new SapOptionDto { Code = s.SeqCode.ToString(), Name = s.SeqName ?? string.Empty }).ToList();
     }
+
+    /// <summary>Grupos de fornecedor do SAP (OCRG.GroupType = 'S'), por código.</summary>
+    public async Task<IReadOnlyList<SapOptionDto>> SupplierGroupsAsync()
+    {
+        var rows = await SupplierGroupsQuery(sap).ToListAsync();
+        return rows.Select(g => new SapOptionDto { Code = g.GroupCode.ToString(), Name = g.GroupName }).ToList();
+    }
+
+    /// <summary>Códigos de retenção ativos do SAP (OWHT) com a alíquota, por código.</summary>
+    public async Task<IReadOnlyList<SapWithholdingOptionDto>> WithholdingCodesAsync()
+    {
+        var rows = await WithholdingCodesQuery(sap).ToListAsync();
+        return rows.Select(w => new SapWithholdingOptionDto { Code = w.WTCode, Name = w.WTName ?? string.Empty, Rate = w.Rate ?? 0m })
+            .ToList();
+    }
+
+    internal static IQueryable<SapPartnerGroup> SupplierGroupsQuery(SapErpDbContext sap) =>
+        sap.SapPartnerGroups.AsNoTracking().Where(g => g.GroupType == "S").OrderBy(g => g.GroupCode);
+
+    internal static IQueryable<SapWithholdingTaxCode> WithholdingCodesQuery(SapErpDbContext sap) =>
+        sap.SapWithholdingTaxCodes.AsNoTracking().Where(w => w.Inactive == null || w.Inactive != "Y").OrderBy(w => w.WTCode);
 
     /// <summary>Depósitos ativos da filial; o código da filial é o BPLId do SAP em texto (não numérico = lista vazia).</summary>
     public async Task<IReadOnlyList<SapOptionDto>> WarehousesAsync(string branchCode)

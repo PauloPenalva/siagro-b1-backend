@@ -2167,6 +2167,9 @@ public static class ODataConfigurations
         modelBuilder.ComplexType<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
         // Condições de pagamento para o complemento fiscal, nos dois modos (local ou OCTG do SAP).
         modelBuilder.Function("PaymentConditionOptions").ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
+        modelBuilder.ComplexType<SiagroB1.Domain.Dtos.Sap.SapWithholdingOptionDto>();
+        modelBuilder.Function("SapSupplierGroups").ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
+        modelBuilder.Function("SapWithholdingCodes").ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapWithholdingOptionDto>();
         modelBuilder.Function("SapNfSequences").ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
         var sapNfSequencesOfBranch = modelBuilder.Function("SapNfSequencesOfBranch");
         sapNfSequencesOfBranch.Parameter<string>("BranchCode");

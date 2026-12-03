@@ -56,6 +56,15 @@ namespace SiagroB1.Infra.Context
         /// <summary>Imposto por linha da A/P Invoice (PCH4), somente leitura.</summary>
         public DbSet<SapPurchaseInvoiceLineTax> SapPurchaseInvoiceLineTaxes { get; set; }
 
+        /// <summary>Grupos de parceiros (OCRG), somente leitura.</summary>
+        public DbSet<SapPartnerGroup> SapPartnerGroups { get; set; }
+
+        /// <summary>Códigos de retenção de imposto (OWHT), somente leitura.</summary>
+        public DbSet<SapWithholdingTaxCode> SapWithholdingTaxCodes { get; set; }
+
+        /// <summary>Retenções da A/P Invoice (PCH5), somente leitura.</summary>
+        public DbSet<SapPurchaseInvoiceWithholding> SapPurchaseInvoiceWithholdings { get; set; }
+
         /// <summary>Tipos de imposto (OSTT), somente leitura.</summary>
         public DbSet<SapSalesTaxType> SapSalesTaxTypes { get; set; }
 
@@ -102,6 +111,9 @@ namespace SiagroB1.Infra.Context
 
             modelBuilder.Entity<SapPurchaseInvoiceLineTax>()
                 .HasKey(t => new { t.DocEntry, t.LineNum, t.StaType });
+
+            modelBuilder.Entity<SapPurchaseInvoiceWithholding>()
+                .HasKey(w => new { w.AbsEntry, w.LineNum });
 
             modelBuilder.Entity<SapInvoiceTransport>()
                 .HasOne(t => t.Invoice)
