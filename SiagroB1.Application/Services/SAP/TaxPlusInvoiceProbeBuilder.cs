@@ -7,7 +7,7 @@ namespace SiagroB1.Application.Services.SAP;
 
 /// <summary>
 /// Monta, para cada nota do SAP, os dados que o <see cref="TaxPlusBatchResolver"/> usa para confirmar a entidade
-/// emissora: cliente e número (OINV; ORIN para a nota de crédito da devolução) e CNPJ da filial (<c>Branch.Code</c> é o
+/// emissora: cliente e número (OINV; ORIN para a nota de crédito da devolução; OPCH para a contra-nota) e CNPJ da filial (<c>Branch.Code</c> é o
 /// <c>BPLId</c> em texto). A chave de acesso fica vazia: quem a conhece a preenche com <c>with</c>.
 /// </summary>
 public class TaxPlusInvoiceProbeBuilder(SapErpDbContext sap, AppDbContext app)
@@ -28,15 +28,7 @@ public class TaxPlusInvoiceProbeBuilder(SapErpDbContext sap, AppDbContext app)
         if (invoices.Count == 0) return result;
 
         var docEntries = invoices.Select(i => i.DocEntry).Distinct().ToList();
-        var rows = (document == SapMarketingDocument.CreditMemo
-                ? await sap.SapCreditMemos.AsNoTracking()
-                    .Where(i => docEntries.Contains(i.DocEntry))
-                    .Select(i => new ProbeRow(i.DocEntry, i.CardCode, i.Serial))
-                    .ToListAsync(ct)
-                : await sap.SapInvoices.AsNoTracking()
-                    .Where(i => docEntries.Contains(i.DocEntry))
-                    .Select(i => new ProbeRow(i.DocEntry, i.CardCode, i.Serial))
-                    .ToListAsync(ct))
+        var rows = (await BuildRowsQuery(sap, document, docEntries).ToListAsync(ct))
             .ToDictionary(r => r.DocEntry);
 
         var codes = invoices.Where(i => i.BranchId.HasValue).Select(i => i.BranchId!.Value.ToString()).Distinct().ToList();
@@ -58,7 +50,19 @@ public class TaxPlusInvoiceProbeBuilder(SapErpDbContext sap, AppDbContext app)
         return result;
     }
 
-    private sealed record ProbeRow(int DocEntry, string? CardCode, int? Serial);
+    /// <summary>Consulta dos dados da sonda na tabela do tipo pedido (OINV, ORIN ou OPCH).</summary>
+    internal static IQueryable<ProbeRow> BuildRowsQuery(SapErpDbContext sap, SapMarketingDocument document,
+        List<int> docEntries) => document switch
+    {
+        SapMarketingDocument.CreditMemo => sap.SapCreditMemos.AsNoTracking()
+            .Where(i => docEntries.Contains(i.DocEntry)).Select(i => new ProbeRow(i.DocEntry, i.CardCode, i.Serial)),
+        SapMarketingDocument.PurchaseInvoice => sap.SapPurchaseInvoices.AsNoTracking()
+            .Where(i => docEntries.Contains(i.DocEntry)).Select(i => new ProbeRow(i.DocEntry, i.CardCode, i.Serial)),
+        _ => sap.SapInvoices.AsNoTracking()
+            .Where(i => docEntries.Contains(i.DocEntry)).Select(i => new ProbeRow(i.DocEntry, i.CardCode, i.Serial)),
+    };
+
+    internal sealed record ProbeRow(int DocEntry, string? CardCode, int? Serial);
 
     /// <summary>
     /// Sonda da nota de um documento de saída do Siagro (XML/DANFE e cancelamento): a filial é o <c>BranchCode</c> do

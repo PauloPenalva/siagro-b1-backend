@@ -684,4 +684,17 @@ public class InvOneFiscalDocumentSourceTests
         Assert.Contains("[SettingCompany]", companies);
         Assert.DoesNotContain("CompanyName", companies);
     }
+
+    [Fact]
+    public async Task Purchase_invoices_are_unknown_to_the_invone_and_null_sources()
+    {
+        using var db = CreateDb();
+        ISapFiscalDocumentSource invOne = new InvOneFiscalDocumentSource(db);
+        ISapFiscalDocumentSource none = new NullSapFiscalDocumentSource();
+
+        Assert.False(invOne.KnowsPurchaseInvoices);
+        Assert.False(none.KnowsPurchaseInvoices);
+        Assert.Empty(await invOne.GetForPurchaseInvoicesAsync([new SapInvoiceRef(1, 7)]));
+        Assert.Empty(await none.GetForPurchaseInvoicesAsync([new SapInvoiceRef(1, 7)]));
+    }
 }

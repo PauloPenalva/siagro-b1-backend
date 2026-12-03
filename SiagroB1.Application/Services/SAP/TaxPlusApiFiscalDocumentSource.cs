@@ -52,6 +52,21 @@ public class TaxPlusApiFiscalDocumentSource(ITaxPlusApiClient api, TaxPlusBatchR
         return result;
     }
 
+    /// <summary>
+    /// Notas de entrada próprias (OPCH, contra-nota do produtor, GAC-1226 fatia 4): lote de tipo 18
+    /// (<c>&lt;entidade&gt;18&lt;DocEntry&gt;</c>), confirmado com fornecedor e número do OPCH. Mesmas regras da nota de crédito.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<int, SapFiscalDocumentInfo>> GetForPurchaseInvoicesAsync(
+        IReadOnlyCollection<SapInvoiceRef> purchaseInvoices, CancellationToken ct = default)
+    {
+        var result = new Dictionary<int, SapFiscalDocumentInfo>();
+        await foreach (var (docEntry, resolved) in ResolveAllAsync(purchaseInvoices, ct, SapMarketingDocument.PurchaseInvoice))
+            result[docEntry] = Map(resolved.Document);
+        return result;
+    }
+
+    public bool KnowsPurchaseInvoices => true;
+
     public async Task<IReadOnlyDictionary<int, string>> GetInvoicePurposesAsync(
         IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default)
     {

@@ -193,10 +193,9 @@ public class SapMarketingDocumentKindTests
     }
 
     [Fact]
-    public void Purchase_invoice_does_not_go_through_tax_plus()
+    public void Purchase_invoice_goes_through_tax_plus_as_type_18()
     {
-        Assert.Throws<NotSupportedException>(() =>
-            SapMarketingDocumentInfo.TaxPlusDocType(SapMarketingDocument.PurchaseInvoice));
+        Assert.Equal(18, SapMarketingDocumentInfo.TaxPlusDocType(SapMarketingDocument.PurchaseInvoice));
         Assert.Equal(13, SapMarketingDocumentInfo.TaxPlusDocType(SapMarketingDocument.Invoice));
         Assert.Equal(14, SapMarketingDocumentInfo.TaxPlusDocType(SapMarketingDocument.CreditMemo));
     }
