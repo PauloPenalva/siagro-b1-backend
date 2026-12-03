@@ -660,6 +660,86 @@ public sealed class SapCounterNoteSyncTests
     }
 
     /// <summary>
+    /// Revisão final (minor 3): a OPCH cancelada com a NF-e em processamento (ou rejeitada) no Siagro, mas autorizada — ou
+    /// já cancelada — no add-on, nunca volta a Pendente esquecendo a NF-e: grava a autorização (chave e protocolo) e segue o
+    /// cancelamento.
+    /// </summary>
+    [Theory]
+    [InlineData(NfeStatus.Processing, false)]
+    [InlineData(NfeStatus.Rejected, true)]
+    public async Task Sap_note_cancelled_with_the_nfe_authorized_in_the_addon_records_it_and_follows_the_cancellation(
+        NfeStatus nfe, bool cancelledInAddon)
+    {
+        var h = await SeedAsync(nfe);
+        h.B.Lock.NonReentrant = true;
+        h.CancelInSap(new DateTime(2026, 12, 1, 8, 15, 0));
+        h.Answer(cancelledInAddon ? CancelledInAddon() : Authorized());
+
+        await h.SyncAsync();
+
+        var saved = await h.NoteAsync();
+        Assert.Equal((NfeStatus.Cancelled, InvoiceStatus.Cancelled), (saved.NfeStatus, saved.InvoiceStatus));
+        Assert.Equal((AccessKey, Protocol), (saved.ChaveNFe, saved.NfeProtocol));
+        Assert.Equal(AuthorizedOn, saved.NfeAuthorizedAt);
+        Assert.Equal((int?)NoteDocEntry, saved.SapDocEntry);
+        Assert.Equal(SapInvoiceSyncService.CancelledInSapReason, saved.NfeCancellationReason);
+        Assert.Equal(0, h.B.Lock.ReentrantRefusals);
+    }
+
+    /// <summary>Minor 3: o cancelamento recusado (título baixado) deixa a autorização gravada, com o motivo como aviso.</summary>
+    [Fact]
+    public async Task Sap_note_cancelled_with_the_nfe_authorized_and_a_refused_cancellation_keeps_the_authorization()
+    {
+        var h = await SeedAsync();
+        var note = await h.NoteAsync();
+        h.S.Db.Context.FinancialDocuments.Add(new FinancialDocument
+        {
+            Key = Guid.NewGuid(), Code = "CP000778", CardCode = note.CardCode!, BranchCode = note.BranchCode,
+            PurchaseInvoiceKey = note.Key, NetAmount = 100m, SettledAmount = 40m, Status = FinancialDocumentStatus.PartiallySettled,
+            Direction = FinancialDirection.Payable, DocumentDate = new DateTime(2026, 12, 1), DueDate = new DateTime(2026, 12, 31),
+        });
+        await h.S.Db.SaveChangesAsync();
+        h.S.Db.Context.ChangeTracker.Clear();
+        h.CancelInSap(new DateTime(2026, 12, 1, 8, 15, 0));
+        h.Answer(Authorized());
+
+        await h.SyncAsync();
+
+        var kept = await h.NoteAsync();
+        Assert.Equal((NfeStatus.Authorized, InvoiceStatus.Pending), (kept.NfeStatus, kept.InvoiceStatus));
+        Assert.Equal((AccessKey, Protocol, (int?)NoteDocEntry), (kept.ChaveNFe, kept.NfeProtocol, kept.SapDocEntry));
+        Assert.NotNull(kept.SapPendingReason);
+    }
+
+    /// <summary>Minor 3: sem resposta do add-on para a nota (nada autorizado), a OPCH cancelada volta a Pendente limpo como antes.</summary>
+    [Fact]
+    public async Task Sap_note_cancelled_without_an_addon_answer_still_returns_to_a_clean_pending()
+    {
+        var h = await SeedAsync();
+        h.CancelInSap(new DateTime(2026, 12, 1, 8, 15, 0));
+
+        await h.SyncAsync();
+
+        var saved = await h.NoteAsync();
+        Assert.Equal((InvoiceStatus.Pending, (int?)null, NfeStatus.None), (saved.InvoiceStatus, saved.SapDocEntry, saved.NfeStatus));
+        Assert.Equal(1, h.Fiscal.PurchaseInvoiceCalls);
+    }
+
+    /// <summary>Revisão final (minor 4): o Fiscal retransmite no SAP e a NF-e é rejeitada de novo: o motivo novo substitui o antigo.</summary>
+    [Fact]
+    public async Task Second_rejection_with_another_reason_refreshes_the_reason()
+    {
+        var h = await SeedAsync(NfeStatus.Rejected, tweak: n => n.NfeStatusReason = "Cód. 539 - Rejeição: Duplicidade de NF-e");
+        h.Answer(Rejected("Cód. 225 - Rejeição: Falha no Schema XML"));
+
+        await h.SyncAsync();
+
+        var saved = await h.NoteAsync();
+        Assert.Equal((NfeStatus.Rejected, "Cód. 225 - Rejeição: Falha no Schema XML", InvoiceStatus.Pending),
+            (saved.NfeStatus, saved.NfeStatusReason, saved.InvoiceStatus));
+    }
+
+    /// <summary>
     /// Important 1: a Confirmada autorizada antiga (fora da janela do add-on) com a OPCH viva não pede a trava nem é relida por
     /// documento — só entra na leitura em lote. O mesmo para a denegada com a nota viva.
     /// </summary>

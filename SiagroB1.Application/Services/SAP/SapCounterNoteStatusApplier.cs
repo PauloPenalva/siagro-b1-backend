@@ -20,12 +20,15 @@ namespace SiagroB1.Application.Services.SAP;
 /// <remarks>
 /// <list type="bullet">
 /// <item>OPCH cancelada (<c>'Y'</c>) sem NF-e autorizada (rejeitada e abandonada): volta a Pendente limpo, com
-/// <see cref="CancelledInSapMessage"/>, e o ciclo do lançamento fechado como na fatia 3; a escolha da retenção fica.</item>
+/// <see cref="CancelledInSapMessage"/>, e o ciclo do lançamento fechado como na fatia 3; a escolha da retenção fica. Antes,
+/// com Processando/Rejeitada, o add-on é perguntado: NF-e autorizada (ou já cancelada) lá grava a autorização e segue o
+/// cancelamento, nunca volta a Pendente.</item>
 /// <item>Autorizada no add-on (Processando ou Rejeitada): chave, protocolo, data, número/série que faltarem e
 /// <c>NfeStatus = Authorized</c>; depois confirma sem a trava (<see cref="PurchaseInvoiceNfeResultHandler.ConfirmHeldAsync"/>,
 /// falha vai para <c>NfeConfirmationError</c>). Autorizada e Pendente sem erro gravado (queda entre gravar e confirmar):
 /// confirma de novo; com erro gravado, nada (o "Concluir confirmação" refaz).</item>
-/// <item>Rejeitada/denegada no add-on com Processando: <c>Rejected</c> ou <c>Denied</c>, com o motivo.</item>
+/// <item>Rejeitada/denegada no add-on com Processando: <c>Rejected</c> ou <c>Denied</c>, com o motivo; já Rejeitada com
+/// outro motivo (retransmitida e rejeitada de novo): o motivo novo.</item>
 /// <item>Autorizada cancelada fora do Siagro (OPCH <c>'Y'</c> ou cancelada no add-on): <c>NfeStatus = Cancelled</c> e o
 /// cancelamento depois da NF-e, no mesmo contexto; recusa de negócio → nada gravado, o motivo vira aviso.</item>
 /// <item>Fonte que não responde por nota de entrada (InvOne): aviso <see cref="StatusUnavailableMessage"/>.</item>
@@ -87,7 +90,17 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
             if (invoice.NfeStatus == NfeStatus.Authorized)
                 await FollowCancellationAsync(invoice);
             else if (invoice.InvoiceStatus == InvoiceStatus.Pending)
-                await ReturnToPendingAsync(invoice, opch);
+            {
+                // Processando/Rejeitada no Siagro, mas a NF-e pode ter sido autorizada (e cancelada) no add-on antes de o
+                // Fiscal cancelar a nota: a NF-e autorizada nunca é esquecida — grava a autorização e segue o cancelamento.
+                if (await AuthorizedInAddonAsync(invoice, opch) is { } authorizedBefore)
+                {
+                    await RecordAuthorizationAsync(invoice, opch, authorizedBefore);
+                    await FollowCancellationAsync(invoice);
+                }
+                else
+                    await ReturnToPendingAsync(invoice, opch);
+            }
             return;
         }
 
@@ -114,13 +127,35 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
 
         if (authorized is not null)
             await AuthorizeAsync(invoice, opch, authorized);
-        else if (rejected is not null && invoice.NfeStatus == NfeStatus.Processing)
+        else if (rejected is not null && (invoice.NfeStatus == NfeStatus.Processing || IsNewRejection(invoice, rejected)))
             await RejectAsync(invoice, rejected);
     }
 
     // ---------- autorizada ----------
 
+    /// <summary>
+    /// A linha do add-on desta nota autorizada ou cancelada (a cancelada foi autorizada antes), só para Processando ou
+    /// Rejeitada e fonte que responde por nota de entrada; senão nulo (e a OPCH cancelada volta a Pendente).
+    /// </summary>
+    private async Task<SapFiscalDocumentInfo?> AuthorizedInAddonAsync(PurchaseInvoice invoice, SapPurchaseInvoiceRef opch)
+    {
+        if (invoice.NfeStatus is not (NfeStatus.Processing or NfeStatus.Rejected) || !fiscal.KnowsPurchaseInvoices)
+            return null;
+
+        var (_, mine) = await ReadStatusAsync(invoice, opch);
+        return mine.FirstOrDefault(i => (i.Authorized || i.Cancelled) && !string.IsNullOrWhiteSpace(i.AccessKey));
+    }
+
     private async Task AuthorizeAsync(PurchaseInvoice invoice, SapPurchaseInvoiceRef opch, SapFiscalDocumentInfo info)
+    {
+        await RecordAuthorizationAsync(invoice, opch, info);
+
+        if (invoice.InvoiceStatus == InvoiceStatus.Pending)
+            await ConfirmAsync(invoice.Key);
+    }
+
+    /// <summary>Chave, protocolo, data, número/série que faltarem e <c>NfeStatus = Authorized</c>, gravados; não confirma.</summary>
+    private async Task RecordAuthorizationAsync(PurchaseInvoice invoice, SapPurchaseInvoiceRef opch, SapFiscalDocumentInfo info)
     {
         invoice.NfeStatus = NfeStatus.Authorized;
         invoice.ChaveNFe = info.AccessKey!.Trim();
@@ -137,9 +172,6 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
         await db.SaveChangesAsync();
         logger.LogInformation("NF-e da contra-nota {Key} autorizada no add-on fiscal (nota de entrada {DocEntry}).", invoice.Key,
             invoice.SapDocEntry);
-
-        if (invoice.InvoiceStatus == InvoiceStatus.Pending)
-            await ConfirmAsync(invoice.Key);
     }
 
     /// <summary>
@@ -177,12 +209,22 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
 
     // ---------- rejeitada ----------
 
+    /// <summary>
+    /// Já Rejeitada e o add-on traz outro motivo (o Fiscal retransmitiu no SAP e a NF-e foi rejeitada de novo): o motivo
+    /// novo substitui o antigo. O mesmo motivo não regrava.
+    /// </summary>
+    private static bool IsNewRejection(PurchaseInvoice invoice, SapFiscalDocumentInfo info) =>
+        invoice.NfeStatus == NfeStatus.Rejected && invoice.NfeStatusReason != RejectionReason(info);
+
+    private static string RejectionReason(SapFiscalDocumentInfo info) =>
+        NfeStatusText.Truncate(string.IsNullOrWhiteSpace(info.StatusReason)
+            ? SapInvoiceSyncService.RejectedWithoutReasonMessage
+            : info.StatusReason.Trim());
+
     private async Task RejectAsync(PurchaseInvoice invoice, SapFiscalDocumentInfo info)
     {
         invoice.NfeStatus = info.Denied ? NfeStatus.Denied : NfeStatus.Rejected;
-        invoice.NfeStatusReason = NfeStatusText.Truncate(string.IsNullOrWhiteSpace(info.StatusReason)
-            ? SapInvoiceSyncService.RejectedWithoutReasonMessage
-            : info.StatusReason.Trim());
+        invoice.NfeStatusReason = RejectionReason(info);
         if (invoice.SapPendingReason == StatusUnavailableMessage)
             PurchaseInvoiceSapTracking.ClearPending(invoice);
         await db.SaveChangesAsync();
