@@ -50,6 +50,10 @@ public class PurchaseInvoicesUpdateService(
             throw new DefaultException(
                 "Somente documento pendente pode ser alterado. Estorne a confirmação antes.");
 
+        // GAC-1226 fatia 4 (spec §6.6): contra-nota com nota no SAP não se edita no Siagro. O valor ORIGINAL de SapDocEntry:
+        // o corpo do PATCH não pode "soltar" a nota antes (o campo é do servidor e volta ao gravado mais abaixo).
+        PurchaseInvoiceSapLock.EnsureNoCounterNoteInSap(existing, db.Context.Entry(existing).OriginalValues[nameof(PurchaseInvoice.SapDocEntry)]);
+
         // BE-M4 / RR1: só quando um desses campos muda, e só se a tentativa mais recente ainda está pendente no ERP (a porta
         // do ERP decide; no STANDALONE ela é a nula e nada é consultado).
         if ((entity.IssuerType != existing.IssuerType || entity.InvoiceType != existing.InvoiceType

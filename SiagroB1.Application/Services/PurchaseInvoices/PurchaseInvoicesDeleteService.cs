@@ -34,6 +34,8 @@ public class PurchaseInvoicesDeleteService(IUnitOfWork db, IPurchaseInvoiceErpDo
                           .FirstOrDefaultAsync(x => x.Key == key)
                       ?? throw new NotFoundException("Documento de entrada não encontrado.");
 
+        PurchaseInvoiceSapLock.EnsureNoCounterNoteInSap(invoice);
+
         if (invoice.InvoiceStatus != InvoiceStatus.Pending)
             throw new DefaultException(
                 "Somente documento pendente pode ser excluído. Cancele o documento.");

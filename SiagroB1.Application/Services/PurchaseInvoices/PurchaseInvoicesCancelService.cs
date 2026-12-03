@@ -72,6 +72,8 @@ public class PurchaseInvoicesCancelService(
         }
         else
         {
+            // Contra-nota com nota no SAP: cancelar é no SAP (a sincronização usa o caminho pós-NF-e, que segue livre).
+            PurchaseInvoiceSapLock.EnsureNoCounterNoteInSap(invoice);
             PurchaseInvoiceNfeLock.EnsureCancellable(invoice);
         }
 

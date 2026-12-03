@@ -33,6 +33,10 @@ public class PurchaseInvoicesItemsUpdateService(
 
         await PurchaseInvoiceLineGuard.EnsureParentIsPendingAsync(db, existing.PurchaseInvoiceKey);
 
+        // GAC-1226 fatia 4 (spec §6.6): contra-nota com nota no SAP não tem a linha editada no Siagro.
+        PurchaseInvoiceSapLock.EnsureNoCounterNoteInSap(
+            await db.Context.PurchaseInvoices.AsNoTracking().FirstAsync(x => x.Key == existing.PurchaseInvoiceKey));
+
         // Frete, seguro, desconto e outras despesas da linha (spec 2026-10-05 §5): antes de qualquer cópia.
         InvoiceLineChargeRules.Ensure(entity);
 

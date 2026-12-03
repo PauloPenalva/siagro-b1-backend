@@ -21,6 +21,7 @@ public class PurchaseInvoicesItemsDeleteService(IUnitOfWork db, PurchaseInvoices
         await PurchaseInvoiceLineGuard.EnsureParentIsPendingAsync(db, item.PurchaseInvoiceKey);
 
         var invoice = await db.Context.PurchaseInvoices.FirstAsync(x => x.Key == item.PurchaseInvoiceKey);
+        PurchaseInvoiceSapLock.EnsureNoCounterNoteInSap(invoice);
         PurchaseInvoiceNfeLock.EnsureLinesRemovable(invoice);
         await PurchaseInvoiceCounterNote.EnsureLinesNotReferencedAsync(db.Context, [item]);
 
