@@ -19,6 +19,36 @@ public class SapCounterNoteCreateTests
             throw new InvalidOperationException("SAP fora do ar");
     }
 
+    private sealed class UomFailingReader(SapErpDbContext sap) : SapPurchaseInvoiceReader(sap)
+    {
+        public override Task<IReadOnlyDictionary<string, string?>> InventoryUomsAsync(IReadOnlyCollection<string> itemCodes,
+            CancellationToken ct = default) => throw new TimeoutException("SAP lento");
+    }
+
+    [Fact]
+    public async Task Usage_in_ousg_but_not_in_the_siagro_usages_table_still_creates()
+    {
+        var s = await CounterNoteSapScenario.CreateAsync();
+        Assert.False(await s.Db.Context.Usages.AnyAsync(u => u.Code == CounterNoteSapScenario.ProducerUsage));
+
+        var created = await s.Service().ExecuteAsync(s.ProducerKey, "tester");
+
+        Assert.Equal(CounterNoteSapScenario.ProducerUsage, Assert.Single((await s.LoadAsync(created.Key)).Items).UsageCode);
+    }
+
+    [Fact]
+    public async Task Sap_read_failure_in_the_unit_check_is_refused_and_nothing_is_saved()
+    {
+        var s = await CounterNoteSapScenario.CreateAsync();
+        var before = await s.Db.Context.PurchaseInvoices.CountAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            s.Service(new UomFailingReader(s.SapDb)).ExecuteAsync(s.ProducerKey, "tester"));
+
+        Assert.Equal(SapSalesInvoiceDraftService.SapReadFailedMessage, e.Message);
+        Assert.Equal(before, await s.Db.Context.PurchaseInvoices.CountAsync());
+    }
+
     [Fact]
     public async Task Sap_counter_note_is_created_pending_with_suggested_withholding()
     {

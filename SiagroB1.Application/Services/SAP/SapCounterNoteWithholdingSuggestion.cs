@@ -33,7 +33,7 @@ public class SapCounterNoteWithholdingSuggestion(IUnitOfWork db, SapPurchaseInvo
                 ? PurchaseInvoiceSapWithholding.NoneMarker
                 : PurchaseInvoiceSapWithholding.Normalize(string.Join(',', last.Codes));
         }
-        catch (Exception e)
+        catch (Exception e) when (e is not OperationCanceledException)
         {
             logger.LogWarning(e, "Não foi possível sugerir a retenção da contra-nota do produtor {CardCode}.", cardCode);
             return null;

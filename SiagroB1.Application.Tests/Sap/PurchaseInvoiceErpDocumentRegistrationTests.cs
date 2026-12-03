@@ -3,6 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Application.Services.SAP;
+using SiagroB1.Application.Services.Taxes;
 using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra;
@@ -82,6 +83,33 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
             System.Reflection.BindingFlags.NonPublic).Single(f => f.FieldType == typeof(SapRuralProducerNoteRule));
         Assert.NotNull(field.GetValue(posting));
     }
+
+    /// <summary>Fatia 4 (Task 6): em SAPB1 o "Gerar contra-nota" recebe porta, leitor e sugestão pelo DI; no STANDALONE, nenhum.</summary>
+    [Fact]
+    public void Counter_note_create_service_receives_the_sap_collaborators_only_in_sapb1()
+    {
+        using (var sapb1 = BuildProvider("SAPB1", s => s.AddSapServices().AddSapPurchaseInvoiceDocument()))
+        using (var scope = sapb1.CreateScope())
+        {
+            Assert.NotNull(scope.ServiceProvider.GetRequiredService<SapCounterNoteWithholdingSuggestion>());
+            var service = scope.ServiceProvider.GetRequiredService<PurchaseInvoicesCounterNoteCreateService>();
+            foreach (var type in new[] { typeof(NfeIssuanceGate), typeof(SapPurchaseInvoiceReader), typeof(SapCounterNoteWithholdingSuggestion) })
+                Assert.NotNull(Collaborator(service, type));
+        }
+
+        using (var standalone = BuildProvider("STANDALONE", s => s.AddStandAloneServices()))
+        using (var scope = standalone.CreateScope())
+        {
+            Assert.Null(scope.ServiceProvider.GetService<SapCounterNoteWithholdingSuggestion>());
+            var service = scope.ServiceProvider.GetRequiredService<PurchaseInvoicesCounterNoteCreateService>();
+            Assert.Null(Collaborator(service, typeof(SapPurchaseInvoiceReader)));
+            Assert.Null(Collaborator(service, typeof(SapCounterNoteWithholdingSuggestion)));
+        }
+    }
+
+    private static object? Collaborator(PurchaseInvoicesCounterNoteCreateService service, Type type) =>
+        typeof(PurchaseInvoicesCounterNoteCreateService).GetFields(System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic).SingleOrDefault(f => f.FieldType == type)?.GetValue(service);
 
     /// <summary>
     /// Estornar, Cancelar e Excluir (Task 8) recebem a porta pelo DI: em SAPB1 tomam a trava do documento antes de ler

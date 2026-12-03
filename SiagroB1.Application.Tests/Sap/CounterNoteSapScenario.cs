@@ -40,11 +40,6 @@ internal sealed class CounterNoteSapScenario
         branch.SapWarehouseCode = "02";
         branch.SapNfSequenceCode = SequenceCode;
         branch.IssuesProducerCounterNote = true;
-        // A natureza que a linha referencia existe no Siagro (sem a marca de contra-nota: em SAPB1 ela não vale).
-        context.Usages.Add(new SiagroB1.Domain.Entities.Usage
-        {
-            Code = ProducerUsage, Name = "COMPRA PRODUTOR", Direction = UsageDirection.Incoming, AllowsCounterNote = false,
-        });
         context.SapIntegrationSettings.Add(new SapIntegrationSettings { Key = 1, RuralProducerGroupCodes = "112,113,114" });
 
         var producer = await context.PurchaseInvoices.Include(i => i.Items).SingleAsync(i => i.Key == sap.Key);
@@ -96,8 +91,15 @@ internal sealed class CounterNoteSapScenario
     {
         var partners = PurchaseNfeTestSeed.Partners();
         var realReader = reader ?? new SapPurchaseInvoiceReader(SapDb);
-        var create = new PurchaseInvoicesCreateService(Db, partners, new FakeItemService(),
-            TaxTestServices.PurchaseApply(Db, partners, erp), new FakeDocNumberSequenceService());
+        // Em SAPB1 a natureza vem do OUSG (UsageService do SAP), como em produção; no STANDALONE, a do Siagro.
+        var taxApply = erp == "SAPB1"
+            ? new PurchaseInvoicesTaxApplyService(Db, new TaxCalculationGate(Db, NfeTestSeed.Config(erp)),
+                new SiagroB1.Application.Services.SAP.UsageService(SapDb, Db,
+                    NullLogger<SiagroB1.Application.Services.SAP.UsageService>.Instance),
+                partners, new IbsCbsRatesService(Db), new RuralContributionRatesService(Db))
+            : TaxTestServices.PurchaseApply(Db, partners, erp);
+        var create = new PurchaseInvoicesCreateService(Db, partners, new FakeItemService(), taxApply,
+            new FakeDocNumberSequenceService());
         return new PurchaseInvoicesCounterNoteCreateService(Db, new TaxCalculationGate(Db, NfeTestSeed.Config(erp)), create,
             NfeTestSeed.Clock, SiagroB1.Application.Services.Nfe.NfeIssueInputAssembler.BrasiliaZone,
             TaxTestServices.IssuanceGate(Db, erp), realReader,
