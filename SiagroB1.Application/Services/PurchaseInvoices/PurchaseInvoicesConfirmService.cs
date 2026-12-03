@@ -53,6 +53,20 @@ public class PurchaseInvoicesConfirmService(
         // documento ainda Pendente e lançaria a nota de novo no SAP. Sem ERP (STANDALONE), nenhuma trava.
         await using var held = erp is null ? null : await erp.LockAsync(key);
 
+        await ConfirmCoreAsync(key, userName, enforceAccountingAssignment, adoptOnly, postsToErp: true);
+    }
+
+    /// <summary>
+    /// Para quem JÁ detém nfe:{Key} (rodada da sincronização, emissão): as mesmas regras e efeitos do
+    /// <see cref="ExecuteAsync"/>, sem <c>erp.LockAsync</c> (a trava de sessão não é reentrante) e sem lançar nada no ERP
+    /// (<c>PostsOnConfirmAsync</c> não é consultado). Pressupõe NfeStatus Authorized.
+    /// </summary>
+    public Task ConfirmAfterNfeAsync(Guid key, string userName) =>
+        ConfirmCoreAsync(key, userName, enforceAccountingAssignment: false, adoptOnly: false, postsToErp: false);
+
+    private async Task ConfirmCoreAsync(Guid key, string userName, bool enforceAccountingAssignment, bool adoptOnly,
+        bool postsToErp)
+    {
         var invoice = await db.Context.PurchaseInvoices
                           .FirstOrDefaultAsync(x => x.Key == key)
                       ?? throw new NotFoundException("Documento de entrada não encontrado.");
@@ -110,7 +124,7 @@ public class PurchaseInvoicesConfirmService(
         // GAC-1226 fatia 3 (spec §6.2): o documento acompanhado lança a nota no SAP. Regras do lançamento e duplicidade no
         // SAP DEPOIS das validações do Siagro e ANTES de qualquer efeito; a transação só existe para ele (o resto confirma
         // como sempre, num SaveChanges só).
-        var posts = erp is not null && await erp.PostsOnConfirmAsync(invoice);
+        var posts = postsToErp && erp is not null && await erp.PostsOnConfirmAsync(invoice);
         // Só adoção sem lançamento no ERP (filial desligada, STANDALONE): confirmar sem a nota não é adotar.
         if (adoptOnly && !posts)
             throw new DefaultException(SapPurchaseInvoicePostService.AdoptOnlyNoLiveNoteMessage);
