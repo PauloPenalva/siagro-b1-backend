@@ -74,6 +74,13 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
     public const string BranchOffWithLiveNoteMessage =
         "Este documento tem a nota de entrada {0} lançada no SAP e a filial não lança mais pelo Siagro: cancele a nota no SAP ou religue o lançamento.";
 
+    /// <summary>
+    /// Contra-nota de emissão incerta cuja nota viva no SAP a rodada não pôde adotar. {0} = número da nota no SAP,
+    /// {1} = a recusa (não confere, já de outro documento, mês fechado).
+    /// </summary>
+    public const string CounterNoteNotAdoptedMessage =
+        "Há uma contra-nota de uma tentativa anterior no SAP (nota de entrada {0}) que não foi adotada: {1}";
+
     public const string NotPostedBySiagroMessage =
         "Este documento não foi lançado pelo Siagro no SAP: não há situação a atualizar.";
 
@@ -609,8 +616,8 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             }
             catch (Exception e) when (e is DefaultException or BusinessException)
             {
-                // Recusa da adoção (nota que não confere, já de outro documento, leitura do SAP que falhou, mês fechado): a
-                // mesma recusa aparece ao usuário no "Emitir NF-e" e no "Atualizar situação". Fica para a próxima rodada.
+                // A recusa de negócio da adoção já virou aviso no documento (AdoptCounterNoteAsync). Aqui o resto: leitura do
+                // SAP que falhou, nota do produtor fora do lugar. Fica para a próxima rodada.
                 logger.LogWarning("Contra-nota {Key} de emissão incerta não adotada: {Reason} Fica para a próxima rodada.",
                     keys[i], e.Message);
             }
@@ -633,12 +640,51 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
                 .FirstOrDefaultAsync(i => i.Key == key, ct);
             if (note is null)
                 return; // excluída no meio da rodada
-            if (!await sp.GetRequiredService<SapCounterNoteIssueService>().AdoptPreviousAsync(note, SapInvoiceSyncService.SyncUser))
-                return;
 
-            logger.LogWarning("Contra-nota da tentativa anterior adotada pela sincronização no documento {Key}.", key);
+            // O ciclo já registra a adoção no log (AdoptionRequestAsync): aqui não se repete.
+            try
+            {
+                if (!await sp.GetRequiredService<SapCounterNoteIssueService>()
+                        .AdoptPreviousAsync(note, SapInvoiceSyncService.SyncUser))
+                    return;
+            }
+            catch (SapCounterNoteIssueService.AdoptionRefusedException e)
+            {
+                // Ainda sob a trava: o aviso fica visível no documento (anti-objetivo "Pendente sem aviso").
+                await WarnCounterNoteNotAdoptedAsync(sp, key, e, ct);
+                if (interactive)
+                    throw;
+                return;
+            }
+
             await sp.GetRequiredService<SapCounterNoteStatusApplier>().ApplyAsync(note, heldLock: true);
         });
+
+    /// <summary>
+    /// Grava <see cref="CounterNoteNotAdoptedMessage"/> no documento (já sob a trava, no escopo de quem chama), só se ele
+    /// continua Pendente sem nota e só se o texto mudou: o mesmo texto não regrava nem alerta de novo no log. A adoção que
+    /// der certo depois tira o aviso (a gravação da nota limpa o aviso).
+    /// </summary>
+    private async Task WarnCounterNoteNotAdoptedAsync(IServiceProvider sp, Guid key,
+        SapCounterNoteIssueService.AdoptionRefusedException refusal, CancellationToken ct)
+    {
+        var db = sp.GetRequiredService<AppDbContext>();
+        var invoice = await db.PurchaseInvoices.FirstOrDefaultAsync(i => i.Key == key, ct);
+        if (invoice is not { InvoiceStatus: InvoiceStatus.Pending, SapDocEntry: null })
+            return;
+
+        var text = Cut(string.Format(CounterNoteNotAdoptedMessage, refusal.DocNum, refusal.Message));
+        if (invoice.SapPendingReason == text)
+        {
+            logger.LogDebug("Contra-nota {Key}: aviso mantido — {Reason}", key, text);
+            return;
+        }
+
+        logger.LogWarning("Contra-nota {Key} de emissão incerta não adotada: {Reason}", key, text);
+        PurchaseInvoiceSapTracking.ClearPending(invoice);
+        PurchaseInvoiceSapTracking.SetPending(invoice, text, clock.GetLocalNow().DateTime);
+        await db.SaveChangesAsync(ct);
+    }
 
     // ---------- B: Pendente com nota viva de uma tentativa anterior ----------
 

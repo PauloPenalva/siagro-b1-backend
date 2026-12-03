@@ -220,6 +220,9 @@ public sealed class SapCounterNoteSyncTests
     /// <summary>Retenção E008+E009+E010 sobre R$ 62.500,00 (1,32% + 0,11% + 0,20%).</summary>
     private const decimal WithheldTotal = 1_018.75m;
 
+    /// <summary>OPCH.DocDate da nota de emissão incerta: outro dia que o do relógio do cenário (01/12), com o mês aberto.</summary>
+    private static readonly DateTime UncertainNoteDate = new(2026, 11, 30);
+
     /// <summary>
     /// A contra-nota cuja emissão ficou incerta (Task 9): Pendente, sem nota no SAP e NF-e não enviada no Siagro, com o ciclo
     /// aberto — criação do esboço Succeeded e efetivação Unknown, há uma hora (já assentada) — e a nota VIVA no SAP pelo
@@ -256,7 +259,7 @@ public sealed class SapCounterNoteSyncTests
         s.SapDb.SapPurchaseInvoices.Add(new SapPurchaseInvoice
         {
             DocEntry = NoteDocEntry, DocNum = NoteDocNum, CardCode = PurchaseNfeTestSeed.Supplier,
-            SequenceCode = CounterNoteSapScenario.SequenceCode, DocDate = new DateTime(2026, 12, 1), Canceled = "N",
+            SequenceCode = CounterNoteSapScenario.SequenceCode, DocDate = UncertainNoteDate, Canceled = "N",
             Serial = NoteSerial, SeriesStr = "1", Model = SapPurchaseInvoiceReader.NfeModel, DraftKey = NoteDraftEntry,
             DocTotal = 62_500m - WithheldTotal, WithheldTotal = WithheldTotal, AccessKey = producerKey,
         });
@@ -762,7 +765,7 @@ public sealed class SapCounterNoteSyncTests
         Assert.Equal(("000004521", "001"), (saved.TaxDocumentNumber, saved.TaxDocumentSeries));
         Assert.Equal((AccessKey, Protocol), (saved.ChaveNFe, saved.NfeProtocol));
         Assert.Equal(WithheldTotal, saved.SapWithheldAmount);
-        Assert.Equal(((DateTime?)new DateTime(2026, 12, 1), (DateTime?)new DateTime(2026, 12, 1)),
+        Assert.Equal(((DateTime?)UncertainNoteDate, (DateTime?)UncertainNoteDate),
             (saved.IssueDate, saved.PostingDate));
         Assert.Null(saved.NfeConfirmationError);
         // Contagens exatas (P9): nenhum esboço criado, nenhum efetivado; uma trava, sem reentrada; uma pergunta ao add-on.
@@ -789,7 +792,10 @@ public sealed class SapCounterNoteSyncTests
         Assert.Equal(0, h.B.Lock.LockAttempts - locksBefore);
     }
 
-    /// <summary>A nota viva já é de outro documento do Siagro: a rodada não adota, só registra no log (sem erro) e segue.</summary>
+    /// <summary>
+    /// Important 1 (revisão 11b): a nota viva já é de outro documento do Siagro — a rodada não adota e deixa o aviso
+    /// visível no documento (a nota e o motivo); a rodada seguinte não regrava o aviso nem alerta de novo no log.
+    /// </summary>
     [Fact]
     public async Task Round_never_adopts_a_note_linked_to_another_document()
     {
@@ -809,8 +815,44 @@ public sealed class SapCounterNoteSyncTests
         Assert.Equal(((int?)null, NfeStatus.None, InvoiceStatus.Pending), (saved.SapDocEntry, saved.NfeStatus, saved.InvoiceStatus));
         Assert.Equal(0, h.Fiscal.PurchaseInvoiceCalls);
         Assert.False(h.LoggedErrors);
-        Assert.Contains(h.Logger.Entries, e => e.Level == LogLevel.Warning
-            && e.Message.Contains(string.Format(SapCounterNoteIssueService.NoteOfAnotherDocumentMessage, NoteDocNum, "DE000999")));
+        var refusal = string.Format(SapCounterNoteIssueService.NoteOfAnotherDocumentMessage, NoteDocNum, "DE000999");
+        var expected = string.Format(SapPurchaseInvoiceSyncService.CounterNoteNotAdoptedMessage, NoteDocNum, refusal);
+        Assert.Equal(expected, saved.SapPendingReason);
+        Assert.Equal(1, h.Logger.Entries.Count(e => e.Level == LogLevel.Warning && e.Message.Contains(refusal)));
+        var since = saved.SapPendingAt;
+
+        h.B.Clock.Advance(TimeSpan.FromHours(1));
+        await h.SyncAsync();
+
+        var again = await h.NoteAsync();
+        Assert.Equal((expected, since), (again.SapPendingReason, again.SapPendingAt));
+        Assert.Equal(1, h.Logger.Entries.Count(e => e.Level == LogLevel.Warning && e.Message.Contains(refusal)));
+        Assert.False(h.LoggedErrors);
+    }
+
+    /// <summary>Recusa de adoção com o aviso gravado: adotada depois (o outro documento largou a nota), o aviso sai.</summary>
+    [Fact]
+    public async Task Refused_adoption_warning_is_cleared_when_the_note_is_adopted_later()
+    {
+        var h = await SeedUncertainAsync();
+        var other = await h.S.Db.Context.PurchaseInvoices.AsNoTracking().SingleAsync(i => i.Key == h.NoteKey);
+        other.Key = Guid.NewGuid();
+        other.InvoiceNumber = "DE000999";
+        other.SapDocEntry = NoteDocEntry;
+        h.S.Db.Context.PurchaseInvoices.Add(other);
+        await h.S.Db.SaveChangesAsync();
+        h.S.Db.Context.ChangeTracker.Clear();
+        await h.SyncAsync();
+        Assert.NotNull((await h.NoteAsync()).SapPendingReason);
+
+        var linked = await h.S.Db.Context.PurchaseInvoices.SingleAsync(i => i.Key == other.Key);
+        linked.SapDocEntry = null;
+        await h.S.Db.SaveChangesAsync();
+        h.S.Db.Context.ChangeTracker.Clear();
+        await h.SyncAsync();
+
+        var saved = await h.NoteAsync();
+        Assert.Equal(((int?)NoteDocEntry, (string?)null), (saved.SapDocEntry, saved.SapPendingReason));
     }
 
     /// <summary>"Atualizar situação" da contra-nota de emissão incerta: adota a nota viva (sem o tempo mínimo) e devolve a situação.</summary>

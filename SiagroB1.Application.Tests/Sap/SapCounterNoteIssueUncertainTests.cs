@@ -192,11 +192,11 @@ public class SapCounterNoteIssueUncertainTests
         Assert.Equal((1, 1), (h.Sap.CreateAttempts, h.Sap.ConvertedDrafts.Count));
         await AssertNothingSavedAsync(h);
 
-        // A rodada (só adoção) recusa igual.
+        // A rodada (só adoção) recusa igual, com o número da nota para o aviso do documento.
         h.NewRequest();
-        var round = await Assert.ThrowsAsync<DefaultException>(async () =>
+        var round = await Assert.ThrowsAsync<SapCounterNoteIssueService.AdoptionRefusedException>(async () =>
             await h.Service().AdoptPreviousAsync(await h.NoteAsync(), "sync"));
-        Assert.Equal(e.Message, round.Message);
+        Assert.Equal((e.Message, DocNum), (round.Message, round.DocNum));
         await AssertNothingSavedAsync(h);
     }
 
@@ -233,6 +233,36 @@ public class SapCounterNoteIssueUncertainTests
         var saved = await h.NoteAsync();
         Assert.Equal(((DateTime?)noteDate, (DateTime?)noteDate), (saved.IssueDate, saved.PostingDate));
         Assert.Equal((1, 1), (h.Sap.CreateAttempts, h.Sap.ConvertedDrafts.Count));
+    }
+
+    /// <summary>
+    /// Spec §6.3 passo 1: com o mês de hoje fechado, a emissão recusa ANTES de qualquer escrita no SAP — o esboço que sobrou
+    /// da tentativa anterior não é apagado, nada é criado e nenhum pedido novo é registrado.
+    /// </summary>
+    [Fact]
+    public async Task Closed_current_month_refuses_before_replacing_a_leftover_draft()
+    {
+        var h = await CreateAsync(realClock: true);
+        h.Sap.FailConvertWith = Timeout();
+        await Assert.ThrowsAsync<DefaultException>(() => h.IssueAsync());
+        h.Sap.FailConvertWith = null;
+        h.Sap.PurchaseInvoiceDraftByReference = OpenDraft(DraftEntry);
+        h.B.Clock.Advance(Settled);
+        var today = SapSalesInvoiceIssueService.BrasiliaToday(h.B.Clock);
+        h.NewRequest();
+        h.S.Db.Context.FiscalStockPeriods.Add(new FiscalStockPeriod
+            { BranchCode = "01", Year = today.Year, Month = today.Month, Status = FiscalStockPeriodStatus.Closed });
+        await h.S.Db.SaveChangesAsync();
+        var requestsBefore = (await h.RequestsAsync()).Count;
+        h.NewRequest();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => h.IssueAsync());
+
+        Assert.Contains("está fechado", e.Message);
+        Assert.Empty(h.Sap.DeletedDrafts);
+        Assert.Equal((1, 0), (h.Sap.CreateAttempts, h.Sap.ConvertedDrafts.Count));
+        Assert.Equal(requestsBefore, (await h.RequestsAsync()).Count);
+        await AssertNothingSavedAsync(h);
     }
 
     // ---------- só adoção (para a rodada, Task 11b) ----------

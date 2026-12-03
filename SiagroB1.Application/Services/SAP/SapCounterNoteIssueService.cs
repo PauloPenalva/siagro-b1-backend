@@ -128,15 +128,23 @@ public class SapCounterNoteIssueService(IUnitOfWork db, NfeIssuanceGate gate, IS
             issuing.Today, issuing.FreeOfCharge);
 
         // A tentativa anterior (resultado incerto ou gravação do Siagro que falhou) decide antes de criar outro esboço.
-        if (await _cycle.ProbePreviousAttemptAsync(note) is { } attempt)
+        var attempt = await _cycle.ProbePreviousAttemptAsync(note);
+        if (attempt is not null)
         {
             await _cycle.EnsureAttemptCanContinueAsync(note, attempt, live => AdoptionRefusalAsync(issuing, live));
             if (attempt.LiveNote is { } live)
             {
+                // A adoção confere o mês da data da nota (AdoptAsync), não o de hoje.
                 await AdoptAsync(issuing, attempt, live, userName);
                 return await AfterSavedAsync(note);
             }
+        }
 
+        // Sem nota a adotar, a contra-nota nova entra no estoque fiscal hoje (DocDate do esboço): o mês fechado recusa ANTES
+        // de qualquer escrita no SAP (spec §6.3 passo 1) — nem o esboço que sobrou é apagado.
+        await EnsureStockMonthOpenAsync(note, issuing.Today);
+        if (attempt is not null)
+        {
             if (attempt is { DraftState: SapDraftState.Open, DraftEntry: { } open })
             {
                 // Esboço aberto de tentativa anterior NUNCA é efetivado (o documento Pendente pode ter mudado): exclusão
@@ -153,8 +161,6 @@ public class SapCounterNoteIssueService(IUnitOfWork db, NfeIssuanceGate gate, IS
             }
         }
 
-        // A contra-nota nova entra no estoque fiscal hoje (DocDate do esboço).
-        await EnsureStockMonthOpenAsync(note, issuing.Today);
         var draftEntry = await _cycle.CreateDraftAsync(target, draft,
             created => SapCounterNoteTotalCheck.Evaluate(created, issuing.Ordered, issuing.FreeOfCharge), reference, userName);
         var (requestKey, converted) = await _cycle.ConvertAsync(note, target, draftEntry, reference, userName, null);
@@ -187,9 +193,26 @@ public class SapCounterNoteIssueService(IUnitOfWork db, NfeIssuanceGate gate, IS
         var issuing = new Issuing(invoice, ordered, producer, await _cycle.FreeOfChargeAsync(ordered),
             SapSalesInvoiceIssueService.BrasiliaToday(clock));
 
-        await _cycle.EnsureAttemptCanContinueAsync(invoice, attempt, found => AdoptionRefusalAsync(issuing, found));
+        try
+        {
+            await _cycle.EnsureAttemptCanContinueAsync(invoice, attempt, found => AdoptionRefusalAsync(issuing, found));
+            await EnsureStockMonthOpenAsync(invoice, AdoptionDay(issuing, live));
+        }
+        catch (DefaultException e) when (e.Message != UnconfirmedMessage)
+        {
+            // Recusa de negócio antes de qualquer escrita (não confere, já de outro documento, mês fechado): a rodada a deixa
+            // visível no documento com o número da nota. Falha de leitura (UnconfirmedMessage) não é recusa: sobe como é.
+            throw new AdoptionRefusedException(live.DocNum, e.Message);
+        }
+
         await AdoptAsync(issuing, attempt, live, userName);
         return true;
+    }
+
+    /// <summary>A adoção da rodada recusada antes de qualquer escrita: a recusa e o número (DocNum) da nota viva no SAP.</summary>
+    internal sealed class AdoptionRefusedException(int docNum, string message) : DefaultException(message)
+    {
+        public int DocNum => docNum;
     }
 
     // ---------- trava e portão ----------
@@ -282,15 +305,22 @@ public class SapCounterNoteIssueService(IUnitOfWork db, NfeIssuanceGate gate, IS
     /// </summary>
     private async Task<string?> AdoptionRefusalAsync(Issuing issuing, SapPurchaseInvoiceRef note)
     {
-        string? otherDocument;
+        // A mesma conferência da fatia 3, no banco do Siagro (fora do try da leitura do SAP: falha daqui não é "o SAP não
+        // confirmou"): documento sem número interno continua sendo "outro documento".
+        var otherDocument = (await SapPurchaseInvoicePostService.LinkedToAnotherDocumentQuery(db.Context, note.DocEntry,
+                issuing.Note.Key).Select(p => new { p.InvoiceNumber }).FirstOrDefaultAsync()) is { } linked
+            ? string.IsNullOrWhiteSpace(linked.InvoiceNumber) ? "sem número" : linked.InvoiceNumber.Trim()
+            : null;
+        if (otherDocument is not null)
+        {
+            logger.LogWarning("Nota de entrada {DocEntry} da tentativa anterior da contra-nota {Key} já é do documento {Other}.",
+                note.DocEntry, issuing.Note.Key, otherDocument);
+            return string.Format(NoteOfAnotherDocumentMessage, note.DocNum, otherDocument);
+        }
+
         IReadOnlyList<SapPurchaseLineAmount> sapLines;
         try
         {
-            // A mesma conferência da fatia 3: documento sem número interno continua sendo "outro documento".
-            otherDocument = (await SapPurchaseInvoicePostService.LinkedToAnotherDocumentQuery(db.Context, note.DocEntry,
-                    issuing.Note.Key).Select(p => new { p.InvoiceNumber }).FirstOrDefaultAsync()) is { } linked
-                ? string.IsNullOrWhiteSpace(linked.InvoiceNumber) ? "sem número" : linked.InvoiceNumber.Trim()
-                : null;
             sapLines = await reader.ReadLineAmountsAsync(note.DocEntry);
         }
         catch (Exception e)
@@ -298,13 +328,6 @@ public class SapCounterNoteIssueService(IUnitOfWork db, NfeIssuanceGate gate, IS
             logger.LogError(e, "Falha ao conferir a nota {DocEntry} da tentativa anterior da contra-nota {Key}.", note.DocEntry,
                 issuing.Note.Key);
             throw new DefaultException(UnconfirmedMessage);
-        }
-
-        if (otherDocument is not null)
-        {
-            logger.LogWarning("Nota de entrada {DocEntry} da tentativa anterior da contra-nota {Key} já é do documento {Other}.",
-                note.DocEntry, issuing.Note.Key, otherDocument);
-            return string.Format(NoteOfAnotherDocumentMessage, note.DocNum, otherDocument);
         }
 
         if (string.Equals(note.CardCode?.Trim(), issuing.Note.CardCode?.Trim(), StringComparison.OrdinalIgnoreCase)
@@ -329,13 +352,17 @@ public class SapCounterNoteIssueService(IUnitOfWork db, NfeIssuanceGate gate, IS
     /// </summary>
     private async Task AdoptAsync(Issuing issuing, PreviousAttempt attempt, SapPurchaseInvoiceRef live, string userName)
     {
-        var day = live.DocDate is { } docDate ? DateOnly.FromDateTime(docDate) : issuing.Today;
+        var day = AdoptionDay(issuing, live);
         await EnsureStockMonthOpenAsync(issuing.Note, day);
         var requestKey = await _cycle.AdoptionRequestAsync(issuing.Note, attempt, live, userName);
         await StoreAsync(issuing, requestKey, attempt.DraftEntry ?? live.DraftKey,
             new SapDocumentResult(live.DocEntry, live.DocNum, live.DocTotal ?? 0m, live.Serial, live.SeriesStr, []), day,
             userName);
     }
+
+    /// <summary>A data da nota adotada (<c>OPCH.DocDate</c>); sem ela, hoje.</summary>
+    private static DateOnly AdoptionDay(Issuing issuing, SapPurchaseInvoiceRef live) =>
+        live.DocDate is { } docDate ? DateOnly.FromDateTime(docDate) : issuing.Today;
 
     // ---------- leitura de volta e gravação (spec §6.3 passo 5) ----------
 
