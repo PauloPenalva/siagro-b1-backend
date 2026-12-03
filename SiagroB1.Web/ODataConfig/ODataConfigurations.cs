@@ -742,7 +742,8 @@ public static class ODataConfigurations
         // NF-e de entrada própria (spec 2026-10-05).
         var purchaseInvoicesIssueNfe = modelBuilder.Action("PurchaseInvoicesIssueNfe");
         purchaseInvoicesIssueNfe.Parameter<Guid>("Key");
-        purchaseInvoicesIssueNfe.Parameter<int>("Series");
+        // Opcional desde GAC-1226 fatia 4: na contra-nota do SAP a série vem da sequência do SAP; o controller a exige em STANDALONE.
+        purchaseInvoicesIssueNfe.Parameter<int>("Series").Optional();
         purchaseInvoicesIssueNfe.Returns<NfeIssueOutcomeDto>();
 
         var purchaseInvoicesConsultNfe = modelBuilder.Action("PurchaseInvoicesConsultNfe");

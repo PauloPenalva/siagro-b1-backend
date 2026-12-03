@@ -2,11 +2,14 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.OData.Formatter;
 using Microsoft.AspNetCore.OData.Results;
+using Microsoft.OData.Edm;
+using Microsoft.OData.ModelBuilder;
 using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Dtos.Nfe;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Web.Actions.Nfe;
+using SiagroB1.Web.ODataConfig;
 
 namespace SiagroB1.Application.Tests.Nfe;
 
@@ -27,6 +30,20 @@ public class PurchaseInvoiceNfeIssuerTests
 
     private static PurchaseInvoicesIssueNfeController Controller(IPurchaseInvoiceNfeIssuer issuer) =>
         new(issuer) { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
+
+    /// <summary>
+    /// Sem isso o binder do OData entrega <c>parameters == null</c> quando o corpo omite a série (contra-nota do SAP) e o
+    /// controller recusa antes de perguntar ao emissor se a série é necessária.
+    /// </summary>
+    [Fact]
+    public void Edm_declares_the_series_parameter_as_optional()
+    {
+        var builder = new ODataConventionModelBuilder { Namespace = "SIAGROB1" };
+        builder.ConfigureODataEntities();
+        var action = builder.GetEdmModel().SchemaElements.OfType<IEdmAction>().Single(a => a.Name == "PurchaseInvoicesIssueNfe");
+
+        Assert.IsType<EdmOptionalParameter>(action.Parameters.Single(p => p.Name == "Series"));
+    }
 
     [Fact]
     public async Task Without_required_series_the_body_may_omit_it()
