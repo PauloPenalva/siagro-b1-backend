@@ -135,6 +135,49 @@ public class SapPurchaseInvoiceReaderTests
         Assert.Empty(await new SapPurchaseInvoiceReader(sap).FindByDocEntriesAsync([]));
     }
 
+    // ---------- nota viva com a chave de acesso (revisão final, Important 1) ----------
+
+    private const string ProducerKey = "35261112345678000199550010000003361000003361";
+
+    private static SapPurchaseInvoice Keyed(int docEntry, string canceled = "N", string cardCode = Supplier,
+        string? accessKey = ProducerKey)
+    {
+        var note = Note(docEntry, canceled, cardCode);
+        note.AccessKey = accessKey;
+        return note;
+    }
+
+    [Fact]
+    public async Task Live_note_with_the_access_key_of_the_supplier_is_found_ignoring_cancelled_and_reversal_rows()
+    {
+        using var sap = await WithNotesAsync(Keyed(5001, canceled: "Y"), Keyed(5002, canceled: "C"), Keyed(5004),
+            Keyed(5003));
+
+        var found = await new SapPurchaseInvoiceReader(sap).LiveByAccessKeyAsync(Supplier, ProducerKey);
+
+        Assert.NotNull(found);
+        Assert.Equal((5003, 105003), (found.DocEntry, found.DocNum));
+    }
+
+    [Fact]
+    public async Task Other_supplier_other_key_or_cancelled_only_finds_nothing()
+    {
+        using var sap = await WithNotesAsync(Keyed(5001, cardCode: "F000001"), Keyed(5002, accessKey: "1" + ProducerKey[1..]),
+            Keyed(5003, canceled: "Y"), Keyed(5004, accessKey: null));
+
+        Assert.Null(await new SapPurchaseInvoiceReader(sap).LiveByAccessKeyAsync(Supplier, ProducerKey));
+    }
+
+    [Fact]
+    public async Task The_excepted_doc_entry_is_not_the_live_note_with_the_key()
+    {
+        using var sap = await WithNotesAsync(Keyed(5001));
+        var reader = new SapPurchaseInvoiceReader(sap);
+
+        Assert.Null(await reader.LiveByAccessKeyAsync(Supplier, ProducerKey, exceptDocEntry: 5001));
+        Assert.Equal(5001, (await reader.LiveByAccessKeyAsync(Supplier, ProducerKey, exceptDocEntry: 9999))?.DocEntry);
+    }
+
     // ---------- imposto por linha ----------
 
     private static async Task<SapLookupTestContext> WithTaxedNoteAsync()

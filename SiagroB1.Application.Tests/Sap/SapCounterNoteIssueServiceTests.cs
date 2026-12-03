@@ -224,6 +224,58 @@ public class SapCounterNoteIssueServiceTests
         Assert.Equal(0, h.Sap.CreateAttempts);
     }
 
+    /// <summary>
+    /// Revisão final (Important 1): a nota do produtor confirmada antes do deploy (ou com a filial desligada) fica sem
+    /// SapDocEntry mesmo quando o Fiscal já digitou a contra-nota (ou uma nota avulsa) no SAP com a chave do produtor.
+    /// </summary>
+    [Fact]
+    public async Task Live_sap_note_with_the_producer_key_from_outside_the_siagro_refuses_before_creating()
+    {
+        var h = await CreateAsync();
+        h.AddNote(SecondDocEntry, SecondDocNum, null);
+        await h.S.SapDb.SaveChangesAsync();
+
+        await AssertRefusedAsync(h, string.Format(SapCounterNoteIssueService.LiveNoteWithProducerKeyMessage, SecondDocNum));
+        await AssertNothingSavedAsync(h);
+    }
+
+    [Fact]
+    public async Task Cancelled_sap_note_with_the_producer_key_does_not_refuse()
+    {
+        var h = await CreateAsync();
+        h.AddNote(SecondDocEntry, SecondDocNum, null);
+        h.S.SapDb.SapPurchaseInvoices.Local.Single(i => i.DocEntry == SecondDocEntry).Canceled = "Y";
+        await h.S.SapDb.SaveChangesAsync();
+
+        await h.IssueAsync();
+
+        Assert.Equal((int?)DocEntry, (await h.NoteAsync()).SapDocEntry);
+    }
+
+    [Fact]
+    public async Task Sap_read_failure_in_the_producer_key_check_refuses_with_the_read_message()
+    {
+        var h = await CreateAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            h.Service(reader: new FailingKeyReader(h.S.SapDb)).IssueAsync(h.NoteKey, "tester", null));
+
+        Assert.Equal(SapSalesInvoiceDraftService.SapReadFailedMessage, e.Message);
+        Assert.Equal(0, h.Sap.CreateAttempts);
+    }
+
+    private static async Task AssertNothingSavedAsync(CounterNoteIssueHarness h)
+    {
+        var note = await h.NoteAsync();
+        Assert.Equal((NfeStatus.None, (int?)null), (note.NfeStatus, note.SapDocEntry));
+    }
+
+    private sealed class FailingKeyReader(SapErpDbContext sap) : SapPurchaseInvoiceReader(sap)
+    {
+        public override Task<SapPurchaseInvoiceRef?> LiveByAccessKeyAsync(string cardCode, string accessKey,
+            int? exceptDocEntry = null, CancellationToken ct = default) => throw new TimeoutException("banco do SAP lento");
+    }
+
     private sealed class FailingWithholdingReader(SapErpDbContext sap) : SapPurchaseInvoiceReader(sap)
     {
         public override Task<IReadOnlySet<string>> ActiveWithholdingCodesAsync(IReadOnlyCollection<string> codes,

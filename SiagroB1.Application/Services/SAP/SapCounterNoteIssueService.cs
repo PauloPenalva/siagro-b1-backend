@@ -1,3 +1,4 @@
+using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.Nfe;
@@ -46,6 +47,13 @@ public class SapCounterNoteIssueService(IUnitOfWork db, NfeIssuanceGate gate, IS
     /// <summary>A nota viva da tentativa anterior já é a nota de outro documento do Siagro: nunca adotada. {DocNum, número interno}.</summary>
     public const string NoteOfAnotherDocumentMessage =
         "A nota de entrada {0} do SAP já está vinculada ao documento {1} do Siagro: confira no SAP antes de emitir a contra-nota deste.";
+    /// <summary>
+    /// Nota viva no SAP com a chave da NF-e do produtor que não é deste documento (digitada por fora do Siagro, por
+    /// exemplo): {0} = DocNum. Também recusa o "Gerar contra-nota" em SAPB1.
+    /// </summary>
+    public const string LiveNoteWithProducerKeyMessage =
+        "Já existe nota de entrada viva no SAP com a chave desta NF-e do produtor (nota de entrada {0}): a contra-nota duplicaria a entrada.";
+
     public const string ProducerNotReadyMessage =
         "A nota do produtor precisa estar confirmada, com a chave de 44 dígitos e fora do SAP para emitir a contra-nota.";
 
@@ -160,6 +168,12 @@ public class SapCounterNoteIssueService(IUnitOfWork db, NfeIssuanceGate gate, IS
                 await _cycle.CloseCreateDidNotHappenAsync(attempt);
             }
         }
+
+        // Depois da tentativa anterior (a nota dela já foi adotada acima): outra nota viva com a chave do produtor é uma
+        // entrada que já existe no SAP, digitada por fora (nota do produtor confirmada antes do deploy ou com a filial
+        // desligada fica sem SapDocEntry) — a contra-nota duplicaria o grão (spec §2).
+        await EnsureNoLiveNoteWithProducerKeyAsync(reader, note.CardCode, issuing.Producer.ChaveNFe,
+            attempt?.LiveNote?.DocEntry ?? note.SapDocEntry);
 
         var draftEntry = await _cycle.CreateDraftAsync(target, draft,
             created => SapCounterNoteTotalCheck.Evaluate(created, issuing.Ordered, issuing.FreeOfCharge), reference, userName);
@@ -281,6 +295,29 @@ public class SapCounterNoteIssueService(IUnitOfWork db, NfeIssuanceGate gate, IS
     /// </summary>
     private Task EnsureStockMonthOpenAsync(PurchaseInvoice note, DateOnly day) =>
         new FiscalStockPeriodGuard(db).EnsureOpenIfDatedAsync(note.BranchCode, day.ToDateTime(TimeOnly.MinValue));
+
+    /// <summary>
+    /// Nota viva no SAP do fornecedor com a chave da NF-e do produtor (fora <paramref name="exceptDocEntry"/>, a nota do
+    /// próprio documento) → <see cref="LiveNoteWithProducerKeyMessage"/>. Falha de leitura →
+    /// <see cref="SapSalesInvoiceDraftService.SapReadFailedMessage"/>. Usada pelo "Emitir NF-e" e pelo "Gerar contra-nota".
+    /// </summary>
+    internal static async Task EnsureNoLiveNoteWithProducerKeyAsync(SapPurchaseInvoiceReader reader, string? cardCode,
+        string? producerKey, int? exceptDocEntry = null)
+    {
+        SapPurchaseInvoiceRef? live;
+        try
+        {
+            live = await reader.LiveByAccessKeyAsync((cardCode ?? string.Empty).Trim(), WithoutSpaces(producerKey),
+                exceptDocEntry);
+        }
+        catch (Exception e) when (e is DbException or TimeoutException)
+        {
+            throw new DefaultException(SapSalesInvoiceDraftService.SapReadFailedMessage);
+        }
+
+        if (live is not null)
+            throw new DefaultException(string.Format(LiveNoteWithProducerKeyMessage, live.DocNum));
+    }
 
     private Task<PurchaseInvoice?> ProducerAsync(PurchaseInvoice note) =>
         db.Context.PurchaseInvoices.AsNoTracking().FirstOrDefaultAsync(p => p.Key == note.ProducerInvoiceKey);

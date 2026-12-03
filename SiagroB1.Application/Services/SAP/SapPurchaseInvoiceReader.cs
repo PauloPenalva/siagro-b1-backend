@@ -146,6 +146,15 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
         return docEntry is null ? null : await ReadWithholdingAsync(docEntry.Value, ct);
     }
 
+    /// <summary>
+    /// Nota VIVA (CANCELED = 'N') do fornecedor com a chave de acesso em <c>U_ChaveAcesso</c>, a de menor DocEntry, ou nulo.
+    /// A contra-nota leva a chave da NF-e do produtor: achar uma é saber que a entrada já existe no SAP, digitada por fora
+    /// do Siagro ou não. <paramref name="exceptDocEntry"/> fica de fora (a nota do próprio documento).
+    /// </summary>
+    public virtual Task<SapPurchaseInvoiceRef?> LiveByAccessKeyAsync(string cardCode, string accessKey,
+        int? exceptDocEntry = null, CancellationToken ct = default) =>
+        LiveByAccessKeyQuery(sap, cardCode, accessKey, exceptDocEntry).FirstOrDefaultAsync(ct);
+
     /// <summary>Códigos ativos (Inactive diferente de 'Y') do OWHT entre os pedidos.</summary>
     public virtual async Task<IReadOnlySet<string>> ActiveWithholdingCodesAsync(IReadOnlyCollection<string> codes,
         CancellationToken ct = default)
@@ -216,6 +225,13 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
                         && sequenceCodes.Contains(i.SequenceCode.Value))
             .OrderByDescending(i => i.DocDate).ThenByDescending(i => i.DocEntry)
             .Select(i => (int?)i.DocEntry);
+
+    internal static IQueryable<SapPurchaseInvoiceRef> LiveByAccessKeyQuery(SapErpDbContext sap, string cardCode,
+        string accessKey, int? exceptDocEntry) =>
+        ToRef(sap.SapPurchaseInvoices.AsNoTracking()
+            .Where(i => i.CardCode == cardCode && i.Canceled == "N" && i.AccessKey == accessKey
+                        && (exceptDocEntry == null || i.DocEntry != exceptDocEntry))
+            .OrderBy(i => i.DocEntry));
 
     internal static IQueryable<string> ActiveWithholdingCodesQuery(SapErpDbContext sap, IReadOnlyCollection<string> codes) =>
         sap.SapWithholdingTaxCodes.AsNoTracking()

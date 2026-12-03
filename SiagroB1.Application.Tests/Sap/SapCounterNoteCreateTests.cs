@@ -2,7 +2,9 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Application.Services.SAP;
+using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Entities.SAP;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra.Context;
@@ -44,6 +46,64 @@ public class SapCounterNoteCreateTests
 
         var e = await Assert.ThrowsAsync<DefaultException>(() =>
             s.Service(new UomFailingReader(s.SapDb)).ExecuteAsync(s.ProducerKey, "tester"));
+
+        Assert.Equal(SapSalesInvoiceDraftService.SapReadFailedMessage, e.Message);
+        Assert.Equal(before, await s.Db.Context.PurchaseInvoices.CountAsync());
+    }
+
+    private sealed class KeyFailingReader(SapErpDbContext sap) : SapPurchaseInvoiceReader(sap)
+    {
+        public override Task<SapPurchaseInvoiceRef?> LiveByAccessKeyAsync(string cardCode, string accessKey,
+            int? exceptDocEntry = null, CancellationToken ct = default) => throw new TimeoutException("SAP lento");
+    }
+
+    private static async Task AddSapNoteWithProducerKeyAsync(CounterNoteSapScenario s, string canceled)
+    {
+        var key = (await s.LoadAsync(s.ProducerKey)).ChaveNFe;
+        s.SapDb.SapPurchaseInvoices.Add(new SapPurchaseInvoice
+        {
+            DocEntry = 139200, DocNum = 8100, CardCode = PurchaseNfeTestSeed.Supplier, Canceled = canceled,
+            AccessKey = key, DocDate = new DateTime(2026, 11, 30),
+        });
+        await s.SapDb.SaveChangesAsync();
+    }
+
+    /// <summary>
+    /// Revisão final (Important 1): a nota do produtor sem SapDocEntry (confirmada antes do deploy) e a contra-nota (ou
+    /// nota avulsa) já digitada no SAP com a chave dela: a contra-nota do Siagro duplicaria a entrada.
+    /// </summary>
+    [Fact]
+    public async Task Live_sap_note_with_the_producer_key_refuses_and_nothing_is_saved()
+    {
+        var s = await CounterNoteSapScenario.CreateAsync();
+        await AddSapNoteWithProducerKeyAsync(s, "N");
+        var before = await s.Db.Context.PurchaseInvoices.CountAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.Service().ExecuteAsync(s.ProducerKey, "tester"));
+
+        Assert.Equal(string.Format(SapCounterNoteIssueService.LiveNoteWithProducerKeyMessage, 8100), e.Message);
+        Assert.Equal(before, await s.Db.Context.PurchaseInvoices.CountAsync());
+    }
+
+    [Fact]
+    public async Task Cancelled_sap_note_with_the_producer_key_still_creates()
+    {
+        var s = await CounterNoteSapScenario.CreateAsync();
+        await AddSapNoteWithProducerKeyAsync(s, "Y");
+
+        var created = await s.Service().ExecuteAsync(s.ProducerKey, "tester");
+
+        Assert.Equal(InvoiceStatus.Pending, (await s.LoadAsync(created.Key)).InvoiceStatus);
+    }
+
+    [Fact]
+    public async Task Sap_read_failure_in_the_producer_key_check_is_refused_and_nothing_is_saved()
+    {
+        var s = await CounterNoteSapScenario.CreateAsync();
+        var before = await s.Db.Context.PurchaseInvoices.CountAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            s.Service(new KeyFailingReader(s.SapDb)).ExecuteAsync(s.ProducerKey, "tester"));
 
         Assert.Equal(SapSalesInvoiceDraftService.SapReadFailedMessage, e.Message);
         Assert.Equal(before, await s.Db.Context.PurchaseInvoices.CountAsync());

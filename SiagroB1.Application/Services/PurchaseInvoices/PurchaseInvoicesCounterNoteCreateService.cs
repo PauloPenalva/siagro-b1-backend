@@ -83,6 +83,13 @@ public class PurchaseInvoicesCounterNoteCreateService(
         if (await PurchaseInvoiceCounterNote.FindValidAsync(db.Context, producer.Key) is { } existing)
             throw new DefaultException($"A escrituração já tem a contra-nota {existing.InvoiceNumber}.");
 
+        // Nota do produtor confirmada antes do deploy (ou com a filial desligada) fica sem SapDocEntry mesmo quando o Fiscal
+        // já digitou a contra-nota (ou uma nota avulsa) no SAP com a chave dela: a contra-nota duplicaria a entrada.
+        if (sap)
+            await SapCounterNoteIssueService.EnsureNoLiveNoteWithProducerKeyAsync(
+                sapReader ?? throw new InvalidOperationException("Leitor do SAP não registrado."), producer.CardCode,
+                producer.ChaveNFe);
+
         var today = TimeZoneInfo.ConvertTime(_now(), _storageZone).DateTime;
 
         var note = new PurchaseInvoice

@@ -57,6 +57,23 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[U_ChaveAcesso]", sql);
     }
 
+    /// <summary>Revisão final (Important 1): nota viva do fornecedor com a chave da NF-e do produtor em U_ChaveAcesso.</summary>
+    [Fact]
+    public void Live_note_by_access_key_translates()
+    {
+        using var sap = SqlServer();
+
+        var sql = SapPurchaseInvoiceReader.LiveByAccessKeyQuery(sap, "F008055",
+            "35261112345678000199550010000003361000003361", 139138).ToQueryString();
+
+        Assert.Contains("[OPCH]", sql);
+        Assert.Contains("[CardCode] = @", sql);
+        Assert.Contains("[U_ChaveAcesso] = @", sql);
+        Assert.Contains("[CANCELED] = 'N'", sql);
+        Assert.Contains("[DocEntry] <> @", sql);
+        Assert.Contains("ORDER BY", sql);
+    }
+
     [Fact]
     public void Lines_and_line_taxes_translate()
     {
