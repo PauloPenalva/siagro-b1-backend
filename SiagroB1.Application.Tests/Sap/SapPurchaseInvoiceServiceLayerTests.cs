@@ -77,6 +77,15 @@ public class SapPurchaseInvoiceServiceLayerTests
         Assert.Null(Assert.Single(document.DocumentLines).LineTotal);
     }
 
+    [Fact]
+    public void Response_withholding_amount_is_read_and_missing_reads_null()
+    {
+        Assert.Equal(2.04m, B1SLayerServiceLayerClient.ParseDocument(
+            "{\"DocEntry\":140000,\"DocTotal\":122.96,\"WTAmount\":2.04,\"DocumentLines\":[]}").WTAmount);
+        Assert.Null(B1SLayerServiceLayerClient.ParseDocument(
+            "{\"DocEntry\":140000,\"DocTotal\":125,\"DocumentLines\":[]}").WTAmount);
+    }
+
     private static SapDraftRequest PurchaseDraft() =>
         new("oPurchaseInvoices", "F000123", 3, "2026-12-01", -2, null, "SIAGRO AB12 DOC 77", null, null,
             [SapDraftLine.Priced("P026031", 10m, 2.5m, "02", 56)],

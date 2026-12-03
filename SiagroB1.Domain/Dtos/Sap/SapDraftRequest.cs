@@ -80,7 +80,9 @@ public record SapDraftLine(
     int Usage,
     int? BaseType = null,
     int? BaseEntry = null,
-    int? BaseLine = null)
+    int? BaseLine = null,
+    IReadOnlyList<SapDraftWithholdingLine>? WithholdingTaxLines = null,
+    string? WTLiable = null)
 {
     // Campo (não propriedade) para não mudar a ordem do JSON: a validação roda em toda construção.
     private readonly bool _shapeChecked = CheckShape(ItemCode, UnitPrice, BaseType, BaseEntry, BaseLine);
@@ -92,6 +94,22 @@ public record SapDraftLine(
     /// <summary>Linha por item e preço, sem documento base.</summary>
     public static SapDraftLine Priced(string itemCode, decimal quantity, decimal unitPrice, string warehouseCode, int usage) =>
         new(itemCode, quantity, unitPrice, warehouseCode, usage);
+
+    /// <summary>
+    /// Linha por item e preço com retenção por linha (contra-nota do produtor, GAC-1226 fatia 4). Sujeita (<paramref name="liable"/>):
+    /// os códigos de retenção vão em <c>WithholdingTaxLines</c> (não pode ser vazio) e <c>WTLiable</c> fica de fora; não sujeita
+    /// (ex.: remessa sem cobrança): <c>WTLiable</c> = "tNO" e nenhum código.
+    /// </summary>
+    public static SapDraftLine PricedWithholding(string itemCode, decimal quantity, decimal unitPrice, string warehouseCode,
+        int usage, IReadOnlyList<string> wtCodes, bool liable)
+    {
+        if (!liable)
+            return new SapDraftLine(itemCode, quantity, unitPrice, warehouseCode, usage, WTLiable: "tNO");
+        if (wtCodes.Count == 0)
+            throw new InvalidOperationException("Linha sujeita à retenção sem código de retenção.");
+        return new SapDraftLine(itemCode, quantity, unitPrice, warehouseCode, usage,
+            WithholdingTaxLines: wtCodes.Select(c => new SapDraftWithholdingLine(c)).ToList());
+    }
 
     private static bool CheckShape(string? itemCode, decimal? unitPrice, int? baseType, int? baseEntry, int? baseLine)
     {
@@ -110,7 +128,12 @@ public record SapDraftLine(
     }
 }
 
+/// <summary>Código de retenção (<c>OWHT.WTCode</c>) de uma linha do esboço.</summary>
+public record SapDraftWithholdingLine(string WTCode);
+
 /// <summary>Documento (esboço ou nota) como a Service Layer devolve, só os campos que o SiagroB1 usa.</summary>
+/// <param name="WTAmount">Retenção total do documento (<c>WTAmount</c>); nulo quando a resposta não a traz. Com retenção
+/// o <c>DocTotal</c> já vem abatido dela.</param>
 /// <param name="TotalUnknown">O total não veio (OINV.DocTotal nulo, lido por SQL): <paramref name="DocTotal"/> é 0 e não
 /// serve para conferir nada.</param>
 public record SapDocumentResult(
@@ -120,7 +143,8 @@ public record SapDocumentResult(
     int? SequenceSerial,
     string? SeriesString,
     IReadOnlyList<SapDocumentLineResult> DocumentLines,
-    bool TotalUnknown = false);
+    bool TotalUnknown = false,
+    decimal? WTAmount = null);
 
 /// <summary>Imposto, CFOP e total que o SAP decidiu para a linha.</summary>
 /// <param name="LineTotal">Total da linha (<c>LineTotal</c> da Service Layer); nulo quando a resposta não o traz.</param>

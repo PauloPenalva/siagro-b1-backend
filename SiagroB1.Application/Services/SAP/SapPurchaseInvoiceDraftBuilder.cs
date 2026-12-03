@@ -88,13 +88,7 @@ public static class SapPurchaseInvoiceDraftBuilder
             PaymentGroupCode: invoice.PaymentConditionCode,
             Comments: SapSalesInvoiceDraftBuilder.Comments(reference, invoice.InvoiceNumber, null),
             ClosingRemarks: null,
-            TaxExtension: new SapDraftTaxExtension(
-                SapSalesInvoiceDraftBuilder.Incoterms(invoice.FreightTerms),
-                SapSalesInvoiceDraftBuilder.NullIfBlank(invoice.TruckingCompanyCode),
-                SapSalesInvoiceDraftBuilder.NullIfBlank(invoice.TruckCode),
-                SapSalesInvoiceDraftBuilder.NullIfBlank(vehicleState),
-                invoice.NetWeight,
-                invoice.GrossWeight),
+            TaxExtension: TaxExtension(invoice, vehicleState),
             DocumentLines: lines,
             TaxDate: Iso(issueDate),
             DocDueDate: invoice.PaymentConditionCode is null ? docDate : null,
@@ -104,5 +98,14 @@ public static class SapPurchaseInvoiceDraftBuilder
             UserFields: new Dictionary<string, object> { ["U_ChaveAcesso"] = accessKey });
     }
 
-    private static string Iso(DateTime date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+    /// <summary>Transporte e pesos do esboço; o mesmo da contra-nota do produtor (<see cref="SapCounterNoteDraftBuilder"/>).</summary>
+    internal static SapDraftTaxExtension TaxExtension(PurchaseInvoice invoice, string? vehicleState) => new(
+        SapSalesInvoiceDraftBuilder.Incoterms(invoice.FreightTerms),
+        SapSalesInvoiceDraftBuilder.NullIfBlank(invoice.TruckingCompanyCode),
+        SapSalesInvoiceDraftBuilder.NullIfBlank(invoice.TruckCode),
+        SapSalesInvoiceDraftBuilder.NullIfBlank(vehicleState),
+        invoice.NetWeight,
+        invoice.GrossWeight);
+
+    internal static string Iso(DateTime date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 }

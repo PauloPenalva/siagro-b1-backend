@@ -21,8 +21,17 @@ public static class SapPurchaseInvoiceTotalCheck
     /// mostra dois valores iguais.
     /// </remarks>
     public static string? Evaluate(SapDocumentResult draft, IReadOnlyList<PurchaseInvoiceItem> orderedLines,
-        IReadOnlySet<int> freeOfChargeUsages)
+        IReadOnlySet<int> freeOfChargeUsages) =>
+        Evaluate(draft, orderedLines, freeOfChargeUsages, MismatchMessage, 0m);
+
+    /// <summary>
+    /// Mesma conferência com texto próprio e retenção: <paramref name="withholding"/> (o <c>WTAmount</c> do SAP) volta ao
+    /// <c>DocTotal</c> antes de comparar, porque o SAP o entrega líquido da retenção (contra-nota do produtor).
+    /// </summary>
+    internal static string? Evaluate(SapDocumentResult draft, IReadOnlyList<PurchaseInvoiceItem> orderedLines,
+        IReadOnlySet<int> freeOfChargeUsages, string mismatchMessage, decimal withholding)
     {
+        var docTotal = draft.DocTotal + withholding;
         var tolerance = SapSalesInvoiceDraftService.TotalTolerance;
 
         var expected = orderedLines
@@ -31,7 +40,7 @@ public static class SapPurchaseInvoiceTotalCheck
         var allLines = orderedLines.Sum(l => l.Total);
         var sapLines = draft.DocumentLines.Sum(l => l.LineTotal ?? 0m);
 
-        var docTotalDiffers = Math.Abs(draft.DocTotal - expected) > tolerance;
+        var docTotalDiffers = Math.Abs(docTotal - expected) > tolerance;
         var linesDiffer = Math.Abs(sapLines - allLines) > tolerance;
         if (!docTotalDiffers && !linesDiffer) return null;
 
@@ -40,7 +49,7 @@ public static class SapPurchaseInvoiceTotalCheck
         var showLines = linesDiffer && (allFreeOfCharge || !docTotalDiffers);
 
         return showLines
-            ? string.Format(MismatchMessage, sapLines, allLines)
-            : string.Format(MismatchMessage, draft.DocTotal, expected);
+            ? string.Format(mismatchMessage, sapLines, allLines)
+            : string.Format(mismatchMessage, docTotal, expected);
     }
 }
