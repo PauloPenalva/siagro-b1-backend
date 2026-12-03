@@ -41,11 +41,15 @@ public abstract class NfeResultHandlerBase<TDocument>(
     /// Confirma o documento da NF-e autorizada. Falhou: a NF-e (já gravada) é a verdade; o erro
     /// vai para <c>NfeConfirmationError</c> e "Concluir confirmação" tenta de novo.
     /// </summary>
-    public async Task<NfeIssueOutcomeDto> ConfirmAsync(Guid key, string userName)
+    public Task<NfeIssueOutcomeDto> ConfirmAsync(Guid key, string userName) =>
+        ConfirmWithAsync(key, () => ConfirmDocumentAsync(key, userName));
+
+    /// <summary>O try/catch de <see cref="ConfirmAsync"/> (falha → <c>NfeConfirmationError</c>) com a confirmação passada por quem chama.</summary>
+    protected async Task<NfeIssueOutcomeDto> ConfirmWithAsync(Guid key, Func<Task> confirmDocument)
     {
         try
         {
-            await ConfirmDocumentAsync(key, userName);
+            await confirmDocument();
         }
         catch (Exception e)
         {

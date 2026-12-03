@@ -1,5 +1,6 @@
 using System.Data.Common;
 using System.Globalization;
+using System.Linq.Expressions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -31,6 +32,11 @@ namespace SiagroB1.Application.Services.SAP;
 /// <item><b>B. Pendente com ciclo aberto</b> e pedido incerto já assentado: nota VIVA da tentativa anterior → o Confirmar de
 /// sempre (usuário <see cref="SapInvoiceSyncService.SyncUser"/>), que adota com todas as conferências das Tasks 7/8; recusa →
 /// continua Pendente com <see cref="LiveNoteNotConfirmedMessage"/>. Sem nota viva, nada: o esboço é da limpeza de órfãos.</item>
+/// <item><b>C. Contra-nota do produtor com nota no SAP</b> (fatia 4, spec §6.5): sob a trava do documento, tomada uma vez,
+/// o <see cref="SapCounterNoteStatusApplier"/> acompanha a NF-e (autorizada → confirma; rejeitada; cancelada). Pendente sem
+/// nota e com ciclo aberto (emissão incerta, só com a Service Layer disponível): sob a mesma trava, a nota viva da
+/// tentativa anterior é adotada (<see cref="SapCounterNoteIssueService.AdoptPreviousAsync"/>) e a NF-e lida em seguida. Os
+/// ramos A e B nunca a veem (as consultas deles filtram Terceiro).</item>
 /// </list>
 /// Documento sem <c>SapDocEntry</c> e sem ciclo aberto (inclusive o confirmado antes de a filial ser ligada) nunca é lido.
 /// <para>
@@ -67,6 +73,13 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
     /// <summary>Pendente com nota viva de uma tentativa anterior e a filial desligada depois. {0} = número da nota.</summary>
     public const string BranchOffWithLiveNoteMessage =
         "Este documento tem a nota de entrada {0} lançada no SAP e a filial não lança mais pelo Siagro: cancele a nota no SAP ou religue o lançamento.";
+
+    /// <summary>
+    /// Contra-nota de emissão incerta cuja nota viva no SAP a rodada não pôde adotar. {0} = número da nota no SAP,
+    /// {1} = a recusa (não confere, já de outro documento, mês fechado).
+    /// </summary>
+    public const string CounterNoteNotAdoptedMessage =
+        "Há uma contra-nota de uma tentativa anterior no SAP (nota de entrada {0}) que não foi adotada: {1}";
 
     public const string NotPostedBySiagroMessage =
         "Este documento não foi lançado pelo Siagro no SAP: não há situação a atualizar.";
@@ -108,9 +121,22 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
     /// teste de tradução.
     /// </summary>
     internal static IQueryable<Guid> PendingCandidatesQuery(AppDbContext db, DateTime cutoff) =>
+        PendingCycleQuery(db, cutoff, p => p.IssuerType == DocumentIssuerType.ThirdParty);
+
+    /// <summary>
+    /// A mesma regra de <see cref="PendingCandidatesQuery"/> para a contra-nota do produtor (fatia 4, P6): Próprio com
+    /// <c>ProducerInvoiceKey</c>, Pendente, sem nota no SAP e com ciclo aberto já assentado — a emissão que ficou incerta.
+    /// Estática para o teste de tradução.
+    /// </summary>
+    internal static IQueryable<Guid> CounterNotePendingCycleQuery(AppDbContext db, DateTime cutoff) =>
+        PendingCycleQuery(db, cutoff, p => p.IssuerType == DocumentIssuerType.Own && p.ProducerInvoiceKey != null);
+
+    private static IQueryable<Guid> PendingCycleQuery(AppDbContext db, DateTime cutoff,
+        Expression<Func<PurchaseInvoice, bool>> kind) =>
         db.PurchaseInvoices.AsNoTracking()
+            .Where(kind)
             .Where(p => p.InvoiceStatus == InvoiceStatus.Pending && p.SapDocEntry == null
-                        && p.IssuerType == DocumentIssuerType.ThirdParty && p.InvoiceType == PurchaseInvoiceType.Normal
+                        && p.InvoiceType == PurchaseInvoiceType.Normal
                         && p.TaxDocumentKind == TaxDocumentKind.Nfe
                         && db.SapDocumentRequests.Any(r => r.DocumentType == RequestType && r.DocumentKey == p.Key
                             && (r.Operation == SapRequestOperation.CreateDraft || r.Operation == SapRequestOperation.ConvertDraft)
@@ -124,6 +150,50 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             .OrderBy(p => p.Key)
             .Select(p => p.Key);
 
+    /// <summary>Contra-nota com nota no SAP, como o ramo C a lê antes de decidir se pede a trava.</summary>
+    internal sealed record CounterNoteRow(Guid Key, int DocEntry, InvoiceStatus Status, NfeStatus NfeStatus,
+        bool HasConfirmationError, DateTime? NfeAuthorizedAt, string? CardCode, string? SapPendingReason);
+
+    /// <summary>
+    /// Contra-notas do produtor (GAC-1226 fatia 4, <see cref="PurchaseInvoiceSapTracking.IsCounterNoteKind"/>) com nota no
+    /// SAP, Pendentes ou Confirmadas, com a NF-e em processamento, rejeitada, denegada (a OPCH cancelada pelo Fiscal a
+    /// devolve a Pendente) ou autorizada (acompanhada até ser cancelada). Estática para o teste de tradução.
+    /// </summary>
+    internal static IQueryable<CounterNoteRow> CounterNoteCandidatesQuery(AppDbContext db) =>
+        db.PurchaseInvoices.AsNoTracking()
+            .Where(p => p.IssuerType == DocumentIssuerType.Own && p.InvoiceType == PurchaseInvoiceType.Normal
+                        && p.TaxDocumentKind == TaxDocumentKind.Nfe && p.ProducerInvoiceKey != null
+                        && p.SapDocEntry != null
+                        && (p.InvoiceStatus == InvoiceStatus.Pending || p.InvoiceStatus == InvoiceStatus.Confirmed)
+                        && (p.NfeStatus == NfeStatus.Processing || p.NfeStatus == NfeStatus.Rejected
+                            || p.NfeStatus == NfeStatus.Denied || p.NfeStatus == NfeStatus.Authorized))
+            .OrderBy(p => p.SapDocEntry)
+            .Select(p => new CounterNoteRow(p.Key, p.SapDocEntry!.Value, p.InvoiceStatus, p.NfeStatus,
+                p.NfeConfirmationError != null && p.NfeConfirmationError != "", p.NfeAuthorizedAt, p.CardCode,
+                p.SapPendingReason));
+
+    /// <summary>
+    /// A contra-nota precisa da trava e do <see cref="SapCounterNoteStatusApplier"/> nesta rodada? Lida a OPCH em lote antes:
+    /// sim para OPCH ausente/de outro fornecedor/cancelada, aviso de nota não achada a tirar, NF-e em processamento ou
+    /// rejeitada, autorizada e Pendente sem erro de confirmação (P2) e autorizada dentro da janela do add-on
+    /// (<see cref="SapInvoiceSyncService.PerDocumentAuthorizedWindowDays"/>). A Confirmada autorizada antiga com a nota viva,
+    /// e a denegada com a nota viva, ficam sem trava e sem leitura por documento.
+    /// </summary>
+    internal static bool CounterNoteNeedsAction(CounterNoteRow row, SapPurchaseInvoiceRef? note, DateTime now)
+    {
+        if (!IsNoteOf(row.CardCode, note) || note!.Canceled == "Y" || IsNoteNotFoundWarning(row.SapPendingReason))
+            return true;
+
+        return row.NfeStatus switch
+        {
+            NfeStatus.Processing or NfeStatus.Rejected => true,
+            NfeStatus.Authorized => (row.Status == InvoiceStatus.Pending && !row.HasConfirmationError)
+                                    || row.NfeAuthorizedAt is null
+                                    || row.NfeAuthorizedAt >= now.AddDays(-SapInvoiceSyncService.PerDocumentAuthorizedWindowDays),
+            _ => false,
+        };
+    }
+
     /// <summary>Chamado pela rodada, que já tem a trava da empresa.</summary>
     /// <param name="serviceLayerDown">A rodada já achou a Service Layer fora nesta execução (BE-M3): o ramo B, que adota
     /// pela Service Layer (sonda do Confirmar), fica para a próxima rodada. O ramo A não usa a Service Layer.</param>
@@ -134,12 +204,16 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
                        "Sincronização dos documentos de entrada sem empresa definida: não pode rodar no banco padrão.");
 
         await SyncConfirmedAsync(ct);
+        // C (fatia 4): a contra-nota com nota no SAP — não usa a Service Layer.
+        await SyncCounterNotesAsync(ct);
         if (serviceLayerDown)
         {
             logger.LogDebug("Service Layer fora nesta rodada: documentos de entrada com tentativa anterior ficam para a próxima.");
             return;
         }
 
+        // C (fatia 4, Task 11b): a contra-nota de emissão incerta — a sonda da tentativa anterior usa a Service Layer.
+        await SyncCounterNotePendingAsync(ct);
         await SyncPendingAsync(ct);
     }
 
@@ -380,12 +454,23 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
     }
 
     /// <summary>A linha de OPCH é a nota do documento: existe, não é linha de estorno e é do mesmo fornecedor (K4).</summary>
-    private static bool IsNoteOf(ConfirmedRow row, SapPurchaseInvoiceRef? note) =>
-        note is { Canceled: null or "N" or "Y" }
-        && string.Equals(note.CardCode?.Trim(), row.CardCode?.Trim(), StringComparison.OrdinalIgnoreCase);
+    private static bool IsNoteOf(ConfirmedRow row, SapPurchaseInvoiceRef? note) => IsNoteOf(row.CardCode, note);
 
-    /// <summary>Referência do ciclo aberto do documento (nulo: nenhum, ou o registro não pôde ser lido — só log).</summary>
-    private async Task<string?> OpenCycleReferenceAsync(Guid key)
+    /// <summary>A mesma regra pelo fornecedor do documento (também a contra-nota, <see cref="SapCounterNoteStatusApplier"/>).</summary>
+    internal static bool IsNoteOf(string? cardCode, SapPurchaseInvoiceRef? note) =>
+        note is { Canceled: null or "N" or "Y" }
+        && string.Equals(note.CardCode?.Trim(), cardCode?.Trim(), StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>O aviso <see cref="NoteNotFoundMessage"/> (qualquer número): sai quando a nota volta a ser achada.</summary>
+    internal static bool IsNoteNotFoundWarning(string? reason) => MatchesTemplate(reason, NoteNotFoundMessage);
+
+    private Task<string?> OpenCycleReferenceAsync(Guid key) => OpenCycleReferenceAsync(requests, key, logger);
+
+    /// <summary>
+    /// Referência do ciclo aberto do documento (nulo: nenhum, ou o registro não pôde ser lido — só log). Também a contra-nota
+    /// cancelada no SAP (<see cref="SapCounterNoteStatusApplier"/>).
+    /// </summary>
+    internal static async Task<string?> OpenCycleReferenceAsync(SapDocumentRequestLog? requests, Guid key, ILogger logger)
     {
         if (requests is null)
             return null;
@@ -415,9 +500,14 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
     /// <c>CancelInvoice</c> Succeeded com a referência do ciclo LIDA ANTES do estorno (<paramref name="reference"/>), como o
     /// Estornar pelo Siagro grava. Sem ele, o próximo Confirmar sondaria a nota cancelada (nunca a adota, mas pode esperar o
     /// tempo mínimo). Sem ciclo aberto (o Estornar já o fechou e a gravação do Siagro falhou), nada. Falha só vai para o log:
-    /// o documento já está Pendente.
+    /// o documento já está Pendente. Também a contra-nota cancelada no SAP (<see cref="SapCounterNoteStatusApplier"/>).
     /// </summary>
-    private async Task CloseCycleAsync(Guid key, int docEntry, string? reference)
+    private Task CloseCycleAsync(Guid key, int docEntry, string? reference) =>
+        CloseCycleAsync(requests, key, docEntry, reference, logger);
+
+    /// <inheritdoc cref="CloseCycleAsync(Guid, int, string?)"/>
+    internal static async Task CloseCycleAsync(SapDocumentRequestLog? requests, Guid key, int docEntry, string? reference,
+        ILogger logger)
     {
         if (requests is null || reference is null)
             return;
@@ -432,6 +522,168 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
         {
             logger.LogError(e, "Ciclo do lançamento do documento de entrada {Key} não fechado no registro de pedidos.", key);
         }
+    }
+
+    // ---------- C: contra-nota do produtor com nota no SAP (fatia 4) ----------
+
+    private async Task SyncCounterNotesAsync(CancellationToken ct)
+    {
+        var rows = await CounterNoteCandidatesQuery(context).ToListAsync(ct);
+        if (rows.Count == 0)
+            return;
+
+        // OPCH em lote (o leitor divide em blocos) ANTES de qualquer trava: só quem tem o que fazer pede a trava e é relido.
+        Dictionary<int, SapPurchaseInvoiceRef> notes;
+        try
+        {
+            notes = (await reader.FindByDocEntriesAsync(rows.Select(r => r.DocEntry).ToList(), ct))
+                .ToDictionary(n => n.DocEntry);
+        }
+        catch (Exception e) when (e is DbException or TimeoutException)
+        {
+            logger.LogWarning(e, "Notas de entrada do SAP não lidas: {Count} contra-nota(s) ficam para a próxima rodada.",
+                rows.Count);
+            return;
+        }
+
+        var now = clock.GetLocalNow().DateTime;
+        var keys = rows.Where(r => CounterNoteNeedsAction(r, notes.GetValueOrDefault(r.DocEntry), now))
+            .Select(r => r.Key).ToList();
+        for (var i = 0; i < keys.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                // O applier relê a OPCH sob a trava: a leitura em lote só decide quem entra.
+                await ApplyCounterNoteAsync(keys[i], interactive: false, ct);
+            }
+            catch (Exception e) when (IsSapUnavailable(e))
+            {
+                logger.LogWarning(e, "SAP indisponível: {Count} contra-nota(s) ficam para a próxima rodada.", keys.Count - i);
+                break;
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                logger.LogError(e, "Falha ao sincronizar a contra-nota {Key}.", keys[i]);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Uma contra-nota: escopo próprio, a trava <c>nfe:{Key}</c> uma vez pela porta do escopo e, sob ela, o
+    /// <see cref="SapCounterNoteStatusApplier"/> (que confirma sem tomar a trava de novo). Trava ocupada → próxima rodada
+    /// (no "Atualizar situação", a recusa <see cref="SapPurchaseInvoicePostService.BusyMessage"/>).
+    /// </summary>
+    private Task ApplyCounterNoteAsync(Guid key, bool interactive, CancellationToken ct) =>
+        UnderDocumentLockInScopeAsync(key, interactive, async sp =>
+        {
+            var note = await sp.GetRequiredService<AppDbContext>().PurchaseInvoices.AsNoTracking()
+                .FirstOrDefaultAsync(i => i.Key == key, ct);
+            if (note is null)
+                return; // excluída no meio da rodada
+            await sp.GetRequiredService<SapCounterNoteStatusApplier>().ApplyAsync(note, heldLock: true);
+        });
+
+    /// <summary>
+    /// Contra-notas Pendentes sem nota no SAP com ciclo aberto já assentado (a emissão ficou incerta): a nota viva da
+    /// tentativa anterior que confere é adotada e a NF-e lida na mesma passada. Nunca cria nada no SAP. Gravação bloqueada
+    /// pela guarda de ambiente → nada nesta rodada (a adoção grava pedidos do ciclo).
+    /// </summary>
+    private async Task SyncCounterNotePendingAsync(CancellationToken ct)
+    {
+        if (requests is null)
+            return;
+        if (serviceLayerOptions?.WriteBlockReason is { } blocked)
+        {
+            logger.LogDebug("Contra-notas de emissão incerta ficam para depois: {Reason}", blocked);
+            return;
+        }
+
+        var cutoff = clock.GetLocalNow().DateTime - SapSalesInvoiceDraftService.ConversionSettleTime;
+        var keys = await CounterNotePendingCycleQuery(context, cutoff).ToListAsync(ct);
+        for (var i = 0; i < keys.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                await AdoptCounterNoteAsync(keys[i], interactive: false, ct);
+            }
+            catch (Exception e) when (IsSapUnavailable(e))
+            {
+                logger.LogWarning(e, "SAP indisponível: {Count} contra-nota(s) de emissão incerta ficam para a próxima rodada.",
+                    keys.Count - i);
+                break;
+            }
+            catch (Exception e) when (e is DefaultException or BusinessException)
+            {
+                // A recusa de negócio da adoção já virou aviso no documento (AdoptCounterNoteAsync). Aqui o resto: leitura do
+                // SAP que falhou, nota do produtor fora do lugar. Fica para a próxima rodada.
+                logger.LogWarning("Contra-nota {Key} de emissão incerta não adotada: {Reason} Fica para a próxima rodada.",
+                    keys[i], e.Message);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                logger.LogError(e, "Falha ao procurar a contra-nota da tentativa anterior do documento {Key}.", keys[i]);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Uma contra-nota de emissão incerta: escopo próprio, a trava <c>nfe:{Key}</c> uma vez e, sob ela,
+    /// <see cref="SapCounterNoteIssueService.AdoptPreviousAsync"/> (só adoção) e, adotou, o
+    /// <see cref="SapCounterNoteStatusApplier"/> — os dois sem tomar a trava de novo.
+    /// </summary>
+    private Task AdoptCounterNoteAsync(Guid key, bool interactive, CancellationToken ct) =>
+        UnderDocumentLockInScopeAsync(key, interactive, async sp =>
+        {
+            var note = await sp.GetRequiredService<AppDbContext>().PurchaseInvoices.AsNoTracking()
+                .FirstOrDefaultAsync(i => i.Key == key, ct);
+            if (note is null)
+                return; // excluída no meio da rodada
+
+            // O ciclo já registra a adoção no log (AdoptionRequestAsync): aqui não se repete.
+            try
+            {
+                if (!await sp.GetRequiredService<SapCounterNoteIssueService>()
+                        .AdoptPreviousAsync(note, SapInvoiceSyncService.SyncUser))
+                    return;
+            }
+            catch (SapCounterNoteIssueService.AdoptionRefusedException e)
+            {
+                // Ainda sob a trava: o aviso fica visível no documento (anti-objetivo "Pendente sem aviso").
+                await WarnCounterNoteNotAdoptedAsync(sp, key, e, ct);
+                if (interactive)
+                    throw;
+                return;
+            }
+
+            await sp.GetRequiredService<SapCounterNoteStatusApplier>().ApplyAsync(note, heldLock: true);
+        });
+
+    /// <summary>
+    /// Grava <see cref="CounterNoteNotAdoptedMessage"/> no documento (já sob a trava, no escopo de quem chama), só se ele
+    /// continua Pendente sem nota e só se o texto mudou: o mesmo texto não regrava nem alerta de novo no log. A adoção que
+    /// der certo depois tira o aviso (a gravação da nota limpa o aviso).
+    /// </summary>
+    private async Task WarnCounterNoteNotAdoptedAsync(IServiceProvider sp, Guid key,
+        SapCounterNoteIssueService.AdoptionRefusedException refusal, CancellationToken ct)
+    {
+        var db = sp.GetRequiredService<AppDbContext>();
+        var invoice = await db.PurchaseInvoices.FirstOrDefaultAsync(i => i.Key == key, ct);
+        if (invoice is not { InvoiceStatus: InvoiceStatus.Pending, SapDocEntry: null })
+            return;
+
+        var text = Cut(string.Format(CounterNoteNotAdoptedMessage, refusal.DocNum, refusal.Message));
+        if (invoice.SapPendingReason == text)
+        {
+            logger.LogDebug("Contra-nota {Key}: aviso mantido — {Reason}", key, text);
+            return;
+        }
+
+        logger.LogWarning("Contra-nota {Key} de emissão incerta não adotada: {Reason}", key, text);
+        PurchaseInvoiceSapTracking.ClearPending(invoice);
+        PurchaseInvoiceSapTracking.SetPending(invoice, text, clock.GetLocalNow().DateTime);
+        await db.SaveChangesAsync(ct);
     }
 
     // ---------- B: Pendente com nota viva de uma tentativa anterior ----------
@@ -458,6 +710,12 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
                     "SAP indisponível: {Count} documento(s) de entrada com tentativa anterior ficam para a próxima rodada.",
                     keys.Count - i);
                 break;
+            }
+            catch (DefaultException e) when (e.Message == SapSalesInvoiceDraftService.SapReadFailedMessage)
+            {
+                // Fatia 4 (P4): a regra do produtor rural (SapRuralProducerNoteRule, no PostsOnConfirmAsync) não leu o grupo
+                // do parceiro no SAP e nunca decide às cegas. Não é falha do documento: fica para a próxima rodada.
+                logger.LogWarning("Documento de entrada {Key}: {Reason} Fica para a próxima rodada.", keys[i], e.Message);
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
@@ -660,7 +918,32 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             if (held is null)
                 throw new DefaultException(SapInvoiceSyncService.BusyMessage);
 
-            if (await ConfirmedCandidatesQuery(context, purchaseInvoiceKey).FirstOrDefaultAsync(ct) is { } row)
+            if (document.CounterNote)
+            {
+                // Fatia 4: a contra-nota segue o ramo C (o ramo A da fatia 3 nunca a estorna). Com nota no SAP, o retorno
+                // da NF-e; Pendente sem nota e com ciclo aberto, a adoção da tentativa anterior (sem o tempo mínimo da
+                // rodada; recusa da adoção sobe ao usuário).
+                try
+                {
+                    // Task 14: "Cancelar NF-e" do Siagro em aberto continua primeiro (a máquina toma a trava nfe:{Key}
+                    // sozinha; ocupada, recusa com a mensagem de documento em uso). Ainda aberto, o retorno abaixo não mexe.
+                    if (document.SapDocEntry is not null && requests is not null
+                        && await SapPurchaseInvoiceCancelService.HasOpenRequestAsync(requests, purchaseInvoiceKey,
+                            document.Status))
+                        await ContinueSiagroCancellationAsync(purchaseInvoiceKey, ct);
+
+                    if (document.SapDocEntry is not null)
+                        await ApplyCounterNoteAsync(purchaseInvoiceKey, interactive: true, ct);
+                    else if (document.Status == InvoiceStatus.Pending)
+                        await AdoptCounterNoteAsync(purchaseInvoiceKey, interactive: true, ct);
+                }
+                catch (Exception e) when (IsSapUnavailable(e))
+                {
+                    logger.LogWarning(e, "Atualizar situação da contra-nota {Key}: SAP indisponível.", purchaseInvoiceKey);
+                    throw new DefaultException(SapInvoiceSyncService.SapUnavailableMessage);
+                }
+            }
+            else if (await ConfirmedCandidatesQuery(context, purchaseInvoiceKey).FirstOrDefaultAsync(ct) is { } row)
             {
                 SapPurchaseInvoiceRef? note;
                 try
@@ -702,16 +985,29 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             current.SapDocNum, current.SapPendingReason);
     }
 
+    /// <summary>
+    /// Continua o "Cancelar NF-e" da contra-nota pelo <see cref="SapPurchaseInvoiceCancelService"/> do escopo (opcional:
+    /// só existe com a API do TaxPlus), com o SAP só se a Service Layer pode ser usada.
+    /// </summary>
+    private Task ContinueSiagroCancellationAsync(Guid key, CancellationToken ct)
+    {
+        var callSap = serviceLayer is not null && requests is not null && serviceLayerOptions?.WriteBlockReason is null;
+        return RunInCompanyScopeAsync(sp =>
+            sp.GetService<SapPurchaseInvoiceCancelService>()?.ContinueInRoundAsync(key, callSap, ct) ?? Task.CompletedTask);
+    }
+
+    /// <param name="Tracked">Terceiro acompanhado (fatia 3) ou contra-nota do produtor (fatia 4).</param>
     private sealed record StatusRow(InvoiceStatus? Status, int? SapDocEntry, int? SapDocNum, string? SapPendingReason,
-        bool Tracked);
+        bool Tracked, bool CounterNote);
 
     private async Task<StatusRow> LoadStatusAsync(Guid key, CancellationToken ct)
     {
         context.ChangeTracker.Clear();
         var invoice = await context.PurchaseInvoices.AsNoTracking().FirstOrDefaultAsync(i => i.Key == key, ct)
                       ?? throw new NotFoundException("Documento de entrada não encontrado.");
+        var counterNote = PurchaseInvoiceSapTracking.IsCounterNoteKind(invoice);
         return new StatusRow(invoice.InvoiceStatus, invoice.SapDocEntry, invoice.SapDocNum, invoice.SapPendingReason,
-            PurchaseInvoiceSapTracking.IsTrackedKind(invoice));
+            PurchaseInvoiceSapTracking.IsTrackedKind(invoice) || counterNote, counterNote);
     }
 
     private async Task<bool> HasOpenCycleAsync(Guid key) =>
@@ -749,6 +1045,9 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
     /// o documento fica para a próxima rodada (no "Atualizar situação", a recusa <see cref="SapPurchaseInvoicePostService.BusyMessage"/>).
     /// </summary>
     private Task UnderDocumentLockAsync(Guid key, bool interactive, Func<AppDbContext, Task> work) =>
+        UnderDocumentLockInScopeAsync(key, interactive, sp => work(sp.GetRequiredService<AppDbContext>()));
+
+    private Task UnderDocumentLockInScopeAsync(Guid key, bool interactive, Func<IServiceProvider, Task> work) =>
         RunInCompanyScopeAsync(async sp =>
         {
             IAsyncDisposable? held;
@@ -765,7 +1064,7 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             }
 
             await using (held)
-                await work(sp.GetRequiredService<AppDbContext>());
+                await work(sp);
         });
 
     /// <summary>

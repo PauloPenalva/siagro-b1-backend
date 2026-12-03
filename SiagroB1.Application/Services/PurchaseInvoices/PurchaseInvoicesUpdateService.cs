@@ -50,6 +50,10 @@ public class PurchaseInvoicesUpdateService(
             throw new DefaultException(
                 "Somente documento pendente pode ser alterado. Estorne a confirmação antes.");
 
+        // GAC-1226 fatia 4 (spec §6.6): contra-nota com nota no SAP não se edita no Siagro. O valor ORIGINAL de SapDocEntry:
+        // o corpo do PATCH não pode "soltar" a nota antes (o campo é do servidor e volta ao gravado mais abaixo).
+        PurchaseInvoiceSapLock.EnsureNoCounterNoteInSap(existing, db.Context.Entry(existing).OriginalValues[nameof(PurchaseInvoice.SapDocEntry)]);
+
         // BE-M4 / RR1: só quando um desses campos muda, e só se a tentativa mais recente ainda está pendente no ERP (a porta
         // do ERP decide; no STANDALONE ela é a nula e nada é consultado).
         if ((entity.IssuerType != existing.IssuerType || entity.InvoiceType != existing.InvoiceType
@@ -66,6 +70,13 @@ public class PurchaseInvoicesUpdateService(
 
         // O "antes" das dimensões do cabeçalho, capturado antes da cópia do corpo.
         var previousDims = AccountingAssignmentSnapshot.FromOriginal(n => db.Context.Entry(existing).OriginalValues[n]);
+
+        // Retenção do SAP (GAC-1226 fatia 4): editável só Pendente e ainda sem nota no SAP; depois disso volta ao gravado.
+        // Normaliza antes de qualquer cópia: o código inválido recusa sem tocar o documento.
+        var storedWithholding = (string?)db.Context.Entry(existing).OriginalValues[nameof(PurchaseInvoice.SapWithholdingCodes)];
+        var withholdingLocked = db.Context.Entry(existing).OriginalValues[nameof(PurchaseInvoice.SapDocEntry)] is not null
+            || existing.InvoiceStatus != InvoiceStatus.Pending;
+        var newWithholding = withholdingLocked ? storedWithholding : PurchaseInvoiceSapWithholding.Normalize(entity.SapWithholdingCodes);
 
         existing.InvoiceType = entity.InvoiceType;
         existing.IssuerType = entity.IssuerType;
@@ -150,6 +161,7 @@ public class PurchaseInvoicesUpdateService(
         PurchaseInvoiceNfeLock.RestoreIssuanceFields(entry);
         // A nota de entrada do SAP (GAC-1226 fatia 3) é do servidor: o corpo nunca a escreve.
         PurchaseInvoiceSapLock.RestoreSapFields(entry);
+        existing.SapWithholdingCodes = newWithholding;
         PurchaseInvoiceNfeLock.RestoreReturnHeader(entry);
         PurchaseInvoiceNfeLock.RestoreCounterNoteHeader(entry);
         PurchaseInvoiceNfeLock.EnsureHeaderEditable(entry);

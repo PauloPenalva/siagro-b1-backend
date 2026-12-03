@@ -57,4 +57,16 @@ public class PurchaseInvoiceSapEdmTests
             Assert.IsAssignableFrom<IEdmStructuralProperty>(invoice.FindProperty(name));
         Assert.IsAssignableFrom<IEdmStructuralProperty>(item.FindProperty("SapTaxCode"));
     }
+
+    [Fact]
+    public void The_counter_note_sap_settings_are_exposed()
+    {
+        var model = Model();
+        var invoice = model.SchemaElements.OfType<IEdmEntityType>().Single(t => t.Name == "PurchaseInvoice");
+        var branch = model.SchemaElements.OfType<IEdmEntityType>().Single(t => t.Name == "Branch");
+
+        Assert.IsAssignableFrom<IEdmStructuralProperty>(invoice.FindProperty("SapWithholdingCodes"));
+        Assert.IsAssignableFrom<IEdmStructuralProperty>(invoice.FindProperty("SapWithheldAmount"));
+        Assert.IsAssignableFrom<IEdmStructuralProperty>(branch.FindProperty("IssuesProducerCounterNote"));
+    }
 }

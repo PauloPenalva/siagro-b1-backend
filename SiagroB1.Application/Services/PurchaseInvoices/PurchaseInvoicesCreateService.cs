@@ -49,6 +49,8 @@ public class PurchaseInvoicesCreateService(
 
         // Nem lançado no SAP (GAC-1226 fatia 3): nota, esboço, aviso e imposto da linha só o servidor grava.
         PurchaseInvoiceSapLock.ResetSapFields(invoice);
+        if (counterNote)
+            invoice.SapWithholdingCodes = PurchaseInvoiceSapWithholding.Normalize(invoice.SapWithholdingCodes);
 
         // Os vínculos com as NF-e transportadas nascem só do XML (SeedFromXmlAsync); o que vier no corpo é descartado.
         invoice.TransportedDocuments = [];
@@ -71,6 +73,8 @@ public class PurchaseInvoicesCreateService(
         // o corpo da API nunca — senão um POST tiraria a compra dos relatórios e da emissão normal (spec 2026-10-10 §8).
         if (!counterNote)
         {
+            // A retenção do SAP só vale na contra-nota (GAC-1226 fatia 4).
+            invoice.SapWithholdingCodes = null;
             invoice.ProducerInvoiceKey = null;
             foreach (var item in invoice.Items)
                 item.ProducerInvoiceItemKey = null;

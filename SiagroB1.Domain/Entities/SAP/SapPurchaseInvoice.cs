@@ -62,6 +62,14 @@ public class SapPurchaseInvoice
     [Column("DocTotal", TypeName = "NUMERIC(19,6)")]
     public decimal? DocTotal { get; set; }
 
+    /// <summary>Sequência de numeração da nota (OPCH.SeqCode, smallint no esquema real).</summary>
+    [Column("SeqCode")]
+    public short? SequenceCode { get; set; }
+
+    /// <summary>Total retido na nota (OPCH.WTSum, numeric(19,6)).</summary>
+    [Column("WTSum", TypeName = "NUMERIC(19,6)")]
+    public decimal? WithheldTotal { get; set; }
+
     /// <summary>Chave de acesso da NF-e (campo de usuário OPCH.U_ChaveAcesso, já existente no SAP; conferido no banco real).</summary>
     [Column("U_ChaveAcesso")]
     public string? AccessKey { get; set; }

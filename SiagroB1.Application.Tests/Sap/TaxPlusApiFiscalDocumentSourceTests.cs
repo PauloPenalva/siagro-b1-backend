@@ -119,6 +119,21 @@ public class TaxPlusApiFiscalDocumentSourceTests
         Assert.False(info.Cancelled);
         Assert.Equal("[O Certificado está vencido!]", info.StatusReason);
         Assert.Null(info.Protocol);
+        Assert.False(info.Denied);
+    }
+
+    /// <summary>GAC-1226 fatia 4: Uso Denegado (25) é rejeitada E denegada; o motivo é o da mesma situação.</summary>
+    [Fact]
+    public async Task Map_status_25_is_rejected_and_denied()
+    {
+        var document = await RealDocument("consultar-rejected.json",
+            json => json.Replace("\"statusId\":\"12\"", "\"statusId\":\"25\""));
+
+        var info = TaxPlusApiFiscalDocumentSource.Map(document);
+
+        Assert.True(info.Rejected);
+        Assert.True(info.Denied);
+        Assert.Equal("[O Certificado está vencido!]", info.StatusReason);
     }
 
     [Fact]
@@ -298,5 +313,28 @@ public class TaxPlusApiFiscalDocumentSourceTests
 
         Assert.Empty(result);
         Assert.Equal(["931418781", "931418782", "931418783"], api.Queried);
+    }
+
+    // ---------- GAC-1226 fatia 4: nota de entrada própria (lote tipo 18) ----------
+
+    [Fact]
+    public async Task GetForPurchaseInvoices_asks_the_type_18_batch_with_the_opch_data()
+    {
+        var api = new FakeApi();
+        api.Documents["9318139138"] = (await RealDocument("consultar-rejected-credit-memo.json")) with { BatchId = "9318139138", DocEntry = 139138 };
+        var sap = SapLookupTestContext.Create();
+        sap.SapInvoices.Add(new SapInvoice { DocEntry = 139138, CardCode = "OUTRO", Serial = 1, BPLId = 7 });
+        sap.SapPurchaseInvoices.Add(new SapPurchaseInvoice { DocEntry = 139138, CardCode = "C004587", Serial = 198240, BPLId = 7 });
+        await sap.SaveChangesAsync();
+        var app = new AppDbContext(TestDb.Options($"src-{Guid.NewGuid()}"));
+        app.Branchs.Add(new Branch { Code = "7", BranchName = "Pilar", TaxId = TaxId });
+        await app.SaveChangesAsync();
+        var source = NewSource(api, sap, app);
+
+        var result = await source.GetForPurchaseInvoicesAsync([new SapInvoiceRef(139138, 7)]);
+
+        Assert.True(source.KnowsPurchaseInvoices);
+        Assert.Equal(["9318139138"], api.Queried);
+        Assert.True(result[139138].Rejected);
     }
 }

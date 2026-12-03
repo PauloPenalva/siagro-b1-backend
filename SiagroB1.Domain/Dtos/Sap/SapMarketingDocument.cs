@@ -35,15 +35,15 @@ public static class SapMarketingDocumentInfo
     };
 
     /// <summary>
-    /// Tipo do documento no TaxPlus (e no <c>BaseType</c> do SAP): 13 nota de saída, 14 nota de crédito. A nota de entrada
-    /// de terceiro não passa pelo TaxPlus (a NF-e é do fornecedor): pedir o tipo dela é erro de programação.
+    /// Tipo do documento no TaxPlus (e no <c>BaseType</c> do SAP): 13 nota de saída, 14 nota de crédito, 18 nota de entrada.
+    /// Só a nota de entrada PRÓPRIA (contra-nota do produtor, GAC-1226 fatia 4) passa pelo TaxPlus; a de terceiro não
+    /// (a NF-e é do fornecedor) e quem a trata não pergunta o tipo.
     /// </summary>
     public static int TaxPlusDocType(SapMarketingDocument document) => document switch
     {
         SapMarketingDocument.Invoice => 13,
         SapMarketingDocument.CreditMemo => 14,
-        SapMarketingDocument.PurchaseInvoice =>
-            throw new NotSupportedException("A nota de entrada de terceiro não passa pelo TaxPlus."),
+        SapMarketingDocument.PurchaseInvoice => 18,
         _ => throw new ArgumentOutOfRangeException(nameof(document)),
     };
 

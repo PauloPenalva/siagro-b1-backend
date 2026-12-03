@@ -36,7 +36,8 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
     /// falso da Service Layer, mesmo registro de pedidos) e o Confirmar/Estornar de sempre.
     /// </summary>
     private static ServiceProvider Provider(PurchaseInvoiceSapScenario s,
-        SiagroB1.Application.Services.Nfe.NfeNumberReservationService? documentLock = null)
+        SiagroB1.Application.Services.Nfe.NfeNumberReservationService? documentLock = null,
+        SapRuralProducerNoteRule? rural = null)
     {
         var services = new ServiceCollection();
         services.AddScoped(_ => new AppDbContext(TestDb.Options(s.DatabaseName)));
@@ -49,7 +50,7 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
             var db = sp.GetRequiredService<UnitOfWork>();
             return new SapPurchaseInvoicePostService(db, TaxTestServices.IssuanceGate(db, "SAPB1"), s.Sap, s.Log, s.Options,
                 new SapPurchaseInvoiceReader(s.SapDb), PurchaseNfeTestSeed.Partners(), documentLock ?? s.Lock, s.Clock,
-                NullLogger<SapPurchaseInvoicePostService>.Instance, new SapInvoiceDraftKeyLookup(s.SapDb));
+                NullLogger<SapPurchaseInvoicePostService>.Instance, new SapInvoiceDraftKeyLookup(s.SapDb), rural);
         });
         services.AddScoped(sp => TaxTestServices.PurchaseConfirm(sp.GetRequiredService<UnitOfWork>(), "SAPB1",
             PurchaseNfeTestSeed.Partners(), erpDocument: sp.GetRequiredService<IPurchaseInvoiceErpDocument>()));
@@ -64,9 +65,10 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
     }
 
     private sealed class Harness(PurchaseInvoiceSapScenario s,
-        SiagroB1.Application.Services.Nfe.NfeNumberReservationService? documentLock = null)
+        SiagroB1.Application.Services.Nfe.NfeNumberReservationService? documentLock = null,
+        SapRuralProducerNoteRule? rural = null)
     {
-        public ServiceProvider Provider { get; } = SapPurchaseInvoiceSyncServiceTests.Provider(s, documentLock);
+        public ServiceProvider Provider { get; } = SapPurchaseInvoiceSyncServiceTests.Provider(s, documentLock, rural);
         public InMemorySapInvoiceSyncLock CompanyLock { get; } = new();
         public CountingReader Reader { get; } = new(s.SapDb);
 
@@ -218,6 +220,26 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
         Assert.Equal(SapRequestDocumentType.PurchaseInvoice, cancel.DocumentType);
         Assert.Null(await s.Log.LastOpenCreateAsync(s.Key, SapRequestDocumentType.PurchaseInvoice));
         Assert.Equal(string.Empty, await s.Log.LastErrorAsync(s.Key, SapRequestDocumentType.PurchaseInvoice));
+    }
+
+    /// <summary>
+    /// Fatia 4, Review Focus 4: o documento já Confirmado com nota no SAP continua acompanhado mesmo que o parceiro mude
+    /// depois para um grupo de produtor rural na filial com contra-nota.
+    /// </summary>
+    [Fact]
+    public async Task Confirmed_note_stays_tracked_after_the_partner_moves_to_a_rural_producer_group()
+    {
+        var s = await PurchaseInvoicesReverseSapTests.ConfirmedAsync();
+        await SapRuralProducerNoteRuleTests.ConfigureAsync(s, partnerGroup: 112);
+        var h = new Harness(s, rural: SapRuralProducerNoteRuleTests.Rule(s));
+        CancelInSap(s, DocEntry, CancelledOn);
+
+        await h.SyncAsync();
+
+        var saved = await s.LoadAsync();
+        Assert.Equal(InvoiceStatus.Pending, saved.InvoiceStatus);
+        Assert.Null(saved.SapDocEntry);
+        Assert.Equal(CancelledText(CancelledOn.Date), saved.SapPendingReason);
     }
 
     /// <summary>Item 2: depois da volta a Pendente, confirmar de novo lança OUTRA nota — nunca adota a cancelada, sem tempo mínimo.</summary>
@@ -432,6 +454,37 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
         var conversion = Assert.Single(await s.RequestsAsync(), r => r.Operation == SapRequestOperation.ConvertDraft);
         Assert.Equal((SapRequestStatus.Succeeded, (int?)DocEntry), (conversion.Status, conversion.SapDocEntry));
         Assert.Equal((0, 0), (s.Lock.ReentrantRefusals, s.Lock.LocksHeld));
+    }
+
+    /// <summary>Regra do produtor rural que não leu o grupo do parceiro no SAP (fatia 4): a recusa de leitura de sempre.</summary>
+    private sealed class UnreadableRuralRule(PurchaseInvoiceSapScenario s) : SapRuralProducerNoteRule(s.Counting,
+        TaxTestServices.IssuanceGate(s.Db, s.Erp), new SapPurchaseInvoiceReader(s.SapDb),
+        NullLogger<SapRuralProducerNoteRule>.Instance)
+    {
+        public override Task<bool> StaysInSiagroAsync(PurchaseInvoice invoice) =>
+            throw new DefaultException(SapSalesInvoiceDraftService.SapReadFailedMessage);
+    }
+
+    /// <summary>
+    /// Fatia 4 (P4): no ramo B, a recusa de leitura do SAP da regra do produtor rural (no <c>PostsOnConfirmAsync</c>) pula o
+    /// documento com um alerta — não é a falha genérica "Falha ao procurar a nota..." — e nada muda nele.
+    /// </summary>
+    [Fact]
+    public async Task Pending_document_whose_rural_rule_cannot_read_sap_is_skipped_with_a_warning()
+    {
+        var s = await PendingAsync();
+        await SeedPostedButNotSavedAsync(s, TimeSpan.FromMinutes(20));
+        var logger = new TestLogger<SapPurchaseInvoiceSyncService>();
+
+        await new Harness(s, rural: new UnreadableRuralRule(s)).Service(logger: logger).SyncAllAsync(CancellationToken.None);
+
+        var saved = await s.LoadAsync();
+        Assert.Equal((InvoiceStatus.Pending, (int?)null, (string?)null),
+            (saved.InvoiceStatus, saved.SapDocEntry, saved.SapPendingReason));
+        Assert.DoesNotContain(logger.Entries, e => e.Level >= Microsoft.Extensions.Logging.LogLevel.Error);
+        Assert.Contains(logger.Entries, e => e.Level == Microsoft.Extensions.Logging.LogLevel.Warning
+                                             && e.Message.Contains(SapSalesInvoiceDraftService.SapReadFailedMessage));
+        Assert.Empty(s.Sap.ConvertedDrafts);
     }
 
     [Fact]

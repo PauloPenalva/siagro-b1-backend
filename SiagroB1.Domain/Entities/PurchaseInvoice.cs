@@ -211,6 +211,17 @@ public class PurchaseInvoice : DocumentEntity, INfeDocument, IAccountingAssignme
     /// <summary>Quando o aviso de <see cref="SapPendingReason"/> foi detectado pela primeira vez, em hora local do servidor.</summary>
     public DateTime? SapPendingAt { get; set; }
 
+    /// <summary>
+    /// Códigos de retenção do SAP (OWHT.WTCode) da contra-nota do produtor, separados por vírgula ("E008,E009,E010"),
+    /// "NONE" (sem retenção) ou nulo (ainda não escolhido). Escolha do usuário; ver <c>PurchaseInvoiceSapWithholding</c>.
+    /// </summary>
+    [Column(TypeName = "VARCHAR(100)")]
+    public string? SapWithholdingCodes { get; set; }
+
+    /// <summary>Soma das retenções (PCH5) lidas do SAP depois do lançamento. Só o servidor grava.</summary>
+    [Column(TypeName = "DECIMAL(18,2)")]
+    public decimal? SapWithheldAmount { get; set; }
+
     /// <summary>O status desta entidade não é anulável; a interface comum o lê como na saída.</summary>
     InvoiceStatus? INfeDocument.InvoiceStatus => InvoiceStatus;
 

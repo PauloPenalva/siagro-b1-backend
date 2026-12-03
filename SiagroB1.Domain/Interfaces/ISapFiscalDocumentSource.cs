@@ -7,8 +7,11 @@ namespace SiagroB1.Domain.Interfaces;
 /// <param name="AuthorizedAt">Data/hora da autorização, quando a fonte a conhece.</param>
 /// <param name="CompanyScoped">A linha foi escolhida pela empresa do add-on ligada ao banco do SAP do Siagro (InvOne:
 /// SettingCompany), não pela regra antiga da filial: o par (empresa, DocEntry) identifica a nota mesmo sem chave.</param>
+/// <param name="Denied">Rejeitada por uso denegado (vem junto com <paramref name="Rejected"/>; GAC-1226 fatia 4, a
+/// contra-nota grava <c>NfeStatus.Denied</c>). Só a fonte que conhece o código de denegação preenche.</param>
 public record SapFiscalDocumentInfo(int DocEntry, string? AccessKey, bool Authorized, bool Cancelled, string? Protocol,
-    bool Rejected = false, string? StatusReason = null, DateTime? AuthorizedAt = null, bool CompanyScoped = false);
+    bool Rejected = false, string? StatusReason = null, DateTime? AuthorizedAt = null, bool CompanyScoped = false,
+    bool Denied = false);
 
 /// <summary>Invoice a consultar: DocEntry mais a filial (OINV.BPLId) que a identifica no add-on.</summary>
 public record SapInvoiceRef(int DocEntry, int? BranchId);
@@ -49,6 +52,17 @@ public interface ISapFiscalDocumentSource
         IReadOnlyCollection<SapInvoiceRef> creditMemos, CancellationToken ct = default) =>
         Task.FromResult<IReadOnlyDictionary<int, SapFiscalDocumentInfo>>(
             new Dictionary<int, SapFiscalDocumentInfo>());
+
+    /// <summary>
+    /// Notas de entrada próprias (OPCH, contra-nota, GAC-1226 fatia 4). DocEntry de OPCH é outra sequência. Padrão: nada
+    /// (a fonte que não conhece nota de entrada deixa a contra-nota em Processando, com aviso de quem chama).
+    /// </summary>
+    Task<IReadOnlyDictionary<int, SapFiscalDocumentInfo>> GetForPurchaseInvoicesAsync(
+        IReadOnlyCollection<SapInvoiceRef> purchaseInvoices, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyDictionary<int, SapFiscalDocumentInfo>>(new Dictionary<int, SapFiscalDocumentInfo>());
+
+    /// <summary>A fonte responde por nota de entrada? (TaxPlus true; padrão false: quem chama avisa "situação não disponível").</summary>
+    bool KnowsPurchaseInvoices => false;
 
     /// <summary>
     /// finNFe de cada invoice AUTORIZADA, lido do XML; a invoice sem XML legível ou sem a tag não entra no

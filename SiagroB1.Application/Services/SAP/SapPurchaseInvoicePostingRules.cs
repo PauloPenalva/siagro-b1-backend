@@ -45,6 +45,17 @@ public static class SapPurchaseInvoicePostingRules
         if (invoice.IssueDate is { } issueDate && DateOnly.FromDateTime(issueDate) > today)
             throw new DefaultException(string.Format(FutureIssueDateMessage, issueDate));
 
+        EnsureLines(orderedLines, inventoryUoms);
+    }
+
+    /// <summary>
+    /// As recusas das linhas, nesta ordem: linha incompleta → encargos → unidade de estoque. Também a contra-nota do
+    /// produtor (fatia 4), que não passa pelas regras da nota do fornecedor.
+    /// </summary>
+    /// <param name="inventoryUoms">ItemCode → unidade de estoque no SAP (<c>OITM.InvntryUom</c>); item ausente não existe no SAP.</param>
+    public static void EnsureLines(IReadOnlyList<PurchaseInvoiceItem> orderedLines,
+        IReadOnlyDictionary<string, string?> inventoryUoms)
+    {
         for (var i = 0; i < orderedLines.Count; i++)
         {
             var line = orderedLines[i];

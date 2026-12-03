@@ -41,6 +41,7 @@ public class PurchaseInvoicesItemsCreateService(
             itemService, item.ItemCode, item.ItemName,
             otherPurchase: await taxApply.IsOtherPurchaseLineAsync(invoice, item));
 
+        PurchaseInvoiceSapLock.EnsureNoCounterNoteInSap(invoice);
         PurchaseInvoiceNfeLock.EnsureLineCanBeAdded(invoice);
 
         // BE-X1: em SAPB1 o nome da natureza vem do serviço de naturezas (o motor fiscal não roda).

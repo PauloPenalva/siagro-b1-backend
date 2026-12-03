@@ -1,6 +1,8 @@
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
+using SiagroB1.Domain.Exceptions;
 
 namespace SiagroB1.Application.Services.PurchaseInvoices;
 
@@ -14,10 +16,28 @@ public static class PurchaseInvoiceSapLock
     private static readonly string[] HeaderFields =
     [
         nameof(PurchaseInvoice.SapDraftEntry), nameof(PurchaseInvoice.SapDocEntry), nameof(PurchaseInvoice.SapDocNum),
-        nameof(PurchaseInvoice.SapPendingReason), nameof(PurchaseInvoice.SapPendingAt),
+        nameof(PurchaseInvoice.SapPendingReason), nameof(PurchaseInvoice.SapPendingAt), nameof(PurchaseInvoice.SapWithheldAmount),
     ];
 
     private static readonly string[] LineFields = [nameof(PurchaseInvoiceItem.SapTaxCode)];
+
+    /// <summary>Contra-nota do produtor que já tem nota no SAP: o SAP é quem corrige ou cancela, o Siagro acompanha.</summary>
+    public const string CounterNoteInSapMessage =
+        "A contra-nota deste documento já existe no SAP: corrija ou cancele a nota no SAP e o Siagro acompanha pela sincronização.";
+
+    /// <summary>
+    /// Own + <see cref="PurchaseInvoice.SapDocEntry"/> preenchido (a contra-nota emitida pelo SAP), em qualquer
+    /// <c>NfeStatus</c>. O Terceiro da fatia 3 não passa aqui; a contra-nota sem nota no SAP segue editável.
+    /// </summary>
+    public static void EnsureNoCounterNoteInSap(PurchaseInvoice invoice) => EnsureNoCounterNoteInSap(invoice, invoice.SapDocEntry);
+
+    /// <param name="storedSapDocEntry">O valor gravado (original) de <see cref="PurchaseInvoice.SapDocEntry"/>: o PATCH pode ter
+    /// mexido na entidade rastreada.</param>
+    public static void EnsureNoCounterNoteInSap(PurchaseInvoice invoice, object? storedSapDocEntry)
+    {
+        if (invoice.IssuerType == DocumentIssuerType.Own && storedSapDocEntry is not null)
+            throw new DefaultException(CounterNoteInSapMessage);
+    }
 
     /// <summary>Criação: o documento nunca nasce lançado no SAP, venha o que vier no corpo.</summary>
     public static void ResetSapFields(PurchaseInvoice invoice)
@@ -30,7 +50,7 @@ public static class PurchaseInvoiceSapLock
     /// <summary>Linha nova (POST da linha): o código de imposto do SAP só é lido depois do lançamento, nunca vem do corpo.</summary>
     public static void ResetSapLineFields(PurchaseInvoiceItem item) => item.SapTaxCode = null;
 
-    /// <summary>PATCH/PUT: os cinco campos do cabeçalho voltam ao gravado.</summary>
+    /// <summary>PATCH/PUT: os campos do cabeçalho voltam ao gravado.</summary>
     public static void RestoreSapFields(EntityEntry<PurchaseInvoice> entry) => NfeLockRules.Restore(entry, HeaderFields);
 
     /// <summary>PATCH/PUT da linha: o código de imposto lido do SAP volta ao gravado.</summary>
@@ -71,5 +91,6 @@ public static class PurchaseInvoiceSapLock
         invoice.SapDocNum = null;
         invoice.SapPendingReason = null;
         invoice.SapPendingAt = null;
+        invoice.SapWithheldAmount = null;
     }
 }

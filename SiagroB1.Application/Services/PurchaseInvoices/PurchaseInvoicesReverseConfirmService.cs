@@ -48,6 +48,9 @@ public class PurchaseInvoicesReverseConfirmService(
         if (expectedSapDocEntry is not null && invoice.SapDocEntry != expectedSapDocEntry)
             return false;
 
+        // GAC-1226 fatia 4 (spec §6.6): a contra-nota com nota no SAP só se desfaz no SAP.
+        PurchaseInvoiceSapLock.EnsureNoCounterNoteInSap(invoice);
+
         // NF-e emitida continua valendo na SEFAZ: desfazer a confirmação deixaria a nota
         // sem efeito no sistema. O caminho é o cancelamento da NF-e.
         if (invoice.NfeStatus is NfeStatus.Processing or NfeStatus.Authorized or NfeStatus.Cancelled)

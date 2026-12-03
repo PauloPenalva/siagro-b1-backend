@@ -25,7 +25,7 @@ public class SapIntegrationSettingsEdmTests
 
         var type = Assert.IsAssignableFrom<IEdmComplexType>(function.ReturnType.Definition);
         Assert.Equal(
-            ["InvoiceSyncEnabled", "InvoiceSyncIntervalMinutes", "InvoiceSyncLastRunAt"],
+            ["InvoiceSyncEnabled", "InvoiceSyncIntervalMinutes", "InvoiceSyncLastRunAt", "RuralProducerGroupCodes"],
             type.StructuralProperties().Select(p => p.Name).OrderBy(n => n));
     }
 
@@ -37,6 +37,10 @@ public class SapIntegrationSettingsEdmTests
         Assert.Equal("Edm.Boolean", action.Parameters.Single(p => p.Name == "InvoiceSyncEnabled").Type.FullName());
         Assert.Equal("Edm.Int32", action.Parameters.Single(p => p.Name == "InvoiceSyncIntervalMinutes").Type.FullName());
         Assert.DoesNotContain(action.Parameters, p => p.Name == "InvoiceSyncLastRunAt");
+
+        var groups = action.Parameters.Single(p => p.Name == "RuralProducerGroupCodes");
+        Assert.Equal("Edm.String", groups.Type.FullName());
+        Assert.IsAssignableFrom<IEdmOptionalParameter>(groups);
     }
 
     [Fact]

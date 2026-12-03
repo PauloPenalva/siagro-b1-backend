@@ -45,10 +45,14 @@ public static class SapFiscalAddonExtensions
             services.AddScoped<TaxPlusSalesInvoiceLocator>();
             services.AddScoped<ISapFiscalDocumentSource, TaxPlusApiFiscalDocumentSource>();
             services.AddScoped<SapSalesInvoiceFiscalFilesService>();
+            services.AddScoped<SapPurchaseInvoiceFiscalFilesService>();
             // Cancelamento pelo Siagro (pede ao TaxPlus, depois cancela a nota no SAP). Também pela classe (sem estado):
             // a rotina e o "Atualizar situação" o resolvem como opcional, pois só existe neste modo.
             services.AddScoped<ISalesInvoiceNfeCanceller, SapSalesInvoiceCancelService>();
             services.AddScoped<SapSalesInvoiceCancelService>();
+            // Fatia 4: o mesmo para a contra-nota emitida pelo SAP (TaxPlus, depois PurchaseInvoices(n)/Cancel).
+            services.AddScoped<IPurchaseInvoiceNfeCanceller, SapPurchaseInvoiceCancelService>();
+            services.AddScoped<SapPurchaseInvoiceCancelService>();
         }
         else if (string.Equals(addon, "InvOne", StringComparison.OrdinalIgnoreCase)
                  && !string.IsNullOrWhiteSpace(configuration.GetConnectionString("SapFiscalAddonDB")))
@@ -57,11 +61,13 @@ public static class SapFiscalAddonExtensions
                 o.UseSqlServer(configuration.GetConnectionString("SapFiscalAddonDB")));
             services.AddScoped<ISapFiscalDocumentSource, InvOneFiscalDocumentSource>();
             services.AddScoped<ISalesInvoiceNfeCanceller, UnavailableSalesInvoiceNfeCanceller>();
+            services.AddScoped<IPurchaseInvoiceNfeCanceller, UnavailablePurchaseInvoiceNfeCanceller>();
         }
         else
         {
             services.AddScoped<ISapFiscalDocumentSource, NullSapFiscalDocumentSource>();
             services.AddScoped<ISalesInvoiceNfeCanceller, UnavailableSalesInvoiceNfeCanceller>();
+            services.AddScoped<IPurchaseInvoiceNfeCanceller, UnavailablePurchaseInvoiceNfeCanceller>();
         }
 
         return services;

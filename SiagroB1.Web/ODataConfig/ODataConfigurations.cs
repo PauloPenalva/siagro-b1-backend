@@ -681,6 +681,7 @@ public static class ODataConfigurations
         var sapIntegrationSettingsSave = modelBuilder.Action("SapIntegrationSettingsSave");
         sapIntegrationSettingsSave.Parameter<bool>("InvoiceSyncEnabled");
         sapIntegrationSettingsSave.Parameter<int>("InvoiceSyncIntervalMinutes");
+        sapIntegrationSettingsSave.Parameter<string>("RuralProducerGroupCodes").Optional();
         sapIntegrationSettingsSave.Returns<SapIntegrationSettingsModel>();
 
         // "Sincronizar agora": roda a sincronização da empresa corrente sem esperar o intervalo e devolve a
@@ -741,7 +742,8 @@ public static class ODataConfigurations
         // NF-e de entrada própria (spec 2026-10-05).
         var purchaseInvoicesIssueNfe = modelBuilder.Action("PurchaseInvoicesIssueNfe");
         purchaseInvoicesIssueNfe.Parameter<Guid>("Key");
-        purchaseInvoicesIssueNfe.Parameter<int>("Series");
+        // Opcional desde GAC-1226 fatia 4: na contra-nota do SAP a série vem da sequência do SAP; o controller a exige em STANDALONE.
+        purchaseInvoicesIssueNfe.Parameter<int>("Series").Optional();
         purchaseInvoicesIssueNfe.Returns<NfeIssueOutcomeDto>();
 
         var purchaseInvoicesConsultNfe = modelBuilder.Action("PurchaseInvoicesConsultNfe");
@@ -2166,6 +2168,9 @@ public static class ODataConfigurations
         modelBuilder.ComplexType<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
         // Condições de pagamento para o complemento fiscal, nos dois modos (local ou OCTG do SAP).
         modelBuilder.Function("PaymentConditionOptions").ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
+        modelBuilder.ComplexType<SiagroB1.Domain.Dtos.Sap.SapWithholdingOptionDto>();
+        modelBuilder.Function("SapSupplierGroups").ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
+        modelBuilder.Function("SapWithholdingCodes").ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapWithholdingOptionDto>();
         modelBuilder.Function("SapNfSequences").ReturnsCollection<SiagroB1.Domain.Dtos.Sap.SapOptionDto>();
         var sapNfSequencesOfBranch = modelBuilder.Function("SapNfSequencesOfBranch");
         sapNfSequencesOfBranch.Parameter<string>("BranchCode");
@@ -2562,6 +2567,11 @@ public static class ODataConfigurations
         var salesInvoicesSapDanfe = modelBuilder.Function("SalesInvoicesSapDanfe");
         salesInvoicesSapDanfe.Parameter<Guid>("Key");
         salesInvoicesSapDanfe.Returns<IActionResult>();
+
+        // DANFE em PDF da contra-nota emitida pelo SAP, lido da API do TaxPlus (só SAPB1 com TaxPlusApi).
+        var purchaseInvoicesSapDanfe = modelBuilder.Function("PurchaseInvoicesSapDanfe");
+        purchaseInvoicesSapDanfe.Parameter<Guid>("Key");
+        purchaseInvoicesSapDanfe.Returns<IActionResult>();
 
         var purchaseInvoicesNfeXml = modelBuilder.Function("PurchaseInvoicesNfeXml");
         purchaseInvoicesNfeXml.Parameter<Guid>("Key");

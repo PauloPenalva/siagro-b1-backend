@@ -32,6 +32,10 @@ public class BusinessPartner : SiagroB1.Domain.Interfaces.ISapActivityFlags
     [Column(TypeName = "VARCHAR(1)")]
     public string? QryGroup23 { get;  set; }
     
+    /// <summary>OCRD.GroupCode (smallint): grupo do parceiro (OCRG), usado para reconhecer o produtor rural.</summary>
+    [Column("GroupCode")]
+    public short? GroupCode { get; set; }
+
     public ICollection<Address> Addresses { get; set; } = new List<Address>();
     
     [Column("Free_Text", TypeName = "VARCHAR(100)")]

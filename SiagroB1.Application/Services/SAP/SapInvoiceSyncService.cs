@@ -325,7 +325,7 @@ public class SapInvoiceSyncService(
             // Como a leitura do SAP: sem carimbar a última execução, o próximo minuto tenta de novo.
             logger.LogWarning(e, "Sincronização das invoices do SAP adiada: pedidos de cancelamento do Siagro indisponíveis.");
             // O ramo do Documento de Entrada não depende disso (K3): roda assim mesmo; a rodada segue sem carimbo, como sempre.
-            await SyncPurchaseInvoicesAsync(serviceLayerDown, ct);
+            await SyncPurchaseInvoicesAsync(serviceLayerDown, withServiceLayer, ct);
             return;
         }
 
@@ -342,7 +342,7 @@ public class SapInvoiceSyncService(
             // Sem carimbar a última execução: o próximo minuto tenta de novo.
             logger.LogWarning(e, "Sincronização das invoices do SAP adiada: SAP ou add-on fiscal indisponível.");
             // O ramo do Documento de Entrada não depende da leitura da venda (K3): roda assim mesmo, sem carimbo.
-            await SyncPurchaseInvoicesAsync(serviceLayerDown, ct);
+            await SyncPurchaseInvoicesAsync(serviceLayerDown, withServiceLayer, ct);
             return;
         }
 
@@ -363,7 +363,8 @@ public class SapInvoiceSyncService(
         }
 
         // GAC-1226 fatia 3: o Documento de Entrada lançado no SAP (nota cancelada no SAP, nota viva de tentativa anterior).
-        await SyncPurchaseInvoicesAsync(serviceLayerDown, ct);
+        // A Service Layer fora no cancelamento da contra-nota também adia a limpeza de órfãos.
+        serviceLayerDown = await SyncPurchaseInvoicesAsync(serviceLayerDown, withServiceLayer, ct);
 
         if (withServiceLayer && !serviceLayerDown)
             await CleanOrphanDraftsAsync(ct);
@@ -397,21 +398,76 @@ public class SapInvoiceSyncService(
         if (open.Count == 0)
             return (open, false);
 
+        var serviceLayerDown = await ContinueEachAsync(open, callSap,
+            (sp, key, sapAllowed) => sp.GetRequiredService<SapSalesInvoiceCancelService>().ContinueInRoundAsync(key, sapAllowed, ct),
+            "do documento de saída", ct);
+
+        // Relido depois: o pedido encerrado nesta rodada (cancelado, rejeitado, prazo vencido) volta ao tratamento normal.
+        return ((await siagroCancel.FindOpenRequestsAsync(ct)).ToHashSet(), serviceLayerDown);
+    }
+
+    /// <summary>
+    /// "Cancelar NF-e" da contra-nota em aberto (GAC-1226 fatia 4): cada um continua no próprio escopo, pelo
+    /// <see cref="SapPurchaseInvoiceCancelService"/> resolvido do escopo (opcional: só existe com a API do TaxPlus). Banco
+    /// fora do ar ao procurar os pedidos só adia esta parte; falha num documento só vai para o log. Roda antes do ramo da
+    /// contra-nota (<see cref="SapPurchaseInvoiceSyncService"/>), que de todo modo deixa o pedido em aberto para cá
+    /// (<see cref="SapCounterNoteStatusApplier"/>).
+    /// </summary>
+    /// <returns>A Service Layer ficou indisponível ao cancelar uma nota de entrada.</returns>
+    private async Task<bool> ContinuePurchaseCancellationsAsync(bool callSap, CancellationToken ct)
+    {
+        IReadOnlyList<Guid> open = [];
+        try
+        {
+            await RunInCompanyScopeAsync(async sp =>
+            {
+                if (sp.GetService<SapPurchaseInvoiceCancelService>() is { } service)
+                    open = await service.FindOpenRequestsAsync(ct);
+            });
+        }
+        catch (Exception e) when (e is DbException or TimeoutException)
+        {
+            logger.LogWarning(e, "Cancelamentos da contra-nota pedidos pelo Siagro adiados: pedidos indisponíveis.");
+            return false;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            // Não pode parar a rodada (o ramo do Documento de Entrada vem logo depois).
+            logger.LogError(e, "Falha ao procurar os cancelamentos da contra-nota pedidos pelo Siagro.");
+            return false;
+        }
+
+        return await ContinueEachAsync(open, callSap,
+            (sp, key, sapAllowed) => sp.GetRequiredService<SapPurchaseInvoiceCancelService>().ContinueInRoundAsync(key, sapAllowed, ct),
+            "da contra-nota", ct);
+    }
+
+    /// <summary>
+    /// Continua, cada um no próprio escopo, os cancelamentos pedidos pelo Siagro em <paramref name="keys"/> (venda ou
+    /// contra-nota). Trava do documento tomada por outra operação: normal, fica para a próxima rodada. Falha num documento
+    /// só vai para o log. A Service Layer indisponível desliga o passo do SAP para os documentos seguintes.
+    /// </summary>
+    /// <param name="continueOne">A continuação de um documento no escopo dado, com o SAP liberado ou não.</param>
+    /// <param name="document">Como o documento aparece no log ("do documento de saída", "da contra-nota").</param>
+    /// <returns>A Service Layer ficou indisponível nesta rodada.</returns>
+    private async Task<bool> ContinueEachAsync(IEnumerable<Guid> keys, bool callSap,
+        Func<IServiceProvider, Guid, bool, Task<SiagroCancellationContinuation>> continueOne, string document,
+        CancellationToken ct)
+    {
         var serviceLayerDown = false;
-        foreach (var key in open)
+        foreach (var key in keys)
         {
             ct.ThrowIfCancellationRequested();
             try
             {
                 var sapAllowed = callSap && !serviceLayerDown;
                 SiagroCancellationContinuation? result = null;
-                await RunInCompanyScopeAsync(async sp => result = await sp.GetRequiredService<SapSalesInvoiceCancelService>()
-                    .ContinueInRoundAsync(key, sapAllowed, ct));
+                await RunInCompanyScopeAsync(async sp => result = await continueOne(sp, key, sapAllowed));
                 if (sapAllowed && result?.ServiceLayerUnavailable == true)
                 {
                     logger.LogWarning(
-                        "Service Layer indisponível ao cancelar a nota do documento de saída {Key}: os demais cancelamentos pedidos pelo Siagro não chamam o SAP nesta rodada.",
-                        key);
+                        "Service Layer indisponível ao cancelar a nota {Document} {Key}: os demais cancelamentos pedidos pelo Siagro não chamam o SAP nesta rodada.",
+                        document, key);
                     serviceLayerDown = true;
                 }
             }
@@ -419,17 +475,16 @@ public class SapInvoiceSyncService(
             {
                 // Cancelar/Transmitir/Atualizar em andamento: normal, fica para a próxima rodada.
                 logger.LogInformation(
-                    "Cancelamento pedido pelo Siagro do documento de saída {Key}: documento em uso por outra operação; fica para a próxima rodada.",
-                    key);
+                    "Cancelamento pedido pelo Siagro {Document} {Key}: documento em uso por outra operação; fica para a próxima rodada.",
+                    document, key);
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
-                logger.LogError(e, "Falha ao continuar o cancelamento pedido pelo Siagro do documento de saída {Key}.", key);
+                logger.LogError(e, "Falha ao continuar o cancelamento pedido pelo Siagro {Document} {Key}.", document, key);
             }
         }
 
-        // Relido depois: o pedido encerrado nesta rodada (cancelado, rejeitado, prazo vencido) volta ao tratamento normal.
-        return ((await siagroCancel.FindOpenRequestsAsync(ct)).ToHashSet(), serviceLayerDown);
+        return serviceLayerDown;
     }
 
     /// <summary>
@@ -1098,21 +1153,28 @@ public class SapInvoiceSyncService(
     /// comparado como número (o documento guarda com zeros à esquerda); série (3 dígitos a partir da posição 23)
     /// conferida quando conhecida. Sem número conhecido, ou sem chave válida, nada se confirma.
     /// </summary>
-    private static bool BelongsToDocument(SapFiscalDocumentInfo info, LinkedInvoice item, SapInvoiceStatus row)
+    private static bool BelongsToDocument(SapFiscalDocumentInfo info, LinkedInvoice item, SapInvoiceStatus row) =>
+        BelongsToDocument(info,
+            !string.IsNullOrWhiteSpace(item.TaxDocumentNumber) ? item.TaxDocumentNumber : row.Serial?.ToString(),
+            !string.IsNullOrWhiteSpace(item.TaxDocumentSeries) ? item.TaxDocumentSeries : row.SeriesStr);
+
+    /// <summary>
+    /// A regra de <see cref="BelongsToDocument(SapFiscalDocumentInfo, LinkedInvoice, SapInvoiceStatus)"/> com o número e a
+    /// série já escolhidos por quem chama (também a contra-nota da nota de entrada, GAC-1226 fatia 4).
+    /// </summary>
+    internal static bool BelongsToDocument(SapFiscalDocumentInfo info, string? number, string? series)
     {
         var key = info.AccessKey?.Trim();
         if (key is not { Length: AccessKeyLength } || !key.All(char.IsAsciiDigit))
             return false;
 
-        var expectedNumber = !string.IsNullOrWhiteSpace(item.TaxDocumentNumber) ? item.TaxDocumentNumber : row.Serial?.ToString();
-        if (!long.TryParse(expectedNumber?.Trim(), out var number) || long.Parse(key.Substring(25, 9)) != number)
+        if (!long.TryParse(number?.Trim(), out var expectedNumber) || long.Parse(key.Substring(25, 9)) != expectedNumber)
             return false;
 
-        var expectedSeries = !string.IsNullOrWhiteSpace(item.TaxDocumentSeries) ? item.TaxDocumentSeries : row.SeriesStr;
-        if (string.IsNullOrWhiteSpace(expectedSeries))
+        if (string.IsNullOrWhiteSpace(series))
             return true;
 
-        return int.TryParse(expectedSeries.Trim(), out var series) && int.Parse(key.Substring(22, 3)) == series;
+        return int.TryParse(series.Trim(), out var expectedSeries) && int.Parse(key.Substring(22, 3)) == expectedSeries;
     }
 
     private async Task AuthorizeAsync(IServiceProvider sp, LinkedInvoice item, SapInvoiceStatus row,
@@ -1570,10 +1632,16 @@ public class SapInvoiceSyncService(
     /// <summary>
     /// Ramo do Documento de Entrada (<see cref="SapPurchaseInvoiceSyncService"/>, só registrado em SAPB1), no escopo da
     /// empresa; falha dele só vai para o log e não impede o carimbo da rodada. <paramref name="serviceLayerDown"/>: a rodada
-    /// já achou a Service Layer fora — o ramo não a tenta de novo (revisão final BE-M3).
+    /// já achou a Service Layer fora — o ramo não a tenta de novo (revisão final BE-M3). <paramref name="withServiceLayer"/>:
+    /// a rodada pode usar a Service Layer (registrada e com a guarda de ambiente aberta).
     /// </summary>
-    private async Task SyncPurchaseInvoicesAsync(bool serviceLayerDown, CancellationToken ct)
+    /// <returns>A Service Layer ficou indisponível (cancelamento da contra-nota ou rodada já sem ela).</returns>
+    private async Task<bool> SyncPurchaseInvoicesAsync(bool serviceLayerDown, bool withServiceLayer, CancellationToken ct)
     {
+        // GAC-1226 fatia 4: os "Cancelar NF-e" da contra-nota em aberto continuam primeiro (o SAP só com a Service Layer da
+        // rodada disponível).
+        serviceLayerDown |= await ContinuePurchaseCancellationsAsync(withServiceLayer && !serviceLayerDown, ct);
+
         try
         {
             await RunInCompanyScopeAsync(sp =>
@@ -1583,6 +1651,8 @@ public class SapInvoiceSyncService(
         {
             logger.LogError(e, "Falha na sincronização dos documentos de entrada da empresa {Company}.", _company.Code);
         }
+
+        return serviceLayerDown;
     }
 
     /// <summary>Limpeza dos esboços órfãos, no fim da rodada; falha dela não impede o carimbo da rodada.</summary>

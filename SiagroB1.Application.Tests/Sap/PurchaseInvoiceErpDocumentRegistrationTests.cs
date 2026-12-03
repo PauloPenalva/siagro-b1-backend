@@ -3,6 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Application.Services.SAP;
+using SiagroB1.Application.Services.Taxes;
 using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra;
@@ -41,6 +42,8 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
         services.AddScoped<SapDocumentRequestLog>();
         services.AddScoped<SapInvoiceDraftKeyLookup>();
         services.AddSingleton<ISapInvoiceSyncLock>(new InMemorySapInvoiceSyncLock());
+        // Como o Program nos dois modos (o add-on fiscal configurado sobrepõe em SAPB1).
+        services.AddScoped<ISapFiscalDocumentSource, NullSapFiscalDocumentSource>();
         mode(services);
         services.AddApplicationServices();
         // Depois do registro da aplicação: a trava de verdade abre conexão com o SQL Server.
@@ -68,6 +71,74 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
         Assert.NotNull(scope.ServiceProvider.GetRequiredService<SapPurchaseInvoiceReader>());
         Assert.NotNull(scope.ServiceProvider.GetRequiredService<PurchaseInvoicesConfirmService>());
     }
+
+    /// <summary>Fatia 4: em SAPB1 o DI resolve a regra do produtor rural e a entrega à porta SAP.</summary>
+    [Fact]
+    public void Sapb1_resolves_the_rural_producer_rule_and_hands_it_to_the_posting()
+    {
+        using var provider = BuildProvider("SAPB1", s => s.AddSapServices().AddSapPurchaseInvoiceDocument());
+        using var scope = provider.CreateScope();
+
+        Assert.NotNull(scope.ServiceProvider.GetRequiredService<SapRuralProducerNoteRule>());
+        var posting = (SapPurchaseInvoicePostService)scope.ServiceProvider.GetRequiredService<IPurchaseInvoiceErpDocument>();
+        var field = typeof(SapPurchaseInvoicePostService).GetFields(System.Reflection.BindingFlags.Instance |
+            System.Reflection.BindingFlags.NonPublic).Single(f => f.FieldType == typeof(SapRuralProducerNoteRule));
+        Assert.NotNull(field.GetValue(posting));
+    }
+
+    /// <summary>Fatia 4 (Task 6): em SAPB1 o "Gerar contra-nota" recebe porta, leitor e sugestão pelo DI; no STANDALONE, nenhum.</summary>
+    [Fact]
+    public void Counter_note_create_service_receives_the_sap_collaborators_only_in_sapb1()
+    {
+        using (var sapb1 = BuildProvider("SAPB1", s => s.AddSapServices().AddSapPurchaseInvoiceDocument()))
+        using (var scope = sapb1.CreateScope())
+        {
+            Assert.NotNull(scope.ServiceProvider.GetRequiredService<SapCounterNoteWithholdingSuggestion>());
+            var service = scope.ServiceProvider.GetRequiredService<PurchaseInvoicesCounterNoteCreateService>();
+            foreach (var type in new[] { typeof(NfeIssuanceGate), typeof(SapPurchaseInvoiceReader), typeof(SapCounterNoteWithholdingSuggestion) })
+                Assert.NotNull(Collaborator(service, type));
+        }
+
+        using (var standalone = BuildProvider("STANDALONE", s => s.AddStandAloneServices()))
+        using (var scope = standalone.CreateScope())
+        {
+            Assert.Null(scope.ServiceProvider.GetService<SapCounterNoteWithholdingSuggestion>());
+            var service = scope.ServiceProvider.GetRequiredService<PurchaseInvoicesCounterNoteCreateService>();
+            Assert.Null(Collaborator(service, typeof(SapPurchaseInvoiceReader)));
+            Assert.Null(Collaborator(service, typeof(SapCounterNoteWithholdingSuggestion)));
+        }
+    }
+
+    /// <summary>
+    /// Fatia 4 (Tasks 8 e 9): a porta de emissão da contra-nota é do modo — Sefaz no STANDALONE; em SAPB1 a emissão pelo
+    /// SAP, que recebe o retorno da NF-e (leitura logo depois de emitir) pelo DI.
+    /// </summary>
+    [Theory]
+    [InlineData("STANDALONE", typeof(SefazPurchaseInvoiceNfeIssuer))]
+    [InlineData("SAPB1", typeof(SapCounterNoteIssueService))]
+    public void Nfe_issuer_port_resolves_the_issuer_of_the_mode(string erp, Type expected)
+    {
+        using var provider = BuildProvider(erp, s =>
+        {
+            if (erp == "SAPB1") s.AddSapServices().AddSapPurchaseInvoiceDocument();
+            else s.AddStandAloneServices();
+        });
+        using var scope = provider.CreateScope();
+
+        var issuer = scope.ServiceProvider.GetRequiredService<IPurchaseInvoiceNfeIssuer>();
+        Assert.IsType(expected, issuer);
+        if (issuer is SapCounterNoteIssueService sap)
+        {
+            Assert.Same(sap, scope.ServiceProvider.GetRequiredService<SapCounterNoteIssueService>());
+            var applier = typeof(SapCounterNoteIssueService).GetFields(System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic).Single(f => f.FieldType == typeof(SapCounterNoteStatusApplier));
+            Assert.NotNull(applier.GetValue(sap));
+        }
+    }
+
+    private static object? Collaborator(PurchaseInvoicesCounterNoteCreateService service, Type type) =>
+        typeof(PurchaseInvoicesCounterNoteCreateService).GetFields(System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic).SingleOrDefault(f => f.FieldType == type)?.GetValue(service);
 
     /// <summary>
     /// Estornar, Cancelar e Excluir (Task 8) recebem a porta pelo DI: em SAPB1 tomam a trava do documento antes de ler
@@ -137,5 +208,23 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
         using (var standalone = BuildProvider("STANDALONE", s => s.AddStandAloneServices()))
         using (var scope = standalone.CreateScope())
             Assert.Null(scope.ServiceProvider.GetService<SapPurchaseInvoiceSyncService>());
+    }
+
+    /// <summary>Fatia 4 (Task 11): o retorno da NF-e da contra-nota resolve em SAPB1 (com o que a rodada lhe passa) e não existe no STANDALONE.</summary>
+    [Theory]
+    [InlineData("SAPB1")]
+    [InlineData("STANDALONE")]
+    public void Counter_note_status_applier_exists_only_in_sapb1(string erp)
+    {
+        using var provider = erp == "SAPB1"
+            ? BuildProvider(erp, s => s.AddSapServices().AddSapPurchaseInvoiceDocument())
+            : BuildProvider(erp, s => s.AddStandAloneServices());
+        using var scope = provider.CreateScope();
+
+        var applier = scope.ServiceProvider.GetService<SapCounterNoteStatusApplier>();
+        if (erp == "SAPB1")
+            Assert.NotNull(applier);
+        else
+            Assert.Null(applier);
     }
 }

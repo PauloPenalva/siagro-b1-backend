@@ -103,10 +103,21 @@ public static class ServiceCollectionExtensions
     public static IServiceCollection AddSapPurchaseInvoiceDocument(this IServiceCollection services)
     {
         services.AddScoped<Application.Services.SAP.SapPurchaseInvoiceReader>();
+        // Produtor rural na filial com contra-nota fica só no Siagro (fatia 4): o lançamento consulta a regra.
+        services.AddScoped<Application.Services.SAP.SapRuralProducerNoteRule>();
+        // "Gerar contra-nota" em SAPB1: sugere a retenção pela última contra-nota do produtor no SAP.
+        services.AddScoped<Application.Services.SAP.SapCounterNoteWithholdingSuggestion>();
         services.AddScoped<Application.Services.PurchaseInvoices.IPurchaseInvoiceErpDocument,
             Application.Services.SAP.SapPurchaseInvoicePostService>();
         // A sincronização acompanha a nota lançada (cancelada no SAP, tentativa anterior); a rodada a chama se existir.
         services.AddScoped<Application.Services.SAP.SapPurchaseInvoiceSyncService>();
+        // Fatia 4: o retorno da NF-e da contra-nota emitida pelo SAP (ramo C da sincronização e "Atualizar situação").
+        services.AddScoped<Application.Services.SAP.SapCounterNoteStatusApplier>();
+        // Fatia 4: "Emitir NF-e" da contra-nota cria a nota de entrada no SAP (o add-on transmite). Sobrepõe o emissor
+        // Sefaz, que AddApplicationServices registra com TryAdd (só vale no STANDALONE).
+        services.AddScoped<Application.Services.SAP.SapCounterNoteIssueService>();
+        services.AddScoped<IPurchaseInvoiceNfeIssuer>(sp =>
+            sp.GetRequiredService<Application.Services.SAP.SapCounterNoteIssueService>());
         return services;
     }
 
@@ -133,6 +144,8 @@ public static class ServiceCollectionExtensions
         services.AddScoped<Application.Services.Nfe.ISalesInvoiceNfeIssuer, Application.Services.Nfe.SefazSalesInvoiceNfeIssuer>();
         // "Cancelar NF-e": o Siagro envia o evento à SEFAZ (GAC-1226; em SAPB1, pelo TaxPlus — ver AddSapFiscalAddon).
         services.AddScoped<Application.Services.Nfe.ISalesInvoiceNfeCanceller, Application.Services.Nfe.SefazSalesInvoiceNfeCanceller>();
+        // "Cancelar NF-e" do Documento de Entrada: evento à SEFAZ (GAC-1226 fatia 4; em SAPB1, ver AddSapFiscalAddon).
+        services.AddScoped<Application.Services.Nfe.IPurchaseInvoiceNfeCanceller, Application.Services.Nfe.SefazPurchaseInvoiceNfeCanceller>();
 
         return services;
     }
@@ -604,6 +617,9 @@ public static class ServiceCollectionExtensions
         services.AddScoped<PurchaseInvoicesNfeReturnableItemsService>();
         services.AddScoped<PurchaseInvoiceNfeResultHandler>();
         services.AddScoped<PurchaseInvoicesNfeIssueService>();
+        // "Emitir NF-e" da contra-nota: Sefaz no STANDALONE. TryAdd: em SAPB1 AddSapPurchaseInvoiceDocument (chamado antes)
+        // já registrou a emissão pelo SAP (GAC-1226 fatia 4).
+        services.TryAddScoped<IPurchaseInvoiceNfeIssuer, SefazPurchaseInvoiceNfeIssuer>();
         services.AddScoped<PurchaseInvoicesNfeConsultService>();
         services.AddScoped<PurchaseInvoicesNfeXmlDownloadService>();
         services.AddScoped<PurchaseInvoicesNfeCompleteConfirmationService>();

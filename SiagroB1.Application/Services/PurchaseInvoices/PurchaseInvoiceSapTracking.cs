@@ -21,6 +21,16 @@ public static class PurchaseInvoiceSapTracking
         && invoice.InvoiceType == PurchaseInvoiceType.Normal
         && invoice.TaxDocumentKind == TaxDocumentKind.Nfe;
 
+    /// <summary>
+    /// Own + Normal + Nfe + <see cref="PurchaseInvoice.ProducerInvoiceKey"/>: a contra-nota do produtor. Falta o portão da
+    /// filial, que é do <c>NfeIssuanceGate</c>.
+    /// </summary>
+    public static bool IsCounterNoteKind(PurchaseInvoice invoice) =>
+        invoice.IssuerType == DocumentIssuerType.Own
+        && invoice.InvoiceType == PurchaseInvoiceType.Normal
+        && invoice.TaxDocumentKind == TaxDocumentKind.Nfe
+        && invoice.ProducerInvoiceKey != null;
+
     /// <summary>Grava o aviso (cortado no tamanho da coluna); a hora fica a da primeira detecção.</summary>
     public static void SetPending(PurchaseInvoice invoice, string reason, DateTime now)
     {

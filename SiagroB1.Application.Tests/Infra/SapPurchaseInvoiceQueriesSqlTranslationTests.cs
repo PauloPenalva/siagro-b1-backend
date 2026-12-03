@@ -57,6 +57,23 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[U_ChaveAcesso]", sql);
     }
 
+    /// <summary>Revisão final (Important 1): nota viva do fornecedor com a chave da NF-e do produtor em U_ChaveAcesso.</summary>
+    [Fact]
+    public void Live_note_by_access_key_translates()
+    {
+        using var sap = SqlServer();
+
+        var sql = SapPurchaseInvoiceReader.LiveByAccessKeyQuery(sap, "F008055",
+            "35261112345678000199550010000003361000003361", 139138).ToQueryString();
+
+        Assert.Contains("[OPCH]", sql);
+        Assert.Contains("[CardCode] = @", sql);
+        Assert.Contains("[U_ChaveAcesso] = @", sql);
+        Assert.Contains("[CANCELED] = 'N'", sql);
+        Assert.Contains("[DocEntry] <> @", sql);
+        Assert.Contains("ORDER BY", sql);
+    }
+
     [Fact]
     public void Lines_and_line_taxes_translate()
     {
@@ -225,6 +242,57 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[SapDocEntry] IS NULL", sql);
     }
 
+    /// <summary>Fatia 4 (Task 11b): as contra-notas Pendentes sem nota com ciclo aberto, que a rodada tenta adotar.</summary>
+    [Fact]
+    public void Sync_counter_note_pending_cycle_candidates_translate()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapPurchaseInvoiceSyncService.CounterNotePendingCycleQuery(db, new DateTime(2026, 12, 1, 9, 0, 0))
+            .ToQueryString();
+
+        Assert.Contains("[PURCHASE_INVOICES]", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("[SAP_DOCUMENT_REQUESTS]", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("[ProducerInvoiceKey] IS NOT NULL", sql);
+        Assert.Contains("[SapDocEntry] IS NULL", sql);
+        Assert.Contains("COALESCE", sql);
+        Assert.Contains("NOT EXISTS", sql);
+    }
+
+    /// <summary>Fatia 4 (Task 11): as contra-notas com nota no SAP que o ramo C da rodada acompanha.</summary>
+    [Fact]
+    public void Sync_counter_note_candidates_translate()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapPurchaseInvoiceSyncService.CounterNoteCandidatesQuery(db).ToQueryString();
+
+        Assert.Contains("[PURCHASE_INVOICES]", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("[ProducerInvoiceKey] IS NOT NULL", sql);
+        Assert.Contains("[SapDocEntry] IS NOT NULL", sql);
+        Assert.Contains("[NfeStatus] IN (", sql);
+        Assert.Contains("[InvoiceStatus] IN (", sql);
+        Assert.Contains("[NfeConfirmationError]", sql);
+        Assert.Contains("[NfeAuthorizedAt]", sql);
+        Assert.Contains("ORDER BY", sql);
+    }
+
+    /// <summary>Fatia 4 (Task 14): os "Cancelar NF-e" da contra-nota que a rodada continua.</summary>
+    [Fact]
+    public void Counter_note_open_cancellation_requests_translate()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapPurchaseInvoiceCancelService.OpenRequestsQuery(db).ToQueryString();
+
+        Assert.Contains("[SAP_DOCUMENT_REQUESTS]", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("[PURCHASE_INVOICES]", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("JOIN", sql);
+        Assert.Contains("[SapDocEntry] IS NOT NULL", sql);
+        Assert.Contains("[InvoiceStatus] IN (", sql);
+        Assert.Contains("[DocumentType] = ", sql);
+    }
+
     /// <summary>BE-T1b: a faixa do último erro confere se o documento já aponta a nota da efetivação incerta.</summary>
     [Fact]
     public void Document_points_to_note_lookup_translates()
@@ -235,5 +303,36 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
 
         Assert.Contains("[PURCHASE_INVOICES]", sql);
         Assert.Contains("[SapDocEntry] = @", sql);
+    }
+
+    [Fact]
+    public void Counter_note_queries_translate_to_sql_server()
+    {
+        using var sap = SqlServer();
+
+        var group = SapPurchaseInvoiceReader.PartnerGroupQuery(sap, "F008055").ToQueryString();
+        var withholding = SapPurchaseInvoiceReader.WithholdingQuery(sap, 139139).ToQueryString();
+        var last = SapPurchaseInvoiceReader.LastCounterNoteQuery(sap, "F008055", [(short)44, (short)52]).ToQueryString();
+        var active = SapPurchaseInvoiceReader.ActiveWithholdingCodesQuery(sap, ["E008", "E009"]).ToQueryString();
+        var groups = SapIssuanceLookupService.SupplierGroupsQuery(sap).ToQueryString();
+        var codes = SapIssuanceLookupService.WithholdingCodesQuery(sap).ToQueryString();
+
+        Assert.Contains("[OCRD]", group);
+        Assert.Contains("[GroupCode]", group);
+        Assert.Contains("[PCH5]", withholding);
+        Assert.Contains("[WTAmnt]", withholding);
+        Assert.Contains("[OPCH]", last);
+        Assert.Contains("[SeqCode]", last);
+        Assert.Contains("[CANCELED]", last);
+        // A coluna é smallint: sem CAST([SeqCode] AS int), que impediria o uso do índice na OPCH grande.
+        // (o CAST dos parâmetros em smallint nos DECLARE é esperado; o que não pode é CAST da coluna.)
+        Assert.DoesNotContain("CAST([", last);
+        Assert.Contains("[SeqCode] IN (", last);
+        Assert.Contains("[CANCELED] = 'N'", last);
+        Assert.Contains("ORDER BY", last);
+        Assert.Contains("DESC", last);
+        Assert.Contains("[OWHT]", active);
+        Assert.Contains("[OCRG]", groups);
+        Assert.Contains("[OWHT]", codes);
     }
 }

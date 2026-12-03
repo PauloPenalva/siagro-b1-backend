@@ -56,7 +56,7 @@ public static class TaxTestServices
         FakeDocNumberSequenceService? firmNumbers = null,
         Services.Accounting.AccountingAssignmentGuard? dimensionGuard = null,
         Services.Accounting.Postings.IAccountingPostingService? accounting = null,
-        IPurchaseInvoiceErpDocument? erpDocument = null, IUnitOfWork? confirmDb = null)
+        IPurchaseInvoiceErpDocument? erpDocument = null, IUnitOfWork? confirmDb = null, NfeIssuanceGate? issuanceGate = null)
     {
         sefaz ??= new FakeNfeSefazClient();
         firmNumbers ??= new FakeDocNumberSequenceService();
@@ -69,6 +69,6 @@ public static class TaxTestServices
             FinancialDocumentTestServices.FirmSync(db, firmNumbers, erp ?? "STANDALONE"),
             FinancialDocumentTestServices.OtherPurchase(db, firmNumbers, erp ?? "STANDALONE", partners ?? new FakeBusinessPartnerService()),
             PurchaseApply(db, partners ?? new FakeBusinessPartnerService(), erp ?? "STANDALONE"),
-            dimensionGuard: dimensionGuard, accounting: accounting, erp: erpDocument);
+            dimensionGuard: dimensionGuard, accounting: accounting, erp: erpDocument, issuanceGate: issuanceGate);
     }
 }

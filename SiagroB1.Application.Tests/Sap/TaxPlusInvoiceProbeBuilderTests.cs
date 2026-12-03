@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore;
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Dtos.Sap;
@@ -69,5 +70,34 @@ public class TaxPlusInvoiceProbeBuilderTests
 
         Assert.Equal(new TaxPlusInvoiceProbe(18785, 7, "C004587", "198240", null, "11735975000265",
             SapMarketingDocument.CreditMemo), Assert.Single(result).Value);
+    }
+
+    /// <summary>GAC-1226 fatia 4: a nota de entrada lê o OPCH, nunca o OINV com o mesmo DocEntry.</summary>
+    [Fact]
+    public async Task Build_for_a_purchase_invoice_reads_opch_and_never_the_oinv_with_the_same_doc_entry()
+    {
+        var (builder, sap, app) = Create();
+        sap.SapInvoices.Add(new SapInvoice { DocEntry = 139138, CardCode = "OUTRO", Serial = 1, BPLId = 7 });
+        sap.SapPurchaseInvoices.Add(new SapPurchaseInvoice { DocEntry = 139138, CardCode = "F000123", Serial = 198247, BPLId = 7 });
+        await sap.SaveChangesAsync();
+        app.Branchs.Add(new Branch { Code = "7", BranchName = "Pilar", TaxId = "11735975000265" });
+        await app.SaveChangesAsync();
+
+        var result = await builder.BuildAsync([new SapInvoiceRef(139138, 7)], SapMarketingDocument.PurchaseInvoice);
+
+        Assert.Equal(new TaxPlusInvoiceProbe(139138, 7, "F000123", "198247", null, "11735975000265",
+            SapMarketingDocument.PurchaseInvoice), Assert.Single(result).Value);
+    }
+
+    [Fact]
+    public void Purchase_invoice_probe_query_translates_against_opch()
+    {
+        using var sap = new SapErpDbContext(new DbContextOptionsBuilder<SapErpDbContext>()
+            .UseSqlServer("Server=localhost;Database=x;User Id=x;Password=x;TrustServerCertificate=True;").Options);
+
+        var sql = TaxPlusInvoiceProbeBuilder
+            .BuildRowsQuery(sap, SapMarketingDocument.PurchaseInvoice, [139138]).ToQueryString();
+
+        Assert.Contains("OPCH", sql);
     }
 }

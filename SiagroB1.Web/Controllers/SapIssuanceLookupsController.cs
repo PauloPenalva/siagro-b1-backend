@@ -32,6 +32,24 @@ public class SapIssuanceLookupsController(IServiceProvider services) : ODataCont
         return Ok(await lookups.NfSequencesAsync(branchCode?.Trim('\'') ?? string.Empty));
     }
 
+    [HttpGet("odata/SapSupplierGroups()")]
+    public async Task<IActionResult> SupplierGroupsAsync()
+    {
+        var lookups = services.GetService<SapIssuanceLookupService>();
+        if (lookups is null) return BadRequest(SapOnly);
+
+        return Ok(await lookups.SupplierGroupsAsync());
+    }
+
+    [HttpGet("odata/SapWithholdingCodes()")]
+    public async Task<IActionResult> WithholdingCodesAsync()
+    {
+        var lookups = services.GetService<SapIssuanceLookupService>();
+        if (lookups is null) return BadRequest(SapOnly);
+
+        return Ok(await lookups.WithholdingCodesAsync());
+    }
+
     [HttpGet("odata/SapWarehouses(BranchCode={branchCode})")]
     public async Task<IActionResult> WarehousesAsync([FromRoute] string branchCode)
     {
