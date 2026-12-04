@@ -44,6 +44,18 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
     /// <summary>Notas de entrada canceladas.</summary>
     public List<int> CancelledPurchaseInvoices { get; } = [];
 
+    /// <summary>Devoluções de compra (ORPC) canceladas por <see cref="CancelDocumentAsync"/> (GAC-1226 fatia 5).</summary>
+    public List<int> CancelledPurchaseCreditNotes { get; } = [];
+
+    /// <summary>Esboço de devolução de compra aberto achado pela referência (nulo = nenhum).</summary>
+    public SapDocumentResult? PurchaseCreditNoteDraftByReference { get; set; }
+
+    /// <summary>Devolução de compra (ORPC) achada pela referência (nulo = nenhuma).</summary>
+    public SapDocumentResult? PurchaseCreditNoteByReference { get; set; }
+
+    /// <summary>Referências procuradas como esboço de devolução de compra.</summary>
+    public List<string> PurchaseCreditNoteDraftLookups { get; } = [];
+
     /// <summary>Nota de entrada achada pela referência (<see cref="FindDocumentByReferenceAsync"/>).</summary>
     public SapDocumentResult? PurchaseInvoiceByReference { get; set; }
 
@@ -255,6 +267,8 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
                 _purchaseInvoiceDraftEntries.Add(created.DocEntry);
                 _purchaseDraftComments[created.DocEntry] = draft.Comments;
                 break;
+            case SapMarketingDocument.PurchaseCreditNote:
+                break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(draft), kind, null);
         }
@@ -359,6 +373,9 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
                 AfterCancelPurchaseInvoice?.Invoke(docEntry);
                 if (CancelPurchaseInvoiceThenFailWith is not null) throw CancelPurchaseInvoiceThenFailWith;
                 return Task.CompletedTask;
+            case SapMarketingDocument.PurchaseCreditNote:
+                CancelledPurchaseCreditNotes.Add(docEntry);
+                return Task.CompletedTask;
             default:
                 throw new ArgumentOutOfRangeException(nameof(document), document, null);
         }
@@ -375,6 +392,7 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
             SapMarketingDocument.PurchaseInvoice => FailFindPurchaseInvoiceDraftWith is not null
                 ? throw FailFindPurchaseInvoiceDraftWith
                 : Task.FromResult(ByPurchaseInvoiceReference(reference, PurchaseInvoiceDraftByReference)),
+            SapMarketingDocument.PurchaseCreditNote => FindPurchaseCreditNoteDraft(reference),
             _ => throw new ArgumentOutOfRangeException(nameof(document), document, null),
         };
 
@@ -393,9 +411,17 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
                 return FailFindPurchaseInvoiceWith is not null
                     ? throw FailFindPurchaseInvoiceWith
                     : Task.FromResult(ByPurchaseInvoiceReference(reference, PurchaseInvoiceByReference));
+            case SapMarketingDocument.PurchaseCreditNote:
+                return Task.FromResult(PurchaseCreditNoteByReference);
             default:
                 throw new ArgumentOutOfRangeException(nameof(document), document, null);
         }
+    }
+
+    private Task<SapDocumentResult?> FindPurchaseCreditNoteDraft(string reference)
+    {
+        PurchaseCreditNoteDraftLookups.Add(reference);
+        return Task.FromResult(PurchaseCreditNoteDraftByReference);
     }
 
     public Task<SapDocumentResult?> FindDraftByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default) =>

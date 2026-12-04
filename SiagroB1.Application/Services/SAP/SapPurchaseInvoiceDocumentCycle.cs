@@ -37,9 +37,20 @@ internal sealed record SapPurchaseInvoiceCycleLeftoverTexts(string LiveNoteOnDel
 /// </remarks>
 internal sealed class SapPurchaseInvoiceDocumentCycle(IUnitOfWork db, ISapServiceLayerClient sap, SapDocumentRequestLog log,
     SapServiceLayerOptions options, SapPurchaseInvoiceReader reader, TimeProvider clock, ILogger logger,
-    SapInvoiceDraftKeyLookup? draftKeyLookup, SapPurchaseInvoiceCycleTexts texts)
+    SapInvoiceDraftKeyLookup? draftKeyLookup, SapPurchaseInvoiceCycleTexts texts,
+    SapMarketingDocument kind = SapMarketingDocument.PurchaseInvoice)
 {
-    private const SapRequestDocumentType RequestType = SapRequestDocumentType.PurchaseInvoice;
+    /// <summary>Tipo do pedido no registro: nota de entrada (OPCH) ou devolução de compra (ORPC), pelo <c>kind</c>.</summary>
+    private readonly SapRequestDocumentType RequestType = SapDocumentRequestLog.TypeOf(kind);
+
+    /// <summary>
+    /// Releitura do documento na tabela do tipo. A nota de entrada passa pela chamada de sempre (a que os leitores de teste
+    /// sobrescrevem); a devolução de compra, pela chamada por tipo (ORPC).
+    /// </summary>
+    private Task<SapPurchaseInvoiceRef?> ReadByDocEntryAsync(int docEntry) =>
+        kind == SapMarketingDocument.PurchaseInvoice
+            ? reader.FindByDocEntryAsync(docEntry)
+            : reader.FindByDocEntryAsync(kind, docEntry);
 
     /// <summary>Erro gravado no pedido de criação incerto que o tempo mínimo provou não ter acontecido.</summary>
     private const string CreateDidNotHappenError =
@@ -88,7 +99,7 @@ internal sealed class SapPurchaseInvoiceDocumentCycle(IUnitOfWork db, ISapServic
 
     /// <summary>O documento visto pelo núcleo da efetivação, com os textos de quem usa o ciclo.</summary>
     internal SapDraftTarget TargetOf(PurchaseInvoice invoice) =>
-        new(invoice.Key, invoice.CardCode, SapMarketingDocument.PurchaseInvoice, texts.NoDraft, texts.Unconfirmed,
+        new(invoice.Key, invoice.CardCode, kind, texts.NoDraft, texts.Unconfirmed,
             BusinessErrorOnly: true);
 
     // ---------- tentativa anterior (resultado incerto) ----------
@@ -96,7 +107,7 @@ internal sealed class SapPurchaseInvoiceDocumentCycle(IUnitOfWork db, ISapServic
     /// <summary>
     /// O que a tentativa anterior deixou no SAP, pela referência e pelo esboço DELA (do registro de pedidos, que sobrevive
     /// ao rollback do Siagro), nunca pela referência da tentativa nova. Sem ciclo aberto: nulo. Só leitura. Toda nota
-    /// achada é relida em OPCH pelo DocEntry e só vale viva. Falha de qualquer leitura → <see cref="SapPurchaseInvoiceCycleTexts.Unconfirmed"/>.
+    /// achada é relida pelo DocEntry na tabela do tipo (OPCH ou ORPC) e só vale viva. Falha de qualquer leitura → <see cref="SapPurchaseInvoiceCycleTexts.Unconfirmed"/>.
     /// </summary>
     internal async Task<PreviousAttempt?> ProbePreviousAttemptAsync(PurchaseInvoice invoice)
     {
@@ -111,7 +122,7 @@ internal sealed class SapPurchaseInvoiceDocumentCycle(IUnitOfWork db, ISapServic
             // Timeout na criação: o esboço, se nasceu, só se acha pela referência.
             var draftEntry = create.SapDraftEntry
                              ?? (await sap.FindDraftByReferenceAsync(reference, invoice.CardCode,
-                                 SapMarketingDocument.PurchaseInvoice))?.DocEntry;
+                                 kind))?.DocEntry;
 
             if (await LiveNoteOfAttemptAsync(target, draftEntry, reference) is { } live)
                 return new PreviousAttempt(create, draftEntry ?? live.DraftKey, live, SapDraftState.Closed);
@@ -136,12 +147,12 @@ internal sealed class SapPurchaseInvoiceDocumentCycle(IUnitOfWork db, ISapServic
     private async Task<SapPurchaseInvoiceRef?> LiveNoteOfAttemptAsync(SapDraftTarget target, int? draftEntry, string reference)
     {
         if (draftEntry is { } entry && draftKeyLookup is not null
-            && (await draftKeyLookup.FindPurchaseInvoicesByDraftKeyAsync(entry))?.LiveInvoices is [var first, ..]
-            && await reader.FindByDocEntryAsync(first.DocEntry) is { IsLive: true } byDraftKey)
+            && (await draftKeyLookup.FindAllByDraftKeyAsync(kind, entry))?.LiveInvoices is [var first, ..]
+            && await ReadByDocEntryAsync(first.DocEntry) is { IsLive: true } byDraftKey)
             return byDraftKey;
 
         if (await _core.FindByReferenceAsync(target, reference) is { } byReference
-            && await reader.FindByDocEntryAsync(byReference.DocEntry) is { IsLive: true } live)
+            && await ReadByDocEntryAsync(byReference.DocEntry) is { IsLive: true } live)
             return live;
 
         return null;
@@ -295,7 +306,7 @@ internal sealed class SapPurchaseInvoiceDocumentCycle(IUnitOfWork db, ISapServic
             SapDocumentResult? found = null;
             try
             {
-                found = await sap.FindDraftByReferenceAsync(reference, target.CardCode, SapMarketingDocument.PurchaseInvoice);
+                found = await sap.FindDraftByReferenceAsync(reference, target.CardCode, kind);
             }
             catch (Exception lookup)
             {
@@ -599,7 +610,7 @@ internal sealed class SapPurchaseInvoiceDocumentCycle(IUnitOfWork db, ISapServic
 
         try
         {
-            await sap.CancelDocumentAsync(SapMarketingDocument.PurchaseInvoice, docEntry);
+            await sap.CancelDocumentAsync(kind, docEntry);
         }
         catch (DefaultException e)
         {
@@ -627,12 +638,12 @@ internal sealed class SapPurchaseInvoiceDocumentCycle(IUnitOfWork db, ISapServic
         logger.LogWarning("Nota de entrada {DocEntry} do documento {Key} cancelada no SAP.", docEntry, invoice.Key);
     }
 
-    /// <summary>Releitura de OPCH depois de um cancelamento sem resposta: só <c>'Y'</c> conta; falha da leitura = não.</summary>
+    /// <summary>Releitura (OPCH ou ORPC) depois de um cancelamento sem resposta: só <c>'Y'</c> conta; falha da leitura = não.</summary>
     private async Task<bool> IsCancelledInSapAsync(int docEntry)
     {
         try
         {
-            return (await reader.FindByDocEntryAsync(docEntry))?.Canceled == "Y";
+            return (await ReadByDocEntryAsync(docEntry))?.Canceled == "Y";
         }
         catch (Exception e)
         {
