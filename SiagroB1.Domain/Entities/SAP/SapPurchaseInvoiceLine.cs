@@ -37,4 +37,8 @@ public class SapPurchaseInvoiceLine
 
     [Column("CSTfCOFINS", TypeName = "NVARCHAR(2)")]
     public string? CstCofins { get; set; }
+
+    /// <summary>Utilização da linha (PCH1.Usage).</summary>
+    [Column("Usage")]
+    public int? Usage { get; set; }
 }

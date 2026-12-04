@@ -65,6 +65,18 @@ namespace SiagroB1.Infra.Context
         /// <summary>Retenções da A/P Invoice (PCH5), somente leitura.</summary>
         public DbSet<SapPurchaseInvoiceWithholding> SapPurchaseInvoiceWithholdings { get; set; }
 
+        /// <summary>A/P Credit Memo do SAP (ORPC): nota da devolução de compra (GAC-1226 fatia 5). Somente leitura.</summary>
+        public DbSet<SapPurchaseCreditNote> SapPurchaseCreditNotes { get; set; }
+
+        /// <summary>Linhas da A/P Credit Memo (RPC1), somente leitura.</summary>
+        public DbSet<SapPurchaseCreditNoteLine> SapPurchaseCreditNoteLines { get; set; }
+
+        /// <summary>Imposto por linha da A/P Credit Memo (RPC4), somente leitura.</summary>
+        public DbSet<SapPurchaseCreditNoteLineTax> SapPurchaseCreditNoteLineTaxes { get; set; }
+
+        /// <summary>Retenções da A/P Credit Memo (RPC5), somente leitura.</summary>
+        public DbSet<SapPurchaseCreditNoteWithholding> SapPurchaseCreditNoteWithholdings { get; set; }
+
         /// <summary>Tipos de imposto (OSTT), somente leitura.</summary>
         public DbSet<SapSalesTaxType> SapSalesTaxTypes { get; set; }
 
@@ -113,6 +125,15 @@ namespace SiagroB1.Infra.Context
                 .HasKey(t => new { t.DocEntry, t.LineNum, t.StaType });
 
             modelBuilder.Entity<SapPurchaseInvoiceWithholding>()
+                .HasKey(w => new { w.AbsEntry, w.LineNum });
+
+            modelBuilder.Entity<SapPurchaseCreditNoteLine>()
+                .HasKey(l => new { l.DocEntry, l.LineNum });
+
+            modelBuilder.Entity<SapPurchaseCreditNoteLineTax>()
+                .HasKey(t => new { t.DocEntry, t.LineNum, t.StaType });
+
+            modelBuilder.Entity<SapPurchaseCreditNoteWithholding>()
                 .HasKey(w => new { w.AbsEntry, w.LineNum });
 
             modelBuilder.Entity<SapInvoiceTransport>()

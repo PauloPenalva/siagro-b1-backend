@@ -62,6 +62,7 @@ public class SapInvoiceDraftKeyLookup(SapErpDbContext sap)
             SapMarketingDocument.Invoice => FindInvoicesByDraftKeyAsync(draftEntry, ct),
             SapMarketingDocument.CreditMemo => FindCreditMemosByDraftKeyAsync(draftEntry, ct),
             SapMarketingDocument.PurchaseInvoice => FindPurchaseInvoicesByDraftKeyAsync(draftEntry, ct),
+            SapMarketingDocument.PurchaseCreditNote => FindPurchaseCreditNotesByDraftKeyAsync(draftEntry, ct),
             _ => throw new ArgumentOutOfRangeException(nameof(document), document, null),
         };
 
@@ -98,6 +99,20 @@ public class SapInvoiceDraftKeyLookup(SapErpDbContext sap)
     /// <summary>Consulta de <see cref="FindPurchaseInvoicesByDraftKeyAsync"/>, estática para o teste de tradução.</summary>
     internal static IQueryable<DraftKeyRow> PurchaseInvoicesByDraftKeyQuery(SapErpDbContext sap, int draftEntry) =>
         sap.SapPurchaseInvoices.AsNoTracking()
+            .Where(i => i.DraftKey == draftEntry && (i.Canceled == null || i.Canceled != "C"))
+            .Select(i => new DraftKeyRow(i.DocEntry, i.DocNum, i.DocTotal, i.Serial, i.SeriesStr, i.Canceled));
+
+    /// <summary>
+    /// Notas de crédito de fornecedor (ORPC) do esboço da devolução de compra, com a mesma regra das demais: o estorno
+    /// (<c>CANCELED = 'C'</c>) nunca é a nota (GAC-1226 fatia 5).
+    /// </summary>
+    public virtual async Task<SapDraftKeyMatch?> FindPurchaseCreditNotesByDraftKeyAsync(int draftEntry,
+        CancellationToken ct = default) =>
+        Pick(await PurchaseCreditNotesByDraftKeyQuery(sap, draftEntry).ToListAsync(ct));
+
+    /// <summary>Consulta de <see cref="FindPurchaseCreditNotesByDraftKeyAsync"/>, estática para o teste de tradução.</summary>
+    internal static IQueryable<DraftKeyRow> PurchaseCreditNotesByDraftKeyQuery(SapErpDbContext sap, int draftEntry) =>
+        sap.SapPurchaseCreditNotes.AsNoTracking()
             .Where(i => i.DraftKey == draftEntry && (i.Canceled == null || i.Canceled != "C"))
             .Select(i => new DraftKeyRow(i.DocEntry, i.DocNum, i.DocTotal, i.Serial, i.SeriesStr, i.Canceled));
 

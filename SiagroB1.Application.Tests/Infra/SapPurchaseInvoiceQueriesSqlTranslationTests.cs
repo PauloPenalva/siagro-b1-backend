@@ -352,4 +352,49 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[DocumentKey] = ", sql);
         Assert.Contains("ORDER BY", sql);
     }
+
+    /// <summary>GAC-1226 fatia 5: cada leitura da nota de crédito de fornecedor e do saldo devolvido traduz para SQL Server.</summary>
+    [Fact]
+    public void Purchase_return_queries_translate_to_sql_server()
+    {
+        using var sap = SqlServer();
+
+        var one = SapPurchaseInvoiceReader.CreditNoteByDocEntryQuery(sap, 1687).ToQueryString();
+        var many = SapPurchaseInvoiceReader.CreditNotesByDocEntriesQuery(sap, [1, 2]).ToQueryString();
+        var amounts = SapPurchaseInvoiceReader.CreditNoteLineAmountsQuery(sap, 9).ToQueryString();
+        var lines = SapPurchaseInvoiceReader.CreditNoteLinesQuery(sap, 9).ToQueryString();
+        var taxes = SapPurchaseInvoiceReader.CreditNoteLineTaxesQuery(sap, 9).ToQueryString();
+        var withholding = SapPurchaseInvoiceReader.CreditNoteWithholdingQuery(sap, 9).ToQueryString();
+        var baseLines = SapPurchaseInvoiceReader.BaseLinesQuery(sap, 139151).ToQueryString();
+        var returned = SapPurchaseInvoiceReader.ReturnedInSapQuery(sap, 139151, [1, 2]).ToQueryString();
+
+        Assert.Contains("[ORPC]", one);
+        Assert.Contains("[DocEntry] = @", one);
+        Assert.Contains("[ORPC]", many);
+        Assert.Contains("[RPC1]", amounts);
+        Assert.Contains("[RPC1]", lines);
+        Assert.Contains("[RPC4]", taxes);
+        Assert.Contains("[OSTT]", taxes);
+        Assert.Contains("[RPC5]", withholding);
+        Assert.Contains("[WTAmnt]", withholding);
+        Assert.Contains("[PCH1]", baseLines);
+        Assert.Contains("[Usage]", baseLines);
+        Assert.Contains("[RPC1]", returned);
+        Assert.Contains("[ORPC]", returned);
+        Assert.Contains("[BaseType] = 18", returned);
+        Assert.Contains("[CANCELED] = 'N'", returned);
+        Assert.Contains("NOT", returned); // exclusão das devoluções do Siagro
+    }
+
+    /// <summary>GAC-1226 fatia 5: o esboço da devolução é procurado em ORPC pelo draftKey.</summary>
+    [Fact]
+    public void Credit_note_draft_key_lookup_translates()
+    {
+        using var sap = SqlServer();
+
+        var sql = SapInvoiceDraftKeyLookup.PurchaseCreditNotesByDraftKeyQuery(sap, 321).ToQueryString();
+
+        Assert.Contains("[ORPC]", sql);
+        Assert.Contains("[draftKey] = @", sql);
+    }
 }
