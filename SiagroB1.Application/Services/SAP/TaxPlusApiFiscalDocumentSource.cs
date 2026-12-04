@@ -67,6 +67,21 @@ public class TaxPlusApiFiscalDocumentSource(ITaxPlusApiClient api, TaxPlusBatchR
 
     public bool KnowsPurchaseInvoices => true;
 
+    /// <summary>
+    /// Notas de crédito de fornecedor (ORPC, GAC-1226 fatia 5): lote de tipo 19 (<c>&lt;entidade&gt;19&lt;DocEntry&gt;</c>, ex.:
+    /// 93191687), confirmado com fornecedor e número do ORPC. Mesmas regras da nota de entrada.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<int, SapFiscalDocumentInfo>> GetForPurchaseCreditNotesAsync(
+        IReadOnlyCollection<SapInvoiceRef> creditNotes, CancellationToken ct = default)
+    {
+        var result = new Dictionary<int, SapFiscalDocumentInfo>();
+        await foreach (var (docEntry, resolved) in ResolveAllAsync(creditNotes, ct, SapMarketingDocument.PurchaseCreditNote))
+            result[docEntry] = Map(resolved.Document);
+        return result;
+    }
+
+    public bool KnowsPurchaseCreditNotes => true;
+
     public async Task<IReadOnlyDictionary<int, string>> GetInvoicePurposesAsync(
         IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default)
     {

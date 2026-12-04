@@ -337,4 +337,56 @@ public class TaxPlusApiFiscalDocumentSourceTests
         Assert.Equal(["9318139138"], api.Queried);
         Assert.True(result[139138].Rejected);
     }
+
+    // ---------- GAC-1226 fatia 5: nota de crédito de fornecedor (ORPC, lote tipo 19) ----------
+
+    /// <summary>Sonda uma ORPC 1687 (a OPCH 1687 de outro fornecedor existe e nunca pode ser lida) e devolve a fonte.</summary>
+    private static async Task<TaxPlusApiFiscalDocumentSource> CreatePurchaseCreditNoteSource(FakeApi api)
+    {
+        var sap = SapLookupTestContext.Create();
+        sap.SapPurchaseInvoices.Add(new SapPurchaseInvoice { DocEntry = 1687, CardCode = "OUTRO", Serial = 1, BPLId = 7 });
+        sap.SapPurchaseCreditNotes.Add(new SapPurchaseCreditNote { DocEntry = 1687, CardCode = "F000123", Serial = 500, BPLId = 7 });
+        await sap.SaveChangesAsync();
+        var app = new AppDbContext(TestDb.Options($"src-{Guid.NewGuid()}"));
+        app.Branchs.Add(new Branch { Code = "7", BranchName = "Pilar", TaxId = TaxId });
+        await app.SaveChangesAsync();
+        return NewSource(api, sap, app);
+    }
+
+    private static async Task<TaxPlusDocument> PurchaseCreditNoteDocument(string fixture) =>
+        (await RealDocument(fixture)) with { BatchId = "93191687", DocEntry = 1687, CardCode = "F000123", Number = "500" };
+
+    [Fact]
+    public async Task GetForPurchaseCreditNotes_asks_the_type_19_batch_and_never_reads_the_opch_with_the_same_doc_entry()
+    {
+        var api = new FakeApi();
+        api.Documents["93191687"] = await PurchaseCreditNoteDocument("consultar-authorized.json");
+        var source = await CreatePurchaseCreditNoteSource(api);
+
+        var result = await source.GetForPurchaseCreditNotesAsync([new SapInvoiceRef(1687, 7)]);
+
+        Assert.True(source.KnowsPurchaseCreditNotes);
+        Assert.Equal(["93191687"], api.Queried);
+        Assert.True(result[1687].Authorized);
+        Assert.False(result[1687].Rejected);
+    }
+
+    [Fact]
+    public async Task GetForPurchaseCreditNotes_maps_rejected_and_cancelled()
+    {
+        var rejectedApi = new FakeApi();
+        rejectedApi.Documents["93191687"] = await PurchaseCreditNoteDocument("consultar-rejected.json");
+        var rejected = await (await CreatePurchaseCreditNoteSource(rejectedApi))
+            .GetForPurchaseCreditNotesAsync([new SapInvoiceRef(1687, 7)]);
+
+        var cancelledApi = new FakeApi();
+        cancelledApi.Documents["93191687"] = await PurchaseCreditNoteDocument("consultar-cancelled.json");
+        var cancelled = await (await CreatePurchaseCreditNoteSource(cancelledApi))
+            .GetForPurchaseCreditNotesAsync([new SapInvoiceRef(1687, 7)]);
+
+        Assert.True(rejected[1687].Rejected);
+        Assert.False(rejected[1687].Authorized);
+        Assert.True(cancelled[1687].Cancelled);
+        Assert.False(cancelled[1687].Rejected);
+    }
 }

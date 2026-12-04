@@ -697,4 +697,17 @@ public class InvOneFiscalDocumentSourceTests
         Assert.Empty(await invOne.GetForPurchaseInvoicesAsync([new SapInvoiceRef(1, 7)]));
         Assert.Empty(await none.GetForPurchaseInvoicesAsync([new SapInvoiceRef(1, 7)]));
     }
+
+    [Fact]
+    public async Task Purchase_credit_notes_are_unknown_to_the_invone_and_null_sources()
+    {
+        using var db = CreateDb();
+        ISapFiscalDocumentSource invOne = new InvOneFiscalDocumentSource(db);
+        ISapFiscalDocumentSource none = new NullSapFiscalDocumentSource();
+
+        Assert.False(invOne.KnowsPurchaseCreditNotes);
+        Assert.False(none.KnowsPurchaseCreditNotes);
+        Assert.Empty(await invOne.GetForPurchaseCreditNotesAsync([new SapInvoiceRef(1, 7)]));
+        Assert.Empty(await none.GetForPurchaseCreditNotesAsync([new SapInvoiceRef(1, 7)]));
+    }
 }
