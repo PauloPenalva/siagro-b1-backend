@@ -136,6 +136,23 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
         }
     }
 
+    /// <summary>GAC-1226 fatia 5: o controlador do último erro do Documento de Entrada monta nos dois modos.</summary>
+    [Theory]
+    [InlineData("STANDALONE")]
+    [InlineData("SAPB1")]
+    public void Last_error_controller_resolves_in_both_modes(string erp)
+    {
+        using var provider = BuildProvider(erp, s =>
+        {
+            if (erp == "SAPB1") s.AddSapServices().AddSapPurchaseInvoiceDocument();
+            else s.AddStandAloneServices();
+        });
+        using var scope = provider.CreateScope();
+
+        Assert.NotNull(ActivatorUtilities.CreateInstance<SiagroB1.Web.Functions.PurchaseInvoices.PurchaseInvoicesSapLastErrorController>(
+            scope.ServiceProvider));
+    }
+
     private static object? Collaborator(PurchaseInvoicesCounterNoteCreateService service, Type type) =>
         typeof(PurchaseInvoicesCounterNoteCreateService).GetFields(System.Reflection.BindingFlags.Instance |
                 System.Reflection.BindingFlags.NonPublic).SingleOrDefault(f => f.FieldType == type)?.GetValue(service);

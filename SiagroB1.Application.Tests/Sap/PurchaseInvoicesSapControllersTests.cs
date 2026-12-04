@@ -136,4 +136,37 @@ public class PurchaseInvoicesSapControllersTests
         await s.Log.CloseAsync(later, SapRequestStatus.Succeeded);
         Assert.Equal(string.Empty, Assert.IsType<OkObjectResult>(await controller.GetAsync(s.Key)).Value);
     }
+
+
+    /// <summary>
+    /// GAC-1226 fatia 5: o Documento de Entrada mostra, numa faixa só, o pedido MAIS RECENTE entre a nota de entrada e a
+    /// devolução de compra; o resolvido pela limpeza de órfãos não é erro.
+    /// </summary>
+    [Fact]
+    public async Task Last_error_spans_purchase_invoice_and_purchase_return_requests_and_skips_the_resolved_cleanup()
+    {
+        var s = await PurchaseInvoiceSapScenario.CreateAsync();
+        var controller = new PurchaseInvoicesSapLastErrorController(s.Log);
+
+        var invoice = await s.Log.OpenAsync(s.Key, SapRequestOperation.CreateDraft, "PURCHREF0001", "tester",
+            SapRequestDocumentType.PurchaseInvoice);
+        await s.Log.CloseAsync(invoice, SapRequestStatus.Failed, error: "erro da entrada");
+        await Task.Delay(20);
+        var returned = await s.Log.OpenAsync(s.Key, SapRequestOperation.CreateDraft, "RETURNREF001", "tester",
+            SapRequestDocumentType.PurchaseReturn);
+        await s.Log.CloseAsync(returned, SapRequestStatus.Failed, error: "erro da devolução");
+
+        Assert.Equal("erro da devolução", Assert.IsType<OkObjectResult>(await controller.GetAsync(s.Key)).Value);
+        Assert.Equal("erro da devolução", await s.Log.LastErrorAsync(s.Key, SapRequestDocumentType.PurchaseInvoice,
+            SapRequestDocumentType.PurchaseReturn));
+        // Só a nota de entrada: a devolução não aparece.
+        Assert.Equal("erro da entrada", await s.Log.LastErrorAsync(s.Key, SapRequestDocumentType.PurchaseInvoice));
+
+        await Task.Delay(20);
+        var cleaned = await s.Log.OpenAsync(s.Key, SapRequestOperation.CreateDraft, "RETURNREF002", "tester",
+            SapRequestDocumentType.PurchaseReturn);
+        await s.Log.CloseAsync(cleaned, SapRequestStatus.Failed, error: SapDraftOrphanCleaner.ResolvedPrefix + " nada a apagar.");
+        Assert.Equal(string.Empty, await s.Log.LastErrorAsync(s.Key, SapRequestDocumentType.PurchaseInvoice,
+            SapRequestDocumentType.PurchaseReturn));
+    }
 }

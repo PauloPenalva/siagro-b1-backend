@@ -18,6 +18,12 @@ public enum SapRequestDocumentType
     /// <c>DocumentKey</c> é a chave do <c>PurchaseInvoice</c>, não do <c>SalesInvoice</c>.
     /// </summary>
     PurchaseInvoice = 2,
+
+    /// <summary>
+    /// Devolução de compra (GAC-1226 fatia 5): o esboço é de nota de crédito de fornecedor (ORPC). <c>DocumentKey</c> é a
+    /// chave do <c>PurchaseInvoice</c> da devolução.
+    /// </summary>
+    PurchaseReturn = 3,
 }
 
 /// <summary>

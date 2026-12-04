@@ -335,4 +335,21 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[OCRG]", groups);
         Assert.Contains("[OWHT]", codes);
     }
+
+
+    /// <summary>GAC-1226 fatia 5: o último erro do Documento de Entrada lê os pedidos de mais de um tipo (IN) e ordena.</summary>
+    [Fact]
+    public void Last_error_request_query_over_several_types_translates()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapDocumentRequestLog.OfDocumentQuery(db, Guid.NewGuid(),
+            [SapRequestDocumentType.PurchaseInvoice, SapRequestDocumentType.PurchaseReturn]).Take(1).ToQueryString();
+
+        Assert.Contains("[SAP_DOCUMENT_REQUESTS]", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("[DocumentType]", sql);
+        Assert.Contains("@types", sql);
+        Assert.Contains("[DocumentKey] = ", sql);
+        Assert.Contains("ORDER BY", sql);
+    }
 }
