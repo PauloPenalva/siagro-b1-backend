@@ -31,6 +31,16 @@ public static class PurchaseInvoiceSapTracking
         && invoice.TaxDocumentKind == TaxDocumentKind.Nfe
         && invoice.ProducerInvoiceKey != null;
 
+    /// <summary>
+    /// Own + Return + <see cref="PurchaseInvoice.IsNfeReturn"/> + Nfe: a devolução de compra emitida no SAP (ORPC, GAC-1226
+    /// fatia 5). Falta a origem com <see cref="PurchaseInvoice.SapDocEntry"/> e o portão da filial.
+    /// </summary>
+    public static bool IsPurchaseReturnKind(PurchaseInvoice invoice) =>
+        invoice.IssuerType == DocumentIssuerType.Own
+        && invoice.InvoiceType == PurchaseInvoiceType.Return
+        && invoice.IsNfeReturn
+        && invoice.TaxDocumentKind == TaxDocumentKind.Nfe;
+
     /// <summary>Grava o aviso (cortado no tamanho da coluna); a hora fica a da primeira detecção.</summary>
     public static void SetPending(PurchaseInvoice invoice, string reason, DateTime now)
     {

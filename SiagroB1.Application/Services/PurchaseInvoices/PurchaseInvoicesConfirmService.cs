@@ -93,6 +93,14 @@ public class PurchaseInvoicesConfirmService(
             invoice.NfeStatus != NfeStatus.Authorized && await issuanceGate.IsActiveAsync(invoice.BranchCode))
             throw new DefaultException(SapCounterNoteIssueFirstMessage);
 
+        // GAC-1226 fatia 5: o mesmo vale para a devolução de compra cuja origem já está no SAP (consulta nova: tradução).
+        if (issuanceGate is { IsSapB1: true } && PurchaseInvoiceSapTracking.IsPurchaseReturnKind(invoice) &&
+            invoice.NfeStatus != NfeStatus.Authorized && invoice.PurchaseInvoiceOriginKey is { } originKey &&
+            await db.Context.PurchaseInvoices.AsNoTracking()
+                .AnyAsync(x => x.Key == originKey && x.SapDocEntry != null) &&
+            await issuanceGate.IsActiveAsync(invoice.BranchCode))
+            throw new DefaultException(SapCounterNoteIssueFirstMessage);
+
         // Documento eletrônico de terceiro (spec terceiro-chave §7/§8): a chave é conferida de novo e, com a filial em
         // Produção, a NF-e do fornecedor precisa estar autorizada na SEFAZ. A recusa deixa o documento Pendente.
         // O CT-e é conferido em qualquer filial (a chave é obrigatória); a NF-e só com a regra ativa.

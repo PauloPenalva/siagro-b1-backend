@@ -25,8 +25,12 @@ public static class PurchaseInvoiceSapLock
     public const string CounterNoteInSapMessage =
         "A contra-nota deste documento já existe no SAP: corrija ou cancele a nota no SAP e o Siagro acompanha pela sincronização.";
 
+    /// <summary>Devolução de compra que já tem nota no SAP (ORPC, fatia 5): mesma regra da contra-nota, texto próprio.</summary>
+    public const string PurchaseReturnInSapMessage =
+        "A devolução deste documento já existe no SAP: corrija ou cancele a nota no SAP e o Siagro acompanha pela sincronização.";
+
     /// <summary>
-    /// Own + <see cref="PurchaseInvoice.SapDocEntry"/> preenchido (a contra-nota emitida pelo SAP), em qualquer
+    /// Own + <see cref="PurchaseInvoice.SapDocEntry"/> preenchido (a contra-nota ou a devolução de compra emitida pelo SAP), em qualquer
     /// <c>NfeStatus</c>. O Terceiro da fatia 3 não passa aqui; a contra-nota sem nota no SAP segue editável.
     /// </summary>
     public static void EnsureNoCounterNoteInSap(PurchaseInvoice invoice) => EnsureNoCounterNoteInSap(invoice, invoice.SapDocEntry);
@@ -36,7 +40,9 @@ public static class PurchaseInvoiceSapLock
     public static void EnsureNoCounterNoteInSap(PurchaseInvoice invoice, object? storedSapDocEntry)
     {
         if (invoice.IssuerType == DocumentIssuerType.Own && storedSapDocEntry is not null)
-            throw new DefaultException(CounterNoteInSapMessage);
+            throw new DefaultException(PurchaseInvoiceSapTracking.IsPurchaseReturnKind(invoice)
+                ? PurchaseReturnInSapMessage
+                : CounterNoteInSapMessage);
     }
 
     /// <summary>Criação: o documento nunca nasce lançado no SAP, venha o que vier no corpo.</summary>

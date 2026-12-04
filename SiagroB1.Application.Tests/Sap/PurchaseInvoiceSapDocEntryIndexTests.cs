@@ -12,17 +12,17 @@ namespace SiagroB1.Application.Tests.Sap;
 public class PurchaseInvoiceSapDocEntryIndexTests
 {
     [Fact]
-    public void Sap_doc_entry_has_a_single_unique_filtered_index_with_the_expected_name()
+    public void Sap_doc_entry_has_a_unique_filtered_index_for_the_non_return_universe()
     {
         var context = TestDb.CreateUnitOfWork().Context;
         var indexes = context.Model.FindEntityType(typeof(PurchaseInvoice))!.GetIndexes()
             .Where(i => i.Properties.Select(p => p.Name).SequenceEqual([nameof(PurchaseInvoice.SapDocEntry)]))
             .ToList();
 
-        var index = Assert.Single(indexes);
+        var index = Assert.Single(indexes, i => i.Name == AppDbContext.PurchaseInvoiceSapDocEntryIndexName);
         Assert.Equal("IX_PURCHASE_INVOICES_SapDocEntry", index.Name);
         Assert.Equal(AppDbContext.PurchaseInvoiceSapDocEntryIndexName, index.Name);
         Assert.True(index.IsUnique);
-        Assert.Equal("[SapDocEntry] IS NOT NULL AND [InvoiceStatus] <> 2", index.GetFilter());
+        Assert.Equal("[SapDocEntry] IS NOT NULL AND [InvoiceStatus] <> 2 AND [IsNfeReturn] = 0", index.GetFilter());
     }
 }
