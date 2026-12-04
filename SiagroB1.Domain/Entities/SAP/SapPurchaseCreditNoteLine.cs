@@ -4,7 +4,7 @@ namespace SiagroB1.Domain.Entities.SAP;
 
 /// <summary>
 /// Linha da A/P Credit Memo do SAP (tabela RPC1). Somente leitura. Chave (DocEntry, LineNum). Traz o vínculo com a linha
-/// da nota de origem (BaseType 18 = OPCH, BaseEntry, BaseLine). A RPC1 conferida não lista CSTfPIS/CSTfCOFINS: não mapeados.
+/// da nota de origem (BaseType 18 = OPCH, BaseEntry, BaseLine).
 /// </summary>
 [Table("RPC1")]
 public class SapPurchaseCreditNoteLine
@@ -32,6 +32,12 @@ public class SapPurchaseCreditNoteLine
 
     [Column("CSTCode", TypeName = "NVARCHAR(6)")]
     public string? CstCode { get; set; }
+
+    [Column("CSTfPIS", TypeName = "NVARCHAR(2)")]
+    public string? CstPis { get; set; }
+
+    [Column("CSTfCOFINS", TypeName = "NVARCHAR(2)")]
+    public string? CstCofins { get; set; }
 
     [Column("Usage")]
     public int? Usage { get; set; }

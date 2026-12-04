@@ -86,7 +86,8 @@ public class SapPurchaseReturnReaderTests
         {
             s.SapSalesTaxTypes.Add(new SapSalesTaxType { AbsId = 1, Name = "ICMS" });
             s.SapPurchaseCreditNoteLines.Add(new SapPurchaseCreditNoteLine { DocEntry = 9, LineNum = 0, ItemCode = "SOJA", Quantity = 10,
-                LineTotal = 500, TaxCode = "T1", CfopCode = "2202", CstCode = "0.00" });
+                LineTotal = 500, TaxCode = "T1", CfopCode = "2202", CstCode = "0.00",
+                CstPis = "50", CstCofins = "51" });
             s.SapPurchaseCreditNoteLineTaxes.Add(new SapPurchaseCreditNoteLineTax { DocEntry = 9, LineNum = 0, StaType = 1, StaCode = "ICMS",
                 BaseSum = 500, TaxRate = 12, TaxSum = 60 });
             // Mesmo DocEntry nas tabelas da OPCH: nunca é lido para a nota de crédito.
@@ -100,6 +101,7 @@ public class SapPurchaseReturnReaderTests
         var line = Assert.Single(taxes);
         Assert.Equal("SOJA", line.ItemCode);
         Assert.Equal("2202", line.Cfop);
+        Assert.Equal(("50", "51"), (line.CstPis, line.CstCofins));
         Assert.Equal(new SapTaxAmount(500m, 12m, 60m), line.Icms);
         Assert.Equal(10m, line.Quantity);
         var amount = Assert.Single(amounts);

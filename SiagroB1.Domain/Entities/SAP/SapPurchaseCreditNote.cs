@@ -6,7 +6,7 @@ namespace SiagroB1.Domain.Entities.SAP;
 /// <summary>
 /// Nota de crédito de fornecedor (A/P Credit Memo) do SAP Business One (tabela ORPC): a nota da devolução de compra.
 /// Somente leitura. Colunas conferidas na base de teste do cliente (GAC-1226 fatia 5). O DocEntry é uma sequência PRÓPRIA
-/// de ORPC: o mesmo número pode existir em OPCH para outro documento. A ORPC real não tem TaxDate nem Model.
+/// de ORPC: o mesmo número pode existir em OPCH para outro documento.
 /// </summary>
 [Table("ORPC")]
 public class SapPurchaseCreditNote
@@ -23,6 +23,14 @@ public class SapPurchaseCreditNote
     public DateTime DocDate { get; set; }
 
     /// <summary>Data da última alteração da nota no SAP (o cancelamento a atualiza).</summary>
+    /// <summary>Data do documento.</summary>
+    [Column("TaxDate", TypeName = "DATETIME")]
+    public DateTime? TaxDate { get; set; }
+
+    /// <summary>Modelo do documento fiscal.</summary>
+    [Column("Model", TypeName = "NVARCHAR(6)")]
+    public string? Model { get; set; }
+
     [Column("UpdateDate", TypeName = "DATETIME")]
     public DateTime? UpdateDate { get; set; }
 

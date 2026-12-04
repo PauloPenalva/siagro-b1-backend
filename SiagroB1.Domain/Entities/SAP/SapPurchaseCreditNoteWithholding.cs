@@ -23,4 +23,7 @@ public class SapPurchaseCreditNoteWithholding
 
     [Column("WTAmnt", TypeName = "NUMERIC(19,6)")]
     public decimal? WTAmnt { get; set; }
+
+    [Column("Category", TypeName = "CHAR(1)")]
+    public string? Category { get; set; }
 }

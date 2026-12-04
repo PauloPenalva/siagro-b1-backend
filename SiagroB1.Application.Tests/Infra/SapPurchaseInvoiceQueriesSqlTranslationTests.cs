@@ -373,6 +373,8 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[ORPC]", many);
         Assert.Contains("[RPC1]", amounts);
         Assert.Contains("[RPC1]", lines);
+        Assert.Contains("[CSTfPIS]", lines);
+        Assert.Contains("[CSTfCOFINS]", lines);
         Assert.Contains("[RPC4]", taxes);
         Assert.Contains("[OSTT]", taxes);
         Assert.Contains("[RPC5]", withholding);

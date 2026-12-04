@@ -101,8 +101,7 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
         ReadLineTaxesAsync(SapMarketingDocument.PurchaseInvoice, docEntry, ct);
 
     /// <summary>
-    /// Como <see cref="ReadLineTaxesAsync(int, CancellationToken)"/>, no documento do tipo (PCH1/PCH4 ou RPC1/RPC4). A RPC1
-    /// conferida não traz o CST de PIS/COFINS: nulos na nota de crédito.
+    /// Como <see cref="ReadLineTaxesAsync(int, CancellationToken)"/>, no documento do tipo (PCH1/PCH4 ou RPC1/RPC4).
     /// </summary>
     public virtual async Task<IReadOnlyList<SapPurchaseLineTaxes>> ReadLineTaxesAsync(SapMarketingDocument kind, int docEntry,
         CancellationToken ct = default)
@@ -311,8 +310,8 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
     internal static IQueryable<LineRow> CreditNoteLinesQuery(SapErpDbContext sap, int docEntry) =>
         sap.SapPurchaseCreditNoteLines.AsNoTracking()
             .Where(l => l.DocEntry == docEntry)
-            .Select(l => new LineRow(l.LineNum, l.ItemCode, l.TaxCode, l.CfopCode, l.CstCode, null, null, l.Quantity,
-                l.LineTotal));
+            .Select(l => new LineRow(l.LineNum, l.ItemCode, l.TaxCode, l.CfopCode, l.CstCode, l.CstPis, l.CstCofins,
+                l.Quantity, l.LineTotal));
 
     internal static IQueryable<TaxRow> CreditNoteLineTaxesQuery(SapErpDbContext sap, int docEntry) =>
         from t in sap.SapPurchaseCreditNoteLineTaxes.AsNoTracking()
