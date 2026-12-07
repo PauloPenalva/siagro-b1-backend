@@ -200,6 +200,30 @@ public class SapCounterNoteIssueUncertainTests
         await AssertNothingSavedAsync(h);
     }
 
+    /// <summary>GAC-1226 fatia 5: a devolução guarda o DocEntry da ORPC (sequência própria); o mesmo número nela não bloqueia.</summary>
+    [Fact]
+    public async Task Purchase_return_holding_the_same_number_does_not_block_the_adoption()
+    {
+        var h = await CreateAsync(realClock: true);
+        await Assert.ThrowsAsync<DefaultException>(() => h.IssueAsync(new FailingSaveUnitOfWork(h.S.Db)));
+        h.NewRequest();
+        var other = await h.S.Db.Context.PurchaseInvoices.AsNoTracking().SingleAsync(i => i.Key == h.NoteKey);
+        other.Key = Guid.NewGuid();
+        other.InvoiceNumber = "DE000998";
+        other.InvoiceType = PurchaseInvoiceType.Return;
+        other.IsNfeReturn = true;
+        other.ProducerInvoiceKey = null;
+        other.SapDocEntry = DocEntry;
+        h.S.Db.Context.PurchaseInvoices.Add(other);
+        await h.S.Db.SaveChangesAsync();
+        h.NewRequest();
+
+        await h.IssueAsync();
+
+        await AssertIssuedWithAsync(h, DocEntry, DraftEntry);
+        Assert.Equal((1, 1), (h.Sap.CreateAttempts, h.Sap.ConvertedDrafts.Count));
+    }
+
     /// <summary>
     /// Revisão da Task 9 (2): a nota adotada leva a data DELA (OPCH.DocDate) como emissão e lançamento, e é o mês dessa data
     /// que precisa estar aberto — não o de hoje.

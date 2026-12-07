@@ -124,6 +124,7 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
 
         Assert.Contains("[SapDocEntry] = @", sql);
         Assert.Contains("[Key] <> @", sql);
+        Assert.Contains("[IsNfeReturn]", sql);
     }
 
     [Fact]

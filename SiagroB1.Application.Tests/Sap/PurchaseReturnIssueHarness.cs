@@ -42,28 +42,35 @@ internal sealed class PurchaseReturnIssueHarness
     public FakeSapServiceLayerClient Sap => B.Sap;
     public Guid ReturnKey { get; }
 
+    /// <summary>Quantidade devolvida (40 por padrão) e o total da linha (× R$ 1,25).</summary>
+    public decimal ReturnQuantity { get; private init; } = Quantity;
+    public decimal LineTotal => ReturnQuantity * 1.25m;
+    public decimal NoteTotal => LineTotal - WithheldTotal;
+
     /// <param name="fromCounterNote">Devolução da contra-nota (senão, do Terceiro do cerealista).</param>
     /// <param name="realClock">Relógio na hora real: os pedidos são gravados com <c>DateTime.Now</c>.</param>
-    public static async Task<PurchaseReturnIssueHarness> CreateAsync(bool fromCounterNote = false, bool realClock = false)
+    /// <param name="quantity">Quantidade devolvida (até 100, o comprado).</param>
+    public static async Task<PurchaseReturnIssueHarness> CreateAsync(bool fromCounterNote = false, bool realClock = false,
+        decimal quantity = Quantity)
     {
         var s = await PurchaseReturnSapScenario.CreateAsync();
         if (realClock)
             s.CounterNote.Base.Clock = new ManualTimeProvider(DateTimeOffset.UtcNow);
         var origin = await s.LoadAsync(fromCounterNote ? s.CounterNoteKey : s.ThirdPartyKey);
-        var created = await s.Service().ExecuteAsync(PurchaseReturnSapScenario.Request(origin, Quantity, Reason), "tester");
+        var created = await s.Service().ExecuteAsync(PurchaseReturnSapScenario.Request(origin, quantity, Reason), "tester");
         s.Db.Context.ChangeTracker.Clear();
 
-        var h = new PurchaseReturnIssueHarness(s, created.Key);
+        var h = new PurchaseReturnIssueHarness(s, created.Key) { ReturnQuantity = quantity };
         h.ProgramPosting(DraftEntry, DocEntry);
         return h;
     }
 
     /// <summary>A próxima criação devolve o esboço <paramref name="draftEntry"/>; a efetivação dele grava a ORPC <paramref name="docEntry"/>.</summary>
-    public void ProgramPosting(int draftEntry, int docEntry, decimal docTotal = DocTotal)
+    public void ProgramPosting(int draftEntry, int docEntry, decimal? docTotal = null)
     {
-        Sap.NextDraft = new SapDocumentResult(draftEntry, null, docTotal, null, null,
-            [new SapDocumentLineResult(null, null, 50m)], WTAmount: WithheldTotal);
-        Sap.PurchaseCreditNoteAfterConvert = new SapDocumentResult(docEntry, docEntry, DocTotal, Serial, "1", [],
+        Sap.NextDraft = new SapDocumentResult(draftEntry, null, docTotal ?? NoteTotal, null, null,
+            [new SapDocumentLineResult(null, null, LineTotal)], WTAmount: WithheldTotal);
+        Sap.PurchaseCreditNoteAfterConvert = new SapDocumentResult(docEntry, docEntry, NoteTotal, Serial, "1", [],
             WTAmount: WithheldTotal);
         Sap.BeforeConvert = draft =>
         {
@@ -80,19 +87,19 @@ internal sealed class PurchaseReturnIssueHarness
         {
             DocEntry = docEntry, DocNum = docEntry, DocDate = new DateTime(2026, 12, 1), CardCode = cardCode,
             Canceled = "N", Serial = Serial, SeriesStr = "1", Model = SapPurchaseInvoiceReader.NfeModel, DraftKey = draftKey,
-            DocTotal = DocTotal, WithheldTotal = WithheldTotal, SequenceCode = CounterNoteSapScenario.SequenceCode,
+            DocTotal = NoteTotal, WithheldTotal = WithheldTotal, SequenceCode = CounterNoteSapScenario.SequenceCode,
         });
         sap.SapPurchaseCreditNoteLines.Add(new SapPurchaseCreditNoteLine
         {
-            DocEntry = docEntry, LineNum = 0, ItemCode = PurchaseReturnSapScenario.Item, Quantity = Quantity, LineTotal = 50m,
+            DocEntry = docEntry, LineNum = 0, ItemCode = PurchaseReturnSapScenario.Item, Quantity = ReturnQuantity, LineTotal = LineTotal,
             TaxCode = "5202-F01", CfopCode = "5202", CstCode = "0.00", CstPis = "50", CstCofins = "50",
             Usage = PurchaseReturnSapScenario.Usage, BaseType = 18, BaseEntry = PurchaseReturnSapScenario.ThirdPartyDocEntry,
             BaseLine = 0,
         });
         sap.SapPurchaseCreditNoteLineTaxes.AddRange(
-            new SapPurchaseCreditNoteLineTax { DocEntry = docEntry, LineNum = 0, StaType = 1, StaCode = "1", TaxRate = 12m, BaseSum = 50m, TaxSum = 6m },
-            new SapPurchaseCreditNoteLineTax { DocEntry = docEntry, LineNum = 0, StaType = 2, StaCode = "2", TaxRate = 1.65m, BaseSum = 50m, TaxSum = 0.83m },
-            new SapPurchaseCreditNoteLineTax { DocEntry = docEntry, LineNum = 0, StaType = 3, StaCode = "3", TaxRate = 7.6m, BaseSum = 50m, TaxSum = 3.8m });
+            new SapPurchaseCreditNoteLineTax { DocEntry = docEntry, LineNum = 0, StaType = 1, StaCode = "1", TaxRate = 12m, BaseSum = LineTotal, TaxSum = decimal.Round(LineTotal * 0.12m, 2) },
+            new SapPurchaseCreditNoteLineTax { DocEntry = docEntry, LineNum = 0, StaType = 2, StaCode = "2", TaxRate = 1.65m, BaseSum = LineTotal, TaxSum = decimal.Round(LineTotal * 0.0165m, 2) },
+            new SapPurchaseCreditNoteLineTax { DocEntry = docEntry, LineNum = 0, StaType = 3, StaCode = "3", TaxRate = 7.6m, BaseSum = LineTotal, TaxSum = decimal.Round(LineTotal * 0.076m, 2) });
         sap.SapPurchaseCreditNoteWithholdings.Add(new SapPurchaseCreditNoteWithholding
             { AbsEntry = docEntry, LineNum = 0, WTCode = "E009", WTAmnt = WithheldTotal });
     }
@@ -105,6 +112,20 @@ internal sealed class PurchaseReturnIssueHarness
             B.Options, realReader, B.Lock, B.Clock, NullLogger<SapPurchaseReturnIssueService>.Instance,
             new SapPurchaseReturnBalance(S.Db, realReader, NullLogger<SapPurchaseReturnBalance>.Instance),
             new SapInvoiceDraftKeyLookup(S.SapDb), applier);
+    }
+
+    /// <summary>O retorno da NF-e com a fonte fiscal e o leitor dados, como o da contra-nota.</summary>
+    public SapCounterNoteStatusApplier Applier(ISapFiscalDocumentSource fiscal, SapPurchaseInvoiceReader? reader = null)
+    {
+        var db = S.Db;
+        var erp = B.Service();
+        var confirm = TaxTestServices.PurchaseConfirm(db, "SAPB1", PurchaseNfeTestSeed.Partners(), erpDocument: erp,
+            issuanceGate: TaxTestServices.IssuanceGate(db, "SAPB1"));
+        return new SapCounterNoteStatusApplier(db, reader ?? new SapPurchaseInvoiceReader(S.SapDb), fiscal, B.Log,
+            new PurchaseInvoiceNfeResultHandler(db, confirm, NullLogger<PurchaseInvoiceNfeResultHandler>.Instance),
+            new PurchaseInvoicesCancelService(db,
+                FinancialDocumentTestServices.OtherPurchase(db, null, "SAPB1", new FakeBusinessPartnerService()), erp: erp),
+            B.Clock, NullLogger<SapCounterNoteStatusApplier>.Instance);
     }
 
     /// <summary>Nova requisição: nada rastreado da anterior.</summary>

@@ -78,6 +78,8 @@ public class SapPurchaseReturnDraftBuilderTests
         Assert.Equal(44, (int?)json["SequenceCode"]);
         Assert.Equal("2026-12-03", (string?)json["DocDate"]);
         Assert.Equal("2026-12-03", (string?)json["DocDueDate"]);
+        // Sempre 0: sem ele o SAP herda da OPCH com retenção um desconto igual à retenção (fato do SAP de teste).
+        Assert.Equal(0m, (decimal?)json["DiscountPercent"]);
         Assert.Equal("SIAGRO P112230 DOC DE000025. REF. A NF 198255 DO DIA 02/12/2026. Produto fora do padrão.",
             (string?)json["Comments"]);
         Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""

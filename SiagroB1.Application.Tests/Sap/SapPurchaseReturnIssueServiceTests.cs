@@ -254,6 +254,22 @@ public class SapPurchaseReturnIssueServiceTests
     }
 
     [Fact]
+    public async Task Draft_with_an_inherited_header_discount_is_deleted_and_refused()
+    {
+        var h = await CreateAsync();
+        h.Sap.NextDraft = h.Sap.NextDraft! with { TotalDiscount = 0.10m };
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => h.IssueAsync());
+
+        Assert.Equal(string.Format(SapPurchaseReturnIssueService.HeaderDiscountMessage, 0.10m), e.Message);
+        Assert.EndsWith("NF-e não emitida.", e.Message);
+        Assert.Equal([DraftEntry], h.Sap.DeletedDrafts);
+        Assert.Empty(h.Sap.ConvertedDrafts);
+        var saved = await h.ReturnAsync();
+        Assert.Equal((NfeStatus.None, (int?)null), (saved.NfeStatus, saved.SapDocEntry));
+    }
+
+    [Fact]
     public async Task Sap_refusing_the_draft_keeps_the_return_pending_with_the_sap_message()
     {
         var h = await CreateAsync();
@@ -353,5 +369,24 @@ public class SapPurchaseReturnIssueServiceTests
         Assert.Equal(Reason, SapPurchaseReturnIssueService.ReasonOf($"Devolução da NF-e 198255 série 1. Motivo: {Reason}"));
         Assert.Null(SapPurchaseReturnIssueService.ReasonOf("Sem motivo."));
         Assert.Null(SapPurchaseReturnIssueService.ReasonOf(null));
+    }
+
+    [Fact]
+    public async Task Status_read_failure_does_not_fail_the_issuance()
+    {
+        var h = await CreateAsync();
+        var applier = h.Applier(new FakeSapFiscalDocumentSource(), new FailingCreditNoteReader(h.S.SapDb));
+
+        var outcome = await h.Service(applier: applier).IssueAsync(h.ReturnKey, "tester");
+
+        Assert.Equal(NfeStatus.Processing, outcome.NfeStatus);
+        var saved = await h.ReturnAsync();
+        Assert.Equal((NfeStatus.Processing, (int?)DocEntry), (saved.NfeStatus, saved.SapDocEntry));
+    }
+
+    private sealed class FailingCreditNoteReader(SapErpDbContext sap) : SapPurchaseInvoiceReader(sap)
+    {
+        public override Task<SapPurchaseInvoiceRef?> FindByDocEntryAsync(SapMarketingDocument kind, int docEntry,
+            CancellationToken ct = default) => throw new TimeoutException("banco do SAP lento");
     }
 }

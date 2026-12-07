@@ -86,7 +86,9 @@ public static class SapPurchaseReturnDraftBuilder
             ClosingRemarks: null,
             TaxExtension: SapPurchaseInvoiceDraftBuilder.TaxExtension(returnInvoice, vehicleState),
             DocumentLines: lines,
-            DocDueDate: docDate);
+            DocDueDate: docDate,
+            // Sempre 0: baseada numa OPCH com retenção, o SAP herdaria um desconto igual à retenção (dedução dupla).
+            DiscountPercent: 0m);
     }
 }
 

@@ -20,6 +20,8 @@ namespace SiagroB1.Domain.Dtos.Sap;
 /// <param name="SequenceModel">Modelo fiscal ("39" na nota do cliente).</param>
 /// <param name="UserFields">Campos de usuário que já existem no SAP, achatados no nível do documento. Só chaves
 /// começando com <c>U_</c>; o único usado é <c>U_ChaveAcesso</c>. Nunca se cria campo no SAP.</param>
+/// <param name="DiscountPercent">Desconto do cabeçalho. Só a devolução de compra envia 0 (GAC-1226 fatia 5): baseada numa
+/// nota de entrada com retenção, o SAP herda um desconto igual à retenção; nulo = omitido.</param>
 public record SapDraftRequest(
     string DocObjectCode,
     string CardCode,
@@ -36,7 +38,8 @@ public record SapDraftRequest(
     int? SequenceSerial = null,
     string? SeriesString = null,
     string? SequenceModel = null,
-    [property: JsonIgnore] IDictionary<string, object>? UserFields = null)
+    [property: JsonIgnore] IDictionary<string, object>? UserFields = null,
+    decimal? DiscountPercent = null)
 {
     /// <summary>
     /// <see cref="UserFields"/> como propriedades do próprio documento no JSON (dados de extensão: o nome desta propriedade
@@ -150,6 +153,7 @@ public record SapDraftWithholdingLine(string WTCode);
 /// <summary>Documento (esboço ou nota) como a Service Layer devolve, só os campos que o SiagroB1 usa.</summary>
 /// <param name="WTAmount">Retenção total do documento (<c>WTAmount</c>); nulo quando a resposta não a traz. Com retenção
 /// o <c>DocTotal</c> já vem abatido dela.</param>
+/// <param name="TotalDiscount">Desconto do cabeçalho (<c>TotalDiscount</c>); nulo quando a resposta não o traz.</param>
 /// <param name="TotalUnknown">O total não veio (OINV.DocTotal nulo, lido por SQL): <paramref name="DocTotal"/> é 0 e não
 /// serve para conferir nada.</param>
 public record SapDocumentResult(
@@ -160,7 +164,8 @@ public record SapDocumentResult(
     string? SeriesString,
     IReadOnlyList<SapDocumentLineResult> DocumentLines,
     bool TotalUnknown = false,
-    decimal? WTAmount = null);
+    decimal? WTAmount = null,
+    decimal? TotalDiscount = null);
 
 /// <summary>Imposto, CFOP e total que o SAP decidiu para a linha.</summary>
 /// <param name="LineTotal">Total da linha (<c>LineTotal</c> da Service Layer); nulo quando a resposta não o traz.</param>

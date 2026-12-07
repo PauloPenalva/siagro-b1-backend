@@ -151,9 +151,13 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
     public const string AdoptOnlyNoLiveNoteMessage =
         "Nenhuma nota de entrada viva de uma tentativa anterior deste documento foi achada no SAP para adotar: nada foi lançado.";
 
-    /// <summary>Outro documento do Siagro com a nota <paramref name="docEntry"/>; estática para o teste de tradução.</summary>
+    /// <summary>
+    /// Outro documento do Siagro com a nota de entrada (OPCH) <paramref name="docEntry"/>; estática para o teste de tradução.
+    /// A devolução de compra guarda em <c>SapDocEntry</c> o DocEntry da ORPC, sequência própria do SAP: o mesmo número
+    /// numa devolução não é esta nota e fica de fora (GAC-1226 fatia 5).
+    /// </summary>
     internal static IQueryable<PurchaseInvoice> LinkedToAnotherDocumentQuery(AppDbContext db, int docEntry, Guid documentKey) =>
-        db.PurchaseInvoices.AsNoTracking().Where(p => p.SapDocEntry == docEntry && p.Key != documentKey);
+        db.PurchaseInvoices.AsNoTracking().Where(p => p.SapDocEntry == docEntry && p.Key != documentKey && !p.IsNfeReturn);
 
     /// <summary>Tamanho de <see cref="PurchaseInvoiceItem.Cfop"/>; ver <see cref="SapPurchaseInvoiceReadBack.CfopMaxLength"/>.</summary>
     internal const int CfopMaxLength = SapPurchaseInvoiceReadBack.CfopMaxLength;

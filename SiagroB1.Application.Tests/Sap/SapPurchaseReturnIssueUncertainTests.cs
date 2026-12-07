@@ -205,4 +205,46 @@ public class SapPurchaseReturnIssueUncertainTests
         var adopted = (await h.RequestsAsync()).Single(r => r.Operation == SapRequestOperation.ConvertDraft);
         Assert.Equal((SapRequestStatus.Succeeded, (int?)DocEntry), (adopted.Status, adopted.SapDocEntry));
     }
+
+    /// <summary>
+    /// Revisão 1 (Important 2): a ORPC desta devolução, efetivada e não gravada, está viva na RPC1 com a quantidade toda.
+    /// O saldo do SAP não pode contá-la como "devolvida por fora": a próxima emissão a adota.
+    /// </summary>
+    [Fact]
+    public async Task Full_quantity_note_left_by_a_failed_save_is_adopted_not_refused_on_the_sap_balance()
+    {
+        var h = await CreateAsync(realClock: true, quantity: 100m);
+        await Assert.ThrowsAsync<DefaultException>(() => h.IssueAsync(new FailingSaveUnitOfWork(h.S.Db)));
+        h.NewRequest();
+
+        await h.IssueAsync();
+
+        await AssertIssuedWithAsync(h, DocEntry, DraftEntry);
+        Assert.Equal(1, h.Sap.CreateAttempts);
+        Assert.Single(h.Sap.ConvertedDrafts);
+    }
+
+    [Fact]
+    public async Task AdoptPrevious_origin_withholding_read_failure_gives_the_withholding_message()
+    {
+        var h = await CreateAsync(realClock: true);
+        await Assert.ThrowsAsync<DefaultException>(() => h.IssueAsync(new FailingSaveUnitOfWork(h.S.Db)));
+        h.NewRequest();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(async () =>
+            await h.Service(reader: new FailingOriginWithholdingReader(h.S.SapDb)).AdoptPreviousAsync(await h.ReturnAsync(), "sync"));
+
+        Assert.Equal(string.Format(SapPurchaseReturnIssueService.WithholdingReadFailedMessage,
+            PurchaseReturnSapScenario.ThirdPartyDocEntry), e.Message);
+        await AssertNothingSavedAsync(h);
+    }
+
+    private sealed class FailingOriginWithholdingReader(SiagroB1.Infra.Context.SapErpDbContext sap) : SapPurchaseInvoiceReader(sap)
+    {
+        public override Task<SapWithholdingRead> ReadWithholdingAsync(SiagroB1.Domain.Dtos.Sap.SapMarketingDocument kind,
+            int docEntry, CancellationToken ct = default) =>
+            kind == SiagroB1.Domain.Dtos.Sap.SapMarketingDocument.PurchaseInvoice
+                ? throw new TimeoutException("banco do SAP lento")
+                : base.ReadWithholdingAsync(kind, docEntry, ct);
+    }
 }

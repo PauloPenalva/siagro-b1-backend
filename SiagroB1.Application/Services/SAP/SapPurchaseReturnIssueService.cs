@@ -54,6 +54,10 @@ public class SapPurchaseReturnIssueService(IUnitOfWork db, NfeIssuanceGate gate,
     public const string TotalMismatchMessage =
         "O total calculado pelo SAP ({0:C2}) difere do total da devolução ({1:C2}). NF-e não emitida.";
 
+    /// <summary>O esboço voltou com desconto no cabeçalho (herdado da retenção da origem): {0} = o desconto.</summary>
+    public const string HeaderDiscountMessage =
+        "O SAP aplicou um desconto de {0:C2} no cabeçalho da devolução (herdado da nota de entrada). NF-e não emitida.";
+
     /// <summary>A nota de crédito achada para o esboço está cancelada ({0} = DocNum).</summary>
     public const string CancelledNoteMessage =
         "A nota de crédito {0} achada no SAP para esta devolução está cancelada: confira no SAP e emita de novo.";
@@ -109,17 +113,7 @@ public class SapPurchaseReturnIssueService(IUnitOfWork db, NfeIssuanceGate gate,
         var target = _cycle.TargetOf(document);
 
         // Retenção da origem (PCH5) antes de qualquer escrita: sem ela a devolução sairia errada (spec §6.4).
-        var originEntry = issuing.Origin.SapDocEntry!.Value;
-        SapWithholdingRead withholding;
-        try
-        {
-            withholding = await reader.ReadWithholdingAsync(SapMarketingDocument.PurchaseInvoice, originEntry);
-        }
-        catch (Exception e)
-        {
-            logger.LogError(e, "Falha ao ler a PCH5 da nota de entrada {DocEntry} da devolução {Key}.", originEntry, key);
-            throw new DefaultException(string.Format(WithholdingReadFailedMessage, issuing.Origin.SapDocNum ?? originEntry));
-        }
+        var withholding = await ReadOriginWithholdingAsync(issuing.Origin);
 
         // O esboço montado ANTES de qualquer escrita: as recusas de formato não deixam nada para trás.
         var reference = SapDocumentRequestLog.NewReference();
@@ -135,6 +129,9 @@ public class SapPurchaseReturnIssueService(IUnitOfWork db, NfeIssuanceGate gate,
                 return await AfterSavedAsync(document);
             }
         }
+
+        // Sem nota a adotar: o saldo do SAP vale (antes de qualquer escrita, inclusive trocar o esboço que sobrou).
+        await EnsureSapBalanceAsync(issuing);
 
         // A devolução nova entra no estoque fiscal hoje: mês fechado recusa antes de qualquer escrita no SAP.
         await SapPurchaseNfeIssueSteps.EnsureStockMonthOpenAsync(db, document.BranchCode, issuing.Today);
@@ -154,8 +151,10 @@ public class SapPurchaseReturnIssueService(IUnitOfWork db, NfeIssuanceGate gate,
         }
 
         var draftEntry = await _cycle.CreateDraftAsync(target, draft,
-            created => SapPurchaseInvoiceTotalCheck.Evaluate(created, issuing.Ordered, issuing.FreeOfCharge,
-                TotalMismatchMessage, created.WTAmount ?? 0m), reference, userName);
+            created => created.TotalDiscount is { } discount && discount != 0m
+                ? string.Format(HeaderDiscountMessage, discount)
+                : SapPurchaseInvoiceTotalCheck.Evaluate(created, issuing.Ordered, issuing.FreeOfCharge,
+                    TotalMismatchMessage, created.WTAmount ?? 0m), reference, userName);
         var (requestKey, converted) = await _cycle.ConvertAsync(document, target, draftEntry, reference, userName, null);
         await StoreAsync(issuing, requestKey, draftEntry, converted, issuing.Today, withholding.Codes, userName);
         return await AfterSavedAsync(document);
@@ -187,10 +186,24 @@ public class SapPurchaseReturnIssueService(IUnitOfWork db, NfeIssuanceGate gate,
             SapSalesInvoiceIssueService.BrasiliaToday(clock));
 
         await _cycle.EnsureAttemptCanContinueAsync(document, attempt, found => AdoptionRefusalAsync(issuing, found));
-        var codes = await _cycle.ReadSapAsync(() => reader.ReadWithholdingAsync(SapMarketingDocument.PurchaseInvoice,
-            origin.SapDocEntry!.Value));
-        await AdoptAsync(issuing, attempt, live, codes.Codes, userName);
+        var withholding = await ReadOriginWithholdingAsync(origin);
+        await AdoptAsync(issuing, attempt, live, withholding.Codes, userName);
         return true;
+    }
+
+    /// <summary>Retenção (PCH5) da nota de entrada de origem; falha → <see cref="WithholdingReadFailedMessage"/>.</summary>
+    private async Task<SapWithholdingRead> ReadOriginWithholdingAsync(PurchaseInvoice origin)
+    {
+        var originEntry = origin.SapDocEntry!.Value;
+        try
+        {
+            return await reader.ReadWithholdingAsync(SapMarketingDocument.PurchaseInvoice, originEntry);
+        }
+        catch (Exception e)
+        {
+            logger.LogError(e, "Falha ao ler a PCH5 da nota de entrada {DocEntry} da devolução.", originEntry);
+            throw new DefaultException(string.Format(WithholdingReadFailedMessage, origin.SapDocNum ?? originEntry));
+        }
     }
 
     // ---------- portão e pré-condições (spec §6.2 passo 1) ----------
@@ -228,15 +241,21 @@ public class SapPurchaseReturnIssueService(IUnitOfWork db, NfeIssuanceGate gate,
             if (line.PurchaseInvoiceItemOriginKey is null)
                 throw new DefaultException($"O item {line.ItemCode} da devolução não aponta um item da entrada.");
 
-        // Saldo do Siagro e do SAP (spec §6.1); a própria devolução fica fora dos dois.
+        // Saldo do Siagro (spec §6.1), sem a própria devolução. O do SAP fica para o caminho que CRIA uma nota nova
+        // (EnsureSapBalanceAsync): a nota de uma tentativa anterior a adotar está viva na RPC1 e contaria como devolvida por fora.
         await PurchaseInvoiceNfeReturnBalance.EnsureWithinAsync(db.Context, document, ordered);
-        var quantities = ordered.GroupBy(l => l.PurchaseInvoiceItemOriginKey!.Value)
-            .ToDictionary(g => g.Key, g => g.Sum(l => l.Quantity));
-        await balance.EnsureWithinAsync(origin, quantities, document.Key);
 
         return new Issuing(document, ordered, origin, await FreeOfChargeAsync(ordered, origin),
             SapSalesInvoiceIssueService.BrasiliaToday(clock));
     }
+
+    /// <summary>
+    /// Saldo devolvível no SAP (spec §6.1), só antes de criar uma nota nova: nenhuma nota viva desta devolução a adotar, e
+    /// a própria devolução ainda sem <c>SapDocEntry</c>.
+    /// </summary>
+    private Task EnsureSapBalanceAsync(Issuing issuing) =>
+        balance.EnsureWithinAsync(issuing.Origin, issuing.Ordered.GroupBy(l => l.PurchaseInvoiceItemOriginKey!.Value)
+            .ToDictionary(g => g.Key, g => g.Sum(l => l.Quantity)), issuing.Return.Key);
 
     /// <summary>
     /// Utilizações sem cobrança das linhas da devolução e das linhas de origem: o esboço decide pela da origem, a
