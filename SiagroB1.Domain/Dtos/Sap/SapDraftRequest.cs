@@ -111,6 +111,22 @@ public record SapDraftLine(
             WithholdingTaxLines: wtCodes.Select(c => new SapDraftWithholdingLine(c)).ToList());
     }
 
+    /// <summary>
+    /// Linha baseada com retenção por linha (devolução de compra, GAC-1226 fatia 5). Mesmas regras de
+    /// <see cref="PricedWithholding"/>: não sujeita (<paramref name="liable"/> falso) = <c>WTLiable</c> "tNO" e nenhum código;
+    /// sujeita = códigos não vazios em <c>WithholdingTaxLines</c> e <c>WTLiable</c> de fora.
+    /// </summary>
+    public static SapDraftLine BasedWithholding(int baseType, int baseEntry, int baseLine, decimal quantity, string warehouseCode,
+        int usage, IReadOnlyList<string> wtCodes, bool liable)
+    {
+        if (!liable)
+            return new SapDraftLine(null, quantity, null, warehouseCode, usage, baseType, baseEntry, baseLine, WTLiable: "tNO");
+        if (wtCodes.Count == 0)
+            throw new InvalidOperationException("Linha sujeita à retenção sem código de retenção.");
+        return new SapDraftLine(null, quantity, null, warehouseCode, usage, baseType, baseEntry, baseLine,
+            wtCodes.Select(c => new SapDraftWithholdingLine(c)).ToList());
+    }
+
     private static bool CheckShape(string? itemCode, decimal? unitPrice, int? baseType, int? baseEntry, int? baseLine)
     {
         var anyBase = baseType is not null || baseEntry is not null || baseLine is not null;
