@@ -16,6 +16,9 @@ public static class SapPurchaseReturnDraftBuilder
     public const string NoSequenceMessage = SapCounterNoteDraftBuilder.NoSequenceMessage;
     public const string BaseLineNotFoundMessage = SapPurchaseBaseLineMap.BaseLineNotFoundMessage;
 
+    /// <summary>A linha de origem apontada pela devolução não está no documento de origem. {0} = item, {1} = número da origem.</summary>
+    public const string OriginLineNotFoundMessage = "A linha de origem do item {0} não foi achada no documento de origem {1}.";
+
     private const int CommentsMaxLength = 254;
 
     private static readonly string PurchaseCreditNotes = SapMarketingDocumentInfo.DocObjectCode(SapMarketingDocument.PurchaseCreditNote);
@@ -66,7 +69,10 @@ public static class SapPurchaseReturnDraftBuilder
             if (item.PurchaseInvoiceItemOriginKey is not { } originKey || !baseLines.TryGetValue(originKey, out var baseLine))
                 throw new DefaultException(string.Format(BaseLineNotFoundMessage, item.ItemCode, origin.SapDocNum ?? baseEntry));
             // A utilização é a da linha de ORIGEM (spec §7): o SAP herda imposto e CFOP dela, e a retenção segue o mesmo valor.
-            if (origin.Items.FirstOrDefault(o => o.Key == originKey)?.UsageCode is not { } usage)
+            var originLine = origin.Items.FirstOrDefault(o => o.Key == originKey)
+                             ?? throw new DefaultException(string.Format(OriginLineNotFoundMessage, item.ItemCode,
+                                 origin.InvoiceNumber));
+            if (originLine.UsageCode is not { } usage)
                 throw new DefaultException(string.Format(SapPurchaseInvoicePostingRules.IncompleteLineMessage, index + 1));
             var liable = originWithholdingCodes.Count > 0 && !freeOfChargeUsages.Contains(usage);
             return SapDraftLine.BasedWithholding(PurchaseInvoiceBaseType, baseEntry, baseLine, item.Quantity,

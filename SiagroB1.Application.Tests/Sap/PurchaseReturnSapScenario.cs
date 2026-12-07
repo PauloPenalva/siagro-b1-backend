@@ -146,7 +146,8 @@ internal sealed class PurchaseReturnSapScenario
     public Task<PurchaseInvoice> LoadAsync(Guid key) => CounterNote.LoadAsync(key);
 
     /// <summary>"Devolver" com a criação de SAPB1 (natureza pelo OUSG, sem cálculo de imposto do Siagro).</summary>
-    public PurchaseInvoicesNfeReturnCreateService Service(SapPurchaseInvoiceReader? reader = null)
+    public PurchaseInvoicesNfeReturnCreateService Service(SapPurchaseInvoiceReader? reader = null,
+        bool withRuralProducers = true)
     {
         var partners = PurchaseNfeTestSeed.Partners();
         var realReader = reader ?? new SapPurchaseInvoiceReader(SapDb);
@@ -159,7 +160,9 @@ internal sealed class PurchaseReturnSapScenario
         var issuance = TaxTestServices.IssuanceGate(Db, Erp);
         return new PurchaseInvoicesNfeReturnCreateService(Db, new TaxCalculationGate(Db, NfeTestSeed.Config(Erp)), create,
             NfeTestSeed.Clock, NfeIssueInputAssembler.BrasiliaZone, issuance,
-            new SapRuralProducerNoteRule(Db, issuance, realReader, NullLogger<SapRuralProducerNoteRule>.Instance),
+            withRuralProducers
+                ? new SapRuralProducerNoteRule(Db, issuance, realReader, NullLogger<SapRuralProducerNoteRule>.Instance)
+                : null,
             new SapPurchaseReturnBalance(Db, realReader, NullLogger<SapPurchaseReturnBalance>.Instance));
     }
 

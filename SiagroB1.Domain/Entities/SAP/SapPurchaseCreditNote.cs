@@ -22,7 +22,6 @@ public class SapPurchaseCreditNote
     [Column("DocDate", TypeName = "DATETIME")]
     public DateTime DocDate { get; set; }
 
-    /// <summary>Data da última alteração da nota no SAP (o cancelamento a atualiza).</summary>
     /// <summary>Data do documento.</summary>
     [Column("TaxDate", TypeName = "DATETIME")]
     public DateTime? TaxDate { get; set; }
@@ -31,6 +30,7 @@ public class SapPurchaseCreditNote
     [Column("Model", TypeName = "NVARCHAR(6)")]
     public string? Model { get; set; }
 
+    /// <summary>Data da última alteração da nota no SAP (o cancelamento a atualiza).</summary>
     [Column("UpdateDate", TypeName = "DATETIME")]
     public DateTime? UpdateDate { get; set; }
 

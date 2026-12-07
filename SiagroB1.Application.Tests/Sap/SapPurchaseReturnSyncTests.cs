@@ -279,6 +279,36 @@ public sealed class SapPurchaseReturnSyncTests
         Assert.Equal(1, h.Fiscal.PurchaseCreditNoteCalls);
     }
 
+    /// <summary>
+    /// Revisão final, item 4b: devolução assentada (Confirmada, autorizada há muito, ORPC viva) — a rodada não pede a trava
+    /// nem pergunta ao add-on por ela.
+    /// </summary>
+    [Fact]
+    public async Task Settled_return_takes_no_lock_and_makes_no_fiscal_call()
+    {
+        var h = await SeedIssuedAsync();
+        await h.R.UpdateReturnAsync(d =>
+        {
+            d.InvoiceStatus = InvoiceStatus.Confirmed;
+            d.NfeStatus = NfeStatus.Authorized;
+            d.ChaveNFe = AccessKey;
+            d.NfeProtocol = Protocol;
+            d.NfeAuthorizedAt = new DateTime(2026, 1, 5);
+            d.NfeStatusReason = AuthorizedText;
+        });
+        h.Answer(Authorized());
+        var locksBefore = h.B.Lock.LockAttempts;
+
+        await h.SyncAsync();
+
+        Assert.Equal(0, h.B.Lock.LockAttempts - locksBefore);
+        Assert.Equal((0, 0), (h.Fiscal.PurchaseCreditNoteCalls, h.Fiscal.PurchaseInvoiceCalls));
+        Assert.Equal(0, h.Reader.SingleReads);
+        Assert.Equal((InvoiceStatus.Confirmed, NfeStatus.Authorized),
+            ((await h.ReturnAsync()).InvoiceStatus, (await h.ReturnAsync()).NfeStatus));
+        Assert.False(h.LoggedErrors);
+    }
+
     // ---------- emissão incerta (Review Focus 3) ----------
 
     [Fact]
@@ -318,6 +348,39 @@ public sealed class SapPurchaseReturnSyncTests
         Assert.True(saved.SapPendingReason!.Length > prefix.Length);
         // Logado uma vez só: a segunda rodada acha o mesmo texto e não alerta de novo.
         Assert.Single(h.Logger.Entries, e => e.Level == LogLevel.Warning && e.Message.Contains(prefix));
+        Assert.Empty(h.B.Sap.ConvertedDrafts);
+    }
+
+    /// <summary>Revisão final, item 4a: "Atualizar situação" da devolução Pendente sem nota e com ciclo aberto adota e confirma.</summary>
+    [Fact]
+    public async Task Refresh_of_the_uncertain_return_adopts_and_answers_confirmed()
+    {
+        var h = await SeedUncertainAsync();
+        h.Answer(Authorized());
+
+        var dto = await h.Service().RefreshOneAsync(h.Key);
+
+        Assert.Equal(("Confirmed", (int?)DocEntry), (dto.InvoiceStatus, dto.SapDocEntry));
+        Assert.Empty(h.B.Sap.ConvertedDrafts);
+        Assert.Equal(0, h.B.Sap.CreateAttempts);
+    }
+
+    /// <summary>Revisão final, item 4a: a recusa da adoção no "Atualizar situação" chega ao usuário e fica no documento.</summary>
+    [Fact]
+    public async Task Refresh_with_a_refused_adoption_reaches_the_user()
+    {
+        var h = await SeedUncertainAsync();
+        var orpc = await h.R.S.SapDb.SapPurchaseCreditNotes.SingleAsync(n => n.DocEntry == DocEntry);
+        orpc.DocTotal = 10m;
+        await h.R.S.SapDb.SaveChangesAsync();
+
+        var e = await Assert.ThrowsAnyAsync<SiagroB1.Domain.Exceptions.DefaultException>(() => h.Service().RefreshOneAsync(h.Key));
+
+        Assert.False(string.IsNullOrWhiteSpace(e.Message));
+        var saved = await h.ReturnAsync();
+        Assert.Equal((InvoiceStatus.Pending, (int?)null), (saved.InvoiceStatus, saved.SapDocEntry));
+        Assert.Equal(string.Format(SapPurchaseInvoiceSyncService.PurchaseReturnNotAdoptedMessage, DocEntry, e.Message),
+            saved.SapPendingReason);
         Assert.Empty(h.B.Sap.ConvertedDrafts);
     }
 

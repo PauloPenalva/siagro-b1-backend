@@ -43,6 +43,9 @@ internal sealed class SapPurchaseInvoiceDocumentCycle(IUnitOfWork db, ISapServic
     /// <summary>Tipo do pedido no registro: nota de entrada (OPCH) ou devolução de compra (ORPC), pelo <c>kind</c>.</summary>
     private readonly SapRequestDocumentType RequestType = SapDocumentRequestLog.TypeOf(kind);
 
+    /// <summary>O documento no SAP, para o log: nota de entrada (OPCH) ou devolução (ORPC).</summary>
+    private readonly string Noun = kind == SapMarketingDocument.PurchaseCreditNote ? "devolução" : "nota de entrada";
+
     /// <summary>
     /// Releitura do documento na tabela do tipo. A nota de entrada passa pela chamada de sempre (a que os leitores de teste
     /// sobrescrevem); a devolução de compra, pela chamada por tipo (ORPC).
@@ -134,7 +137,7 @@ internal sealed class SapPurchaseInvoiceDocumentCycle(IUnitOfWork db, ISapServic
         }
         catch (Exception e)
         {
-            logger.LogError(e, "Falha ao sondar a tentativa anterior da nota de entrada do documento {Key}.", invoice.Key);
+            logger.LogError(e, "Falha ao sondar a tentativa anterior da " + Noun + " do documento {Key}.", invoice.Key);
             throw Marked(ProbeReadFailedMark);
         }
     }
@@ -302,7 +305,7 @@ internal sealed class SapPurchaseInvoiceDocumentCycle(IUnitOfWork db, ISapServic
         catch (Exception e)
         {
             // Timeout/queda: o esboço pode ter sido criado. Procura pela referência na hora; achou, segue com ele.
-            logger.LogWarning(e, "Resultado desconhecido ao criar o esboço da nota de entrada {Reference}.", reference);
+            logger.LogWarning(e, "Resultado desconhecido ao criar o esboço da " + Noun + " {Reference}.", reference);
             SapDocumentResult? found = null;
             try
             {
@@ -475,7 +478,7 @@ internal sealed class SapPurchaseInvoiceDocumentCycle(IUnitOfWork db, ISapServic
         }
         catch (Exception e)
         {
-            logger.LogError(e, "Esboço {DraftEntry} da nota de entrada do documento {Key} não foi apagado no SAP.", draftEntry,
+            logger.LogError(e, "Esboço {DraftEntry} da " + Noun + " do documento {Key} não foi apagado no SAP.", draftEntry,
                 target.DocumentKey);
             // Recusa do SAP: o motivo dele (de negócio). Qualquer outra falha (sem resposta, rede): texto de negócio — o
             // motivo vai ao pedido e à mensagem do usuário, e o técnico ficou no log acima (BR-C1b).
@@ -490,7 +493,7 @@ internal sealed class SapPurchaseInvoiceDocumentCycle(IUnitOfWork db, ISapServic
         if (after is not null)
             await RecordConvertedDraftAsync(target, draftEntry, reference, userName, after, "depois da exclusão");
 
-        logger.LogWarning("Esboço {DraftEntry} da nota de entrada do documento {Key} apagado no SAP.", draftEntry,
+        logger.LogWarning("Esboço {DraftEntry} da " + Noun + " do documento {Key} apagado no SAP.", draftEntry,
             target.DocumentKey);
         return null;
     }
@@ -620,7 +623,7 @@ internal sealed class SapPurchaseInvoiceDocumentCycle(IUnitOfWork db, ISapServic
         }
         catch (Exception e)
         {
-            logger.LogWarning(e, "SAP não confirmou o cancelamento da nota de entrada {DocEntry} do documento {Key}.",
+            logger.LogWarning(e, "SAP não confirmou o cancelamento da " + Noun + " {DocEntry} do documento {Key}.",
                 docEntry, invoice.Key);
             if (!await IsCancelledInSapAsync(docEntry))
             {
@@ -647,7 +650,7 @@ internal sealed class SapPurchaseInvoiceDocumentCycle(IUnitOfWork db, ISapServic
         }
         catch (Exception e)
         {
-            logger.LogError(e, "Falha ao reler a nota de entrada {DocEntry} depois do cancelamento sem resposta.", docEntry);
+            logger.LogError(e, "Falha ao reler a " + Noun + " {DocEntry} depois do cancelamento sem resposta.", docEntry);
             return false;
         }
     }
@@ -824,7 +827,7 @@ internal sealed class SapPurchaseInvoiceDocumentCycle(IUnitOfWork db, ISapServic
         }
         catch (Exception e) when (e is DbException or TimeoutException)
         {
-            logger.LogError(e, "Falha ao ler o banco do SAP para a nota de entrada.");
+            logger.LogError(e, "Falha ao ler o banco do SAP para a " + Noun + ".");
             throw new DefaultException(SapSalesInvoiceDraftService.SapReadFailedMessage);
         }
     }

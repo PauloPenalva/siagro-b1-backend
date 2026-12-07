@@ -57,14 +57,16 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
 
     /// <summary>O que muda entre contra-nota e devolução.</summary>
     private sealed record Profile(SapMarketingDocument Kind, SapRequestDocumentType RequestType, string Label,
-        string CancelledMessage, string UnavailableMessage, bool KeepsWithholdingCodes);
+        string CancelledMessage, string UnavailableMessage, bool KeepsWithholdingCodes, string NotFoundMessage);
 
     private static readonly Profile CounterNote = new(SapMarketingDocument.PurchaseInvoice,
-        SapRequestDocumentType.PurchaseInvoice, "contra-nota", CancelledInSapMessage, StatusUnavailableMessage, true);
+        SapRequestDocumentType.PurchaseInvoice, "contra-nota", CancelledInSapMessage, StatusUnavailableMessage, true,
+        SapPurchaseInvoiceSyncService.NoteNotFoundMessage);
 
     // Os códigos de retenção da devolução são os do envio (só exibição): não sobrevivem à volta a Pendente.
     private static readonly Profile PurchaseReturn = new(SapMarketingDocument.PurchaseCreditNote,
-        SapRequestDocumentType.PurchaseReturn, "devolução", ReturnCancelledInSapMessage, ReturnStatusUnavailableMessage, false);
+        SapRequestDocumentType.PurchaseReturn, "devolução", ReturnCancelledInSapMessage, ReturnStatusUnavailableMessage, false,
+        SapPurchaseInvoiceSyncService.ReturnNotFoundMessage);
 
     private bool Knows(Profile p) => p.Kind == SapMarketingDocument.PurchaseCreditNote
         ? fiscal.KnowsPurchaseCreditNotes
@@ -97,7 +99,7 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
             // Ausente, de outro fornecedor ou a linha de estorno ('C'): não é a nota nem cancelamento. Só avisa.
             logger.LogWarning("Documento {DocEntry} da {Document} {Key} não foi encontrado no SAP (achado: {Found}).",
                 docEntry, p.Label, invoice.Key, opch is null ? "nada" : $"fornecedor {opch.CardCode}, CANCELED = '{opch.Canceled}'");
-            await WarnAsync(invoice, string.Format(SapPurchaseInvoiceSyncService.NoteNotFoundMessage, invoice.SapDocNum ?? docEntry));
+            await WarnAsync(invoice, string.Format(p.NotFoundMessage, invoice.SapDocNum ?? docEntry));
             return;
         }
 
@@ -115,15 +117,15 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
                 p.RequestType))
         {
             logger.LogInformation(
-                "Contra-nota {Key} com cancelamento da NF-e pedido pelo Siagro em aberto: o retorno fica para a continuação do pedido.",
-                invoice.Key);
+                "Documento ({Document}) {Key} com cancelamento da NF-e pedido pelo Siagro em aberto: o retorno fica para a continuação do pedido.",
+                p.Label, invoice.Key);
             return;
         }
 
         if (opch!.Canceled == "Y")
         {
             if (invoice.NfeStatus == NfeStatus.Authorized)
-                await FollowCancellationAsync(invoice);
+                await FollowCancellationAsync(p, invoice);
             else if (invoice.InvoiceStatus == InvoiceStatus.Pending)
             {
                 // Processando/Rejeitada no Siagro, mas a NF-e pode ter sido autorizada (e cancelada) no add-on antes de o
@@ -131,7 +133,7 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
                 if (await AuthorizedInAddonAsync(p, invoice, opch) is { } authorizedBefore)
                 {
                     await RecordAuthorizationAsync(p, invoice, opch, authorizedBefore);
-                    await FollowCancellationAsync(invoice);
+                    await FollowCancellationAsync(p, invoice);
                 }
                 else
                     await ReturnToPendingAsync(p, invoice, opch);
@@ -228,7 +230,7 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
 
         var (_, mine) = await ReadStatusAsync(p, invoice, opch);
         if (mine.Any(i => i.Cancelled))
-            await FollowCancellationAsync(invoice);
+            await FollowCancellationAsync(p, invoice);
     }
 
     /// <summary>
@@ -302,7 +304,7 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
     /// NF-e autorizada cancelada fora do Siagro: <c>NfeStatus = Cancelled</c> e o cancelamento depois da NF-e no MESMO
     /// contexto e SaveChanges (ele não toma a trava). Recusa de negócio → nada gravado; relido, o motivo vira aviso.
     /// </summary>
-    private async Task FollowCancellationAsync(PurchaseInvoice invoice)
+    private async Task FollowCancellationAsync(Profile p, PurchaseInvoice invoice)
     {
         var key = invoice.Key;
         invoice.NfeStatus = NfeStatus.Cancelled;
@@ -314,7 +316,7 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
         try
         {
             await cancel.CancelAfterNfeAsync(key, SapInvoiceSyncService.SyncUser);
-            logger.LogWarning("NF-e da contra-nota {Key} cancelada fora do Siagro: documento cancelado.", key);
+            logger.LogWarning("NF-e da {Document} {Key} cancelada fora do Siagro: documento cancelado.", p.Label, key);
         }
         catch (NotFoundException)
         {
@@ -326,7 +328,7 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
             if (await LoadAsync(key) is not { } again)
                 return;
             if (again.SapPendingReason != Cut(e.Message, PurchaseInvoiceSapTracking.PendingReasonMaxLength))
-                logger.LogWarning("NF-e da contra-nota {Key} cancelada fora do Siagro, mas o documento continua: {Reason}", key,
+                logger.LogWarning("NF-e da {Document} {Key} cancelada fora do Siagro, mas o documento continua: {Reason}", p.Label, key,
                     e.Message);
             await WarnAsync(again, e.Message);
         }
@@ -355,7 +357,7 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
         var mine = all.Where(i => SapInvoiceSyncService.BelongsToDocument(i, number, series)).ToList();
         if (all.Count > 0 && mine.Count == 0)
             logger.LogWarning(
-                "Situação do add-on fiscal para a nota de entrada {DocEntry} ignorada: a chave {AccessKey} não é da NF {Number} série {Series} da {Document} {Key}.",
+                "Situação do add-on fiscal para o documento {DocEntry} ignorada: a chave {AccessKey} não é da NF {Number} série {Series} da {Document} {Key}.",
                 opch.DocEntry, all[0].AccessKey, number, series, p.Label, invoice.Key);
         return (all, mine);
     }

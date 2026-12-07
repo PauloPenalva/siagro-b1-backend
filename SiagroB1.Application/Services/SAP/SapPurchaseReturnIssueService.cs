@@ -113,7 +113,7 @@ public class SapPurchaseReturnIssueService(IUnitOfWork db, NfeIssuanceGate gate,
         var target = _cycle.TargetOf(document);
 
         // Retenção da origem (PCH5) antes de qualquer escrita: sem ela a devolução sairia errada (spec §6.4).
-        var withholding = await ReadOriginWithholdingAsync(issuing.Origin);
+        var withholding = await ReadOriginWithholdingAsync(issuing.Return.Key, issuing.Origin);
 
         // O esboço montado ANTES de qualquer escrita: as recusas de formato não deixam nada para trás.
         var reference = SapDocumentRequestLog.NewReference();
@@ -196,13 +196,13 @@ public class SapPurchaseReturnIssueService(IUnitOfWork db, NfeIssuanceGate gate,
             throw new SapCounterNoteIssueService.AdoptionRefusedException(live.DocNum, e.Message);
         }
 
-        var withholding = await ReadOriginWithholdingAsync(origin);
+        var withholding = await ReadOriginWithholdingAsync(document.Key, origin);
         await AdoptAsync(issuing, attempt, live, withholding.Codes, userName);
         return true;
     }
 
     /// <summary>Retenção (PCH5) da nota de entrada de origem; falha → <see cref="WithholdingReadFailedMessage"/>.</summary>
-    private async Task<SapWithholdingRead> ReadOriginWithholdingAsync(PurchaseInvoice origin)
+    private async Task<SapWithholdingRead> ReadOriginWithholdingAsync(Guid returnKey, PurchaseInvoice origin)
     {
         var originEntry = origin.SapDocEntry!.Value;
         try
@@ -211,7 +211,8 @@ public class SapPurchaseReturnIssueService(IUnitOfWork db, NfeIssuanceGate gate,
         }
         catch (Exception e)
         {
-            logger.LogError(e, "Falha ao ler a PCH5 da nota de entrada {DocEntry} da devolução.", originEntry);
+            logger.LogError(e, "Falha ao ler a PCH5 da nota de entrada {DocEntry} da origem da devolução {Key}.", originEntry,
+                returnKey);
             throw new DefaultException(string.Format(WithholdingReadFailedMessage, origin.SapDocNum ?? originEntry));
         }
     }

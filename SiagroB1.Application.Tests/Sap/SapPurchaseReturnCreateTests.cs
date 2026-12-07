@@ -3,7 +3,9 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.OData.Formatter;
 using Microsoft.EntityFrameworkCore;
 using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Application.Services.SAP;
+using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
@@ -134,6 +136,8 @@ public class SapPurchaseReturnCreateTests
         var scenario = await PurchaseReturnSapScenario.CreateAsync();
         await scenario.AddSapReturnAsync(1500, 40m);
         await scenario.AddSapReturnAsync(1501, 30m, canceled: "Y");
+        // Linha de estorno do cancelamento ('C'), como o SAP grava: não conta (revisão final, item 4c).
+        await scenario.AddSapReturnAsync(1502, 30m, canceled: "C");
         var origin = await scenario.LoadAsync(scenario.ThirdPartyKey);
 
         var e = await Assert.ThrowsAsync<DefaultException>(() =>
@@ -156,6 +160,57 @@ public class SapPurchaseReturnCreateTests
         var second = await scenario.Service().ExecuteAsync(PurchaseReturnSapScenario.Request(origin, 70m), "tester");
 
         Assert.Equal(70m, (await scenario.LoadAsync(second.Key)).Items.Single().Quantity);
+    }
+
+    /// <summary>
+    /// Revisão final, item 3: origem 100, devolução de 100 emitida no SAP (ORPC 1687), "Cancelar NF-e" concluído (a ORPC
+    /// cancelada no SAP com a linha de estorno 'C' e o documento Cancelado pelo caminho pós-NF-e) → devolver 100 de novo.
+    /// </summary>
+    [Fact]
+    public async Task Cancelling_the_return_restores_the_returnable_balance_of_the_origin()
+    {
+        var scenario = await PurchaseReturnSapScenario.CreateAsync();
+        var origin = await scenario.LoadAsync(scenario.ThirdPartyKey);
+        var first = await scenario.Service().ExecuteAsync(PurchaseReturnSapScenario.Request(origin, 100m), "tester");
+        await scenario.UpdateAsync(first.Key, d =>
+        {
+            d.SapDocEntry = 1687;
+            d.SapDocNum = 1687;
+            d.InvoiceStatus = InvoiceStatus.Confirmed;
+            d.NfeStatus = NfeStatus.Authorized;
+        });
+        await scenario.AddSapReturnAsync(1687, 100m);
+        await Assert.ThrowsAsync<DefaultException>(() =>
+            scenario.Service().ExecuteAsync(PurchaseReturnSapScenario.Request(origin, 100m), "tester"));
+
+        // O que o "Cancelar NF-e" deixa: no SAP, a ORPC cancelada e a linha de estorno; no Siagro, o documento Cancelado.
+        (await scenario.SapDb.SapPurchaseCreditNotes.SingleAsync(n => n.DocEntry == 1687)).Canceled = "Y";
+        await scenario.SapDb.SaveChangesAsync();
+        await scenario.AddSapReturnAsync(1688, 100m, canceled: "C");
+        await scenario.UpdateAsync(first.Key, d => d.NfeStatus = NfeStatus.Cancelled);
+        await new PurchaseInvoicesCancelService(scenario.Db,
+                FinancialDocumentTestServices.OtherPurchase(scenario.Db, null, "SAPB1", new FakeBusinessPartnerService()))
+            .CancelAfterNfeAsync(first.Key, "tester");
+        scenario.Db.Context.ChangeTracker.Clear();
+        Assert.Equal(InvoiceStatus.Cancelled, (await scenario.LoadAsync(first.Key)).InvoiceStatus);
+
+        var again = await scenario.Service().ExecuteAsync(PurchaseReturnSapScenario.Request(origin, 100m), "tester");
+
+        Assert.Equal(100m, (await scenario.LoadAsync(again.Key)).Items.Single().Quantity);
+    }
+
+    /// <summary>Revisão final, item 5: em SAPB1 sem a regra do produtor rural registrada, erro de registro (como o saldo).</summary>
+    [Fact]
+    public async Task Missing_rural_producer_rule_in_sapb1_is_a_wiring_error()
+    {
+        var scenario = await PurchaseReturnSapScenario.CreateAsync();
+        await scenario.UpdateAsync(scenario.ThirdPartyKey, d => d.SapDocEntry = null);
+        var origin = await scenario.LoadAsync(scenario.ThirdPartyKey);
+
+        var e = await Assert.ThrowsAsync<InvalidOperationException>(() => scenario.Service(withRuralProducers: false)
+            .ExecuteAsync(PurchaseReturnSapScenario.Request(origin, 40m), "tester"));
+
+        Assert.Equal("Regra do produtor rural do SAP não registrada.", e.Message);
     }
 
     [Fact]

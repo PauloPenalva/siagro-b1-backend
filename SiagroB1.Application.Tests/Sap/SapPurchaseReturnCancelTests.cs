@@ -200,7 +200,6 @@ public class SapPurchaseReturnCancelTests
     public static TheoryData<string, Action<PurchaseInvoice>> NotSapReturns => new()
     {
         { "terceiro", i => i.IssuerType = DocumentIssuerType.ThirdParty },
-        { "devolução sem nota no SAP", i => i.SapDocEntry = null },
         { "devolução que não é de NF-e própria", i => i.IsNfeReturn = false },
     };
 
@@ -214,6 +213,19 @@ public class SapPurchaseReturnCancelTests
 
         Assert.Equal("Em SAPB1 só a NF-e da contra-nota e da devolução de compra emitidas pelo SAP é cancelada pelo Siagro.",
             ex.Message);
+        Assert.Equal(0, _api.DocumentQueries);
+    }
+
+    /// <summary>Revisão final, item 1: a devolução ainda não emitida pelo SAP é recusada com texto de devolução.</summary>
+    [Fact]
+    public async Task Return_not_yet_in_sap_is_refused_with_the_return_text()
+    {
+        var key = await SeedAsync(i => i.SapDocEntry = null);
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => CancelAsync(key));
+
+        Assert.Equal("A devolução ainda não foi emitida pelo SAP: não há NF-e da devolução para cancelar.", ex.Message);
+        Assert.Equal(SapPurchaseInvoiceCancelService.ReturnNotInSapMessage, ex.Message);
         Assert.Equal(0, _api.DocumentQueries);
     }
 

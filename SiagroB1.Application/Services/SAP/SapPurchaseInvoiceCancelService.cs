@@ -44,6 +44,9 @@ public class SapPurchaseInvoiceCancelService(
 {
     public const string NotCounterNoteMessage = "Em SAPB1 só a NF-e da contra-nota e da devolução de compra emitidas pelo SAP é cancelada pelo Siagro.";
 
+    /// <summary>Devolução de compra ainda sem nota de crédito no SAP: não há NF-e emitida pelo SAP a cancelar.</summary>
+    public const string ReturnNotInSapMessage = "A devolução ainda não foi emitida pelo SAP: não há NF-e da devolução para cancelar.";
+
     private SapNfeCancellationCore<PurchaseInvoice>? _core;
 
     /// <summary>A máquina do cancelamento com o alvo da contra-nota (sob demanda: evita o aviso CS9124).</summary>
@@ -111,8 +114,14 @@ public class SapPurchaseInvoiceCancelService(
     /// </summary>
     private static Task EnsureCancellableAsync(PurchaseInvoice invoice)
     {
-        if (!(PurchaseInvoiceSapTracking.IsCounterNoteKind(invoice) || PurchaseInvoiceSapTracking.IsPurchaseReturnKind(invoice))
-            || invoice.SapDocEntry is null)
+        if (PurchaseInvoiceSapTracking.IsPurchaseReturnKind(invoice))
+        {
+            if (invoice.SapDocEntry is null)
+                throw new DefaultException(ReturnNotInSapMessage);
+            return Task.CompletedTask;
+        }
+
+        if (!PurchaseInvoiceSapTracking.IsCounterNoteKind(invoice) || invoice.SapDocEntry is null)
             throw new DefaultException(NotCounterNoteMessage);
         return Task.CompletedTask;
     }

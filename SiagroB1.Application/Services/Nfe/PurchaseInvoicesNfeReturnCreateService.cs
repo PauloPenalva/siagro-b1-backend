@@ -210,8 +210,10 @@ public class PurchaseInvoicesNfeReturnCreateService(
 
         if (origin.SapDocEntry is null)
         {
-            if (origin.IssuerType == DocumentIssuerType.ThirdParty && ruralProducers is not null &&
-                await ruralProducers.StaysInSiagroAsync(origin))
+            // Como o saldo do SAP: a regra do produtor rural é obrigatória em SAPB1 (sem ela, erro de registro).
+            if (origin.IssuerType == DocumentIssuerType.ThirdParty
+                && await (ruralProducers ?? throw new InvalidOperationException("Regra do produtor rural do SAP não registrada."))
+                    .StaysInSiagroAsync(origin))
                 throw new DefaultException(ProducerNoteNotInSapMessage);
 
             throw new DefaultException(NotPostedBySiagroMessage);

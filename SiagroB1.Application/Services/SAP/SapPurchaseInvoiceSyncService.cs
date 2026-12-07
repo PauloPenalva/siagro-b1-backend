@@ -68,6 +68,9 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
     /// <summary>A nota do documento não está em OPCH. {0} = número da nota no SAP.</summary>
     public const string NoteNotFoundMessage = "A nota de entrada {0} não foi localizada no SAP: confira no SAP.";
 
+    /// <summary>A nota de crédito (ORPC) da devolução não foi achada no SAP. {0} = número da nota no SAP.</summary>
+    public const string ReturnNotFoundMessage = "A devolução {0} não foi localizada no SAP: confira no SAP.";
+
     /// <summary>Pendente com nota viva de uma tentativa anterior e a confirmação recusada. {0} = número da nota, {1} = o motivo.</summary>
     public const string LiveNoteNotConfirmedMessage =
         "Há uma nota de entrada lançada no SAP para este documento (nota {0}), mas a confirmação não foi concluída: {1} Confirme o documento ou cancele a nota no SAP.";
@@ -481,8 +484,9 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
         note is { Canceled: null or "N" or "Y" }
         && string.Equals(note.CardCode?.Trim(), cardCode?.Trim(), StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>O aviso <see cref="NoteNotFoundMessage"/> (qualquer número): sai quando a nota volta a ser achada.</summary>
-    internal static bool IsNoteNotFoundWarning(string? reason) => MatchesTemplate(reason, NoteNotFoundMessage);
+    /// <summary>O aviso <see cref="NoteNotFoundMessage"/> ou <see cref="ReturnNotFoundMessage"/> (qualquer número): sai quando a nota volta a ser achada.</summary>
+    internal static bool IsNoteNotFoundWarning(string? reason) =>
+        MatchesTemplate(reason, NoteNotFoundMessage) || MatchesTemplate(reason, ReturnNotFoundMessage);
 
     private Task<string?> OpenCycleReferenceAsync(Guid key) => OpenCycleReferenceAsync(requests, key, logger);
 
@@ -564,7 +568,7 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
         }
         catch (Exception e) when (e is DbException or TimeoutException)
         {
-            logger.LogWarning(e, "Notas de entrada do SAP não lidas: {Count} contra-nota(s) ficam para a próxima rodada.",
+            logger.LogWarning(e, "Notas do SAP não lidas: {Count} contra-nota(s) ou devolução(ões) ficam para a próxima rodada.",
                 rows.Count);
             return;
         }
@@ -582,12 +586,12 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             }
             catch (Exception e) when (IsSapUnavailable(e))
             {
-                logger.LogWarning(e, "SAP indisponível: {Count} contra-nota(s) ficam para a próxima rodada.", keys.Count - i);
+                logger.LogWarning(e, "SAP indisponível: {Count} contra-nota(s) ou devolução(ões) ficam para a próxima rodada.", keys.Count - i);
                 break;
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
-                logger.LogError(e, "Falha ao sincronizar a contra-nota {Key}.", keys[i]);
+                logger.LogError(e, "Falha ao sincronizar o documento próprio (contra-nota ou devolução) {Key}.", keys[i]);
             }
         }
     }
@@ -628,7 +632,7 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             return;
         if (serviceLayerOptions?.WriteBlockReason is { } blocked)
         {
-            logger.LogDebug("Contra-notas de emissão incerta ficam para depois: {Reason}", blocked);
+            logger.LogDebug("Contra-notas e devoluções de emissão incerta ficam para depois: {Reason}", blocked);
             return;
         }
 
@@ -643,7 +647,7 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             }
             catch (Exception e) when (IsSapUnavailable(e))
             {
-                logger.LogWarning(e, "SAP indisponível: {Count} contra-nota(s) de emissão incerta ficam para a próxima rodada.",
+                logger.LogWarning(e, "SAP indisponível: {Count} contra-nota(s) ou devolução(ões) de emissão incerta ficam para a próxima rodada.",
                     keys.Count - i);
                 break;
             }
@@ -651,12 +655,12 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             {
                 // A recusa de negócio da adoção já virou aviso no documento (AdoptCounterNoteAsync). Aqui o resto: leitura do
                 // SAP que falhou, nota do produtor fora do lugar. Fica para a próxima rodada.
-                logger.LogWarning("Contra-nota {Key} de emissão incerta não adotada: {Reason} Fica para a próxima rodada.",
+                logger.LogWarning("Documento próprio (contra-nota ou devolução) {Key} de emissão incerta não adotado: {Reason} Fica para a próxima rodada.",
                     keys[i], e.Message);
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
-                logger.LogError(e, "Falha ao procurar a contra-nota da tentativa anterior do documento {Key}.", keys[i]);
+                logger.LogError(e, "Falha ao procurar a nota da tentativa anterior do documento próprio (contra-nota ou devolução) {Key}.", keys[i]);
             }
         }
     }
@@ -711,17 +715,17 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
         if (invoice is not { InvoiceStatus: InvoiceStatus.Pending, SapDocEntry: null })
             return;
 
-        var template = PurchaseInvoiceSapTracking.IsPurchaseReturnKind(invoice)
-            ? PurchaseReturnNotAdoptedMessage
-            : CounterNoteNotAdoptedMessage;
+        var purchaseReturn = PurchaseInvoiceSapTracking.IsPurchaseReturnKind(invoice);
+        var template = purchaseReturn ? PurchaseReturnNotAdoptedMessage : CounterNoteNotAdoptedMessage;
+        var noun = purchaseReturn ? "Devolução" : "Contra-nota";
         var text = Cut(string.Format(template, refusal.DocNum, refusal.Message));
         if (invoice.SapPendingReason == text)
         {
-            logger.LogDebug("Contra-nota {Key}: aviso mantido — {Reason}", key, text);
+            logger.LogDebug("{Document} {Key}: aviso mantido — {Reason}", noun, key, text);
             return;
         }
 
-        logger.LogWarning("Contra-nota {Key} de emissão incerta não adotada: {Reason}", key, text);
+        logger.LogWarning("{Document} {Key} de emissão incerta não adotada: {Reason}", noun, key, text);
         PurchaseInvoiceSapTracking.ClearPending(invoice);
         PurchaseInvoiceSapTracking.SetPending(invoice, text, clock.GetLocalNow().DateTime);
         await db.SaveChangesAsync(ct);
@@ -980,7 +984,9 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
                 }
                 catch (Exception e) when (IsSapUnavailable(e))
                 {
-                    logger.LogWarning(e, "Atualizar situação da contra-nota {Key}: SAP indisponível.", purchaseInvoiceKey);
+                    logger.LogWarning(e, "Atualizar situação da {Document} {Key}: SAP indisponível.",
+                        document.RequestType == SapRequestDocumentType.PurchaseReturn ? "devolução" : "contra-nota",
+                        purchaseInvoiceKey);
                     throw new DefaultException(SapInvoiceSyncService.SapUnavailableMessage);
                 }
             }

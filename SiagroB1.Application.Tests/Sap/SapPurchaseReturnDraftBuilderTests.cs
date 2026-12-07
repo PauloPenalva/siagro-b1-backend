@@ -193,6 +193,23 @@ public class SapPurchaseReturnDraftBuilderTests
         Assert.Equal("A linha do item P000803 não foi achada na nota de entrada 139151 do SAP.", e.Message);
     }
 
+    /// <summary>Revisão final, item 4d: a linha de origem apontada pela devolução não está na origem — a recusa nomeia a origem.</summary>
+    [Fact]
+    public void Origin_line_not_found_is_refused_naming_the_origin_line()
+    {
+        var origin = Origin(Line("P000803", 100m, 1.25m, 47));
+        origin.InvoiceNumber = "DE000020";
+        var returned = Return(origin, (origin.Items.Single(), 40m, null));
+        var missing = Guid.NewGuid();
+        returned.Items.Single().PurchaseInvoiceItemOriginKey = missing;
+
+        var e = Assert.Throws<DefaultException>(() => SapPurchaseReturnDraftBuilder.Build(returned,
+            SapPurchaseInvoiceDraftBuilder.Ordered(returned.Items), origin, new Dictionary<Guid, int> { [missing] = 0 },
+            SapBranch(), Reference, "SP", Today, Codes, FreeOfCharge, "198255", OriginDate, null));
+
+        Assert.Equal("A linha de origem do item P000803 não foi achada no documento de origem DE000020.", e.Message);
+    }
+
     [Fact]
     public void Origin_without_sap_document_is_refused()
     {

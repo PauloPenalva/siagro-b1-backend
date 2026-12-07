@@ -255,4 +255,26 @@ public sealed class SapPurchaseReturnStatusApplierTests
         Assert.Equal((InvoiceStatus.Pending, NfeStatus.Processing), (saved.InvoiceStatus, saved.NfeStatus));
         Assert.Null(saved.ChaveNFe);
     }
+
+    /// <summary>Revisão final, item 1: a ORPC sumida avisa com o texto da devolução (nunca "nota de entrada") e sai quando volta.</summary>
+    [Fact]
+    public async Task Missing_orpc_warns_with_the_return_text_and_the_warning_leaves_when_found_again()
+    {
+        var h = await SeedAsync();
+        var orpc = await h.S.SapDb.SapPurchaseCreditNotes.SingleAsync(n => n.DocEntry == ReturnDocEntry);
+        orpc.CardCode = "OUTRO";
+        await h.S.SapDb.SaveChangesAsync();
+
+        await h.ApplyAsync();
+        var warned = await h.ReturnAsync();
+
+        Assert.Equal("A devolução 140010 não foi localizada no SAP: confira no SAP.", warned.SapPendingReason);
+        Assert.Equal(string.Format(SapPurchaseInvoiceSyncService.ReturnNotFoundMessage, ReturnDocEntry), warned.SapPendingReason);
+
+        orpc.CardCode = PurchaseReturnSapScenario.Cerealist;
+        await h.S.SapDb.SaveChangesAsync();
+        await h.ApplyAsync();
+
+        Assert.Null((await h.ReturnAsync()).SapPendingReason);
+    }
 }
