@@ -314,3 +314,16 @@ Frontend (só SAPB1, Documento de Entrada)
   dados (não deveria acontecer: a contra-nota exige a nota do produtor), usa o número e a data da própria contra-nota.
 - **Devolver contra-nota em SAPB1 e retenção copiada da `PCH5`:** confirmados com o cliente nesta conversa
   (SEFAZ aceita desde 03/11/2026; retenção sempre a da origem).
+
+## 12. Desconto herdado na devolução baseada (conferido no SAP de teste em 07/12/2026)
+
+- A nota de crédito baseada numa OPCH com retenção **herda um desconto de cabeçalho igual à retenção da origem**
+  (40 × 1,25 de uma base com E009: `DiscountPercent` 0,2, `TotalDiscount` 0,10), mesmo com as linhas `WTLiable tNO`.
+  Com a retenção por linha além disso, o valor é abatido duas vezes (DocTotal 49,80).
+- As 117 devoluções baseadas reais de 2026 não têm desconto (`DiscSum` 0), só retenção: DocTotal = linhas − retenção.
+- **Regra:** o esboço da devolução manda sempre `"DiscountPercent": 0` no cabeçalho. Sondagem: com E009 por linha →
+  DocTotal 49,90, WTAmount 0,10, desconto 0; com `tNO` → DocTotal 50,00.
+- A conferência do total (Σ linhas com cobrança = DocTotal + WTAmount) também recusa esboço que volte com
+  `TotalDiscount` diferente de zero.
+- Sobras da sondagem: nenhuma (OPCH 139155 cancelada, esboços apagados). O exemplo de DocTotal 49,80 da seção 4
+  era justamente o caso do abatimento em dobro.
