@@ -42,7 +42,7 @@ public class SapPurchaseInvoiceCancelService(
     ILogger<SapPurchaseInvoiceCancelService> logger,
     Func<TimeSpan, CancellationToken, Task>? delay = null) : IPurchaseInvoiceNfeCanceller
 {
-    public const string NotCounterNoteMessage = "Em SAPB1 só a NF-e da contra-nota emitida pelo SAP é cancelada pelo Siagro.";
+    public const string NotCounterNoteMessage = "Em SAPB1 só a NF-e da contra-nota e da devolução de compra emitidas pelo SAP é cancelada pelo Siagro.";
 
     private SapNfeCancellationCore<PurchaseInvoice>? _core;
 
@@ -62,19 +62,24 @@ public class SapPurchaseInvoiceCancelService(
         Core.ContinueInRoundAsync(key, callSap, ct);
 
     /// <summary>
-    /// A contra-nota tem "Cancelar NF-e" do Siagro em aberto (<see cref="SapSalesInvoiceCancelService.IsRequestOpen"/>)?
+    /// A contra-nota ou a devolução tem "Cancelar NF-e" do Siagro em aberto
+    /// (<see cref="SapSalesInvoiceCancelService.IsRequestOpen"/>)? <paramref name="documentType"/> é o tipo dos pedidos do
+    /// documento (<see cref="SapRequestDocumentType.PurchaseInvoice"/> ou <see cref="SapRequestDocumentType.PurchaseReturn"/>).
     /// Leitura sem a trava, para o retorno da NF-e e o "Atualizar situação" decidirem quem continua.
     /// </summary>
-    public static async Task<bool> HasOpenRequestAsync(SapDocumentRequestLog log, Guid key, InvoiceStatus? invoiceStatus)
+    public static async Task<bool> HasOpenRequestAsync(SapDocumentRequestLog log, Guid key, InvoiceStatus? invoiceStatus,
+        SapRequestDocumentType documentType)
     {
-        var last = await log.LastAsync(key, SapRequestOperation.CancelNfe, SapRequestDocumentType.PurchaseInvoice);
+        var last = await log.LastAsync(key, SapRequestOperation.CancelNfe, documentType);
         return SapSalesInvoiceCancelService.IsRequestOpen(last?.Status, invoiceStatus);
     }
 
-    /// <summary>Contra-notas vivas com pedido em aberto (<see cref="SapSalesInvoiceCancelService.IsRequestOpen"/>), para a rotina.</summary>
+    /// <summary>Contra-notas e devoluções vivas com pedido em aberto (<see cref="SapSalesInvoiceCancelService.IsRequestOpen"/>), para a rotina.</summary>
     public virtual async Task<IReadOnlyList<Guid>> FindOpenRequestsAsync(CancellationToken ct = default)
     {
+        // Uma consulta por tipo (contra-nota OPCH, devolução ORPC): cada documento só tem pedidos do próprio tipo.
         var rows = await OpenRequestsQuery(db.Context).ToListAsync(ct);
+        rows.AddRange(await OpenRequestsQuery(db.Context, SapRequestDocumentType.PurchaseReturn).ToListAsync(ct));
         return rows.GroupBy(r => r.DocumentKey)
             .Select(g => g.OrderByDescending(r => r.CreatedAt).First())
             .Where(r => SapSalesInvoiceCancelService.IsRequestOpen(r.Status, r.InvoiceStatus))
@@ -86,25 +91,28 @@ public class SapPurchaseInvoiceCancelService(
         InvoiceStatus InvoiceStatus);
 
     /// <summary>
-    /// Pedidos <c>CancelNfe</c> do tipo da contra-nota (OPCH) de Documentos de Entrada próprios com nota no SAP, Pendentes
-    /// ou Confirmados. Estática para o teste de tradução.
+    /// Pedidos <c>CancelNfe</c> de um tipo — o da contra-nota (OPCH, o padrão) ou o da devolução (ORPC) — de Documentos de
+    /// Entrada próprios com nota no SAP, Pendentes ou Confirmados. Estática para o teste de tradução.
     /// </summary>
-    internal static IQueryable<OpenRequestRow> OpenRequestsQuery(AppDbContext context) =>
+    internal static IQueryable<OpenRequestRow> OpenRequestsQuery(AppDbContext context,
+        SapRequestDocumentType documentType = SapRequestDocumentType.PurchaseInvoice) =>
         from request in context.SapDocumentRequests.AsNoTracking()
         join invoice in context.PurchaseInvoices.AsNoTracking() on request.DocumentKey equals invoice.Key
         where request.Operation == SapRequestOperation.CancelNfe
-              && request.DocumentType == SapRequestDocumentType.PurchaseInvoice
+              && request.DocumentType == documentType
               && invoice.IssuerType == DocumentIssuerType.Own && invoice.SapDocEntry != null
               && (invoice.InvoiceStatus == InvoiceStatus.Pending || invoice.InvoiceStatus == InvoiceStatus.Confirmed)
         select new OpenRequestRow(request.DocumentKey, request.Status, request.CreatedAt, invoice.InvoiceStatus);
 
     /// <summary>
-    /// Só a contra-nota (<see cref="PurchaseInvoiceSapTracking.IsCounterNoteKind"/>) com nota no SAP. "Só autorizada" e a
-    /// justificativa vêm depois, na máquina.
+    /// Só a contra-nota (<see cref="PurchaseInvoiceSapTracking.IsCounterNoteKind"/>) ou a devolução de compra
+    /// (<see cref="PurchaseInvoiceSapTracking.IsPurchaseReturnKind"/>) com nota no SAP. "Só autorizada" e a justificativa
+    /// vêm depois, na máquina.
     /// </summary>
     private static Task EnsureCancellableAsync(PurchaseInvoice invoice)
     {
-        if (!PurchaseInvoiceSapTracking.IsCounterNoteKind(invoice) || invoice.SapDocEntry is null)
+        if (!(PurchaseInvoiceSapTracking.IsCounterNoteKind(invoice) || PurchaseInvoiceSapTracking.IsPurchaseReturnKind(invoice))
+            || invoice.SapDocEntry is null)
             throw new DefaultException(NotCounterNoteMessage);
         return Task.CompletedTask;
     }

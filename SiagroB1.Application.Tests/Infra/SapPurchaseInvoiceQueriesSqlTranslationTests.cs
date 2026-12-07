@@ -323,6 +323,31 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[DocumentType] = ", sql);
     }
 
+    /// <summary>Fatia 5 (Task 11): os "Cancelar NF-e" da devolução de compra que a rodada continua.</summary>
+    [Fact]
+    public void Purchase_return_open_cancellation_requests_translate()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapPurchaseInvoiceCancelService.OpenRequestsQuery(db, SapRequestDocumentType.PurchaseReturn).ToQueryString();
+
+        Assert.Contains("JOIN", sql);
+        Assert.Contains("[DocumentType] = ", sql);
+    }
+
+    /// <summary>Fatia 5 (Task 11): a devolução com nota no SAP também pega os arquivos fiscais pelo TaxPlus.</summary>
+    [Fact]
+    public void Fiscal_files_applies_to_counter_note_or_purchase_return_translates()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapPurchaseInvoiceFiscalFilesService.AppliesToQuery(db.PurchaseInvoices, Guid.NewGuid()).ToQueryString();
+
+        Assert.Contains("[SapDocEntry] IS NOT NULL", sql);
+        Assert.Contains("[ProducerInvoiceKey] IS NOT NULL", sql);
+        Assert.Contains("[IsNfeReturn]", sql);
+    }
+
     /// <summary>BE-T1b: a faixa do último erro confere se o documento já aponta a nota da efetivação incerta.</summary>
     [Fact]
     public void Document_points_to_note_lookup_translates()

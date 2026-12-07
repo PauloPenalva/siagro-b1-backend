@@ -230,6 +230,29 @@ public class SapFiscalAddonRegistrationTests
         Assert.Null(scope.ServiceProvider.GetService<SapPurchaseInvoiceCancelService>());
     }
 
+    // ---------- Task 11 (fatia 5): arquivos fiscais da contra-nota e da devolução de compra ----------
+
+    [Fact]
+    public void TaxPlusApi_resolves_the_sap_purchase_fiscal_files_service()
+    {
+        using var provider = BuildProvider(Config("TaxPlusApi"));
+        using var scope = provider.CreateScope();
+
+        Assert.NotNull(scope.ServiceProvider.GetRequiredService<SapPurchaseInvoiceFiscalFilesService>());
+    }
+
+    [Theory]
+    [InlineData("InvOne", "Server=x;Database=y")]
+    [InlineData(null, null)]
+    public void Other_addons_have_no_sap_purchase_fiscal_files_service(string? addon, string? addonDb)
+    {
+        using var provider = BuildProvider(Config(addon, sapFiscalAddonDb: addonDb));
+        using var scope = provider.CreateScope();
+
+        // Sem o serviço, os controllers seguem o fluxo STANDALONE (XML/DANFE do próprio Siagro).
+        Assert.Null(scope.ServiceProvider.GetService<SapPurchaseInvoiceFiscalFilesService>());
+    }
+
     [Fact]
     public void Standalone_registers_the_sefaz_purchase_canceller()
     {

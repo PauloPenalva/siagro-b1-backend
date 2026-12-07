@@ -970,7 +970,7 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
                     // sozinha; ocupada, recusa com a mensagem de documento em uso). Ainda aberto, o retorno abaixo não mexe.
                     if (document.SapDocEntry is not null && requests is not null
                         && await SapPurchaseInvoiceCancelService.HasOpenRequestAsync(requests, purchaseInvoiceKey,
-                            document.Status))
+                            document.Status, document.RequestType))
                         await ContinueSiagroCancellationAsync(purchaseInvoiceKey, ct);
 
                     if (document.SapDocEntry is not null)
