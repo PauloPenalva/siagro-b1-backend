@@ -327,3 +327,26 @@ Frontend (só SAPB1, Documento de Entrada)
   `TotalDiscount` diferente de zero.
 - Sobras da sondagem: nenhuma (OPCH 139155 cancelada, esboços apagados). O exemplo de DocTotal 49,80 da seção 4
   era justamente o caso do abatimento em dobro.
+
+## 13. Teste real (07/12/2026, SAP de teste `SBO_YOKOTOBI_YJ_TST`)
+
+Siagro em SAPB1 com cópia local (`IDX_SIAGRO_DEV_GAC1226`), código final do branch; prints em
+`integracao nfe sap/teste-2026-12-07-devolucao-compra-sapb1`.
+- **Devolução de nota de Terceiro** (DE000008, OPCH 139124, fornecedor sem retenção): "Devolver" visível; o diálogo
+  em SAPB1 pede só quantidade e motivo (sem "Item na NF" nem natureza); devolução parcial de 40 → DE000020 Pendente,
+  sem "Confirmar". "Emitir NF-e" (sem série) → ORPC 1689, sequência 44, NF 198259, linha baseada (BaseType 18 /
+  139124 / linha 0 / 40), utilização 47, 1102-F01, CFOP 5202, CST IPI 99, sem desconto, sem retenção, DocTotal 50,00;
+  `Comments` "SIAGRO … DOC DE000020. REF. A NF 993201 DO DIA 01/12/2026. <motivo>"; cabeçalho "Nota de crédito no
+  SAP: 1689". Homologação rejeitou com 267 (a chave do fornecedor de teste é fictícia) → "Rejeitada" com o motivo.
+  ORPC cancelada no SAP → "Atualizar situação" → Pendente limpo com "A devolução foi cancelada no SAP em 07/12/2026."
+- **Devolução de contra-nota com retenção**: contra-nota DE000018 emitida (OPCH 139157, E009, 1501-F01; rejeitada
+  1115 como na fatia 4) e **marcada como autorizada à mão na cópia local** só para liberar o "Devolver". Devolução de
+  40 → ORPC 1691: DocTotal 49,90, retenção E009 0,10 (RPC5 base 50,00), **desconto 0** (seção 12), chave do
+  produtor herdada, `Comments` com a nota do produtor ("REF. A NF 198241 DO DIA 30/11/2026."), linha baseada na OPCH
+  139157 com utilização 146 / 1501-F01. No Siagro: "Retido no SAP" 0,10, retenção E009 gravada.
+- O lote do TaxPlus da devolução é resolvido com a entidade da base de teste (93 + 19 + DocEntry); existe no add-on
+  uma linha de outra empresa com o mesmo tipo e DocEntry, que não foi confundida.
+- **Não testado:** autorização da devolução, confirmação pela rodada, XML/DANFE e "Cancelar NF-e" — a homologação
+  não autoriza enquanto a origem não existir lá (267) ou enquanto faltarem os códigos `RTE-*` (1115).
+- Sobras no SAP de teste: nenhuma (ORPC 1689 e 1691 e OPCH 139157 canceladas; nenhum esboço aberto). A OPCH 139124
+  (DE000008, da fatia 3) continua viva, como antes.
