@@ -294,7 +294,7 @@ internal sealed class SapNfeCancellationCore<TDocument>(
     }
 
     /// <summary>
-    /// <c>CANCELED = 'Y'</c> da nota do documento (OINV, ORIN ou OPCH, pelo <c>KindOf</c>), na base da própria empresa, com
+    /// <c>CANCELED = 'Y'</c> da nota do documento (OINV, ORIN, OPCH ou ORPC, pelo <c>KindOf</c>), na base da própria empresa, com
     /// a filial conferida (como na rodada). Banco do SAP fora do ar: "não se sabe" = não cancelada.
     /// </summary>
     private async Task<bool> IsCancelledInSapAsync(TDocument document, int docEntry, CancellationToken ct)
@@ -308,8 +308,11 @@ internal sealed class SapNfeCancellationCore<TDocument>(
                     .Where(i => i.DocEntry == docEntry).Select(i => new { i.Canceled, i.BPLId }).FirstOrDefaultAsync(ct),
                 SapMarketingDocument.PurchaseInvoice => await sapDb.SapPurchaseInvoices.AsNoTracking()
                     .Where(i => i.DocEntry == docEntry).Select(i => new { i.Canceled, i.BPLId }).FirstOrDefaultAsync(ct),
-                _ => await sapDb.SapInvoices.AsNoTracking()
+                SapMarketingDocument.PurchaseCreditNote => await sapDb.SapPurchaseCreditNotes.AsNoTracking()
                     .Where(i => i.DocEntry == docEntry).Select(i => new { i.Canceled, i.BPLId }).FirstOrDefaultAsync(ct),
+                SapMarketingDocument.Invoice => await sapDb.SapInvoices.AsNoTracking()
+                    .Where(i => i.DocEntry == docEntry).Select(i => new { i.Canceled, i.BPLId }).FirstOrDefaultAsync(ct),
+                var kind => throw new ArgumentOutOfRangeException(nameof(document), kind, "Tipo de nota sem tabela no SAP."),
             };
             return row is { Canceled: "Y" }
                    && string.Equals(row.BPLId?.ToString(), document.BranchCode?.Trim(), StringComparison.Ordinal);

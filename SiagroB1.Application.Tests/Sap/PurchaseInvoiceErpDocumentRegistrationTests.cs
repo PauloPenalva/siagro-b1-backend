@@ -110,12 +110,13 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
     }
 
     /// <summary>
-    /// Fatia 4 (Tasks 8 e 9): a porta de emissão da contra-nota é do modo — Sefaz no STANDALONE; em SAPB1 a emissão pelo
-    /// SAP, que recebe o retorno da NF-e (leitura logo depois de emitir) pelo DI.
+    /// Fatia 4 (Tasks 8 e 9) e fatia 5 (Task 9): a porta de emissão é do modo — Sefaz no STANDALONE; em SAPB1 o despachante,
+    /// que entrega a devolução de compra ao serviço dela e o resto ao da contra-nota; os dois recebem o retorno da NF-e
+    /// (leitura logo depois de emitir) pelo DI.
     /// </summary>
     [Theory]
     [InlineData("STANDALONE", typeof(SefazPurchaseInvoiceNfeIssuer))]
-    [InlineData("SAPB1", typeof(SapCounterNoteIssueService))]
+    [InlineData("SAPB1", typeof(SapPurchaseInvoiceNfeIssuerDispatcher))]
     public void Nfe_issuer_port_resolves_the_issuer_of_the_mode(string erp, Type expected)
     {
         using var provider = BuildProvider(erp, s =>
@@ -127,13 +128,36 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
 
         var issuer = scope.ServiceProvider.GetRequiredService<IPurchaseInvoiceNfeIssuer>();
         Assert.IsType(expected, issuer);
-        if (issuer is SapCounterNoteIssueService sap)
+        if (issuer is SapPurchaseInvoiceNfeIssuerDispatcher dispatcher)
         {
-            Assert.Same(sap, scope.ServiceProvider.GetRequiredService<SapCounterNoteIssueService>());
-            var applier = typeof(SapCounterNoteIssueService).GetFields(System.Reflection.BindingFlags.Instance |
-                System.Reflection.BindingFlags.NonPublic).Single(f => f.FieldType == typeof(SapCounterNoteStatusApplier));
-            Assert.NotNull(applier.GetValue(sap));
+            var counterNote = Field<SapCounterNoteIssueService>(dispatcher)!;
+            var purchaseReturn = Field<SapPurchaseReturnIssueService>(dispatcher)!;
+            Assert.Same(counterNote, scope.ServiceProvider.GetRequiredService<SapCounterNoteIssueService>());
+            Assert.Same(purchaseReturn, scope.ServiceProvider.GetRequiredService<SapPurchaseReturnIssueService>());
+            Assert.NotNull(Field<SapCounterNoteStatusApplier>(counterNote));
+            Assert.NotNull(Field<SapCounterNoteStatusApplier>(purchaseReturn));
+            Assert.NotNull(Field<SapPurchaseReturnBalance>(purchaseReturn));
         }
+    }
+
+    private static T? Field<T>(object owner) => (T?)owner.GetType().GetFields(System.Reflection.BindingFlags.Instance |
+        System.Reflection.BindingFlags.NonPublic).Single(f => f.FieldType == typeof(T)).GetValue(owner);
+
+    /// <summary>GAC-1226 fatia 5: o controlador do último erro do Documento de Entrada monta nos dois modos.</summary>
+    [Theory]
+    [InlineData("STANDALONE")]
+    [InlineData("SAPB1")]
+    public void Last_error_controller_resolves_in_both_modes(string erp)
+    {
+        using var provider = BuildProvider(erp, s =>
+        {
+            if (erp == "SAPB1") s.AddSapServices().AddSapPurchaseInvoiceDocument();
+            else s.AddStandAloneServices();
+        });
+        using var scope = provider.CreateScope();
+
+        Assert.NotNull(ActivatorUtilities.CreateInstance<SiagroB1.Web.Functions.PurchaseInvoices.PurchaseInvoicesSapLastErrorController>(
+            scope.ServiceProvider));
     }
 
     private static object? Collaborator(PurchaseInvoicesCounterNoteCreateService service, Type type) =>
@@ -226,5 +250,33 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
             Assert.NotNull(applier);
         else
             Assert.Null(applier);
+    }
+
+    /// <summary>Fatia 5 (Task 6): o "Devolver" resolve nos dois modos; só em SAPB1 recebe portão, regra do produtor e saldo do SAP.</summary>
+    [Theory]
+    [InlineData("SAPB1")]
+    [InlineData("STANDALONE")]
+    public void Nfe_return_create_service_receives_the_sap_balance_only_in_sapb1(string erp)
+    {
+        using var provider = erp == "SAPB1"
+            ? BuildProvider(erp, s => s.AddSapServices().AddSapPurchaseInvoiceDocument())
+            : BuildProvider(erp, s => s.AddStandAloneServices());
+        using var scope = provider.CreateScope();
+
+        var service = scope.ServiceProvider.GetRequiredService<PurchaseInvoicesNfeReturnCreateService>();
+        object? Field(Type type) => typeof(PurchaseInvoicesNfeReturnCreateService).GetFields(
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+            .SingleOrDefault(f => f.FieldType == type)?.GetValue(service);
+
+        Assert.NotNull(Field(typeof(NfeIssuanceGate)));
+        if (erp == "SAPB1")
+        {
+            Assert.NotNull(Field(typeof(SapRuralProducerNoteRule)));
+            Assert.NotNull(Field(typeof(SapPurchaseReturnBalance)));
+        }
+        else
+        {
+            Assert.Null(Field(typeof(SapPurchaseReturnBalance)));
+        }
     }
 }

@@ -11,6 +11,14 @@ public sealed class FakeSapFiscalDocumentSource : ISapFiscalDocumentSource
     /// <summary>Situação de cada nota de entrada, por DocEntry de OPCH (sem entrada = sem informação).</summary>
     public Dictionary<int, SapFiscalDocumentInfo> PurchaseInvoiceInfos { get; } = [];
 
+    /// <summary>Situação de cada nota de crédito de fornecedor, por DocEntry de ORPC (sem entrada = sem informação).</summary>
+    public Dictionary<int, SapFiscalDocumentInfo> PurchaseCreditNoteInfos { get; } = [];
+
+    /// <summary>A fonte responde por nota de crédito de fornecedor (TaxPlus: true).</summary>
+    public bool KnowsPurchaseCreditNotes { get; set; } = true;
+
+    public int PurchaseCreditNoteCalls { get; private set; }
+
     /// <summary>A fonte responde por nota de entrada (TaxPlus: true; InvOne/nenhum: false).</summary>
     public bool KnowsPurchaseInvoices { get; set; } = true;
 
@@ -37,6 +45,16 @@ public sealed class FakeSapFiscalDocumentSource : ISapFiscalDocumentSource
         IReadOnlyDictionary<int, SapFiscalDocumentInfo> result = purchaseInvoices
             .Where(r => PurchaseInvoiceInfos.ContainsKey(r.DocEntry))
             .ToDictionary(r => r.DocEntry, r => PurchaseInvoiceInfos[r.DocEntry]);
+        return Task.FromResult(result);
+    }
+
+    public Task<IReadOnlyDictionary<int, SapFiscalDocumentInfo>> GetForPurchaseCreditNotesAsync(
+        IReadOnlyCollection<SapInvoiceRef> creditNotes, CancellationToken ct = default)
+    {
+        PurchaseCreditNoteCalls++;
+        IReadOnlyDictionary<int, SapFiscalDocumentInfo> result = creditNotes
+            .Where(r => PurchaseCreditNoteInfos.ContainsKey(r.DocEntry))
+            .ToDictionary(r => r.DocEntry, r => PurchaseCreditNoteInfos[r.DocEntry]);
         return Task.FromResult(result);
     }
 }

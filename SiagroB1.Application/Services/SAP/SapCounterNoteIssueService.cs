@@ -36,7 +36,7 @@ public class SapCounterNoteIssueService(IUnitOfWork db, NfeIssuanceGate gate, IS
     ILogger<SapCounterNoteIssueService> logger, SapInvoiceDraftKeyLookup? draftKeyLookup = null,
     SapCounterNoteStatusApplier? statusApplier = null) : IPurchaseInvoiceNfeIssuer
 {
-    public const string OnlyCounterNoteMessage = "Em SAPB1 só a contra-nota do produtor é emitida pelo Siagro.";
+    public const string OnlyCounterNoteMessage = "Em SAPB1 o Siagro emite só a contra-nota do produtor e a devolução de compra.";
     public const string NotPendingMessage = "Somente documento pendente pode ser emitido.";
     public const string AlreadyInSapMessage = "A contra-nota deste documento já existe no SAP (nota de entrada {0}).";
 
@@ -231,18 +231,7 @@ public class SapCounterNoteIssueService(IUnitOfWork db, NfeIssuanceGate gate, IS
 
     // ---------- trava e portão ----------
 
-    private async Task<IAsyncDisposable> LockAsync(Guid key)
-    {
-        try
-        {
-            return await emissionLock.AcquireEmissionLockAsync(key);
-        }
-        catch (DefaultException)
-        {
-            // A trava devolve DefaultException só quando já está tomada por outra requisição.
-            throw SapPurchaseInvoicePostService.BusyRefusal();
-        }
-    }
+    private Task<IAsyncDisposable> LockAsync(Guid key) => SapPurchaseNfeIssueSteps.LockAsync(emissionLock, key);
 
     /// <summary>Contra-nota acompanhada: SAPB1, o tipo da contra-nota e a filial ligada.</summary>
     private async Task<bool> IsTrackedCounterNoteAsync(PurchaseInvoice note) =>
@@ -294,7 +283,7 @@ public class SapCounterNoteIssueService(IUnitOfWork db, NfeIssuanceGate gate, IS
     /// nota adotada. Por isso fica depois da tentativa anterior, e não entre as pré-condições.
     /// </summary>
     private Task EnsureStockMonthOpenAsync(PurchaseInvoice note, DateOnly day) =>
-        new FiscalStockPeriodGuard(db).EnsureOpenIfDatedAsync(note.BranchCode, day.ToDateTime(TimeOnly.MinValue));
+        SapPurchaseNfeIssueSteps.EnsureStockMonthOpenAsync(db, note.BranchCode, day);
 
     /// <summary>
     /// Nota viva no SAP do fornecedor com a chave da NF-e do produtor (fora <paramref name="exceptDocEntry"/>, a nota do
@@ -479,22 +468,6 @@ public class SapCounterNoteIssueService(IUnitOfWork db, NfeIssuanceGate gate, IS
     /// Ainda sob a trava: uma leitura da situação da NF-e logo depois (spec §6.3 passo 6), melhor esforço — a falha só vai
     /// para o log (a rodada lê de novo). Devolve o desfecho do documento relido.
     /// </summary>
-    private async Task<NfeIssueOutcomeDto> AfterSavedAsync(PurchaseInvoice note)
-    {
-        if (statusApplier is not null)
-        {
-            try
-            {
-                await statusApplier.ApplyAsync(note, heldLock: true);
-            }
-            catch (Exception e)
-            {
-                logger.LogWarning(e, "Situação da NF-e da contra-nota {Key} não lida logo depois da emissão.", note.Key);
-            }
-        }
-
-        db.Context.ChangeTracker.Clear();
-        var saved = await db.Context.PurchaseInvoices.AsNoTracking().FirstAsync(i => i.Key == note.Key);
-        return NfeIssueOutcomeDto.From(saved);
-    }
+    private Task<NfeIssueOutcomeDto> AfterSavedAsync(PurchaseInvoice note) =>
+        SapPurchaseNfeIssueSteps.AfterSavedAsync(db, statusApplier, logger, note, "contra-nota");
 }

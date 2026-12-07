@@ -221,4 +221,28 @@ public class SapMarketingDocumentKindTests
 
         Assert.Empty(withBody);
     }
+
+    // ---- Quarto tipo (GAC-1226 fatia 5): nota de crédito de fornecedor (ORPC), a devolução de compra ----
+
+    [Fact]
+    public void Purchase_credit_note_maps_to_the_purchase_credit_notes_entity_and_tax_plus_type_19()
+    {
+        Assert.Equal("PurchaseCreditNotes", SapMarketingDocumentInfo.EntitySet(SapMarketingDocument.PurchaseCreditNote));
+        Assert.Equal("oPurchaseCreditNotes", SapMarketingDocumentInfo.DocObjectCode(SapMarketingDocument.PurchaseCreditNote));
+        Assert.Equal(19, SapMarketingDocumentInfo.TaxPlusDocType(SapMarketingDocument.PurchaseCreditNote));
+        Assert.Equal(SapMarketingDocument.PurchaseCreditNote,
+            SapMarketingDocumentInfo.FromDocObjectCode("oPurchaseCreditNotes"));
+        Assert.Equal("PurchaseCreditNotes(12)/Cancel",
+            B1SLayerServiceLayerClient.CancelResource(SapMarketingDocument.PurchaseCreditNote, 12));
+    }
+
+    [Fact]
+    public void Purchase_return_request_type_maps_to_the_purchase_credit_note_and_back()
+    {
+        Assert.Equal(3, (int)SiagroB1.Domain.Enums.SapRequestDocumentType.PurchaseReturn);
+        Assert.Equal(SapMarketingDocument.PurchaseCreditNote,
+            SiagroB1.Application.Services.SAP.SapDocumentRequestLog.KindOf(SiagroB1.Domain.Enums.SapRequestDocumentType.PurchaseReturn));
+        Assert.Equal(SiagroB1.Domain.Enums.SapRequestDocumentType.PurchaseReturn,
+            SiagroB1.Application.Services.SAP.SapDocumentRequestLog.TypeOf(SapMarketingDocument.PurchaseCreditNote));
+    }
 }

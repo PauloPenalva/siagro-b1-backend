@@ -89,6 +89,7 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
         SapRequestDocumentType.SalesInvoice => SapMarketingDocument.Invoice,
         SapRequestDocumentType.SalesReturn => SapMarketingDocument.CreditMemo,
         SapRequestDocumentType.PurchaseInvoice => SapMarketingDocument.PurchaseInvoice,
+        SapRequestDocumentType.PurchaseReturn => SapMarketingDocument.PurchaseCreditNote,
         _ => throw new ArgumentOutOfRangeException(nameof(type), type, null),
     };
 
@@ -98,6 +99,7 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
         SapMarketingDocument.Invoice => SapRequestDocumentType.SalesInvoice,
         SapMarketingDocument.CreditMemo => SapRequestDocumentType.SalesReturn,
         SapMarketingDocument.PurchaseInvoice => SapRequestDocumentType.PurchaseInvoice,
+        SapMarketingDocument.PurchaseCreditNote => SapRequestDocumentType.PurchaseReturn,
         _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
     };
 
@@ -216,6 +218,13 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
         RunAsync(db => LastErrorAsync(db, documentKey, documentType));
 
     /// <summary>
+    /// <see cref="LastErrorAsync(Guid, SapRequestDocumentType)"/> sobre vários tipos: o pedido mais recente ENTRE eles. O
+    /// Documento de Entrada mostra numa faixa só os pedidos da nota de entrada e da devolução de compra (GAC-1226 fatia 5).
+    /// </summary>
+    public Task<string> LastErrorAsync(Guid documentKey, params SapRequestDocumentType[] types) =>
+        RunAsync(db => LastErrorAsync(db, documentKey, types));
+
+    /// <summary>
     /// <see cref="LastErrorAsync(Guid, SapRequestDocumentType)"/> com o tipo tirado do próprio documento
     /// (<see cref="DocumentTypeOf"/>): a faixa da devolução mostra os pedidos da nota de crédito. Documento inexistente
     /// lê os pedidos da venda (como antes).
@@ -233,12 +242,20 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
             return await LastErrorAsync(db, documentKey, type);
         });
 
-    private static async Task<string> LastErrorAsync(AppDbContext db, Guid documentKey, SapRequestDocumentType documentType)
+    private static Task<string> LastErrorAsync(AppDbContext db, Guid documentKey, SapRequestDocumentType documentType) =>
+        LastErrorAsync(db, documentKey, [documentType]);
+
+    /// <summary>Pedidos do documento nos tipos dados, mais recente primeiro; estática para o teste de tradução.</summary>
+    internal static IQueryable<SapDocumentRequest> OfDocumentQuery(AppDbContext db, Guid documentKey,
+        SapRequestDocumentType[] types) =>
+        db.SapDocumentRequests.AsNoTracking()
+            .Where(r => types.Contains(r.DocumentType) && r.DocumentKey == documentKey)
+            .OrderByDescending(r => r.CreatedAt);
+
+    private static async Task<string> LastErrorAsync(AppDbContext db, Guid documentKey, SapRequestDocumentType[] types)
     {
-        var last = await db.SapDocumentRequests.AsNoTracking()
-            .Where(r => r.DocumentType == documentType && r.DocumentKey == documentKey)
-            .OrderByDescending(r => r.CreatedAt)
-            .Select(r => new { r.Status, r.LastError, r.Operation, r.SapDocEntry })
+        var last = await OfDocumentQuery(db, documentKey, types)
+            .Select(r => new { r.DocumentType, r.Status, r.LastError, r.Operation, r.SapDocEntry })
             .FirstOrDefaultAsync();
 
         if (last is null || last.Status is not (SapRequestStatus.Failed or SapRequestStatus.Unknown))
@@ -246,14 +263,15 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
 
         // Nota de entrada (revisão final BE-T1b): efetivação incerta cuja nota JÁ é a do documento — o commit ambíguo do
         // Confirmar (o banco gravou e o cliente recebeu erro). O documento está certo: o "não gravou" não vale mais.
-        if (documentType == SapRequestDocumentType.PurchaseInvoice
+        if (last.DocumentType is SapRequestDocumentType.PurchaseInvoice or SapRequestDocumentType.PurchaseReturn
             && last is { Operation: SapRequestOperation.ConvertDraft, Status: SapRequestStatus.Unknown, SapDocEntry: { } note }
             && await PurchaseInvoicePointsToNoteQuery(db, documentKey, note).AnyAsync())
             return string.Empty;
 
         // RR2: o que a limpeza de órfãos registrou como resolvido não é erro para o usuário do documento de entrada; só o que
         // pede conferência ("Precisa de ...") continua na faixa.
-        if (documentType == SapRequestDocumentType.PurchaseInvoice && last.LastError is { } cleanup
+        if (last.DocumentType is SapRequestDocumentType.PurchaseInvoice or SapRequestDocumentType.PurchaseReturn
+            && last.LastError is { } cleanup
             && cleanup.StartsWith(SapDraftOrphanCleaner.ResolvedPrefix, StringComparison.Ordinal)
             && !cleanup.Contains("Precisa de", StringComparison.Ordinal))
             return string.Empty;

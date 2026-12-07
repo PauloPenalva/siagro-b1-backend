@@ -65,6 +65,17 @@ public interface ISapFiscalDocumentSource
     bool KnowsPurchaseInvoices => false;
 
     /// <summary>
+    /// Notas de crédito de fornecedor (A/P Credit Memo, ORPC, devolução de compra, GAC-1226 fatia 5). DocEntry de ORPC é
+    /// outra sequência: nunca consulte por <see cref="GetForPurchaseInvoicesAsync"/>. Padrão: nada.
+    /// </summary>
+    Task<IReadOnlyDictionary<int, SapFiscalDocumentInfo>> GetForPurchaseCreditNotesAsync(
+        IReadOnlyCollection<SapInvoiceRef> creditNotes, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyDictionary<int, SapFiscalDocumentInfo>>(new Dictionary<int, SapFiscalDocumentInfo>());
+
+    /// <summary>A fonte responde por nota de crédito de fornecedor? (TaxPlus true; padrão false.)</summary>
+    bool KnowsPurchaseCreditNotes => false;
+
+    /// <summary>
     /// finNFe de cada invoice AUTORIZADA, lido do XML; a invoice sem XML legível ou sem a tag não entra no
     /// resultado. Padrão: nada.
     /// </summary>

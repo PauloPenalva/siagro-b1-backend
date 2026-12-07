@@ -50,7 +50,7 @@ public class TaxPlusInvoiceProbeBuilder(SapErpDbContext sap, AppDbContext app)
         return result;
     }
 
-    /// <summary>Consulta dos dados da sonda na tabela do tipo pedido (OINV, ORIN ou OPCH).</summary>
+    /// <summary>Consulta dos dados da sonda na tabela do tipo pedido (OINV, ORIN, OPCH ou ORPC).</summary>
     internal static IQueryable<ProbeRow> BuildRowsQuery(SapErpDbContext sap, SapMarketingDocument document,
         List<int> docEntries) => document switch
     {
@@ -58,8 +58,11 @@ public class TaxPlusInvoiceProbeBuilder(SapErpDbContext sap, AppDbContext app)
             .Where(i => docEntries.Contains(i.DocEntry)).Select(i => new ProbeRow(i.DocEntry, i.CardCode, i.Serial)),
         SapMarketingDocument.PurchaseInvoice => sap.SapPurchaseInvoices.AsNoTracking()
             .Where(i => docEntries.Contains(i.DocEntry)).Select(i => new ProbeRow(i.DocEntry, i.CardCode, i.Serial)),
-        _ => sap.SapInvoices.AsNoTracking()
+        SapMarketingDocument.PurchaseCreditNote => sap.SapPurchaseCreditNotes.AsNoTracking()
             .Where(i => docEntries.Contains(i.DocEntry)).Select(i => new ProbeRow(i.DocEntry, i.CardCode, i.Serial)),
+        SapMarketingDocument.Invoice => sap.SapInvoices.AsNoTracking()
+            .Where(i => docEntries.Contains(i.DocEntry)).Select(i => new ProbeRow(i.DocEntry, i.CardCode, i.Serial)),
+        _ => throw new ArgumentOutOfRangeException(nameof(document), document, "Tipo de documento do SAP sem sonda do TaxPlus."),
     };
 
     internal sealed record ProbeRow(int DocEntry, string? CardCode, int? Serial);

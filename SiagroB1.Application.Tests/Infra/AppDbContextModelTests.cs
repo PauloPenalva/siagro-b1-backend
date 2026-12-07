@@ -126,4 +126,25 @@ public class AppDbContextModelTests
             i.IsUnique && i.Properties.Single().Name == nameof(SalesInvoiceDivergence.SalesInvoiceKey));
         Assert.Equal("[Status] = 0", unique.GetFilter());
     }
+
+    [Fact]
+    public void PurchaseInvoice_SapDocEntry_HasTwoUniqueFilteredIndexes_SplitByIsNfeReturn()
+    {
+        // GAC-1226 fatia 5: OPCH e ORPC têm numeração própria no SAP; o filtro do índice do SQL Server não aceita OR,
+        // então a divisão é pela coluna IsNfeReturn.
+        using var context = ModelOnlyContext();
+
+        var indexes = context.Model.FindEntityType(typeof(PurchaseInvoice))!.GetIndexes()
+            .Where(x => x.Properties.Select(p => p.Name).SequenceEqual([nameof(PurchaseInvoice.SapDocEntry)]))
+            .ToDictionary(x => x.GetDatabaseName()!);
+
+        Assert.Equal(2, indexes.Count);
+        var normal = indexes["IX_PURCHASE_INVOICES_SapDocEntry"];
+        var ret = indexes["IX_PURCHASE_INVOICES_SapDocEntry_Return"];
+        Assert.True(normal.IsUnique);
+        Assert.True(ret.IsUnique);
+        Assert.Equal("[SapDocEntry] IS NOT NULL AND [InvoiceStatus] <> 2 AND [IsNfeReturn] = 0", normal.GetFilter());
+        Assert.Equal("[SapDocEntry] IS NOT NULL AND [InvoiceStatus] <> 2 AND [IsNfeReturn] = 1", ret.GetFilter());
+        Assert.Equal(AppDbContext.PurchaseReturnSapDocEntryIndexName, ret.GetDatabaseName());
+    }
 }

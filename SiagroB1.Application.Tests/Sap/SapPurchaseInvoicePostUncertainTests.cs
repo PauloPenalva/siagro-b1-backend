@@ -677,6 +677,31 @@ public class SapPurchaseInvoicePostUncertainTests
         Assert.Equal((1, 1), (s.Sap.CreateAttempts, s.Sap.ConvertedDrafts.Count));
     }
 
+    /// <summary>GAC-1226 fatia 5: a devolução guarda o DocEntry da ORPC (sequência própria); o mesmo número nela não bloqueia.</summary>
+    [Fact]
+    public async Task F3b_purchase_return_holding_the_same_number_does_not_block_the_adoption()
+    {
+        var s = await ScenarioAsync();
+        await Assert.ThrowsAsync<DefaultException>(() => ConfirmWithFailingSaveAsync(s));
+        NewRequest(s);
+        var other = await s.Db.Context.PurchaseInvoices.AsNoTracking().SingleAsync(i => i.Key == s.Key);
+        other.Key = Guid.NewGuid();
+        other.InvoiceNumber = "DE000998";
+        other.IssuerType = DocumentIssuerType.Own;
+        other.InvoiceType = PurchaseInvoiceType.Return;
+        other.IsNfeReturn = true;
+        other.SapDocEntry = DocEntry;
+        other.SapDraftEntry = null;
+        s.Db.Context.PurchaseInvoices.Add(other);
+        await s.Db.SaveChangesAsync();
+        NewRequest(s);
+
+        await s.ConfirmAsync();
+
+        await AssertConfirmedWithAsync(s, DocEntry, DraftEntry);
+        Assert.Equal((1, 1), (s.Sap.CreateAttempts, s.Sap.ConvertedDrafts.Count));
+    }
+
     [Fact]
     public async Task F4_second_live_note_typed_by_hand_does_not_block_the_adoption_after_a_failed_save()
     {

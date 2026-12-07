@@ -6228,7 +6228,11 @@ namespace SiagroB1.Migrations.AppContext
 
                     b.HasIndex(new[] { "SapDocEntry" }, "IX_PURCHASE_INVOICES_SapDocEntry")
                         .IsUnique()
-                        .HasFilter("[SapDocEntry] IS NOT NULL AND [InvoiceStatus] <> 2");
+                        .HasFilter("[SapDocEntry] IS NOT NULL AND [InvoiceStatus] <> 2 AND [IsNfeReturn] = 0");
+
+                    b.HasIndex(new[] { "SapDocEntry" }, "IX_PURCHASE_INVOICES_SapDocEntry_Return")
+                        .IsUnique()
+                        .HasFilter("[SapDocEntry] IS NOT NULL AND [InvoiceStatus] <> 2 AND [IsNfeReturn] = 1");
 
                     b.ToTable("PURCHASE_INVOICES");
                 });

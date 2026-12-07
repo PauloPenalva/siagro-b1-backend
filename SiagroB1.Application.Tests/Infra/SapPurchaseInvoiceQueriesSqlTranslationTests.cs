@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Infra.Context;
@@ -123,6 +124,7 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
 
         Assert.Contains("[SapDocEntry] = @", sql);
         Assert.Contains("[Key] <> @", sql);
+        Assert.Contains("[IsNfeReturn]", sql);
     }
 
     [Fact]
@@ -277,6 +279,34 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("ORDER BY", sql);
     }
 
+    /// <summary>Fatia 5 (Task 10): o ramo C inclui a devolução de compra, com a tabela da nota (ORPC) calculada no SQL.</summary>
+    [Fact]
+    public void Sync_counter_note_candidates_with_purchase_returns_translate()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapPurchaseInvoiceSyncService.CounterNoteCandidatesQuery(db).ToQueryString();
+
+        Assert.Contains("[IsNfeReturn]", sql);
+        Assert.Contains("[InvoiceType]", sql);
+        Assert.Contains("CASE", sql);
+    }
+
+    /// <summary>Fatia 5 (Task 10): devoluções Pendentes sem nota com ciclo aberto de tipo PurchaseReturn.</summary>
+    [Fact]
+    public void Sync_pending_cycle_candidates_with_purchase_returns_translate()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapPurchaseInvoiceSyncService.CounterNotePendingCycleQuery(db, new DateTime(2026, 12, 1, 9, 0, 0))
+            .ToQueryString();
+
+        Assert.Contains("[IsNfeReturn]", sql);
+        Assert.Contains("CASE", sql);
+        Assert.Contains("[DocumentType]", sql);
+        Assert.Contains("NOT EXISTS", sql);
+    }
+
     /// <summary>Fatia 4 (Task 14): os "Cancelar NF-e" da contra-nota que a rodada continua.</summary>
     [Fact]
     public void Counter_note_open_cancellation_requests_translate()
@@ -291,6 +321,31 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[SapDocEntry] IS NOT NULL", sql);
         Assert.Contains("[InvoiceStatus] IN (", sql);
         Assert.Contains("[DocumentType] = ", sql);
+    }
+
+    /// <summary>Fatia 5 (Task 11): os "Cancelar NF-e" da devolução de compra que a rodada continua.</summary>
+    [Fact]
+    public void Purchase_return_open_cancellation_requests_translate()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapPurchaseInvoiceCancelService.OpenRequestsQuery(db, SapRequestDocumentType.PurchaseReturn).ToQueryString();
+
+        Assert.Contains("JOIN", sql);
+        Assert.Contains("[DocumentType] = ", sql);
+    }
+
+    /// <summary>Fatia 5 (Task 11): a devolução com nota no SAP também pega os arquivos fiscais pelo TaxPlus.</summary>
+    [Fact]
+    public void Fiscal_files_applies_to_counter_note_or_purchase_return_translates()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapPurchaseInvoiceFiscalFilesService.AppliesToQuery(db.PurchaseInvoices, Guid.NewGuid()).ToQueryString();
+
+        Assert.Contains("[SapDocEntry] IS NOT NULL", sql);
+        Assert.Contains("[ProducerInvoiceKey] IS NOT NULL", sql);
+        Assert.Contains("[IsNfeReturn]", sql);
     }
 
     /// <summary>BE-T1b: a faixa do último erro confere se o documento já aponta a nota da efetivação incerta.</summary>
@@ -334,5 +389,97 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[OWHT]", active);
         Assert.Contains("[OCRG]", groups);
         Assert.Contains("[OWHT]", codes);
+    }
+
+
+    /// <summary>GAC-1226 fatia 5: o último erro do Documento de Entrada lê os pedidos de mais de um tipo (IN) e ordena.</summary>
+    [Fact]
+    public void Last_error_request_query_over_several_types_translates()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapDocumentRequestLog.OfDocumentQuery(db, Guid.NewGuid(),
+            [SapRequestDocumentType.PurchaseInvoice, SapRequestDocumentType.PurchaseReturn]).Take(1).ToQueryString();
+
+        Assert.Contains("[SAP_DOCUMENT_REQUESTS]", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("[DocumentType]", sql);
+        Assert.Contains("@types", sql);
+        Assert.Contains("[DocumentKey] = ", sql);
+        Assert.Contains("ORDER BY", sql);
+    }
+
+    /// <summary>GAC-1226 fatia 5: cada leitura da nota de crédito de fornecedor e do saldo devolvido traduz para SQL Server.</summary>
+    [Fact]
+    public void Purchase_return_queries_translate_to_sql_server()
+    {
+        using var sap = SqlServer();
+
+        var one = SapPurchaseInvoiceReader.CreditNoteByDocEntryQuery(sap, 1687).ToQueryString();
+        var many = SapPurchaseInvoiceReader.CreditNotesByDocEntriesQuery(sap, [1, 2]).ToQueryString();
+        var amounts = SapPurchaseInvoiceReader.CreditNoteLineAmountsQuery(sap, 9).ToQueryString();
+        var lines = SapPurchaseInvoiceReader.CreditNoteLinesQuery(sap, 9).ToQueryString();
+        var taxes = SapPurchaseInvoiceReader.CreditNoteLineTaxesQuery(sap, 9).ToQueryString();
+        var withholding = SapPurchaseInvoiceReader.CreditNoteWithholdingQuery(sap, 9).ToQueryString();
+        var baseLines = SapPurchaseInvoiceReader.BaseLinesQuery(sap, 139151).ToQueryString();
+        var returned = SapPurchaseInvoiceReader.ReturnedInSapQuery(sap, 139151, [1, 2]).ToQueryString();
+
+        Assert.Contains("[ORPC]", one);
+        Assert.Contains("[DocEntry] = @", one);
+        Assert.Contains("[ORPC]", many);
+        Assert.Contains("[RPC1]", amounts);
+        Assert.Contains("[RPC1]", lines);
+        Assert.Contains("[CSTfPIS]", lines);
+        Assert.Contains("[CSTfCOFINS]", lines);
+        Assert.Contains("[RPC4]", taxes);
+        Assert.Contains("[OSTT]", taxes);
+        Assert.Contains("[RPC5]", withholding);
+        Assert.Contains("[WTAmnt]", withholding);
+        Assert.Contains("[PCH1]", baseLines);
+        Assert.Contains("[Usage]", baseLines);
+        Assert.Contains("[RPC1]", returned);
+        Assert.Contains("[ORPC]", returned);
+        Assert.Contains("[BaseType] = 18", returned);
+        Assert.Contains("[CANCELED] = 'N'", returned);
+        Assert.Contains("NOT", returned); // exclusão das devoluções do Siagro
+    }
+
+    /// <summary>GAC-1226 fatia 5: o esboço da devolução é procurado em ORPC pelo draftKey.</summary>
+    [Fact]
+    public void Credit_note_draft_key_lookup_translates()
+    {
+        using var sap = SqlServer();
+
+        var sql = SapInvoiceDraftKeyLookup.PurchaseCreditNotesByDraftKeyQuery(sap, 321).ToQueryString();
+
+        Assert.Contains("[ORPC]", sql);
+        Assert.Contains("[draftKey] = @", sql);
+    }
+
+    [Fact]
+    public void Purchase_return_origin_in_sap_query_translates()
+    {
+        using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+            .UseSqlServer("Server=model-inspection-only;Database=none").Options);
+
+        var sql = PurchaseInvoiceSapTracking.OriginInSapQuery(db.PurchaseInvoices, Guid.NewGuid()).ToQueryString();
+
+        Assert.Contains("[PURCHASE_INVOICES]", sql);
+        Assert.Contains("[Key] = @", sql);
+        Assert.Contains("[SapDocEntry] IS NOT NULL", sql);
+    }
+
+    /// <summary>Fatia 5 (Task 6): as ORPC das devoluções do Siagro (ficam fora do devolvido no SAP por fora).</summary>
+    [Fact]
+    public void Siagro_purchase_return_credit_notes_query_translates()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapPurchaseReturnBalance.SiagroCreditNotesQuery(db.PurchaseInvoices, Guid.NewGuid(), Guid.NewGuid())
+            .ToQueryString();
+
+        Assert.Contains("[PURCHASE_INVOICES]", sql);
+        Assert.Contains("[PurchaseInvoiceOriginKey] = @", sql);
+        Assert.Contains("[SapDocEntry] IS NOT NULL", sql);
+        Assert.Contains("[IsNfeReturn]", sql);
     }
 }

@@ -93,6 +93,7 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
 
         var candidates = (await SaleCandidatesQuery(context, cutoff).ToListAsync(ct))
             .Concat(await PurchaseCandidatesQuery(context, cutoff).ToListAsync(ct))
+            .Concat(await PurchaseCandidatesQuery(context, cutoff, SapRequestDocumentType.PurchaseReturn).ToListAsync(ct))
             .OrderBy(r => r.CreatedAt)
             .ToList();
 
@@ -155,8 +156,9 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
     /// <c>Succeeded</c> com a referência do ciclo e o tira daqui, como o <c>DeleteDraft</c> <c>Succeeded</c>. O "esboço
     /// atual" é conferido em <c>PurchaseInvoices</c>.
     /// </summary>
-    internal static IQueryable<SapDocumentRequest> PurchaseCandidatesQuery(AppDbContext db, DateTime cutoff) =>
-        SapDocumentRequestLog.OpenCycleCreatesQuery(db, SapRequestDocumentType.PurchaseInvoice)
+    internal static IQueryable<SapDocumentRequest> PurchaseCandidatesQuery(AppDbContext db, DateTime cutoff,
+        SapRequestDocumentType type = SapRequestDocumentType.PurchaseInvoice) =>
+        SapDocumentRequestLog.OpenCycleCreatesQuery(db, type)
             .Where(r => r.CreatedAt <= cutoff
                         && r.SapDocEntry == null
                         && (r.LastError == null || !r.LastError.StartsWith(ResolvedPrefix))
@@ -168,7 +170,7 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
 
     private async Task CleanAsync(SapDocumentRequest request, DateTime cutoff, CancellationToken ct)
     {
-        if (request.DocumentType != SapRequestDocumentType.PurchaseInvoice)
+        if (!IsPurchase(request.DocumentType))
         {
             await CleanUnlockedAsync(request, ct);
             return;
@@ -189,7 +191,8 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
 
         // A lista foi lida antes da trava: quem a segurava (Confirmar, Excluir) pode ter fechado o ciclo ou mudado o
         // pedido. Relido sob a trava; deixou de ser candidato → nada (e nada sobrescrito com o status lido antes).
-        var current = await PurchaseCandidatesQuery(context, cutoff).FirstOrDefaultAsync(r => r.Key == request.Key, ct);
+        var current = await PurchaseCandidatesQuery(context, cutoff, request.DocumentType)
+            .FirstOrDefaultAsync(r => r.Key == request.Key, ct);
         if (current is null)
             return;
 
@@ -216,6 +219,16 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
         }
     }
 
+    /// <summary>
+    /// Pedido do Documento de Entrada: a nota de entrada de terceiro, a contra-nota e a devolução de compra (GAC-1226
+    /// fatia 5) — documento em <c>PurchaseInvoices</c>, esboço em <c>oPurchase...</c>.
+    /// </summary>
+    private static bool IsPurchase(SapRequestDocumentType type) =>
+        type is SapRequestDocumentType.PurchaseInvoice or SapRequestDocumentType.PurchaseReturn;
+
+    private static bool IsPurchase(SapMarketingDocument kind) =>
+        kind is SapMarketingDocument.PurchaseInvoice or SapMarketingDocument.PurchaseCreditNote;
+
     private sealed record DocumentSnapshot(string? CardCode, int? SapDraftEntry, int? SapDocEntry, string? InvoiceNumber);
 
     /// <summary>
@@ -223,7 +236,7 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
     /// a saída e a devolução.
     /// </summary>
     private Task<DocumentSnapshot?> DocumentOfAsync(SapDocumentRequest request, CancellationToken ct) =>
-        request.DocumentType == SapRequestDocumentType.PurchaseInvoice
+        IsPurchase(request.DocumentType)
             ? context.PurchaseInvoices.AsNoTracking()
                 .Where(p => p.Key == request.DocumentKey)
                 .Select(p => new DocumentSnapshot(p.CardCode, p.SapDraftEntry, p.SapDocEntry, p.InvoiceNumber))
@@ -235,7 +248,7 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
 
     /// <summary>O esboço é o atual de algum documento do mesmo tipo do pedido.</summary>
     private Task<bool> IsCurrentDraftAsync(SapRequestDocumentType type, int draftEntry, CancellationToken ct) =>
-        type == SapRequestDocumentType.PurchaseInvoice
+        IsPurchase(type)
             ? context.PurchaseInvoices.AsNoTracking().AnyAsync(p => p.SapDraftEntry == draftEntry, ct)
             : context.SalesInvoices.AsNoTracking().AnyAsync(s => s.SapDraftEntry == draftEntry, ct);
 
@@ -264,7 +277,7 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
         var draft = kind == SapMarketingDocument.Invoice
             ? await serviceLayer.FindDraftByReferenceAsync(request.Reference, cardCode, ct)
             : await serviceLayer.FindDraftByReferenceAsync(request.Reference, cardCode, kind, ct);
-        if (draft is null && kind == SapMarketingDocument.PurchaseInvoice)
+        if (draft is null && IsPurchase(kind))
         {
             await NothingLeftOfPurchaseDraftAsync(request, kind, cardCode, ct);
             return;
@@ -295,7 +308,7 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
                 "Esboço órfão {DraftEntry} do pedido {RequestKey} (referência {Reference}) já virou a nota {DocEntry}/{DocNum} no SAP (draftKey): precisa de conferência.",
                 draft.DocEntry, request.Key, request.Reference, converted.DocEntry, converted.DocNum);
             // Nota de entrada: o esboço fica no pedido — é pelo draftKey dele que a sonda do Confirmar acha a nota.
-            var convertedDraft = kind == SapMarketingDocument.PurchaseInvoice ? draft.DocEntry : (int?)null;
+            var convertedDraft = IsPurchase(kind) ? draft.DocEntry : (int?)null;
             await requests.CloseAsync(request.Key, SapRequestStatus.Succeeded, convertedDraft, converted.DocEntry, error:
                 $"{ResolvedPrefix} o esboço {draft.DocEntry} virou a nota {converted.DocNum} (DocEntry {converted.DocEntry}) no SAP (draftKey); nada apagado. Precisa de conferência.");
             return;
@@ -411,7 +424,7 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
         {
             var status = e is SapResultUnknownException ? SapRequestStatus.Unknown : SapRequestStatus.Failed;
             // RR3: na nota de entrada só a recusa do SAP (DefaultException) vai como está; o resto vira texto de negócio.
-            var error = request.DocumentType == SapRequestDocumentType.PurchaseInvoice && e is not DefaultException
+            var error = IsPurchase(request.DocumentType) && e is not DefaultException
                 ? PurchaseDeleteFailedError
                 : $"Limpeza de esboços: {e.Message}";
             logger.LogWarning(e, "Limpeza: esboço {DraftEntry} (referência {Reference}) não apagado.", draftEntry, request.Reference);
@@ -419,7 +432,7 @@ public class SapDraftOrphanCleaner(AppDbContext context, ISapServiceLayerClient 
             throw;
         }
 
-        if (kind == SapMarketingDocument.PurchaseInvoice
+        if (IsPurchase(kind)
             && !await NoNoteAfterDeleteAsync(request, deletion, kind, cardCode, draftEntry, ct))
             return;
 

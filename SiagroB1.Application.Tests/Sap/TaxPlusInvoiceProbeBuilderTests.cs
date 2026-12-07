@@ -100,4 +100,54 @@ public class TaxPlusInvoiceProbeBuilderTests
 
         Assert.Contains("OPCH", sql);
     }
+
+    /// <summary>GAC-1226 fatia 5: a nota de crédito de fornecedor lê o ORPC, nunca o OPCH nem o OINV com o mesmo DocEntry.</summary>
+    [Fact]
+    public async Task Build_for_a_purchase_credit_note_reads_orpc_and_never_the_opch_or_oinv_with_the_same_doc_entry()
+    {
+        var (builder, sap, app) = Create();
+        sap.SapInvoices.Add(new SapInvoice { DocEntry = 1687, CardCode = "OUTRO", Serial = 1, BPLId = 7 });
+        sap.SapPurchaseInvoices.Add(new SapPurchaseInvoice { DocEntry = 1687, CardCode = "OUTRO2", Serial = 2, BPLId = 7 });
+        sap.SapPurchaseCreditNotes.Add(new SapPurchaseCreditNote { DocEntry = 1687, CardCode = "F000123", Serial = 500, BPLId = 7 });
+        await sap.SaveChangesAsync();
+        app.Branchs.Add(new Branch { Code = "7", BranchName = "Pilar", TaxId = "11735975000265" });
+        await app.SaveChangesAsync();
+
+        var result = await builder.BuildAsync([new SapInvoiceRef(1687, 7)], SapMarketingDocument.PurchaseCreditNote);
+
+        Assert.Equal(new TaxPlusInvoiceProbe(1687, 7, "F000123", "500", null, "11735975000265",
+            SapMarketingDocument.PurchaseCreditNote), Assert.Single(result).Value);
+    }
+
+    [Fact]
+    public void Purchase_credit_note_probe_query_translates_against_orpc()
+    {
+        using var sap = new SapErpDbContext(new DbContextOptionsBuilder<SapErpDbContext>()
+            .UseSqlServer("Server=localhost;Database=x;User Id=x;Password=x;TrustServerCertificate=True;").Options);
+
+        var sql = TaxPlusInvoiceProbeBuilder
+            .BuildRowsQuery(sap, SapMarketingDocument.PurchaseCreditNote, [1687]).ToQueryString();
+
+        Assert.Contains("ORPC", sql);
+    }
+
+    [Fact]
+    public void Probe_query_for_an_unknown_document_kind_throws_instead_of_reading_the_oinv()
+    {
+        using var sap = new SapErpDbContext(new DbContextOptionsBuilder<SapErpDbContext>()
+            .UseSqlServer("Server=localhost;Database=x;User Id=x;Password=x;TrustServerCertificate=True;").Options);
+
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            TaxPlusInvoiceProbeBuilder.BuildRowsQuery(sap, (SapMarketingDocument)999, [1]));
+    }
+
+    [Fact]
+    public void Probe_query_for_invoice_and_credit_memo_still_read_oinv_and_orin()
+    {
+        using var sap = new SapErpDbContext(new DbContextOptionsBuilder<SapErpDbContext>()
+            .UseSqlServer("Server=localhost;Database=x;User Id=x;Password=x;TrustServerCertificate=True;").Options);
+
+        Assert.Contains("OINV", TaxPlusInvoiceProbeBuilder.BuildRowsQuery(sap, SapMarketingDocument.Invoice, [1]).ToQueryString());
+        Assert.Contains("ORIN", TaxPlusInvoiceProbeBuilder.BuildRowsQuery(sap, SapMarketingDocument.CreditMemo, [1]).ToQueryString());
+    }
 }

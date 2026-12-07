@@ -8,17 +8,23 @@ using SiagroB1.Infra;
 namespace SiagroB1.Application.Services.SAP;
 
 /// <summary>
-/// Alvo da contra-nota do produtor na máquina do cancelamento pelo TaxPlus (GAC-1226 fatia 4): nota de entrada (OPCH),
-/// <c>PurchaseInvoices(n)/Cancel</c>, lote de tipo 18, pedidos do tipo <see cref="SapRequestDocumentType.PurchaseInvoice"/>.
+/// Alvo do Documento de Entrada emitido pelo SAP na máquina do cancelamento pelo TaxPlus: a contra-nota do produtor
+/// (GAC-1226 fatia 4: OPCH, <c>PurchaseInvoices(n)/Cancel</c>, lote 18, pedidos <see cref="SapRequestDocumentType.PurchaseInvoice"/>)
+/// e a devolução de compra (fatia 5: ORPC, <c>PurchaseCreditNotes(n)/Cancel</c>, lote 19, pedidos
+/// <see cref="SapRequestDocumentType.PurchaseReturn"/>).
 /// </summary>
 internal sealed class PurchaseInvoiceSapNfeCancellationTarget(IUnitOfWork db, PurchaseInvoicesCancelService cancel,
     TimeProvider clock) : ISapNfeCancellationTarget<PurchaseInvoice>
 {
     public string NotFoundMessage => "Documento de entrada não encontrado.";
 
-    public SapMarketingDocument KindOf(PurchaseInvoice document) => SapMarketingDocument.PurchaseInvoice;
+    public SapMarketingDocument KindOf(PurchaseInvoice document) => PurchaseInvoiceSapTracking.IsPurchaseReturnKind(document)
+        ? SapMarketingDocument.PurchaseCreditNote
+        : SapMarketingDocument.PurchaseInvoice;
 
-    public SapRequestDocumentType TypeOf(PurchaseInvoice document) => SapRequestDocumentType.PurchaseInvoice;
+    public SapRequestDocumentType TypeOf(PurchaseInvoice document) => PurchaseInvoiceSapTracking.IsPurchaseReturnKind(document)
+        ? SapRequestDocumentType.PurchaseReturn
+        : SapRequestDocumentType.PurchaseInvoice;
 
     public Task<PurchaseInvoice?> FindAsync(Guid key, CancellationToken ct) =>
         db.Context.PurchaseInvoices.FirstOrDefaultAsync(x => x.Key == key, ct);

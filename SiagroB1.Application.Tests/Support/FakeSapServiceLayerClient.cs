@@ -44,6 +44,40 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
     /// <summary>Notas de entrada canceladas.</summary>
     public List<int> CancelledPurchaseInvoices { get; } = [];
 
+    /// <summary>Devoluções de compra (ORPC) canceladas por <see cref="CancelDocumentAsync"/> (GAC-1226 fatia 5).</summary>
+    public List<int> CancelledPurchaseCreditNotes { get; } = [];
+
+    /// <summary>Esboço de devolução de compra aberto achado pela referência (nulo = nenhum).</summary>
+    public SapDocumentResult? PurchaseCreditNoteDraftByReference { get; set; }
+
+    /// <summary>Devolução de compra (ORPC) achada pela referência (nulo = nenhuma).</summary>
+    public SapDocumentResult? PurchaseCreditNoteByReference { get; set; }
+
+    /// <summary>Referências procuradas como esboço de devolução de compra.</summary>
+    public List<string> PurchaseCreditNoteDraftLookups { get; } = [];
+
+    /// <summary>Devolução de compra que passa a ser achada depois de efetivar um esboço CRIADO como nota de crédito de entrada.</summary>
+    public SapDocumentResult? PurchaseCreditNoteAfterConvert { get; set; }
+
+    public Exception? FailFindPurchaseCreditNoteWith { get; set; }
+    public Exception? FailFindPurchaseCreditNoteDraftWith { get; set; }
+    public Exception? FailCancelPurchaseCreditNoteWith { get; set; }
+
+    /// <summary>Cancelamento de devolução de compra que o SAP FAZ mas cuja resposta se perde.</summary>
+    public Exception? CancelPurchaseCreditNoteThenFailWith { get; set; }
+
+    /// <summary>Buscas de devolução de compra pela referência, inclusive as que falharam.</summary>
+    public int PurchaseCreditNoteLookups { get; private set; }
+
+    /// <summary>Como <see cref="PurchaseInvoiceCancelState"/>, para a ORPC.</summary>
+    public Func<int, (bool Exists, string? Canceled)>? PurchaseCreditNoteCancelState { get; set; }
+
+    /// <summary>Esboços criados como nota de crédito de entrada (devolução de compra), em ordem.</summary>
+    public IEnumerable<SapDraftRequest> CreatedPurchaseCreditNoteDrafts =>
+        CreatedDrafts.Where(d => SapMarketingDocumentInfo.FromDocObjectCode(d.DocObjectCode) == SapMarketingDocument.PurchaseCreditNote);
+
+    private readonly HashSet<int> _purchaseCreditNoteDraftEntries = [];
+
     /// <summary>Nota de entrada achada pela referência (<see cref="FindDocumentByReferenceAsync"/>).</summary>
     public SapDocumentResult? PurchaseInvoiceByReference { get; set; }
 
@@ -255,6 +289,9 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
                 _purchaseInvoiceDraftEntries.Add(created.DocEntry);
                 _purchaseDraftComments[created.DocEntry] = draft.Comments;
                 break;
+            case SapMarketingDocument.PurchaseCreditNote:
+                _purchaseCreditNoteDraftEntries.Add(created.DocEntry);
+                break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(draft), kind, null);
         }
@@ -295,7 +332,12 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
         if (DraftByReference?.DocEntry == draftEntry) DraftByReference = null;
         if (CreditMemoDraftByReference?.DocEntry == draftEntry) CreditMemoDraftByReference = null;
         if (PurchaseInvoiceDraftByReference?.DocEntry == draftEntry) PurchaseInvoiceDraftByReference = null;
-        if (_creditMemoDraftEntries.Contains(draftEntry))
+        if (PurchaseCreditNoteDraftByReference?.DocEntry == draftEntry) PurchaseCreditNoteDraftByReference = null;
+        if (_purchaseCreditNoteDraftEntries.Contains(draftEntry))
+        {
+            if (PurchaseCreditNoteAfterConvert is not null) PurchaseCreditNoteByReference = PurchaseCreditNoteAfterConvert;
+        }
+        else if (_creditMemoDraftEntries.Contains(draftEntry))
         {
             if (CreditMemoAfterConvert is not null) CreditMemoByReference = CreditMemoAfterConvert;
         }
@@ -359,6 +401,21 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
                 AfterCancelPurchaseInvoice?.Invoke(docEntry);
                 if (CancelPurchaseInvoiceThenFailWith is not null) throw CancelPurchaseInvoiceThenFailWith;
                 return Task.CompletedTask;
+            case SapMarketingDocument.PurchaseCreditNote:
+                if (FailCancelPurchaseCreditNoteWith is not null) throw FailCancelPurchaseCreditNoteWith;
+                if (PurchaseCreditNoteCancelState?.Invoke(docEntry) is { } creditState)
+                {
+                    if (!creditState.Exists || creditState.Canceled == "C")
+                        throw new SiagroB1.Domain.Exceptions.DefaultException(
+                            $"O documento {docEntry} não pode ser cancelado (não é uma devolução de compra viva).");
+                    if (creditState.Canceled == "Y")
+                        return Task.CompletedTask;
+                }
+                if (CancelledPurchaseCreditNotes.Contains(docEntry))
+                    return Task.CompletedTask;
+                CancelledPurchaseCreditNotes.Add(docEntry);
+                if (CancelPurchaseCreditNoteThenFailWith is not null) throw CancelPurchaseCreditNoteThenFailWith;
+                return Task.CompletedTask;
             default:
                 throw new ArgumentOutOfRangeException(nameof(document), document, null);
         }
@@ -375,6 +432,7 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
             SapMarketingDocument.PurchaseInvoice => FailFindPurchaseInvoiceDraftWith is not null
                 ? throw FailFindPurchaseInvoiceDraftWith
                 : Task.FromResult(ByPurchaseInvoiceReference(reference, PurchaseInvoiceDraftByReference)),
+            SapMarketingDocument.PurchaseCreditNote => FindPurchaseCreditNoteDraft(reference),
             _ => throw new ArgumentOutOfRangeException(nameof(document), document, null),
         };
 
@@ -393,9 +451,21 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
                 return FailFindPurchaseInvoiceWith is not null
                     ? throw FailFindPurchaseInvoiceWith
                     : Task.FromResult(ByPurchaseInvoiceReference(reference, PurchaseInvoiceByReference));
+            case SapMarketingDocument.PurchaseCreditNote:
+                PurchaseCreditNoteLookups++;
+                return FailFindPurchaseCreditNoteWith is not null
+                    ? throw FailFindPurchaseCreditNoteWith
+                    : Task.FromResult(PurchaseCreditNoteByReference);
             default:
                 throw new ArgumentOutOfRangeException(nameof(document), document, null);
         }
+    }
+
+    private Task<SapDocumentResult?> FindPurchaseCreditNoteDraft(string reference)
+    {
+        PurchaseCreditNoteDraftLookups.Add(reference);
+        if (FailFindPurchaseCreditNoteDraftWith is not null) throw FailFindPurchaseCreditNoteDraftWith;
+        return Task.FromResult(PurchaseCreditNoteDraftByReference);
     }
 
     public Task<SapDocumentResult?> FindDraftByReferenceAsync(string reference, string? cardCode, CancellationToken ct = default) =>
@@ -418,6 +488,7 @@ public class FakeSapServiceLayerClient : ISapServiceLayerClient
         return Task.FromResult(_createdEntries.Contains(draftEntry) || DraftByReference?.DocEntry == draftEntry
             || CreditMemoDraftByReference?.DocEntry == draftEntry
             || PurchaseInvoiceDraftByReference?.DocEntry == draftEntry
+            || PurchaseCreditNoteDraftByReference?.DocEntry == draftEntry
             ? SapDraftState.Open
             : SapDraftState.NotFound);
     }

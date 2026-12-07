@@ -36,7 +36,9 @@ namespace SiagroB1.Application.Services.SAP;
 /// o <see cref="SapCounterNoteStatusApplier"/> acompanha a NF-e (autorizada → confirma; rejeitada; cancelada). Pendente sem
 /// nota e com ciclo aberto (emissão incerta, só com a Service Layer disponível): sob a mesma trava, a nota viva da
 /// tentativa anterior é adotada (<see cref="SapCounterNoteIssueService.AdoptPreviousAsync"/>) e a NF-e lida em seguida. Os
-/// ramos A e B nunca a veem (as consultas deles filtram Terceiro).</item>
+/// ramos A e B nunca a veem (as consultas deles filtram Terceiro). A devolução de compra emitida no SAP (fatia 5, spec
+/// §6.5) segue o mesmo ramo, com a nota em ORPC (lida em lote na tabela dela) e a adoção por
+/// <see cref="SapPurchaseReturnIssueService.AdoptPreviousAsync"/>.</item>
 /// </list>
 /// Documento sem <c>SapDocEntry</c> e sem ciclo aberto (inclusive o confirmado antes de a filial ser ligada) nunca é lido.
 /// <para>
@@ -66,6 +68,9 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
     /// <summary>A nota do documento não está em OPCH. {0} = número da nota no SAP.</summary>
     public const string NoteNotFoundMessage = "A nota de entrada {0} não foi localizada no SAP: confira no SAP.";
 
+    /// <summary>A nota de crédito (ORPC) da devolução não foi achada no SAP. {0} = número da nota no SAP.</summary>
+    public const string ReturnNotFoundMessage = "A devolução {0} não foi localizada no SAP: confira no SAP.";
+
     /// <summary>Pendente com nota viva de uma tentativa anterior e a confirmação recusada. {0} = número da nota, {1} = o motivo.</summary>
     public const string LiveNoteNotConfirmedMessage =
         "Há uma nota de entrada lançada no SAP para este documento (nota {0}), mas a confirmação não foi concluída: {1} Confirme o documento ou cancele a nota no SAP.";
@@ -80,6 +85,10 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
     /// </summary>
     public const string CounterNoteNotAdoptedMessage =
         "Há uma contra-nota de uma tentativa anterior no SAP (nota de entrada {0}) que não foi adotada: {1}";
+
+    /// <summary>A mesma recusa para a devolução de compra (fatia 5). {0} = número da nota de crédito no SAP, {1} = a recusa.</summary>
+    public const string PurchaseReturnNotAdoptedMessage =
+        "Há uma devolução de uma tentativa anterior no SAP (nota de crédito {0}) que não foi adotada: {1}";
 
     public const string NotPostedBySiagroMessage =
         "Este documento não foi lançado pelo Siagro no SAP: não há situação a atualizar.";
@@ -121,48 +130,59 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
     /// teste de tradução.
     /// </summary>
     internal static IQueryable<Guid> PendingCandidatesQuery(AppDbContext db, DateTime cutoff) =>
-        PendingCycleQuery(db, cutoff, p => p.IssuerType == DocumentIssuerType.ThirdParty);
+        PendingCycleQuery(db, cutoff,
+            p => p.IssuerType == DocumentIssuerType.ThirdParty && p.InvoiceType == PurchaseInvoiceType.Normal);
 
     /// <summary>
     /// A mesma regra de <see cref="PendingCandidatesQuery"/> para a contra-nota do produtor (fatia 4, P6): Próprio com
     /// <c>ProducerInvoiceKey</c>, Pendente, sem nota no SAP e com ciclo aberto já assentado — a emissão que ficou incerta.
+    /// Também a devolução de compra emitida no SAP (fatia 5), com o ciclo de tipo <see cref="SapRequestDocumentType.PurchaseReturn"/>.
     /// Estática para o teste de tradução.
     /// </summary>
     internal static IQueryable<Guid> CounterNotePendingCycleQuery(AppDbContext db, DateTime cutoff) =>
-        PendingCycleQuery(db, cutoff, p => p.IssuerType == DocumentIssuerType.Own && p.ProducerInvoiceKey != null);
+        PendingCycleQuery(db, cutoff, p => p.IssuerType == DocumentIssuerType.Own
+                                           && ((p.InvoiceType == PurchaseInvoiceType.Normal && p.ProducerInvoiceKey != null)
+                                               || (p.InvoiceType == PurchaseInvoiceType.Return && p.IsNfeReturn)));
 
     private static IQueryable<Guid> PendingCycleQuery(AppDbContext db, DateTime cutoff,
         Expression<Func<PurchaseInvoice, bool>> kind) =>
         db.PurchaseInvoices.AsNoTracking()
             .Where(kind)
             .Where(p => p.InvoiceStatus == InvoiceStatus.Pending && p.SapDocEntry == null
-                        && p.InvoiceType == PurchaseInvoiceType.Normal
                         && p.TaxDocumentKind == TaxDocumentKind.Nfe
-                        && db.SapDocumentRequests.Any(r => r.DocumentType == RequestType && r.DocumentKey == p.Key
+                        // O ciclo da devolução é registrado com o tipo dela; o dos demais, como nota de entrada.
+                        && db.SapDocumentRequests.Any(r => r.DocumentType == (p.InvoiceType == PurchaseInvoiceType.Return
+                                ? SapRequestDocumentType.PurchaseReturn : RequestType)
+                            && r.DocumentKey == p.Key
                             && (r.Operation == SapRequestOperation.CreateDraft || r.Operation == SapRequestOperation.ConvertDraft)
                             && r.Status != SapRequestStatus.Failed
                             && (r.Status != SapRequestStatus.Succeeded || r.SapDocEntry != null)
                             && (r.UpdatedAt ?? r.CreatedAt) <= cutoff
-                            && !db.SapDocumentRequests.Any(c => c.DocumentType == RequestType && c.DocumentKey == p.Key
+                            && !db.SapDocumentRequests.Any(c => c.DocumentType == r.DocumentType && c.DocumentKey == p.Key
                                 && c.Reference == r.Reference && c.Status == SapRequestStatus.Succeeded
                                 && (c.Operation == SapRequestOperation.DeleteDraft
                                     || c.Operation == SapRequestOperation.CancelInvoice))))
             .OrderBy(p => p.Key)
             .Select(p => p.Key);
 
-    /// <summary>Contra-nota com nota no SAP, como o ramo C a lê antes de decidir se pede a trava.</summary>
+    /// <summary>Contra-nota (ou devolução) com nota no SAP, como o ramo C a lê antes de decidir se pede a trava.</summary>
+    /// <param name="Kind">Tabela da nota no SAP: OPCH (contra-nota) ou ORPC (devolução).</param>
     internal sealed record CounterNoteRow(Guid Key, int DocEntry, InvoiceStatus Status, NfeStatus NfeStatus,
-        bool HasConfirmationError, DateTime? NfeAuthorizedAt, string? CardCode, string? SapPendingReason);
+        bool HasConfirmationError, DateTime? NfeAuthorizedAt, string? CardCode, string? SapPendingReason,
+        SapMarketingDocument Kind);
 
     /// <summary>
     /// Contra-notas do produtor (GAC-1226 fatia 4, <see cref="PurchaseInvoiceSapTracking.IsCounterNoteKind"/>) com nota no
     /// SAP, Pendentes ou Confirmadas, com a NF-e em processamento, rejeitada, denegada (a OPCH cancelada pelo Fiscal a
-    /// devolve a Pendente) ou autorizada (acompanhada até ser cancelada). Estática para o teste de tradução.
+    /// devolve a Pendente) ou autorizada (acompanhada até ser cancelada). Também a devolução de compra emitida no SAP
+    /// (fatia 5, <see cref="PurchaseInvoiceSapTracking.IsPurchaseReturnKind"/>), com a nota em ORPC. Estática para o teste de
+    /// tradução.
     /// </summary>
     internal static IQueryable<CounterNoteRow> CounterNoteCandidatesQuery(AppDbContext db) =>
         db.PurchaseInvoices.AsNoTracking()
-            .Where(p => p.IssuerType == DocumentIssuerType.Own && p.InvoiceType == PurchaseInvoiceType.Normal
-                        && p.TaxDocumentKind == TaxDocumentKind.Nfe && p.ProducerInvoiceKey != null
+            .Where(p => p.IssuerType == DocumentIssuerType.Own && p.TaxDocumentKind == TaxDocumentKind.Nfe
+                        && ((p.InvoiceType == PurchaseInvoiceType.Normal && p.ProducerInvoiceKey != null)
+                            || (p.InvoiceType == PurchaseInvoiceType.Return && p.IsNfeReturn))
                         && p.SapDocEntry != null
                         && (p.InvoiceStatus == InvoiceStatus.Pending || p.InvoiceStatus == InvoiceStatus.Confirmed)
                         && (p.NfeStatus == NfeStatus.Processing || p.NfeStatus == NfeStatus.Rejected
@@ -170,7 +190,10 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             .OrderBy(p => p.SapDocEntry)
             .Select(p => new CounterNoteRow(p.Key, p.SapDocEntry!.Value, p.InvoiceStatus, p.NfeStatus,
                 p.NfeConfirmationError != null && p.NfeConfirmationError != "", p.NfeAuthorizedAt, p.CardCode,
-                p.SapPendingReason));
+                p.SapPendingReason,
+                p.InvoiceType == PurchaseInvoiceType.Return
+                    ? SapMarketingDocument.PurchaseCreditNote
+                    : SapMarketingDocument.PurchaseInvoice));
 
     /// <summary>
     /// A contra-nota precisa da trava e do <see cref="SapCounterNoteStatusApplier"/> nesta rodada? Lida a OPCH em lote antes:
@@ -461,8 +484,9 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
         note is { Canceled: null or "N" or "Y" }
         && string.Equals(note.CardCode?.Trim(), cardCode?.Trim(), StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>O aviso <see cref="NoteNotFoundMessage"/> (qualquer número): sai quando a nota volta a ser achada.</summary>
-    internal static bool IsNoteNotFoundWarning(string? reason) => MatchesTemplate(reason, NoteNotFoundMessage);
+    /// <summary>O aviso <see cref="NoteNotFoundMessage"/> ou <see cref="ReturnNotFoundMessage"/> (qualquer número): sai quando a nota volta a ser achada.</summary>
+    internal static bool IsNoteNotFoundWarning(string? reason) =>
+        MatchesTemplate(reason, NoteNotFoundMessage) || MatchesTemplate(reason, ReturnNotFoundMessage);
 
     private Task<string?> OpenCycleReferenceAsync(Guid key) => OpenCycleReferenceAsync(requests, key, logger);
 
@@ -470,14 +494,15 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
     /// Referência do ciclo aberto do documento (nulo: nenhum, ou o registro não pôde ser lido — só log). Também a contra-nota
     /// cancelada no SAP (<see cref="SapCounterNoteStatusApplier"/>).
     /// </summary>
-    internal static async Task<string?> OpenCycleReferenceAsync(SapDocumentRequestLog? requests, Guid key, ILogger logger)
+    internal static async Task<string?> OpenCycleReferenceAsync(SapDocumentRequestLog? requests, Guid key, ILogger logger,
+        SapRequestDocumentType documentType = RequestType)
     {
         if (requests is null)
             return null;
 
         try
         {
-            return (await requests.LastOpenCreateAsync(key, RequestType))?.Reference;
+            return (await requests.LastOpenCreateAsync(key, documentType))?.Reference;
         }
         catch (Exception e)
         {
@@ -507,7 +532,7 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
 
     /// <inheritdoc cref="CloseCycleAsync(Guid, int, string?)"/>
     internal static async Task CloseCycleAsync(SapDocumentRequestLog? requests, Guid key, int docEntry, string? reference,
-        ILogger logger)
+        ILogger logger, SapRequestDocumentType documentType = RequestType)
     {
         if (requests is null || reference is null)
             return;
@@ -515,7 +540,7 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
         try
         {
             var requestKey = await requests.OpenAsync(key, SapRequestOperation.CancelInvoice, reference,
-                SapInvoiceSyncService.SyncUser, RequestType);
+                SapInvoiceSyncService.SyncUser, documentType);
             await requests.CloseAsync(requestKey, SapRequestStatus.Succeeded, docEntry: docEntry, error: CancelledOutsideNote);
         }
         catch (Exception e)
@@ -532,22 +557,24 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
         if (rows.Count == 0)
             return;
 
-        // OPCH em lote (o leitor divide em blocos) ANTES de qualquer trava: só quem tem o que fazer pede a trava e é relido.
-        Dictionary<int, SapPurchaseInvoiceRef> notes;
+        // OPCH/ORPC em lote, uma leitura por tabela (o leitor divide em blocos), ANTES de qualquer trava: só quem tem o que
+        // fazer pede a trava e é relido. A chave leva a tabela: o mesmo DocEntry em OPCH e ORPC são notas diferentes.
+        var notes = new Dictionary<(SapMarketingDocument, int), SapPurchaseInvoiceRef>();
         try
         {
-            notes = (await reader.FindByDocEntriesAsync(rows.Select(r => r.DocEntry).ToList(), ct))
-                .ToDictionary(n => n.DocEntry);
+            foreach (var group in rows.GroupBy(r => r.Kind))
+                foreach (var found in await FindByDocEntriesAsync(group.Key, group.Select(r => r.DocEntry).ToList(), ct))
+                    notes[(group.Key, found.DocEntry)] = found;
         }
         catch (Exception e) when (e is DbException or TimeoutException)
         {
-            logger.LogWarning(e, "Notas de entrada do SAP não lidas: {Count} contra-nota(s) ficam para a próxima rodada.",
+            logger.LogWarning(e, "Notas do SAP não lidas: {Count} contra-nota(s) ou devolução(ões) ficam para a próxima rodada.",
                 rows.Count);
             return;
         }
 
         var now = clock.GetLocalNow().DateTime;
-        var keys = rows.Where(r => CounterNoteNeedsAction(r, notes.GetValueOrDefault(r.DocEntry), now))
+        var keys = rows.Where(r => CounterNoteNeedsAction(r, notes.GetValueOrDefault((r.Kind, r.DocEntry)), now))
             .Select(r => r.Key).ToList();
         for (var i = 0; i < keys.Count; i++)
         {
@@ -559,15 +586,25 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             }
             catch (Exception e) when (IsSapUnavailable(e))
             {
-                logger.LogWarning(e, "SAP indisponível: {Count} contra-nota(s) ficam para a próxima rodada.", keys.Count - i);
+                logger.LogWarning(e, "SAP indisponível: {Count} contra-nota(s) ou devolução(ões) ficam para a próxima rodada.", keys.Count - i);
                 break;
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
-                logger.LogError(e, "Falha ao sincronizar a contra-nota {Key}.", keys[i]);
+                logger.LogError(e, "Falha ao sincronizar o documento próprio (contra-nota ou devolução) {Key}.", keys[i]);
             }
         }
     }
+
+    /// <summary>
+    /// Leitura em lote na tabela do tipo. A nota de entrada segue pela sobrecarga sem tipo (o caminho da fatia 4, que os
+    /// leitores de teste e de produção sobrescrevem); a nota de crédito, pela sobrecarga com o tipo (ORPC).
+    /// </summary>
+    private Task<IReadOnlyList<SapPurchaseInvoiceRef>> FindByDocEntriesAsync(SapMarketingDocument kind,
+        IReadOnlyCollection<int> docEntries, CancellationToken ct) =>
+        kind == SapMarketingDocument.PurchaseInvoice
+            ? reader.FindByDocEntriesAsync(docEntries, ct)
+            : reader.FindByDocEntriesAsync(kind, docEntries, ct);
 
     /// <summary>
     /// Uma contra-nota: escopo próprio, a trava <c>nfe:{Key}</c> uma vez pela porta do escopo e, sob ela, o
@@ -595,7 +632,7 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             return;
         if (serviceLayerOptions?.WriteBlockReason is { } blocked)
         {
-            logger.LogDebug("Contra-notas de emissão incerta ficam para depois: {Reason}", blocked);
+            logger.LogDebug("Contra-notas e devoluções de emissão incerta ficam para depois: {Reason}", blocked);
             return;
         }
 
@@ -610,7 +647,7 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             }
             catch (Exception e) when (IsSapUnavailable(e))
             {
-                logger.LogWarning(e, "SAP indisponível: {Count} contra-nota(s) de emissão incerta ficam para a próxima rodada.",
+                logger.LogWarning(e, "SAP indisponível: {Count} contra-nota(s) ou devolução(ões) de emissão incerta ficam para a próxima rodada.",
                     keys.Count - i);
                 break;
             }
@@ -618,12 +655,12 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             {
                 // A recusa de negócio da adoção já virou aviso no documento (AdoptCounterNoteAsync). Aqui o resto: leitura do
                 // SAP que falhou, nota do produtor fora do lugar. Fica para a próxima rodada.
-                logger.LogWarning("Contra-nota {Key} de emissão incerta não adotada: {Reason} Fica para a próxima rodada.",
+                logger.LogWarning("Documento próprio (contra-nota ou devolução) {Key} de emissão incerta não adotado: {Reason} Fica para a próxima rodada.",
                     keys[i], e.Message);
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
-                logger.LogError(e, "Falha ao procurar a contra-nota da tentativa anterior do documento {Key}.", keys[i]);
+                logger.LogError(e, "Falha ao procurar a nota da tentativa anterior do documento próprio (contra-nota ou devolução) {Key}.", keys[i]);
             }
         }
     }
@@ -641,11 +678,16 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             if (note is null)
                 return; // excluída no meio da rodada
 
-            // O ciclo já registra a adoção no log (AdoptionRequestAsync): aqui não se repete.
+            // O ciclo já registra a adoção no log (AdoptionRequestAsync): aqui não se repete. A devolução (fatia 5) adota a
+            // nota de crédito (ORPC) pelo serviço dela; a contra-nota, a nota de entrada.
             try
             {
-                if (!await sp.GetRequiredService<SapCounterNoteIssueService>()
-                        .AdoptPreviousAsync(note, SapInvoiceSyncService.SyncUser))
+                var adopted = PurchaseInvoiceSapTracking.IsPurchaseReturnKind(note)
+                    ? await sp.GetRequiredService<SapPurchaseReturnIssueService>()
+                        .AdoptPreviousAsync(note, SapInvoiceSyncService.SyncUser)
+                    : await sp.GetRequiredService<SapCounterNoteIssueService>()
+                        .AdoptPreviousAsync(note, SapInvoiceSyncService.SyncUser);
+                if (!adopted)
                     return;
             }
             catch (SapCounterNoteIssueService.AdoptionRefusedException e)
@@ -673,14 +715,17 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
         if (invoice is not { InvoiceStatus: InvoiceStatus.Pending, SapDocEntry: null })
             return;
 
-        var text = Cut(string.Format(CounterNoteNotAdoptedMessage, refusal.DocNum, refusal.Message));
+        var purchaseReturn = PurchaseInvoiceSapTracking.IsPurchaseReturnKind(invoice);
+        var template = purchaseReturn ? PurchaseReturnNotAdoptedMessage : CounterNoteNotAdoptedMessage;
+        var noun = purchaseReturn ? "Devolução" : "Contra-nota";
+        var text = Cut(string.Format(template, refusal.DocNum, refusal.Message));
         if (invoice.SapPendingReason == text)
         {
-            logger.LogDebug("Contra-nota {Key}: aviso mantido — {Reason}", key, text);
+            logger.LogDebug("{Document} {Key}: aviso mantido — {Reason}", noun, key, text);
             return;
         }
 
-        logger.LogWarning("Contra-nota {Key} de emissão incerta não adotada: {Reason}", key, text);
+        logger.LogWarning("{Document} {Key} de emissão incerta não adotada: {Reason}", noun, key, text);
         PurchaseInvoiceSapTracking.ClearPending(invoice);
         PurchaseInvoiceSapTracking.SetPending(invoice, text, clock.GetLocalNow().DateTime);
         await db.SaveChangesAsync(ct);
@@ -892,7 +937,7 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
         var document = await LoadStatusAsync(purchaseInvoiceKey, ct);
         if (!document.Tracked)
             throw new DefaultException(NotPostedBySiagroMessage);
-        if (document.SapDocEntry is null && !await HasOpenCycleAsync(purchaseInvoiceKey))
+        if (document.SapDocEntry is null && !await HasOpenCycleAsync(purchaseInvoiceKey, document.RequestType))
         {
             // RR9: Pendente com aviso e sem ciclo aberto (a nota foi cancelada no SAP e a sincronização devolveu o documento):
             // já foi ao SAP — responde a situação atual, sem mexer em nada. A recusa fica para quem nunca teve nada no SAP.
@@ -920,7 +965,7 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
 
             if (document.CounterNote)
             {
-                // Fatia 4: a contra-nota segue o ramo C (o ramo A da fatia 3 nunca a estorna). Com nota no SAP, o retorno
+                // Fatia 4 (e a devolução da fatia 5): a contra-nota segue o ramo C (o ramo A da fatia 3 nunca a estorna). Com nota no SAP, o retorno
                 // da NF-e; Pendente sem nota e com ciclo aberto, a adoção da tentativa anterior (sem o tempo mínimo da
                 // rodada; recusa da adoção sobe ao usuário).
                 try
@@ -929,7 +974,7 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
                     // sozinha; ocupada, recusa com a mensagem de documento em uso). Ainda aberto, o retorno abaixo não mexe.
                     if (document.SapDocEntry is not null && requests is not null
                         && await SapPurchaseInvoiceCancelService.HasOpenRequestAsync(requests, purchaseInvoiceKey,
-                            document.Status))
+                            document.Status, document.RequestType))
                         await ContinueSiagroCancellationAsync(purchaseInvoiceKey, ct);
 
                     if (document.SapDocEntry is not null)
@@ -939,7 +984,9 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
                 }
                 catch (Exception e) when (IsSapUnavailable(e))
                 {
-                    logger.LogWarning(e, "Atualizar situação da contra-nota {Key}: SAP indisponível.", purchaseInvoiceKey);
+                    logger.LogWarning(e, "Atualizar situação da {Document} {Key}: SAP indisponível.",
+                        document.RequestType == SapRequestDocumentType.PurchaseReturn ? "devolução" : "contra-nota",
+                        purchaseInvoiceKey);
                     throw new DefaultException(SapInvoiceSyncService.SapUnavailableMessage);
                 }
             }
@@ -996,22 +1043,26 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             sp.GetService<SapPurchaseInvoiceCancelService>()?.ContinueInRoundAsync(key, callSap, ct) ?? Task.CompletedTask);
     }
 
-    /// <param name="Tracked">Terceiro acompanhado (fatia 3) ou contra-nota do produtor (fatia 4).</param>
+    /// <param name="Tracked">Terceiro acompanhado (fatia 3), contra-nota do produtor (fatia 4) ou devolução (fatia 5).</param>
+    /// <param name="CounterNote">Segue o ramo C: contra-nota ou devolução de compra.</param>
+    /// <param name="RequestType">Tipo do ciclo no registro de pedidos.</param>
     private sealed record StatusRow(InvoiceStatus? Status, int? SapDocEntry, int? SapDocNum, string? SapPendingReason,
-        bool Tracked, bool CounterNote);
+        bool Tracked, bool CounterNote, SapRequestDocumentType RequestType);
 
     private async Task<StatusRow> LoadStatusAsync(Guid key, CancellationToken ct)
     {
         context.ChangeTracker.Clear();
         var invoice = await context.PurchaseInvoices.AsNoTracking().FirstOrDefaultAsync(i => i.Key == key, ct)
                       ?? throw new NotFoundException("Documento de entrada não encontrado.");
-        var counterNote = PurchaseInvoiceSapTracking.IsCounterNoteKind(invoice);
+        var purchaseReturn = PurchaseInvoiceSapTracking.IsPurchaseReturnKind(invoice);
+        var counterNote = PurchaseInvoiceSapTracking.IsCounterNoteKind(invoice) || purchaseReturn;
         return new StatusRow(invoice.InvoiceStatus, invoice.SapDocEntry, invoice.SapDocNum, invoice.SapPendingReason,
-            PurchaseInvoiceSapTracking.IsTrackedKind(invoice) || counterNote, counterNote);
+            PurchaseInvoiceSapTracking.IsTrackedKind(invoice) || counterNote, counterNote,
+            purchaseReturn ? SapRequestDocumentType.PurchaseReturn : RequestType);
     }
 
-    private async Task<bool> HasOpenCycleAsync(Guid key) =>
-        requests is not null && await requests.LastOpenCreateAsync(key, RequestType) is not null;
+    private async Task<bool> HasOpenCycleAsync(Guid key, SapRequestDocumentType documentType) =>
+        requests is not null && await requests.LastOpenCreateAsync(key, documentType) is not null;
 
     // ---------- avisos e trava ----------
 

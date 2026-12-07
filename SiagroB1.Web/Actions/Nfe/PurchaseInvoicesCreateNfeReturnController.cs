@@ -31,6 +31,10 @@ public class PurchaseInvoicesCreateNfeReturnController(PurchaseInvoicesNfeReturn
         if (quantities.Count != itemKeys.Count)
             return BadRequest("A lista de itens e a de quantidades têm tamanhos diferentes.");
 
+        // Ausente (SAPB1 não manda): nenhum número digitado.
+        if (itemNumbers.Count == 0)
+            itemNumbers = itemKeys.Select(_ => 0).ToList();
+
         if (itemNumbers.Count != itemKeys.Count)
             return BadRequest("A lista de itens e a de números de item têm tamanhos diferentes.");
 

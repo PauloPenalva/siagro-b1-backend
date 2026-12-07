@@ -1,6 +1,7 @@
 using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using SiagroB1.Application.Services.PurchaseInvoices;
+using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Services.Taxes;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
@@ -20,14 +21,27 @@ public sealed record PurchaseInvoiceNfeReturnRequest(
 /// com NF-e PRÓPRIA de saída (finalidade 4). Não confirma (quem confirma é a emissão). A única escrita na entrada de
 /// origem é o número do item do fornecedor digitado no diálogo (spec terceiro D6); o saldo devolvível é calculado das
 /// devoluções (D12).
+/// Em SAPB1 (GAC-1226 fatia 5, spec §6.1) a origem é a nota lançada no SAP pelo Siagro — Terceiro acompanhado ou
+/// contra-nota autorizada — e a linha herda a utilização da origem; o saldo também desconta o devolvido no SAP por fora.
 /// </summary>
 public class PurchaseInvoicesNfeReturnCreateService(
     IUnitOfWork db,
     TaxCalculationGate gate,
     PurchaseInvoicesCreateService createService,
     Func<DateTimeOffset>? clock = null,
-    TimeZoneInfo? storageZone = null)
+    TimeZoneInfo? storageZone = null,
+    NfeIssuanceGate? issuanceGate = null,
+    SapRuralProducerNoteRule? ruralProducers = null,
+    SapPurchaseReturnBalance? sapBalance = null)
 {
+    public const string ProducerNoteNotInSapMessage = "Esta nota do produtor não está no SAP: devolva pela contra-nota.";
+    public const string NotPostedBySiagroMessage =
+        "Este documento não foi lançado no SAP pelo Siagro: faça a devolução direto no SAP.";
+    public const string CounterNoteNotAuthorizedMessage =
+        "A contra-nota só é devolvida confirmada e com a NF-e autorizada.";
+
+    private enum OriginKind { Own, ThirdParty, Sap }
+
     private static readonly CultureInfo PtBr = CultureInfo.GetCultureInfo("pt-BR");
 
     private readonly Func<DateTimeOffset> _now = clock ?? NfeIssueInputAssembler.BrasiliaNow;
@@ -42,21 +56,32 @@ public class PurchaseInvoicesNfeReturnCreateService(
                      ?? throw new NotFoundException("Documento de entrada não encontrado.");
 
         // TODA a validação antes de qualquer escrita.
-        var thirdParty = await ValidateOriginAsync(origin);
+        var kind = await ValidateOriginAsync(origin);
+        var thirdParty = kind == OriginKind.ThirdParty;
+        var sap = kind == OriginKind.Sap;
 
         if (string.IsNullOrWhiteSpace(request.Reason))
             throw new DefaultException("Informe o motivo da devolução.");
 
         var quantities = await ResolveQuantitiesAsync(origin, request.Items);
         EnsureOriginUnits(origin, quantities.Keys);
-        var returnUsages = thirdParty
-            ? await ResolveThirdPartyUsageAsync(origin, quantities.Keys)
-            : await ResolveReturnUsagesAsync(origin, quantities.Keys);
+
+        // SAPB1: a linha baseada herda utilização, imposto e CFOP da OPCH; a utilização da origem fica para a tela. Sem
+        // natureza de devolução nem número do item na NF-e do fornecedor (spec §6.1).
+        if (sap)
+            await (sapBalance ?? throw new InvalidOperationException("Saldo devolvível do SAP não registrado."))
+                .EnsureWithinAsync(origin, quantities);
+
+        var returnUsages = sap
+            ? quantities.Keys.ToDictionary(key => key, key => origin.Items.First(i => i.Key == key).UsageCode)
+            : thirdParty
+                ? (await ResolveThirdPartyUsageAsync(origin, quantities.Keys)).ToDictionary(p => p.Key, p => (int?)p.Value)
+                : (await ResolveReturnUsagesAsync(origin, quantities.Keys)).ToDictionary(p => p.Key, p => (int?)p.Value);
         var typedNumbers = thirdParty
             ? await ResolveThirdPartyItemNumbersAsync(origin, request.Items, quantities.Keys)
             : new Dictionary<Guid, int>();
 
-        if (!thirdParty)
+        if (kind == OriginKind.Own)
             EnsureEntryItemNumbers(origin, quantities.Keys);
 
         // O nItem digitado é identidade da linha na nota do fornecedor: fica na linha de origem para as próximas
@@ -124,7 +149,7 @@ public class PurchaseInvoicesNfeReturnCreateService(
         return returnInvoice;
     }
 
-    private async Task<bool> ValidateOriginAsync(PurchaseInvoice origin)
+    private async Task<OriginKind> ValidateOriginAsync(PurchaseInvoice origin)
     {
         // Spec 2026-10-14 (C9): o complemento não tem devolução — devolve-se a original, que leva só a original (o
         // complemento não tem PurchaseInvoiceItemOriginKey e não entra no saldo devolvível). Vale para os dois emissores.
@@ -139,6 +164,12 @@ public class PurchaseInvoicesNfeReturnCreateService(
             throw new DefaultException(
                 "Nota de custódia (armazenagem) não é devolvida: cancele a nota ou gere a etapa seguinte pelo romaneio.");
 
+        if (issuanceGate?.IsSapB1 == true)
+        {
+            await ValidateSapOriginAsync(issuanceGate, origin);
+            return OriginKind.Sap;
+        }
+
         if (!await gate.IsActiveAsync(origin.BranchCode))
             throw new DefaultException($"A filial {origin.BranchCode} não emite NF-e pelo Siagro.");
 
@@ -149,7 +180,7 @@ public class PurchaseInvoicesNfeReturnCreateService(
                 throw new DefaultException(
                     "A devolução de entrada de terceiro parte de um documento Normal, confirmado e com a chave da NF-e do fornecedor (44 dígitos).");
 
-            return true;
+            return OriginKind.ThirdParty;
         }
 
         // A contra-nota é só documento para a SEFAZ: devolver por ela referenciaria a nossa chave e a SEFAZ-SP rejeita
@@ -164,7 +195,46 @@ public class PurchaseInvoicesNfeReturnCreateService(
                 "O documento de entrada não tem NF-e própria autorizada pelo Siagro: " +
                 "a devolução de compra parte de uma entrada própria autorizada.");
 
-        return false;
+        return OriginKind.Own;
+    }
+
+    /// <summary>
+    /// SAPB1 (spec §6.1): filial ligada; origem lançada no SAP pelo Siagro — Terceiro acompanhado Confirmado ou contra-nota
+    /// Confirmada e autorizada, ambos com <see cref="PurchaseInvoice.SapDocEntry"/>. Aqui a contra-nota É devolvida (a nota
+    /// do produtor não está no SAP), ao contrário do STANDALONE.
+    /// </summary>
+    private async Task ValidateSapOriginAsync(NfeIssuanceGate issuance, PurchaseInvoice origin)
+    {
+        if (!await issuance.IsActiveAsync(origin.BranchCode))
+            throw new DefaultException($"A filial {origin.BranchCode} não emite NF-e pelo Siagro.");
+
+        if (origin.SapDocEntry is null)
+        {
+            // Como o saldo do SAP: a regra do produtor rural é obrigatória em SAPB1 (sem ela, erro de registro).
+            if (origin.IssuerType == DocumentIssuerType.ThirdParty
+                && await (ruralProducers ?? throw new InvalidOperationException("Regra do produtor rural do SAP não registrada."))
+                    .StaysInSiagroAsync(origin))
+                throw new DefaultException(ProducerNoteNotInSapMessage);
+
+            throw new DefaultException(NotPostedBySiagroMessage);
+        }
+
+        if (PurchaseInvoiceSapTracking.IsTrackedKind(origin))
+        {
+            if (origin.InvoiceStatus != InvoiceStatus.Confirmed)
+                throw new DefaultException(
+                    "A devolução de entrada de terceiro parte de um documento Normal, confirmado e com a chave da NF-e do fornecedor (44 dígitos).");
+            return;
+        }
+
+        if (PurchaseInvoiceSapTracking.IsCounterNoteKind(origin))
+        {
+            if (origin.InvoiceStatus != InvoiceStatus.Confirmed || origin.NfeStatus != NfeStatus.Authorized)
+                throw new DefaultException(CounterNoteNotAuthorizedMessage);
+            return;
+        }
+
+        throw new DefaultException(NotPostedBySiagroMessage);
     }
 
     private async Task<Dictionary<Guid, decimal>> ResolveQuantitiesAsync(

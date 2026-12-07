@@ -113,12 +113,12 @@ internal sealed class SapDraftConversionCore(ISapServiceLayerClient sap, SapDocu
 
     /// <summary>
     /// Nota pela referência do esboço na entidade do tipo: <c>Invoices</c> pela chamada de sempre (a que os clientes de
-    /// teste antigos implementam); <c>CreditNotes</c> e <c>PurchaseInvoices</c> pela chamada por tipo.
+    /// teste antigos implementam); <c>CreditNotes</c>, <c>PurchaseInvoices</c> e <c>PurchaseCreditNotes</c> pela chamada por tipo.
     /// </summary>
     internal Task<SapDocumentResult?> FindByReferenceAsync(SapDraftTarget target, string reference) => target.Kind switch
     {
         SapMarketingDocument.Invoice => sap.FindInvoiceByReferenceAsync(reference, target.CardCode),
-        SapMarketingDocument.CreditMemo or SapMarketingDocument.PurchaseInvoice =>
+        SapMarketingDocument.CreditMemo or SapMarketingDocument.PurchaseInvoice or SapMarketingDocument.PurchaseCreditNote =>
             sap.FindDocumentByReferenceAsync(target.Kind, reference, target.CardCode),
         _ => throw new ArgumentOutOfRangeException(nameof(target), target.Kind, null),
     };
