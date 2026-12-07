@@ -470,14 +470,15 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
     /// Referência do ciclo aberto do documento (nulo: nenhum, ou o registro não pôde ser lido — só log). Também a contra-nota
     /// cancelada no SAP (<see cref="SapCounterNoteStatusApplier"/>).
     /// </summary>
-    internal static async Task<string?> OpenCycleReferenceAsync(SapDocumentRequestLog? requests, Guid key, ILogger logger)
+    internal static async Task<string?> OpenCycleReferenceAsync(SapDocumentRequestLog? requests, Guid key, ILogger logger,
+        SapRequestDocumentType documentType = RequestType)
     {
         if (requests is null)
             return null;
 
         try
         {
-            return (await requests.LastOpenCreateAsync(key, RequestType))?.Reference;
+            return (await requests.LastOpenCreateAsync(key, documentType))?.Reference;
         }
         catch (Exception e)
         {
@@ -507,7 +508,7 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
 
     /// <inheritdoc cref="CloseCycleAsync(Guid, int, string?)"/>
     internal static async Task CloseCycleAsync(SapDocumentRequestLog? requests, Guid key, int docEntry, string? reference,
-        ILogger logger)
+        ILogger logger, SapRequestDocumentType documentType = RequestType)
     {
         if (requests is null || reference is null)
             return;
@@ -515,7 +516,7 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
         try
         {
             var requestKey = await requests.OpenAsync(key, SapRequestOperation.CancelInvoice, reference,
-                SapInvoiceSyncService.SyncUser, RequestType);
+                SapInvoiceSyncService.SyncUser, documentType);
             await requests.CloseAsync(requestKey, SapRequestStatus.Succeeded, docEntry: docEntry, error: CancelledOutsideNote);
         }
         catch (Exception e)
