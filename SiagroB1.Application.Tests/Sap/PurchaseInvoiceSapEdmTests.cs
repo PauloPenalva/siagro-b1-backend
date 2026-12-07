@@ -69,4 +69,15 @@ public class PurchaseInvoiceSapEdmTests
         Assert.IsAssignableFrom<IEdmStructuralProperty>(invoice.FindProperty("SapWithheldAmount"));
         Assert.IsAssignableFrom<IEdmStructuralProperty>(branch.FindProperty("IssuesProducerCounterNote"));
     }
+
+    /// <summary>Fatia 5 (Task 6): em SAPB1 a tela não manda ItemNumbers no "Devolver"; obrigatório, a ação chegaria nula.</summary>
+    [Fact]
+    public void Create_nfe_return_item_numbers_is_optional()
+    {
+        var action = Model().SchemaElements.OfType<IEdmAction>().Single(a => a.Name == "PurchaseInvoicesCreateNfeReturn");
+
+        Assert.IsAssignableFrom<IEdmOptionalParameter>(action.FindParameter("ItemNumbers"));
+        foreach (var name in new[] { "Key", "OriginItemKeys", "Quantities", "Reason" })
+            Assert.IsNotAssignableFrom<IEdmOptionalParameter>(action.FindParameter(name));
+    }
 }

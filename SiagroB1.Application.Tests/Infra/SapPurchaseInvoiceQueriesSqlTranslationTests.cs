@@ -413,4 +413,19 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[Key] = @", sql);
         Assert.Contains("[SapDocEntry] IS NOT NULL", sql);
     }
+
+    /// <summary>Fatia 5 (Task 6): as ORPC das devoluções do Siagro (ficam fora do devolvido no SAP por fora).</summary>
+    [Fact]
+    public void Siagro_purchase_return_credit_notes_query_translates()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapPurchaseReturnBalance.SiagroCreditNotesQuery(db.PurchaseInvoices, Guid.NewGuid(), Guid.NewGuid())
+            .ToQueryString();
+
+        Assert.Contains("[PURCHASE_INVOICES]", sql);
+        Assert.Contains("[PurchaseInvoiceOriginKey] = @", sql);
+        Assert.Contains("[SapDocEntry] IS NOT NULL", sql);
+        Assert.Contains("[IsNfeReturn]", sql);
+    }
 }

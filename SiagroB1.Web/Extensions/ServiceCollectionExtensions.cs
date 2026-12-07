@@ -107,6 +107,8 @@ public static class ServiceCollectionExtensions
         services.AddScoped<Application.Services.SAP.SapRuralProducerNoteRule>();
         // "Gerar contra-nota" em SAPB1: sugere a retenção pela última contra-nota do produtor no SAP.
         services.AddScoped<Application.Services.SAP.SapCounterNoteWithholdingSuggestion>();
+        // Fatia 5: "Devolver" em SAPB1 desconta o devolvido no SAP por fora.
+        services.AddScoped<Application.Services.SAP.SapPurchaseReturnBalance>();
         services.AddScoped<Application.Services.PurchaseInvoices.IPurchaseInvoiceErpDocument,
             Application.Services.SAP.SapPurchaseInvoicePostService>();
         // A sincronização acompanha a nota lançada (cancelada no SAP, tentativa anterior); a rodada a chama se existir.

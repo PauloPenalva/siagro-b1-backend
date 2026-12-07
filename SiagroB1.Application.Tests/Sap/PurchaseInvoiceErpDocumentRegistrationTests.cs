@@ -244,4 +244,32 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
         else
             Assert.Null(applier);
     }
+
+    /// <summary>Fatia 5 (Task 6): o "Devolver" resolve nos dois modos; só em SAPB1 recebe portão, regra do produtor e saldo do SAP.</summary>
+    [Theory]
+    [InlineData("SAPB1")]
+    [InlineData("STANDALONE")]
+    public void Nfe_return_create_service_receives_the_sap_balance_only_in_sapb1(string erp)
+    {
+        using var provider = erp == "SAPB1"
+            ? BuildProvider(erp, s => s.AddSapServices().AddSapPurchaseInvoiceDocument())
+            : BuildProvider(erp, s => s.AddStandAloneServices());
+        using var scope = provider.CreateScope();
+
+        var service = scope.ServiceProvider.GetRequiredService<PurchaseInvoicesNfeReturnCreateService>();
+        object? Field(Type type) => typeof(PurchaseInvoicesNfeReturnCreateService).GetFields(
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+            .SingleOrDefault(f => f.FieldType == type)?.GetValue(service);
+
+        Assert.NotNull(Field(typeof(NfeIssuanceGate)));
+        if (erp == "SAPB1")
+        {
+            Assert.NotNull(Field(typeof(SapRuralProducerNoteRule)));
+            Assert.NotNull(Field(typeof(SapPurchaseReturnBalance)));
+        }
+        else
+        {
+            Assert.Null(Field(typeof(SapPurchaseReturnBalance)));
+        }
+    }
 }

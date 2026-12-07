@@ -820,8 +820,9 @@ public static class ODataConfigurations
         purchaseInvoicesCreateNfeReturn.Parameter<Guid>("Key");
         purchaseInvoicesCreateNfeReturn.CollectionParameter<Guid>("OriginItemKeys");
         purchaseInvoicesCreateNfeReturn.CollectionParameter<double>("Quantities");
-        // nItem digitado da entrada de terceiro, paralelo a OriginItemKeys (0 = não informado). Sempre enviado pela tela.
-        purchaseInvoicesCreateNfeReturn.CollectionParameter<int>("ItemNumbers");
+        // nItem digitado da entrada de terceiro, paralelo a OriginItemKeys (0 = não informado). Opcional: em SAPB1 a tela
+        // não manda (GAC-1226 fatia 5) — parâmetro obrigatório ausente faz o ODataActionParameters chegar nulo.
+        purchaseInvoicesCreateNfeReturn.CollectionParameter<int>("ItemNumbers").Optional();
         purchaseInvoicesCreateNfeReturn.Parameter<string>("Reason");
         purchaseInvoicesCreateNfeReturn.Returns<Guid>();
 
