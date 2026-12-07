@@ -58,6 +58,26 @@ public class PurchaseInvoicesNfeCancelServiceTests
     }
 
     [Fact]
+    public async Task Purchase_return_in_sap_is_not_cancelled_at_sefaz()
+    {
+        var scenario = await PurchaseNfeTestSeed.SeedAsync();
+        await AuthorizePurchaseAsync(scenario.Db, scenario.InvoiceKey);
+        var invoice = await scenario.Db.Context.PurchaseInvoices.SingleAsync(x => x.Key == scenario.InvoiceKey);
+        invoice.InvoiceType = PurchaseInvoiceType.Return;
+        invoice.IsNfeReturn = true;
+        invoice.TaxDocumentKind = TaxDocumentKind.Nfe;
+        invoice.SapDocEntry = 4521;
+        await scenario.Db.SaveChangesAsync();
+        var sefaz = new FakeNfeSefazClient();
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            PurchaseCancel(scenario.Db, sefaz).ExecuteAsync(scenario.InvoiceKey, Reason, "tester"));
+
+        Assert.Equal(PurchaseInvoiceSapLock.PurchaseReturnInSapMessage, ex.Message);
+        Assert.Empty(sefaz.CancelRequests);
+    }
+
+    [Fact]
     public async Task Entry_with_an_active_return_is_refused_before_calling_sefaz()
     {
         var scenario = await PurchaseNfeTestSeed.SeedAsync();

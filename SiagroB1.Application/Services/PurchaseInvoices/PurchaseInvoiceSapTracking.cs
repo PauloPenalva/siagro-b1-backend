@@ -41,6 +41,10 @@ public static class PurchaseInvoiceSapTracking
         && invoice.IsNfeReturn
         && invoice.TaxDocumentKind == TaxDocumentKind.Nfe;
 
+    /// <summary>A origem da devolução já está no SAP (tem <see cref="PurchaseInvoice.SapDocEntry"/>). Separada para o teste de tradução.</summary>
+    internal static IQueryable<PurchaseInvoice> OriginInSapQuery(IQueryable<PurchaseInvoice> invoices, Guid originKey) =>
+        invoices.Where(x => x.Key == originKey && x.SapDocEntry != null);
+
     /// <summary>Grava o aviso (cortado no tamanho da coluna); a hora fica a da primeira detecção.</summary>
     public static void SetPending(PurchaseInvoice invoice, string reason, DateTime now)
     {

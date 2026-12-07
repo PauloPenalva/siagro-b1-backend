@@ -183,6 +183,18 @@ public class SapPurchaseReturnLocksTests
     }
 
     [Fact]
+    public async Task Confirm_of_a_return_in_sapb1_with_an_inactive_branch_confirms_as_before()
+    {
+        var (s, key) = await ConfirmScenarioAsync(originDocEntry: 777);
+        (await s.Db.Context.Branchs.SingleAsync(b => b.Code == "01")).IssuesNfe = false;
+        await s.Db.SaveChangesAsync();
+
+        await ConfirmAsync(s, key);
+
+        Assert.Equal(InvoiceStatus.Confirmed, (await s.LoadAsync(key)).InvoiceStatus);
+    }
+
+    [Fact]
     public async Task Confirm_after_nfe_guard_does_not_block_an_authorized_return()
     {
         var (s, key) = await ConfirmScenarioAsync(originDocEntry: 777);

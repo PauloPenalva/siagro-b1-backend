@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Infra.Context;
@@ -398,5 +399,18 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
 
         Assert.Contains("[ORPC]", sql);
         Assert.Contains("[draftKey] = @", sql);
+    }
+
+    [Fact]
+    public void Purchase_return_origin_in_sap_query_translates()
+    {
+        using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+            .UseSqlServer("Server=model-inspection-only;Database=none").Options);
+
+        var sql = PurchaseInvoiceSapTracking.OriginInSapQuery(db.PurchaseInvoices, Guid.NewGuid()).ToQueryString();
+
+        Assert.Contains("[PURCHASE_INVOICES]", sql);
+        Assert.Contains("[Key] = @", sql);
+        Assert.Contains("[SapDocEntry] IS NOT NULL", sql);
     }
 }

@@ -96,8 +96,8 @@ public class PurchaseInvoicesConfirmService(
         // GAC-1226 fatia 5: o mesmo vale para a devolução de compra cuja origem já está no SAP (consulta nova: tradução).
         if (issuanceGate is { IsSapB1: true } && PurchaseInvoiceSapTracking.IsPurchaseReturnKind(invoice) &&
             invoice.NfeStatus != NfeStatus.Authorized && invoice.PurchaseInvoiceOriginKey is { } originKey &&
-            await db.Context.PurchaseInvoices.AsNoTracking()
-                .AnyAsync(x => x.Key == originKey && x.SapDocEntry != null) &&
+            await PurchaseInvoiceSapTracking.OriginInSapQuery(db.Context.PurchaseInvoices.AsNoTracking(), originKey)
+                .AnyAsync() &&
             await issuanceGate.IsActiveAsync(invoice.BranchCode))
             throw new DefaultException(SapCounterNoteIssueFirstMessage);
 
