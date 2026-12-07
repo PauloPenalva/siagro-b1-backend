@@ -25,9 +25,11 @@ public static class SapPurchaseReturnDraftBuilder
     /// </summary>
     public static string Comments(string reference, string? invoiceNumber, string? originNumber, DateTime originDate, string? reason)
     {
-        var text = SapSalesInvoiceDraftBuilder.Comments(reference, invoiceNumber, null)
-                   + $". REF. A NF {originNumber?.Trim().TrimStart('0')} DO DIA "
-                   + originDate.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture) + ".";
+        var text = SapSalesInvoiceDraftBuilder.Comments(reference, invoiceNumber, null);
+        var number = originNumber?.Trim().TrimStart('0');
+        // Sem número da origem a frase inteira sai: nunca "REF. A NF  DO DIA".
+        if (!string.IsNullOrEmpty(number))
+            text += $". REF. A NF {number} DO DIA " + originDate.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture) + ".";
         var flat = string.Join(' ', (reason ?? string.Empty).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         if (flat.Length > 0) text += " " + flat;
         return text.Length <= CommentsMaxLength ? text : text[..CommentsMaxLength];
@@ -37,6 +39,8 @@ public static class SapPurchaseReturnDraftBuilder
     /// <param name="orderedLines">As linhas da devolução na ordem de <see cref="SapPurchaseInvoiceDraftBuilder.Ordered"/>.</param>
     /// <param name="origin">A nota de entrada lançada no SAP.</param>
     /// <param name="baseLines">LineNum da OPCH por chave da linha de origem (<see cref="SapPurchaseBaseLineMap"/>).</param>
+    /// <remarks>A utilização de cada linha é a da linha de origem (<c>PurchaseInvoiceItemOriginKey</c> em <c>origin.Items</c>),
+    /// não a da devolução; a decisão de sem cobrança/retenção usa essa mesma utilização.</remarks>
     /// <param name="originWithholdingCodes">Códigos da PCH5 da origem; vazio = sem retenção.</param>
     /// <param name="originNumber">Número e data que o texto cita (Task 9 os resolve: Terceiro ou nota do produtor).</param>
     public static SapDraftRequest Build(PurchaseInvoice returnInvoice, IReadOnlyList<PurchaseInvoiceItem> orderedLines,
@@ -57,10 +61,13 @@ public static class SapPurchaseReturnDraftBuilder
 
         var lines = orderedLines.Select((item, index) =>
         {
-            if (string.IsNullOrWhiteSpace(item.ItemCode) || item.UsageCode is not { } usage)
+            if (string.IsNullOrWhiteSpace(item.ItemCode))
                 throw new DefaultException(string.Format(SapPurchaseInvoicePostingRules.IncompleteLineMessage, index + 1));
             if (item.PurchaseInvoiceItemOriginKey is not { } originKey || !baseLines.TryGetValue(originKey, out var baseLine))
                 throw new DefaultException(string.Format(BaseLineNotFoundMessage, item.ItemCode, origin.SapDocNum ?? baseEntry));
+            // A utilização é a da linha de ORIGEM (spec §7): o SAP herda imposto e CFOP dela, e a retenção segue o mesmo valor.
+            if (origin.Items.FirstOrDefault(o => o.Key == originKey)?.UsageCode is not { } usage)
+                throw new DefaultException(string.Format(SapPurchaseInvoicePostingRules.IncompleteLineMessage, index + 1));
             var liable = originWithholdingCodes.Count > 0 && !freeOfChargeUsages.Contains(usage);
             return SapDraftLine.BasedWithholding(PurchaseInvoiceBaseType, baseEntry, baseLine, item.Quantity,
                 branch.SapWarehouseCode, usage, originWithholdingCodes, liable);

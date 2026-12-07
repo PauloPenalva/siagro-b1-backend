@@ -218,10 +218,42 @@ public class SapPurchaseReturnDraftBuilderTests
     [Fact]
     public void Plain_based_line_json_is_unchanged()
     {
-        var json = System.Text.Json.JsonSerializer.Serialize(SapDraftLine.Based(13, 310026, 0, 40m, "02", 70),
-            new System.Text.Json.JsonSerializerOptions
-                { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull });
+        var draft = new SapDraftRequest("oCreditNotes", "C1", 3, "2026-12-03", 44, null, "x", null, null,
+            [SapDraftLine.Based(13, 310026, 0, 40m, "02", 70)]);
 
-        Assert.Equal("{\"Quantity\":40,\"WarehouseCode\":\"02\",\"Usage\":70,\"BaseType\":13,\"BaseEntry\":310026,\"BaseLine\":0}", json);
+        var line = Json(draft)["DocumentLines"]![0]!.ToJsonString();
+
+        Assert.Equal("{\"Quantity\":40,\"WarehouseCode\":\"02\",\"Usage\":70,\"BaseType\":13,\"BaseEntry\":310026,\"BaseLine\":0}", line);
+    }
+
+    [Fact]
+    public void Usage_and_liability_follow_the_origin_line_not_the_return_line()
+    {
+        var origin = Origin(Line("P000803", 100m, 1.25m, 47), Line("P000900", 10m, 2m, 56));
+        // A devolução traz as utilizações trocadas: o payload e o tNO têm de seguir a origem.
+        var returned = Return(origin, (origin.Items.First(), 40m, 56), (origin.Items.Last(), 5m, 47));
+
+        var lines = Json(Draft(returned, origin))["DocumentLines"]!.AsArray();
+
+        var charged = lines.Single(l => (decimal?)l!["Quantity"] == 40m)!;
+        var free = lines.Single(l => (decimal?)l!["Quantity"] == 5m)!;
+        Assert.Equal(47, (int?)charged["Usage"]);
+        Assert.Null(charged["WTLiable"]);
+        Assert.Equal("E009", (string?)charged["WithholdingTaxLines"]![0]!["WTCode"]);
+        Assert.Equal(56, (int?)free["Usage"]);
+        Assert.Equal("tNO", (string?)free["WTLiable"]);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("  ")]
+    [InlineData("000")]
+    public void Blank_origin_number_leaves_out_the_reference_sentence(string? number)
+    {
+        var text = SapPurchaseReturnDraftBuilder.Comments(Reference, "DE000025", number, OriginDate, "Motivo.");
+
+        Assert.Equal("SIAGRO P112230 DOC DE000025 Motivo.", text);
+        Assert.DoesNotContain("REF. A NF", text);
     }
 }
