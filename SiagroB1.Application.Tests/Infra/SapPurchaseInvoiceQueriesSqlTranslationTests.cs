@@ -279,6 +279,34 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("ORDER BY", sql);
     }
 
+    /// <summary>Fatia 5 (Task 10): o ramo C inclui a devolução de compra, com a tabela da nota (ORPC) calculada no SQL.</summary>
+    [Fact]
+    public void Sync_counter_note_candidates_with_purchase_returns_translate()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapPurchaseInvoiceSyncService.CounterNoteCandidatesQuery(db).ToQueryString();
+
+        Assert.Contains("[IsNfeReturn]", sql);
+        Assert.Contains("[InvoiceType]", sql);
+        Assert.Contains("CASE", sql);
+    }
+
+    /// <summary>Fatia 5 (Task 10): devoluções Pendentes sem nota com ciclo aberto de tipo PurchaseReturn.</summary>
+    [Fact]
+    public void Sync_pending_cycle_candidates_with_purchase_returns_translate()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapPurchaseInvoiceSyncService.CounterNotePendingCycleQuery(db, new DateTime(2026, 12, 1, 9, 0, 0))
+            .ToQueryString();
+
+        Assert.Contains("[IsNfeReturn]", sql);
+        Assert.Contains("CASE", sql);
+        Assert.Contains("[DocumentType]", sql);
+        Assert.Contains("NOT EXISTS", sql);
+    }
+
     /// <summary>Fatia 4 (Task 14): os "Cancelar NF-e" da contra-nota que a rodada continua.</summary>
     [Fact]
     public void Counter_note_open_cancellation_requests_translate()

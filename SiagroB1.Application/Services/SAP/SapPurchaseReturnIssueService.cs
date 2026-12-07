@@ -185,7 +185,17 @@ public class SapPurchaseReturnIssueService(IUnitOfWork db, NfeIssuanceGate gate,
         var issuing = new Issuing(document, ordered, origin, await FreeOfChargeAsync(ordered, origin),
             SapSalesInvoiceIssueService.BrasiliaToday(clock));
 
-        await _cycle.EnsureAttemptCanContinueAsync(document, attempt, found => AdoptionRefusalAsync(issuing, found));
+        try
+        {
+            await _cycle.EnsureAttemptCanContinueAsync(document, attempt, found => AdoptionRefusalAsync(issuing, found));
+        }
+        catch (DefaultException e) when (e.Message != UnconfirmedMessage)
+        {
+            // Recusa de negócio antes de qualquer escrita (não confere, já de outro documento): a rodada a deixa visível no
+            // documento com o número da nota, como a da contra-nota. Falha de leitura (UnconfirmedMessage) sobe como é.
+            throw new SapCounterNoteIssueService.AdoptionRefusedException(live.DocNum, e.Message);
+        }
+
         var withholding = await ReadOriginWithholdingAsync(origin);
         await AdoptAsync(issuing, attempt, live, withholding.Codes, userName);
         return true;
