@@ -66,10 +66,7 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
     private static readonly Profile PurchaseReturn = new(SapMarketingDocument.PurchaseCreditNote,
         SapRequestDocumentType.PurchaseReturn, "devolução", ReturnCancelledInSapMessage, ReturnStatusUnavailableMessage, false);
 
-    /// <summary>Tipo do documento em aplicação (o applier é por escopo e aplica um documento por vez).</summary>
-    private Profile _p = CounterNote;
-
-    private bool Knows => _p.Kind == SapMarketingDocument.PurchaseCreditNote
+    private bool Knows(Profile p) => p.Kind == SapMarketingDocument.PurchaseCreditNote
         ? fiscal.KnowsPurchaseCreditNotes
         : fiscal.KnowsPurchaseInvoices;
 
@@ -82,22 +79,24 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
         var invoice = await LoadAsync(note.Key);
         if (invoice is not { SapDocEntry: { } docEntry, InvoiceStatus: InvoiceStatus.Pending or InvoiceStatus.Confirmed })
             return;
+        // O tipo do documento em aplicação: local, passado adiante (nada de estado por chamada no applier).
+        Profile p;
         if (PurchaseInvoiceSapTracking.IsCounterNoteKind(invoice))
-            _p = CounterNote;
+            p = CounterNote;
         else if (PurchaseInvoiceSapTracking.IsPurchaseReturnKind(invoice))
-            _p = PurchaseReturn;
+            p = PurchaseReturn;
         else
             return;
 
         // Contra-nota pela sobrecarga da fatia 4 (a OPCH), que dublês de teste e chamadores já observam.
-        var opch = _p.Kind == SapMarketingDocument.PurchaseCreditNote
-            ? await reader.FindByDocEntryAsync(_p.Kind, docEntry)
+        var opch = p.Kind == SapMarketingDocument.PurchaseCreditNote
+            ? await reader.FindByDocEntryAsync(p.Kind, docEntry)
             : await reader.FindByDocEntryAsync(docEntry);
         if (!SapPurchaseInvoiceSyncService.IsNoteOf(invoice.CardCode, opch))
         {
             // Ausente, de outro fornecedor ou a linha de estorno ('C'): não é a nota nem cancelamento. Só avisa.
             logger.LogWarning("Documento {DocEntry} da {Document} {Key} não foi encontrado no SAP (achado: {Found}).",
-                docEntry, _p.Label, invoice.Key, opch is null ? "nada" : $"fornecedor {opch.CardCode}, CANCELED = '{opch.Canceled}'");
+                docEntry, p.Label, invoice.Key, opch is null ? "nada" : $"fornecedor {opch.CardCode}, CANCELED = '{opch.Canceled}'");
             await WarnAsync(invoice, string.Format(SapPurchaseInvoiceSyncService.NoteNotFoundMessage, invoice.SapDocNum ?? docEntry));
             return;
         }
@@ -128,42 +127,42 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
             {
                 // Processando/Rejeitada no Siagro, mas a NF-e pode ter sido autorizada (e cancelada) no add-on antes de o
                 // Fiscal cancelar a nota: a NF-e autorizada nunca é esquecida — grava a autorização e segue o cancelamento.
-                if (await AuthorizedInAddonAsync(invoice, opch) is { } authorizedBefore)
+                if (await AuthorizedInAddonAsync(p, invoice, opch) is { } authorizedBefore)
                 {
-                    await RecordAuthorizationAsync(invoice, opch, authorizedBefore);
+                    await RecordAuthorizationAsync(p, invoice, opch, authorizedBefore);
                     await FollowCancellationAsync(invoice);
                 }
                 else
-                    await ReturnToPendingAsync(invoice, opch);
+                    await ReturnToPendingAsync(p, invoice, opch);
             }
             return;
         }
 
         if (invoice.NfeStatus == NfeStatus.Authorized)
         {
-            await FollowAuthorizedAsync(invoice, opch);
+            await FollowAuthorizedAsync(p, invoice, opch);
             return;
         }
 
         if (invoice.NfeStatus is not (NfeStatus.Processing or NfeStatus.Rejected))
             return;
 
-        if (!Knows)
+        if (!Knows(p))
         {
-            await WarnAsync(invoice, _p.UnavailableMessage);
+            await WarnAsync(invoice, p.UnavailableMessage);
             return;
         }
 
-        var (all, mine) = await ReadStatusAsync(invoice, opch);
+        var (all, mine) = await ReadStatusAsync(p, invoice, opch);
         var authorized = mine.FirstOrDefault(i => i.Authorized);
         // Rejeição sem chave (antes de gerar a chave) só vale da linha escolhida pela empresa do add-on, como na venda.
         var rejected = mine.FirstOrDefault(i => i.Rejected && !i.Authorized)
                        ?? all.FirstOrDefault(i => i.Rejected && !i.Authorized && i.CompanyScoped && i.AccessKey is null);
 
         if (authorized is not null)
-            await AuthorizeAsync(invoice, opch, authorized);
+            await AuthorizeAsync(p, invoice, opch, authorized);
         else if (rejected is not null && (invoice.NfeStatus == NfeStatus.Processing || IsNewRejection(invoice, rejected)))
-            await RejectAsync(invoice, rejected);
+            await RejectAsync(p, invoice, rejected);
     }
 
     // ---------- autorizada ----------
@@ -172,25 +171,25 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
     /// A linha do add-on desta nota autorizada ou cancelada (a cancelada foi autorizada antes), só para Processando ou
     /// Rejeitada e fonte que responde por nota de entrada; senão nulo (e a OPCH cancelada volta a Pendente).
     /// </summary>
-    private async Task<SapFiscalDocumentInfo?> AuthorizedInAddonAsync(PurchaseInvoice invoice, SapPurchaseInvoiceRef opch)
+    private async Task<SapFiscalDocumentInfo?> AuthorizedInAddonAsync(Profile p, PurchaseInvoice invoice, SapPurchaseInvoiceRef opch)
     {
-        if (invoice.NfeStatus is not (NfeStatus.Processing or NfeStatus.Rejected) || !Knows)
+        if (invoice.NfeStatus is not (NfeStatus.Processing or NfeStatus.Rejected) || !Knows(p))
             return null;
 
-        var (_, mine) = await ReadStatusAsync(invoice, opch);
+        var (_, mine) = await ReadStatusAsync(p, invoice, opch);
         return mine.FirstOrDefault(i => (i.Authorized || i.Cancelled) && !string.IsNullOrWhiteSpace(i.AccessKey));
     }
 
-    private async Task AuthorizeAsync(PurchaseInvoice invoice, SapPurchaseInvoiceRef opch, SapFiscalDocumentInfo info)
+    private async Task AuthorizeAsync(Profile p, PurchaseInvoice invoice, SapPurchaseInvoiceRef opch, SapFiscalDocumentInfo info)
     {
-        await RecordAuthorizationAsync(invoice, opch, info);
+        await RecordAuthorizationAsync(p, invoice, opch, info);
 
         if (invoice.InvoiceStatus == InvoiceStatus.Pending)
             await ConfirmAsync(invoice.Key);
     }
 
     /// <summary>Chave, protocolo, data, número/série que faltarem e <c>NfeStatus = Authorized</c>, gravados; não confirma.</summary>
-    private async Task RecordAuthorizationAsync(PurchaseInvoice invoice, SapPurchaseInvoiceRef opch, SapFiscalDocumentInfo info)
+    private async Task RecordAuthorizationAsync(Profile p, PurchaseInvoice invoice, SapPurchaseInvoiceRef opch, SapFiscalDocumentInfo info)
     {
         invoice.NfeStatus = NfeStatus.Authorized;
         invoice.ChaveNFe = info.AccessKey!.Trim();
@@ -202,10 +201,10 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
             invoice.TaxDocumentNumber = SapTaxDocumentFormat.Number(serial);
         if (string.IsNullOrWhiteSpace(invoice.TaxDocumentSeries) && !string.IsNullOrWhiteSpace(opch.SeriesStr))
             invoice.TaxDocumentSeries = SapTaxDocumentFormat.Series(opch.SeriesStr);
-        if (invoice.SapPendingReason == _p.UnavailableMessage)
+        if (invoice.SapPendingReason == p.UnavailableMessage)
             PurchaseInvoiceSapTracking.ClearPending(invoice);
         await db.SaveChangesAsync();
-        logger.LogInformation("NF-e da {Document} {Key} autorizada no add-on fiscal (documento {DocEntry}).", _p.Label,
+        logger.LogInformation("NF-e da {Document} {Key} autorizada no add-on fiscal (documento {DocEntry}).", p.Label,
             invoice.Key, invoice.SapDocEntry);
     }
 
@@ -213,7 +212,7 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
     /// Autorizada no Siagro: Pendente sem erro de confirmação gravado (queda entre gravar a autorização e confirmar) →
     /// confirma de novo (P2); depois acompanha o cancelamento fora do Siagro pelo add-on.
     /// </summary>
-    private async Task FollowAuthorizedAsync(PurchaseInvoice invoice, SapPurchaseInvoiceRef opch)
+    private async Task FollowAuthorizedAsync(Profile p, PurchaseInvoice invoice, SapPurchaseInvoiceRef opch)
     {
         if (invoice.InvoiceStatus == InvoiceStatus.Pending && string.IsNullOrWhiteSpace(invoice.NfeConfirmationError))
         {
@@ -223,10 +222,10 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
             invoice = reloaded;
         }
 
-        if (!Knows || !InAuthorizedWindow(invoice))
+        if (!Knows(p) || !InAuthorizedWindow(invoice))
             return;
 
-        var (_, mine) = await ReadStatusAsync(invoice, opch);
+        var (_, mine) = await ReadStatusAsync(p, invoice, opch);
         if (mine.Any(i => i.Cancelled))
             await FollowCancellationAsync(invoice);
     }
@@ -256,14 +255,14 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
             ? SapInvoiceSyncService.RejectedWithoutReasonMessage
             : info.StatusReason.Trim());
 
-    private async Task RejectAsync(PurchaseInvoice invoice, SapFiscalDocumentInfo info)
+    private async Task RejectAsync(Profile p, PurchaseInvoice invoice, SapFiscalDocumentInfo info)
     {
         invoice.NfeStatus = info.Denied ? NfeStatus.Denied : NfeStatus.Rejected;
         invoice.NfeStatusReason = RejectionReason(info);
-        if (invoice.SapPendingReason == _p.UnavailableMessage)
+        if (invoice.SapPendingReason == p.UnavailableMessage)
             PurchaseInvoiceSapTracking.ClearPending(invoice);
         await db.SaveChangesAsync();
-        logger.LogWarning("NF-e da {Document} {Key} {Status} no add-on fiscal: {Reason}", _p.Label, invoice.Key,
+        logger.LogWarning("NF-e da {Document} {Key} {Status} no add-on fiscal: {Reason}", p.Label, invoice.Key,
             info.Denied ? "denegada" : "rejeitada", invoice.NfeStatusReason);
     }
 
@@ -274,15 +273,15 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
     /// é lido ANTES de gravar e fechado depois (<see cref="SapPurchaseInvoiceSyncService.CloseCycleAsync(SapDocumentRequestLog?, Guid, int, string?, ILogger)"/>):
     /// sem isso o próximo "Emitir NF-e" sondaria a nota cancelada.
     /// </summary>
-    private async Task ReturnToPendingAsync(PurchaseInvoice invoice, SapPurchaseInvoiceRef opch)
+    private async Task ReturnToPendingAsync(Profile p, PurchaseInvoice invoice, SapPurchaseInvoiceRef opch)
     {
         var docEntry = invoice.SapDocEntry!.Value;
-        var reference = await SapPurchaseInvoiceSyncService.OpenCycleReferenceAsync(log, invoice.Key, logger, _p.RequestType);
+        var reference = await SapPurchaseInvoiceSyncService.OpenCycleReferenceAsync(log, invoice.Key, logger, p.RequestType);
         var lines = await db.Context.PurchaseInvoicesItems.Where(l => l.PurchaseInvoiceKey == invoice.Key).ToListAsync();
 
         // Contra-nota: SapWithholdingCodes fica (a escolha da retenção sobrevive à volta a Pendente). Devolução: sai.
         PurchaseInvoiceSapLock.ClearSapDocument(invoice, lines);
-        if (!_p.KeepsWithholdingCodes)
+        if (!p.KeepsWithholdingCodes)
             invoice.SapWithholdingCodes = null;
         invoice.TaxDocumentNumber = null;
         invoice.TaxDocumentSeries = null;
@@ -290,12 +289,12 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
         invoice.SapWithheldAmount = null;
         var now = clock.GetLocalNow().DateTime;
         PurchaseInvoiceSapTracking.SetPending(invoice,
-            string.Format(CultureInfo.InvariantCulture, _p.CancelledMessage, opch.UpdateDate?.Date ?? now.Date), now);
+            string.Format(CultureInfo.InvariantCulture, p.CancelledMessage, opch.UpdateDate?.Date ?? now.Date), now);
         await db.SaveChangesAsync();
 
         logger.LogWarning("Documento {DocEntry} da {Document} {Key} cancelado no SAP sem NF-e autorizada: de volta a Pendente.",
-            docEntry, _p.Label, invoice.Key);
-        await SapPurchaseInvoiceSyncService.CloseCycleAsync(log, invoice.Key, docEntry, reference, logger, _p.RequestType);
+            docEntry, p.Label, invoice.Key);
+        await SapPurchaseInvoiceSyncService.CloseCycleAsync(log, invoice.Key, docEntry, reference, logger, p.RequestType);
     }
 
     /// <summary>
@@ -339,13 +338,13 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
     /// (<paramref name="mine"/>): número e série do documento ou, sem eles, os da OPCH.
     /// </summary>
     private async Task<(IReadOnlyList<SapFiscalDocumentInfo> all, IReadOnlyList<SapFiscalDocumentInfo> mine)> ReadStatusAsync(
-        PurchaseInvoice invoice, SapPurchaseInvoiceRef opch)
+        Profile p, PurchaseInvoice invoice, SapPurchaseInvoiceRef opch)
     {
         int? branchId = int.TryParse(invoice.BranchCode?.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var b)
             ? b
             : null;
         SapInvoiceRef[] refs = [new SapInvoiceRef(opch.DocEntry, branchId)];
-        var infos = _p.Kind == SapMarketingDocument.PurchaseCreditNote
+        var infos = p.Kind == SapMarketingDocument.PurchaseCreditNote
             ? await fiscal.GetForPurchaseCreditNotesAsync(refs)
             : await fiscal.GetForPurchaseInvoicesAsync(refs);
         IReadOnlyList<SapFiscalDocumentInfo> all = infos.TryGetValue(opch.DocEntry, out var info) ? [info] : [];
@@ -356,7 +355,7 @@ public class SapCounterNoteStatusApplier(IUnitOfWork db, SapPurchaseInvoiceReade
         if (all.Count > 0 && mine.Count == 0)
             logger.LogWarning(
                 "Situação do add-on fiscal para a nota de entrada {DocEntry} ignorada: a chave {AccessKey} não é da NF {Number} série {Series} da {Document} {Key}.",
-                opch.DocEntry, all[0].AccessKey, number, series, _p.Label, invoice.Key);
+                opch.DocEntry, all[0].AccessKey, number, series, p.Label, invoice.Key);
         return (all, mine);
     }
 

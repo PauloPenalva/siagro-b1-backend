@@ -118,8 +118,11 @@ public static class ServiceCollectionExtensions
         // Fatia 4: "Emitir NF-e" da contra-nota cria a nota de entrada no SAP (o add-on transmite). Sobrepõe o emissor
         // Sefaz, que AddApplicationServices registra com TryAdd (só vale no STANDALONE).
         services.AddScoped<Application.Services.SAP.SapCounterNoteIssueService>();
+        // Fatia 5: a devolução de compra cria a nota de crédito no SAP; o despachante escolhe entre as duas.
+        services.AddScoped<Application.Services.SAP.SapPurchaseReturnIssueService>();
+        services.AddScoped<Application.Services.SAP.SapPurchaseInvoiceNfeIssuerDispatcher>();
         services.AddScoped<IPurchaseInvoiceNfeIssuer>(sp =>
-            sp.GetRequiredService<Application.Services.SAP.SapCounterNoteIssueService>());
+            sp.GetRequiredService<Application.Services.SAP.SapPurchaseInvoiceNfeIssuerDispatcher>());
         return services;
     }
 

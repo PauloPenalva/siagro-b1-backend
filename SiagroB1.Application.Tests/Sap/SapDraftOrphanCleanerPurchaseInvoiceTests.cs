@@ -39,11 +39,12 @@ public sealed class SapDraftOrphanCleanerPurchaseInvoiceTests
     }
 
     private static async Task<SapDocumentRequest> AddCreateAsync(PurchaseInvoiceSapScenario s, Guid? documentKey = null,
-        SapRequestStatus status = SapRequestStatus.Succeeded, int? draftEntry = DraftEntry)
+        SapRequestStatus status = SapRequestStatus.Succeeded, int? draftEntry = DraftEntry,
+        SapRequestDocumentType type = SapRequestDocumentType.PurchaseInvoice)
     {
         var request = new SapDocumentRequest
         {
-            DocumentType = SapRequestDocumentType.PurchaseInvoice, DocumentKey = documentKey ?? s.Key,
+            DocumentType = type, DocumentKey = documentKey ?? s.Key,
             Operation = SapRequestOperation.CreateDraft, Reference = Reference, Status = status, SapDraftEntry = draftEntry,
             CreatedBy = "tester", CreatedAt = DateTime.Now.AddMinutes(-20),
         };
@@ -513,5 +514,42 @@ public sealed class SapDraftOrphanCleanerPurchaseInvoiceTests
             ++SupplierNoteCalls == 2
                 ? throw new TimeoutException("SAP lento")
                 : base.FindLiveBySupplierNoteAsync(cardCode, number, series, ct);
+    }
+
+    // ---------- Task 9 (ruling R3): o pedido da devolução de compra (ORPC) ----------
+
+    [Fact]
+    public async Task Orphan_purchase_return_draft_is_found_among_credit_note_drafts_deleted_and_closes_the_cycle()
+    {
+        var s = await PurchaseInvoiceSapScenario.CreateAsync();
+        await AddCreateAsync(s, type: SapRequestDocumentType.PurchaseReturn);
+        s.Sap.PurchaseCreditNoteDraftByReference = Document(DraftEntry);
+
+        await Cleaner(s).ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal([DraftEntry], s.Sap.DeletedDrafts);
+        Assert.Contains(Reference, s.Sap.PurchaseCreditNoteDraftLookups);
+        Assert.Equal(0, s.Sap.PurchaseInvoiceLookups);
+        AssertNoSaleLookups(s);
+        var deletion = Assert.Single(await AllRequestsAsync(s), r => r.Operation == SapRequestOperation.DeleteDraft);
+        Assert.Equal((SapRequestDocumentType.PurchaseReturn, SapRequestStatus.Succeeded, (int?)DraftEntry),
+            (deletion.DocumentType, deletion.Status, deletion.SapDraftEntry));
+        Assert.Null(await s.Log.LastOpenCreateAsync(s.Key, SapRequestDocumentType.PurchaseReturn));
+    }
+
+    [Fact]
+    public async Task Purchase_return_draft_that_became_a_credit_note_is_never_deleted()
+    {
+        var s = await PurchaseInvoiceSapScenario.CreateAsync();
+        var create = await AddCreateAsync(s, type: SapRequestDocumentType.PurchaseReturn);
+        s.Sap.PurchaseCreditNoteByReference = Document(1690, 1690);
+        s.Sap.PurchaseCreditNoteDraftByReference = Document(DraftEntry);
+
+        await Cleaner(s).ExecuteAsync(CancellationToken.None);
+
+        Assert.Empty(s.Sap.DeletedDrafts);
+        var row = Assert.Single(await AllRequestsAsync(s));
+        Assert.Equal((create.Key, (int?)1690), (row.Key, row.SapDocEntry));
+        Assert.StartsWith(SapDraftOrphanCleaner.ResolvedPrefix, row.LastError);
     }
 }
