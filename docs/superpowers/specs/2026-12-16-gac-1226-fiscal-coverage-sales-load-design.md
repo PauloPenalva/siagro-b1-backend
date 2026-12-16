@@ -1,6 +1,6 @@
 # GAC-1226: cobertura fiscal, projeto 1 (núcleo de vínculos e saída pela carga)
 
-Data: 16/12/2026. Só `Erp=SAPB1` (Yokotobi). Parte das cinco fatias da fase B, que estão em `main` e não foram implantadas.
+Data: 16/12/2026. Aprovado pelo usuário em 16/12/2026. Só `Erp=SAPB1` (Yokotobi). Parte das cinco fatias da fase B, que estão em `main` e não foram implantadas.
 
 Marcação: **[usuário]** = decidido pelo usuário ou escrito nos requisitos da Yokotobi; **[proposta]** = escolha minha,
 a corrigir na leitura.
@@ -184,7 +184,8 @@ quantidade de cada uma, com o resto do arredondamento na maior [proposta].
 Numa entrega dividida entre contratos, a diferença provisória segue a regra da definitiva: cai inteira no contrato da
 linha dona.
 
-**Defeito confirmado na leitura do código, decisão pendente do usuário.** A devolução parcial seguida de conferência
+**Defeito confirmado na leitura do código; será corrigido antes, em separado (usuário, 16/12), e este projeto parte da
+correção.** A devolução parcial seguida de conferência
 desconta duas vezes. NF de 40.000, 12.000 devolvidos, 28.000 entregues: o contrato fica com 16.000 consumidos em vez de
 28.000. A devolução lança −12.000 e a conferência apura quebra sobre os 40.000 cheios. O mesmo cálculo alimenta a
 liberação de entrega e a quebra lançada no contrato de compra CIF. O Real depende desse número. O ticket já vem líquido
