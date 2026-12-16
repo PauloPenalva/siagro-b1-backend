@@ -193,6 +193,8 @@ public class SalesInvoicesReturnService(
                 {
                     item.DeliveryStatus = SalesInvoiceDeliveryStatus.Closed;
                     item.DeliveredQuantity = item.Quantity;
+                    // O entregue passa a ser a nota cheia: nada está fora dele.
+                    item.ReturnedQuantityAtDelivery = 0m;
                 }
             }
 

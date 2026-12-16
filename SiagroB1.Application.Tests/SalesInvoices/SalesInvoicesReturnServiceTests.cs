@@ -272,6 +272,27 @@ public class SalesInvoicesReturnServiceTests
     }
 
     /// <summary>
+    /// Conferida entre as duas devoluções: o fechamento regrava o entregue com a nota cheia, então a fotografia do
+    /// devolvido tem de sair junto — senão a linha passaria a ter sobra do tamanho da primeira devolução.
+    /// </summary>
+    [Fact]
+    public async Task Closing_by_total_return_leaves_no_difference_on_a_conferred_line()
+    {
+        var (invoice, r1, r2) = await SeedAsync();
+        await Service().ExecuteAsync(Request(invoice, [r1.Key]), "tester");
+        var line = await _db.Context.SalesInvoicesItems.SingleAsync(x => x.SalesInvoiceKey == invoice.Key);
+        line.DeliveredQuantity = 20_000m;
+        line.ReturnedQuantityAtDelivery = line.ReturnedQuantity;
+        line.DeliveryStatus = SalesInvoiceDeliveryStatus.Closed;
+        await _db.Context.SaveChangesAsync();
+
+        await Service().ExecuteAsync(Request(invoice, [r2.Key]), "tester");
+
+        Assert.Equal(0m, (await _db.Context.SalesInvoicesItems.AsNoTracking()
+            .SingleAsync(x => x.Key == line.Key)).AssessedShortage);
+    }
+
+    /// <summary>
     /// A devolução nasce CONFIRMADA: é a confirmação que devolve o saldo e move os romaneios, e
     /// deixá-la pendente significaria a mercadoria não voltar a lugar nenhum.
     /// </summary>
