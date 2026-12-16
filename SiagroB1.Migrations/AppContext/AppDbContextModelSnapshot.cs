@@ -8263,7 +8263,7 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<decimal>("DeliveryDifference")
                         .ValueGeneratedOnAddOrUpdate()
                         .HasColumnType("DECIMAL(18,3)")
-                        .HasComputedColumnSql("CASE WHEN [DeliveredQuantity] = 0 AND [DeliveryStatus] = 0 THEN 0 ELSE [DeliveredQuantity] - [Quantity] END", true);
+                        .HasComputedColumnSql("CASE WHEN [DeliveredQuantity] = 0 AND [DeliveryStatus] = 0 THEN 0 ELSE [DeliveredQuantity] - ([Quantity] - [ReturnedQuantityAtDelivery]) END", true);
 
                     b.Property<int>("DeliveryStatus")
                         .HasColumnType("int");
@@ -8371,6 +8371,9 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<decimal>("ReturnedQuantity")
                         .HasColumnType("DECIMAL(18,3) DEFAULT 0");
 
+                    b.Property<decimal>("ReturnedQuantityAtDelivery")
+                        .HasColumnType("DECIMAL(18,3) DEFAULT 0");
+
                     b.Property<Guid?>("SalesContractKey")
                         .HasColumnType("uniqueidentifier");
 
@@ -8437,7 +8440,7 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<string>("ChaveNFe")
                         .HasColumnType("nvarchar(max)");
 
-                    b.Property<DateTime>("InvoiceDate")
+                    b.Property<DateTime?>("InvoiceDate")
                         .HasColumnType("datetime2");
 
                     b.Property<string>("InvoiceNumber")

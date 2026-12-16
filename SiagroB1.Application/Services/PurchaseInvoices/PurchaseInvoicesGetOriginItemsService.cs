@@ -26,7 +26,7 @@ public class PurchaseInvoicesGetOriginItemsService(IUnitOfWork db)
                 i.SalesInvoice!.CardCode == cardCode &&
                 i.SalesInvoice.InvoiceStatus == InvoiceStatus.Confirmed &&
                 i.DeliveryStatus == SalesInvoiceDeliveryStatus.Closed &&
-                i.Quantity - (i.DeliveredQuantity - i.QuantityLoss) > 0)
+                i.Quantity - i.ReturnedQuantityAtDelivery - (i.DeliveredQuantity - i.QuantityLoss) > 0)
             .Select(i => new PurchaseInvoiceOriginItemDto
             {
                 SalesInvoiceItemKey = i.Key!.Value,
@@ -39,7 +39,7 @@ public class PurchaseInvoicesGetOriginItemsService(IUnitOfWork db)
                 Quantity = i.Quantity,
                 DeliveredQuantity = i.DeliveredQuantity,
                 QuantityLoss = i.QuantityLoss,
-                AssessedShortage = i.Quantity - (i.DeliveredQuantity - i.QuantityLoss),
+                AssessedShortage = i.Quantity - i.ReturnedQuantityAtDelivery - (i.DeliveredQuantity - i.QuantityLoss),
                 SalesContractCode = i.SalesContract!.Code,
             });
     }

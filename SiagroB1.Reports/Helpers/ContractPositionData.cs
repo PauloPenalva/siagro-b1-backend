@@ -100,7 +100,7 @@ public static class ContractPositionData
 
     /// <summary>
     /// Quebra apurada: só a linha DONA da diferença, e só com a entrega do item conferida
-    /// (Closed): Quantity − (DeliveredQuantity − QuantityLoss). Projeta antes de agrupar para o
+    /// (Closed): Quantity − ReturnedQuantityAtDelivery − (DeliveredQuantity − QuantityLoss). Projeta antes de agrupar para o
     /// SQL Server traduzir a navegação.
     /// </summary>
     public static IQueryable<KeyedSum> SalesShortageQuery(AppDbContext context, IQueryable<Guid> contractKeys) =>
@@ -111,7 +111,7 @@ public static class ContractPositionData
             .Select(a => new
             {
                 a.SalesContractKey,
-                Shortage = a.SalesInvoiceItem!.Quantity
+                Shortage = a.SalesInvoiceItem!.Quantity - a.SalesInvoiceItem.ReturnedQuantityAtDelivery
                            - (a.SalesInvoiceItem.DeliveredQuantity - a.SalesInvoiceItem.QuantityLoss),
             })
             .GroupBy(x => x.SalesContractKey)

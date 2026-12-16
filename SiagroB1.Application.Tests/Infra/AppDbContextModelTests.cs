@@ -31,7 +31,7 @@ public class AppDbContextModelTests
 
         Assert.Equal(
             "CASE WHEN [DeliveredQuantity] = 0 AND [DeliveryStatus] = 0 THEN 0 " +
-            "ELSE [DeliveredQuantity] - [Quantity] END",
+            "ELSE [DeliveredQuantity] - ([Quantity] - [ReturnedQuantityAtDelivery]) END",
             property.GetComputedColumnSql());
         Assert.True(property.GetIsStored());
     }

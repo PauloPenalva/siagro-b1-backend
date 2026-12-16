@@ -118,7 +118,24 @@ public class SalesInvoiceItem : INfeTaxedLine, IAccountingAssignment
     public decimal ReturnedQuantity { get; set; }
 
     /// <summary>
-    /// Diferença entre o entregue e o faturado (DeliveredQuantity − Quantity). Negativa quando
+    /// Fotografia de <see cref="ReturnedQuantity"/> no momento em que o <see cref="DeliveredQuantity"/> foi informado na
+    /// conferência: o que já tinha voltado e, por isso, NÃO está no entregue. A devolução já tirou esse peso do contrato
+    /// (linha negativa no ledger); sem descontá-lo aqui, a quebra o tiraria de novo.
+    /// </summary>
+    /// <remarks>
+    /// ⚠️ Não troque por <see cref="ReturnedQuantity"/>: devolução feita DEPOIS da conferência ainda está dentro do
+    /// entregue, e descontá-la apagaria a quebra apurada. Só o servidor grava (<c>SalesInvoicesItemsUpdateService</c>).
+    /// Linha conferida antes deste campo fica em 0, isto é, com a conta antiga, até ser reaberta e encerrada de novo.
+    /// </remarks>
+    [Column(TypeName = "DECIMAL(18,3) DEFAULT 0")]
+    public decimal ReturnedQuantityAtDelivery { get; set; }
+
+    /// <summary>Faturado que a conferência tinha de encontrar: <see cref="Quantity"/> menos o que já havia voltado.</summary>
+    [NotMapped]
+    public decimal QuantityToDeliver => Quantity - ReturnedQuantityAtDelivery;
+
+    /// <summary>
+    /// Diferença entre o entregue e o faturado que não havia voltado (DeliveredQuantity − QuantityToDeliver). Negativa quando
     /// chegou menos do que foi faturado, que é o caso comum de quebra. Entrega ainda não
     /// conferida (zerada e em aberto) fica 0, e não a quantidade inteira negativa. É computed
     /// column PERSISTED: quem mantém o valor é o SQL Server, não a aplicação — por isso o
@@ -131,7 +148,7 @@ public class SalesInvoiceItem : INfeTaxedLine, IAccountingAssignment
     public decimal NetQuantity => DeliveredQuantity -  QuantityLoss;
 
     /// <summary>
-    /// Quebra apurada na entrega: faturado − líquido efetivamente recebido.
+    /// Quebra apurada na entrega: faturado que não havia voltado − líquido efetivamente recebido.
     ///
     /// É EXATAMENTE o volume que o fator efetivo devolveu ao contrato (o consumo passa a ser
     /// <see cref="NetQuantity"/> quando a entrega fecha), e por isso é o número que a NF de
@@ -143,7 +160,7 @@ public class SalesInvoiceItem : INfeTaxedLine, IAccountingAssignment
     [NotMapped]
     public decimal AssessedShortage =>
         DeliveryStatus == SalesInvoiceDeliveryStatus.Closed
-            ? decimal.Round(Quantity - NetQuantity, 3, MidpointRounding.ToEven)
+            ? decimal.Round(QuantityToDeliver - NetQuantity, 3, MidpointRounding.ToEven)
             : 0m;
 
     [NotMapped] 
