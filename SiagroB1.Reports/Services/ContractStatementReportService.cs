@@ -191,6 +191,7 @@ public class ContractStatementReportService(IUnitOfWork db, IFastReportService r
             {
                 a.Volume, a.Origin, a.OwnsDeliveryDifference,
                 a.SalesInvoiceItem!.Quantity, a.SalesInvoiceItem.DeliveredQuantity, a.SalesInvoiceItem.QuantityLoss,
+                a.SalesInvoiceItem.ReturnedQuantityAtDelivery,
                 ItemDeliveryStatus = a.SalesInvoiceItem.DeliveryStatus,
                 a.SalesInvoiceItem.SalesInvoice!.InvoiceDate, a.SalesInvoiceItem.SalesInvoice.TaxDocumentNumber,
                 a.SalesInvoiceItem.SalesInvoice.TaxDocumentSeries, a.SalesInvoiceItem.SalesInvoice.InvoiceNumber,
@@ -204,7 +205,7 @@ public class ContractStatementReportService(IUnitOfWork db, IFastReportService r
             // Sobra(+)/quebra(−) só na linha dona da diferença e com a entrega conferida
             // (ContractPositionData.SalesShortageQuery). O entregue é alocado + sobra/quebra.
             var difference = a.OwnsDeliveryDifference && closed
-                ? (a.DeliveredQuantity - a.QuantityLoss) - a.Quantity
+                ? (a.DeliveredQuantity - a.QuantityLoss) - (a.Quantity - a.ReturnedQuantityAtDelivery)
                 : 0m;
             rows.Add(SalesPhysical(new ContractStatementRowDto
             {

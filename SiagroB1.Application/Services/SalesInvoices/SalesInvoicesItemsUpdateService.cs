@@ -73,6 +73,14 @@ public class SalesInvoicesItemsUpdateService(
                 (decimal)original[nameof(SalesInvoiceItem.QuantityLoss)]! != entity.QuantityLoss ||
                 (SalesInvoiceDeliveryStatus)original[nameof(SalesInvoiceItem.DeliveryStatus)]! != entity.DeliveryStatus;
 
+            // O entregue digitado já vem sem o que voltou antes: fotografa o devolvido quando o peso muda ou quando a
+            // entrega é encerrada. Mexer só no desconto não muda o que o peso significa. Do servidor, nunca do corpo.
+            var returnedAtDelivery = (decimal)original[nameof(SalesInvoiceItem.ReturnedQuantityAtDelivery)]!;
+            if ((decimal)original[nameof(SalesInvoiceItem.DeliveredQuantity)]! != entity.DeliveredQuantity ||
+                (entity.DeliveryStatus == SalesInvoiceDeliveryStatus.Closed &&
+                 (SalesInvoiceDeliveryStatus)original[nameof(SalesInvoiceItem.DeliveryStatus)]! != SalesInvoiceDeliveryStatus.Closed))
+                returnedAtDelivery = (decimal)original[nameof(SalesInvoiceItem.ReturnedQuantity)]!;
+
             // Encerrar com líquido zerado/negativo faria o fator efetivo virar 0 ou negativo
             // e devolver todo o volume ao contrato. Só barra quando a entrega está sendo
             // mexida: linha Closed legada com líquido <= 0 segue editável nos demais campos.
@@ -88,7 +96,7 @@ public class SalesInvoicesItemsUpdateService(
             // sem o acerto do fornecedor.
             var dischargePlan = deliveryChanged
                 ? await dischargeSync.PrepareAsync(
-                    key, entity.DeliveryStatus, entity.Quantity, entity.DeliveredQuantity, entity.QuantityLoss)
+                    key, entity.DeliveryStatus, entity.Quantity - returnedAtDelivery, entity.DeliveredQuantity, entity.QuantityLoss)
                 : null;
 
             // Quantidade ou "movimenta estoque" de linha que conta no estoque fiscal, em documento confirmado/retornado:
@@ -122,6 +130,7 @@ public class SalesInvoicesItemsUpdateService(
 
             db.Context.Entry(existingEntity).CurrentValues.SetValues(entity);
             existingEntity.NfeItemNumber = storedNfeItemNumber;
+            existingEntity.ReturnedQuantityAtDelivery = returnedAtDelivery;
 
             // Dimensões gerenciais: padrões só em linha de nota ainda pendente (a conferência de entrega usa este serviço
             // em nota confirmada e não pode preencher dimensão por baixo); validação só do que mudou.

@@ -562,7 +562,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             .HasComputedColumnSql(
                 "CASE WHEN [DeliveredQuantity] = 0 " +
                 $"AND [DeliveryStatus] = {(int)SalesInvoiceDeliveryStatus.Open} THEN 0 " +
-                "ELSE [DeliveredQuantity] - [Quantity] END",
+                "ELSE [DeliveredQuantity] - ([Quantity] - [ReturnedQuantityAtDelivery]) END",
                 stored: true);
 
         // Invariante "um dono da diferença de entrega por item de nota", no banco. A regra é

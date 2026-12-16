@@ -61,7 +61,7 @@ public class SalesContractsRecalculateBalanceService(AppDbContext context)
         var shortage = await lines
             .Where(a => a.OwnsDeliveryDifference
                         && a.SalesInvoiceItem!.DeliveryStatus == SalesInvoiceDeliveryStatus.Closed)
-            .SumAsync(a => a.SalesInvoiceItem!.Quantity
+            .SumAsync(a => a.SalesInvoiceItem!.Quantity - a.SalesInvoiceItem.ReturnedQuantityAtDelivery
                            - (a.SalesInvoiceItem.DeliveredQuantity - a.SalesInvoiceItem.QuantityLoss));
 
         return decimal.Round(nominal - shortage, 3, MidpointRounding.ToEven);
