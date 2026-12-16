@@ -128,10 +128,11 @@ Roda na mesma transação de quem muda o fato:
 |---|---|
 | Documento confirmado | cria `Pending` |
 | NF-e autorizada | `Pending → Active` |
-| Nota informada à mão | fica `Pending` até o TaxPlus confirmar a chave como autorizada; sem chave, continua pendente [proposta] |
+| Nota informada à mão | fica `Pending` até o TaxPlus confirmar a chave como autorizada; sem chave, continua pendente [proposta]. Exige consulta nova por chave: a API aceita `consultar?chave=` (levantamento de 30/11, 3.2), mas o cliente atual só consulta por lote, e a sincronização não lê documento sem esboço |
 | NF-e rejeitada ou denegada | continua `Pending` |
 | Devolução (recusa) confirmada | cria `Return` negativo, `Pending` até a nota da devolução existir: autorizada ou a do cliente informada |
 | Documento cancelado, por qualquer caminho | `Reversed`, motivo "NF cancelada" |
+| Nota cancelada no SAP, mas o Siagro recusa cancelar o documento (título baixado, mês fechado, devolução viva, quebra lançada na compra) | `Reversed` do mesmo jeito: a NF não existe mais. O documento fica com a pendência de hoje, e a carga não emite outra NF até ela ser resolvida |
 | Confirmação estornada | `Reversed`, motivo "Confirmação estornada" |
 | Entrega movida de contrato, ou a movimentação estornada | estorna e recria nas novas proporções, motivo "Entrega movida do contrato X para o Y" (RS5) |
 
@@ -167,13 +168,27 @@ Apuração (RS4), por entrega:
 | Provisória | há ticket | `TicketDeliveredQuantity` |
 | Definitiva | conferência encerrada | o efetivo, que substitui o do ticket |
 
+**Saldo só compara o que foi apurado.** A entrega sem apuração fica fora dos dois lados (Real e Fiscal) e aparece numa
+linha própria, "Sem apuração: n NFs, kg, R$". Sem isso, um contrato com 10 NFs e 3 conferidas mostraria sobra falsa.
+
+Dois avisos separados, porque têm causas e soluções diferentes [proposta]:
+
+- **NF acima do expedido** = faturado vigente − expedido, quando há romaneio. É a sobra da NF antecipada (2.000 no
+  exemplo) e é resolvida cancelando. É este que marca a carga e o filtro da lista neste projeto.
+- **Divergência** = o Saldo (2.100 no exemplo, com os 100 de quebra de trajeto). Tem tolerância configurável em kg e R$,
+  de início zero. Aparece no detalhe; a fila de pendências do fiscal é do projeto 4.
+
+**Expedido por NF.** O romaneio não aponta NF. Com mais de uma NF na carga, o expedido é repartido na proporção da
+quantidade de cada uma, com o resto do arredondamento na maior [proposta].
+
 Numa entrega dividida entre contratos, a diferença provisória segue a regra da definitiva: cai inteira no contrato da
 linha dona.
 
-**A conferir na construção:** o código atual parece descontar duas vezes a devolução parcial quando a entrega é
-conferida pelo líquido (a devolução lança negativo e a conferência apura quebra sobre a quantidade cheia). Escrever um
-teste que mostre o comportamento antes de usar o número. Se confirmado, parar e levar ao usuário: é saldo de contrato em
-produção e não se corrige em silêncio neste projeto.
+**Defeito confirmado na leitura do código, decisão pendente do usuário.** A devolução parcial seguida de conferência
+desconta duas vezes. NF de 40.000, 12.000 devolvidos, 28.000 entregues: o contrato fica com 16.000 consumidos em vez de
+28.000. A devolução lança −12.000 e a conferência apura quebra sobre os 40.000 cheios. O mesmo cálculo alimenta a
+liberação de entrega e a quebra lançada no contrato de compra CIF. O Real depende desse número. O ticket já vem líquido
+da devolução e não pode descontá-la de novo.
 
 ## 7. NF antecipada pela carga
 
@@ -199,6 +214,8 @@ relatório de logística e log.
 
 Nessa situação:
 - "Expedir" e "Vincular romaneio" funcionam;
+- recusa de carga e transbordo são recusados até haver romaneio;
+- outra NF antecipada é aceita, para outra liberação planejada ou para o resto da mesma;
 - placa, produto e data ficam travados, como na carga já carregada; trocar a placa exige cancelar a NF;
 - ticket de descarga e conferência são recusados: "A carga ainda não foi expedida";
 - cancelar ou excluir a carga exige cancelar a NF antes, como hoje.
@@ -215,9 +232,17 @@ Nessa situação:
 
 ### 7.4 Recusa de carga com sobra
 
-A recusa total de um documento maior que o expedido devolve ao destino a quantidade **expedida**, não a da NF. Mesma
+A recusa total de um documento maior que o expedido devolve ao destino a quantidade **expedida**, não a da NF. Com mais de
+uma NF na carga, vale a parte do expedido que cabe a cada uma (seção 6): a soma nunca passa do que saiu. Mesma
 decisão de 25/11 para a NF divergente. Sem isso, o armazém receberia grão que nunca saiu. A recusa parcial move só o
 informado. O mesmo vale para transbordo e quebra de trajeto vindos da recusa.
+
+### 7.5 Quebra lançada na compra
+
+A conferência lança no contrato de compra CIF a diferença entre a quantidade da NF e o conferido
+(`PurchaseDischargeAllocationPlanner`). Com NF de 40.000, expedição de 38.000 e 37.900 conferidos, o fornecedor seria
+debitado em 2.100, quando a quebra real é de 100. Em carga com NF antecipada, a base passa a ser o **expedido** que cabe
+à NF. Nas demais cargas nada muda [proposta].
 
 ## 8. Cancelamento
 
@@ -254,13 +279,13 @@ Expedido          38.000
 Descarregado      37.920                   ticket
 Conferido         37.900     75.800,00     Real
 Fiscal            40.000     80.000,00
-Saldo             −2.100     −4.200,00     Sobra NF: cancelar ou devolver
+Saldo             −2.100     −4.200,00     NF acima do expedido: 2.000. Quebra: 100
 
 NF       Situação     Tipo    Contrato   kg       R$          Vínculo
 198300   Autorizada   Normal  CV000045   40.000   80.000,00   Ativo
 ```
 
-- Cabeçalho da carga e lista de cargas: marca "Sobra de NF" ou "Falta NF"; a lista ganha filtro por ela.
+- Cabeçalho da carga e lista de cargas: marca "NF acima do expedido"; a lista ganha filtro por ela.
 - Contrato de venda, detalhe: seção "Cobertura fiscal" com Real, Fiscal e Saldo, e as entregas com NF, carga, kg, R$,
   apuração e saldo.
 - A NF abre o documento; o documento mostra número, chave, tipo, situação e valor vinculado.
@@ -276,6 +301,7 @@ Tela "Integração SAP" (`SAP_INTEGRATION_SETTINGS`), seção "Cobertura fiscal"
 | Início da cobertura (data) | vazio, obrigatório para ligar |
 | Emitir NF antes da expedição | não |
 | Exigir mesmo produto no vínculo | sim |
+| Tolerância da divergência (kg e R$) | 0 |
 | Prazo regular de cancelamento (horas) | 24 |
 | Texto do aviso de cancelamento | texto da RG10 |
 
