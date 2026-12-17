@@ -79,6 +79,26 @@ public sealed class FiscalCoverageSeed
         return await db.Context.FiscalCoverageLinks.AsNoTracking().OrderBy(l => l.CreatedAt).ThenBy(l => l.Quantity).ToListAsync();
     }
 
+    /// <summary>Estorno da confirmação pelo serviço real, em contexto novo.</summary>
+    public Task ReverseConfirmationAsync(Guid invoiceKey, string userName)
+    {
+        var db = NewDb();
+        return new Services.SalesInvoices.SalesInvoicesReverseConfirmService(db,
+            new Services.SalesContracts.SalesContractsAllocationDeleteForInvoiceService(db),
+            new Services.ShipmentReleases.ShipmentReleasesRecalculateShippedService(db.Context),
+            new Services.ShipmentLoads.ShipmentLoadsBalanceHookService(db.Context, new Services.ShipmentLoads.ShipmentLoadsMovementLogService(db.Context)),
+            new Services.ShipmentLoads.ShipmentLoadsClosureHookService(db.Context, new Services.ShipmentLoads.ShipmentLoadsChangeLogService(db.Context)),
+            new FakeStringLocalizer<Commons.Resources.Resource>()).ExecuteAsync(invoiceKey, userName);
+    }
+
+    /// <summary>Confirmação pelo serviço real, em contexto novo.</summary>
+    public Task ConfirmAsync(Guid invoiceKey, string userName) =>
+        NfeLoadRefusalTestSeed.ConfirmService(NewDb()).ExecuteAsync(invoiceKey, userName);
+
+    /// <summary>Cancelamento comum pelo serviço real, em contexto novo.</summary>
+    public Task CancelAsync(Guid invoiceKey, string userName) =>
+        SalesInvoices.SalesInvoicesCancelServiceTests.Service(NewDb()).ExecuteAsync(invoiceKey, userName);
+
     /// <summary>Fator do saco de 60 kg no complemento do produto.</summary>
     public async Task AddBagFactorAsync()
     {

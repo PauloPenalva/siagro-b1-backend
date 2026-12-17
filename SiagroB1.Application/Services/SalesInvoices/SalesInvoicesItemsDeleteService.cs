@@ -5,6 +5,7 @@ using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
+using SiagroB1.Infra.FiscalCoverage;
 using SiagroB1.Infra.FiscalStock;
 
 namespace SiagroB1.Application.Services.SalesInvoices;
@@ -76,6 +77,9 @@ public class SalesInvoicesItemsDeleteService(
                 throw new DefaultException(
                     "Este item tem ticket de descarga registrado na carga. " +
                     "Exclua o registro de descarga antes.");
+
+            // GAC-1226: vínculo de cobertura fiscal (qualquer situação) nunca é apagado e a FK é Restrict.
+            await FiscalCoverageDeleteGuard.EnsureLineDeletableAsync(db.Context, key);
 
             // Troca nota: quebra/sobra de descarga ATIVA lançada no contrato de compra a partir
             // deste item — o acerto do fornecedor ficaria órfão se a linha sumisse debaixo dele.

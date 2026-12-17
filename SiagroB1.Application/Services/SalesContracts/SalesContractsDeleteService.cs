@@ -1,3 +1,4 @@
+using SiagroB1.Infra.FiscalCoverage;
 using SiagroB1.Application.Services.Financials;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -82,6 +83,12 @@ public class SalesContractsDeleteService(
             {
                 throw new ApplicationException("Sales contract must be in draft status.");
             }
+
+            // GAC-1226: contrato que volta a rascunho depois de faturado. O vínculo de cobertura nunca é apagado e a
+            // FK para o contrato é Restrict.
+            if (await FiscalCoverageDeleteGuard.AnyForContractAsync(context, entity.Key))
+                throw new ApplicationException(
+                    $"O contrato {entity.Code} já teve cobertura fiscal registrada e não pode ser excluído.");
             
             if (preDeleteAction != null)
                 await preDeleteAction(entity);

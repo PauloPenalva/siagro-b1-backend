@@ -122,12 +122,12 @@ public class FiscalCoverageSyncInterceptor(bool isStandalone) : SaveChangesInter
         });
 
     /// <summary>
-    /// Quem fez: <c>CanceledBy</c> ou <c>UpdatedBy</c> carimbado nesta gravação (no documento novo, o que veio nele);
-    /// senão "Sistema".
+    /// Quem fez: <c>CanceledBy</c>, <c>UpdatedBy</c> ou <c>ApprovedBy</c> (a confirmação) carimbado nesta gravação (no
+    /// documento novo, o que veio nele); senão "Sistema". O estorno da confirmação limpa o <c>ApprovedBy</c> e fica "Sistema".
     /// </summary>
     private static string? UserOf(EntityEntry entry)
     {
-        foreach (var name in new[] { nameof(SalesInvoice.CanceledBy), nameof(SalesInvoice.UpdatedBy) })
+        foreach (var name in new[] { nameof(SalesInvoice.CanceledBy), nameof(SalesInvoice.UpdatedBy), nameof(SalesInvoice.ApprovedBy) })
         {
             var property = entry.Property(name);
             var stamped = entry.State == EntityState.Added || (entry.State == EntityState.Modified && property.IsModified);

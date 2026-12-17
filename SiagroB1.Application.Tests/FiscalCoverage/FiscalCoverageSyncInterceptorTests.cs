@@ -494,7 +494,7 @@ public class FiscalCoverageSyncInterceptorTests
         var seed = await FiscalCoverageSeed.CreateAsync();
         var invoice = await seed.InvoiceAsync(40_000m, seed.Contract45);
 
-        await SalesInvoices.SalesInvoicesCancelServiceTests.Service(seed.NewDb()).ExecuteAsync(invoice.Key, "maria");
+        await seed.CancelAsync(invoice.Key, "maria");
 
         var link = Assert.Single(await seed.LinksAsync());
         Assert.Equal((FiscalCoverageStatus.Reversed, "NF cancelada", "maria"), (link.Status, link.ReversalReason, link.ReversedBy));
@@ -508,23 +508,19 @@ public class FiscalCoverageSyncInterceptorTests
         var seed = await FiscalCoverageSeed.CreateAsync();
         var invoice = await seed.InvoiceAsync(40_000m, seed.Contract45);
 
-        var db = seed.NewDb();
-        await new Services.SalesInvoices.SalesInvoicesReverseConfirmService(db,
-            new Services.SalesContracts.SalesContractsAllocationDeleteForInvoiceService(db),
-            new Services.ShipmentReleases.ShipmentReleasesRecalculateShippedService(db.Context),
-            new Services.ShipmentLoads.ShipmentLoadsBalanceHookService(db.Context, new Services.ShipmentLoads.ShipmentLoadsMovementLogService(db.Context)),
-            new Services.ShipmentLoads.ShipmentLoadsClosureHookService(db.Context, new Services.ShipmentLoads.ShipmentLoadsChangeLogService(db.Context)),
-            new Support.FakeStringLocalizer<Commons.Resources.Resource>()).ExecuteAsync(invoice.Key, "joao");
+        await seed.ReverseConfirmationAsync(invoice.Key, "joao");
 
         var reversed = Assert.Single(await seed.LinksAsync());
         Assert.Equal((FiscalCoverageStatus.Reversed, "Confirmação estornada"), (reversed.Status, reversed.ReversalReason));
 
-        var confirmDb = seed.NewDb();
-        await Support.NfeLoadRefusalTestSeed.ConfirmService(confirmDb).ExecuteAsync(invoice.Key, "joao");
+        await seed.ConfirmAsync(invoice.Key, "joao");
 
         var links = await seed.LinksAsync();
         Assert.Equal(2, links.Count);
         var fresh = Assert.Single(links, l => l.Status == FiscalCoverageStatus.Pending);
         Assert.Equal((40_000m, 80_000.00m, seed.Contract45.Key), (fresh.Quantity, fresh.Amount, fresh.SalesContractKey));
+        // Quem confirmou (ApprovedBy carimbado na gravação); o estorno não carimba ninguém no documento.
+        Assert.Equal("joao", fresh.CreatedBy);
+        Assert.Equal("Sistema", reversed.ReversedBy);
     }
 }

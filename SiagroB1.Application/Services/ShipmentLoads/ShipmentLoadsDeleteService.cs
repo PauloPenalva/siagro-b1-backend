@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
+using SiagroB1.Infra.FiscalCoverage;
 
 namespace SiagroB1.Application.Services.ShipmentLoads;
 
@@ -54,6 +55,12 @@ public class ShipmentLoadsDeleteService(
         if (hasInvoices)
             throw new ApplicationException(
                 $"A carga {load.Code} possui documentos de saída e não pode ser excluída.");
+
+        // GAC-1226: defesa em profundidade — hoje a carga com vínculo de cobertura tem documento de saída e já é
+        // recusada acima. O vínculo nunca é apagado e a FK para a carga é Restrict.
+        if (await FiscalCoverageDeleteGuard.AnyForLoadAsync(db.Context, key))
+            throw new ApplicationException(
+                $"A carga {load.Code} já teve cobertura fiscal registrada e não pode ser excluída. Cancele a carga.");
 
         // GAC-1177 v2: a troca de liberação não deixa rastro em ShipmentLoadKey de
         // StorageTransaction/SalesInvoice — só no próprio documento ShippingReleaseChange. Sem
