@@ -54,6 +54,9 @@ public class SalesContractsDeleteService(
                 await context.SalesContractFiscalComplements.Where(x => x.SalesContractKey == entity.Key).ToListAsync());
 
             // GAC-1185: contrato planejado em carga e vinculo informativo (FK NoAction): sai junto.
+            // GAC-1226 §7.1: salvo se uma carga já emitiu NF antecipada por ele.
+            await ShipmentLoads.ShipmentLoadAdvanceBilling.EnsureCanRemovePlannedAsync(context,
+                context.ShipmentLoadsPlannedSalesContracts.Where(x => x.ContractKey == entity.Key));
             context.ShipmentLoadsPlannedSalesContracts.RemoveRange(
                 await context.ShipmentLoadsPlannedSalesContracts
                     .Where(x => x.ContractKey == entity.Key).ToListAsync());

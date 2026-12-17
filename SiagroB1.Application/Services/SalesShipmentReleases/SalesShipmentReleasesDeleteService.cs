@@ -26,6 +26,9 @@ public class SalesShipmentReleasesDeleteService(IUnitOfWork db, ILogger<SalesShi
         }
 
         // GAC-1185: liberação planejada em carga é vínculo informativo (FK NoAction): sai junto.
+        // GAC-1226 §7.1: salvo se uma carga já emitiu NF antecipada por ela.
+        await ShipmentLoads.ShipmentLoadAdvanceBilling.EnsureCanRemovePlannedAsync(db.Context,
+            db.Context.ShipmentLoadsPlannedSalesContracts.Where(x => x.SalesShipmentReleaseKey == key));
         db.Context.ShipmentLoadsPlannedSalesContracts.RemoveRange(
             await db.Context.ShipmentLoadsPlannedSalesContracts
                 .Where(x => x.SalesShipmentReleaseKey == key).ToListAsync());

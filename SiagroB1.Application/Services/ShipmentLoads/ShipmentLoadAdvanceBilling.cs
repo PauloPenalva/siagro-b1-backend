@@ -72,7 +72,8 @@ public static class ShipmentLoadAdvanceBilling
                 .Where(item => liveKeys.Contains(item.SalesInvoiceKey) && item.SalesShipmentReleaseKey == releaseKey)
                 .SumAsync(item => (decimal?)item.Quantity) ?? decimal.Zero;
 
-        return decimal.Round(planned - billed, 3, MidpointRounding.ToEven);
+        // Nunca negativo: planejado abaixo do faturado (dado antigo, ou gravado por fora das telas) é "nada a faturar".
+        return Math.Max(decimal.Zero, decimal.Round(planned - billed, 3, MidpointRounding.ToEven));
     }
 
     /// <summary>
@@ -117,7 +118,65 @@ public static class ShipmentLoadAdvanceBilling
         if (quantity > remaining + Tolerance)
             throw new ApplicationException(
                 $"Quantidade a faturar ({quantity.ToString("N3", PtBr)}) maior que o planejado disponível " +
-                $"({Math.Max(remaining, decimal.Zero).ToString("N3", PtBr)}).");
+                $"({remaining.ToString("N3", PtBr)}).");
+    }
+
+    /// <summary>Faturado pelas NFs ANTECIPADAS vivas da carga naquela liberação.</summary>
+    public static async Task<decimal> BilledInAdvanceAsync(AppDbContext context, Guid loadKey, Guid releaseKey)
+    {
+        var keys = await ShipmentLoadsRecalculateInvoicedService.LiveNormalInvoices(context, loadKey)
+            .Where(i => i.IsAdvanceBilling)
+            .Select(i => (Guid?)i.Key)
+            .ToListAsync();
+
+        if (keys.Count == 0)
+            return decimal.Zero;
+
+        return await context.SalesInvoicesItems
+            .Where(item => keys.Contains(item.SalesInvoiceKey) && item.SalesShipmentReleaseKey == releaseKey)
+            .SumAsync(item => (decimal?)item.Quantity) ?? decimal.Zero;
+    }
+
+    /// <summary>
+    /// Retirada da liberação dos Contratos Planejados (linha removida, ou a liberação/contrato excluídos): recusada
+    /// enquanto a carga tiver NF antecipada viva por ela — o planejado é o que sustenta a NF sem romaneio.
+    /// </summary>
+    public static async Task EnsureCanRemovePlannedAsync(
+        AppDbContext context, Guid loadKey, Guid? releaseKey, string? contractCode)
+    {
+        if (releaseKey is { } key && await BilledInAdvanceAsync(context, loadKey, key) > Tolerance)
+            throw new ApplicationException(
+                $"A liberação do contrato {contractCode} já tem NF antecipada nesta carga. Cancele a NF antes de retirá-la.");
+    }
+
+    /// <summary>Mesma trava, para todas as linhas planejadas atingidas por uma exclusão de liberação ou contrato.</summary>
+    public static async Task EnsureCanRemovePlannedAsync(AppDbContext context, IQueryable<ShipmentLoadPlannedSalesContract> rows)
+    {
+        var planned = await rows
+            .Select(p => new { p.ShipmentLoadKey, p.SalesShipmentReleaseKey, ContractCode = p.Contract!.Code })
+            .ToListAsync();
+
+        foreach (var row in planned)
+            await EnsureCanRemovePlannedAsync(context, row.ShipmentLoadKey, row.SalesShipmentReleaseKey, row.ContractCode);
+    }
+
+    /// <summary>
+    /// Nova quantidade planejada da liberação (nula = sem quantidade): nunca abaixo do já faturado antecipadamente. Hoje
+    /// nenhuma tela altera a quantidade de uma linha planejada (só inclui e retira); a regra fica aqui para quem vier.
+    /// </summary>
+    public static async Task EnsurePlannedQuantityAsync(
+        AppDbContext context, Guid loadKey, Guid releaseKey, string? contractCode, decimal? quantity)
+    {
+        var billed = await BilledInAdvanceAsync(context, loadKey, releaseKey);
+
+        if (billed > Tolerance && (quantity ?? decimal.Zero) < billed - Tolerance)
+        {
+            var unit = await context.ShipmentLoads.AsNoTracking()
+                .Where(l => l.Key == loadKey).Select(l => l.UnitOfMeasureCode).FirstOrDefaultAsync();
+            throw new ApplicationException(
+                $"A quantidade planejada do contrato {contractCode} não pode ficar abaixo do já faturado " +
+                $"antecipadamente ({billed.ToString("N3", PtBr)} {unit}).");
+        }
     }
 
     private static readonly System.Globalization.CultureInfo PtBr = new("pt-BR");

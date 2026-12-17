@@ -52,6 +52,10 @@ public class ShipmentLoadsPlannedContractRemoveService(
 
                 await EnsureNotCancelledAsync(row.ShipmentLoadKey);
 
+                // GAC-1226 §7.1: a NF antecipada é sustentada pelo planejado da liberação.
+                await ShipmentLoadAdvanceBilling.EnsureCanRemovePlannedAsync(
+                    context, row.ShipmentLoadKey, row.SalesShipmentReleaseKey, row.Contract?.Code);
+
                 loadKey = row.ShipmentLoadKey;
                 code = row.Contract?.Code;
                 releaseRowId = row.SalesShipmentRelease?.RowId;

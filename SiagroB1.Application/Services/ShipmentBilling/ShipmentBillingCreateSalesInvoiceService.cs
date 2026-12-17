@@ -107,10 +107,13 @@ public class ShipmentBillingCreateSalesInvoiceService(
         // concorrente gravada entre a guarda e esta leitura passaria despercebida (Review Focus 4).
         ShipmentLoad? load = null;
         var advance = false;
+        // Com a emissão antecipada desligada (ou STANDALONE) o caminho grava exatamente o que gravava antes dela.
+        var advanceActive = false;
 
         if (loadKey.HasValue)
         {
             load = await db.Context.ShipmentLoads.FirstOrDefaultAsync(x => x.Key == loadKey.Value);
+            advanceActive = await ShipmentLoadAdvanceBilling.IsEnabledAsync(db.Context, configuration);
 
             // Saldo FÍSICO da carga, decidido sobre o recalculado. Antes de qualquer escrita:
             // uma tentativa recusada não pode deixar efeito no banco. A emissão antecipada (GAC-1226 §7.1) é só do
@@ -159,7 +162,7 @@ public class ShipmentBillingCreateSalesInvoiceService(
             // A linha da carga é a PRIMEIRA gravação da transação, sozinha: o UPDATE confere a RowVersion lida antes da
             // guarda e derruba a segunda de duas emissões simultâneas antes de documento, alocação, saldo e esboço no
             // SAP. No SQL Server ele também prende a linha até o commit: a outra emissão espera e cai aqui.
-            if (load is not null)
+            if (load is not null && advanceActive)
             {
                 load.UpdatedAt = DateTime.Now;
                 await db.SaveChangesAsync();
