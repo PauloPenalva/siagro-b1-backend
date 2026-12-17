@@ -14,19 +14,28 @@ public static class FiscalCoverageRules
     public const decimal QuantityTolerance = 0.001m;
     public const string CancelledReason = "NF cancelada";
     public const string ConfirmationReversedReason = "Confirmação estornada";
+    public const string WithoutTaxDocumentReason = "Documento sem NF";
 
     private static readonly CultureInfo PtBr = CultureInfo.GetCultureInfo("pt-BR");
+
+    /// <summary>Estado em que os vínculos vigentes do documento são estornados.</summary>
+    public static bool ReversesLinks((CoverageDocumentState State, string? Reason) state) =>
+        state.State == CoverageDocumentState.Dead || (state.State == CoverageDocumentState.None && state.Reason != null);
 
     public static string MovedReason(string fromCode, string toCode) =>
         $"Entrega movida do contrato {fromCode} para o {toCode}";
 
-    /// <summary>None = não gera vínculo. Reason só quando Dead.</summary>
+    /// <summary>
+    /// None = não gera vínculo. Reason quando Dead e quando o documento virou "Outros / Sem NF" depois do início da
+    /// cobertura (o "Sem NF" se liga também no documento já confirmado): None com motivo estorna os vínculos vigentes.
+    /// </summary>
     public static (CoverageDocumentState State, string? Reason) StateOf(SalesInvoice invoice, DateTime startDate)
     {
-        if (invoice.TaxDocumentKind == TaxDocumentKind.Other
-            || invoice.WithoutTaxDocument
-            || (invoice.InvoiceDate ?? DateTime.MinValue).Date < startDate)
+        if ((invoice.InvoiceDate ?? DateTime.MinValue).Date < startDate)
             return (CoverageDocumentState.None, null);
+
+        if (invoice.TaxDocumentKind == TaxDocumentKind.Other || invoice.WithoutTaxDocument)
+            return (CoverageDocumentState.None, WithoutTaxDocumentReason);
 
         if (invoice.InvoiceStatus == InvoiceStatus.Cancelled
             || invoice.NfeStatus == NfeStatus.Cancelled

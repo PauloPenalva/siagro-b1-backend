@@ -10,7 +10,7 @@ namespace SiagroB1.Infra.Interceptors;
 /// Cobertura fiscal (GAC-1226 §5.3): os vínculos automáticos acompanham, na mesma gravação, todo caminho que muda um
 /// documento de saída ou a alocação de contrato dele — confirmação, faturamento da carga, recusa, NF-e autorizada,
 /// nota informada, cancelamento, estorno, sincronização com o SAP, PATCH direto. Documento afetado: <c>SalesInvoice</c>
-/// nova ou com situação, NF-e, cancelamento no SAP, chave conferida ou nota do cliente alterada, e o documento do item de
+/// nova ou com situação, NF-e, cancelamento no SAP, chave conferida, nota do cliente ou "Sem NF" alterado, e o documento do item de
 /// toda <c>SalesContractAllocation</c> criada, alterada ou apagada. Sem nenhum, retorna antes de qualquer consulta.
 /// Só em SAPB1 com a cobertura ligada (<see cref="SapIntegrationSettings.FiscalCoverageEnabled"/>).
 /// Não grava: acrescenta ao change tracker (<see cref="FiscalCoverageLinkSync"/>); uma implementação síncrona atende os
@@ -28,6 +28,9 @@ public class FiscalCoverageSyncInterceptor(bool isStandalone) : SaveChangesInter
         nameof(SalesInvoice.FiscalKeyVerifiedAt),
         nameof(SalesInvoice.TaxDocumentIssuedByThirdParty),
         nameof(SalesInvoice.TaxDocumentNumber),
+        // "Sem NF" ligado ou desligado no documento já confirmado (SalesInvoicesSetDocumentNumberService).
+        nameof(SalesInvoice.WithoutTaxDocument),
+        nameof(SalesInvoice.TaxDocumentKind),
     ];
 
     private static readonly string[] AllocationProperties =
@@ -58,6 +61,7 @@ public class FiscalCoverageSyncInterceptor(bool isStandalone) : SaveChangesInter
         var invoiceKeys = new HashSet<Guid>();
         var users = new Dictionary<Guid, string>();
         var itemKeys = new HashSet<Guid>();
+        var itemUsers = new Dictionary<Guid, string>();
         var trackedItems = new Dictionary<Guid, Guid?>();
 
         foreach (var entry in context.ChangeTracker.Entries())
@@ -73,6 +77,10 @@ public class FiscalCoverageSyncInterceptor(bool isStandalone) : SaveChangesInter
                     trackedItems[key] = item.SalesInvoiceKey;
                     break;
                 case SalesContractAllocation allocation:
+                    // Quem moveu a entrega de contrato: a realocação carimba a linha nova, não o documento.
+                    if (entry.State == EntityState.Added && !string.IsNullOrWhiteSpace(allocation.ApprovedBy))
+                        itemUsers[allocation.SalesInvoiceItemKey] = allocation.ApprovedBy;
+
                     if (entry.State is EntityState.Added or EntityState.Deleted)
                         itemKeys.Add(allocation.SalesInvoiceItemKey);
                     else if (entry.State == EntityState.Modified && AnyChanged(entry, AllocationProperties))
@@ -95,20 +103,27 @@ public class FiscalCoverageSyncInterceptor(bool isStandalone) : SaveChangesInter
             return;
 
         // Documento do item de cada alocação: o rastreado vence o banco.
+        var owners = new List<(Guid Item, Guid Invoice)>();
         var unresolved = new List<Guid?>();
         foreach (var itemKey in itemKeys)
         {
             if (trackedItems.TryGetValue(itemKey, out var owner))
             {
-                if (owner is { } invoiceKey) invoiceKeys.Add(invoiceKey);
+                if (owner is { } invoiceKey) owners.Add((itemKey, invoiceKey));
             }
             else unresolved.Add(itemKey);
         }
         if (unresolved.Count > 0)
-            invoiceKeys.UnionWith(context.Set<SalesInvoiceItem>().AsNoTracking()
+            owners.AddRange(context.Set<SalesInvoiceItem>().AsNoTracking()
                 .Where(i => unresolved.Contains(i.Key) && i.SalesInvoiceKey != null)
-                .Select(i => i.SalesInvoiceKey!.Value)
-                .ToList());
+                .Select(i => new { Item = i.Key!.Value, Invoice = i.SalesInvoiceKey!.Value })
+                .AsEnumerable()
+                .Select(i => (i.Item, i.Invoice)));
+        foreach (var (item, invoice) in owners)
+        {
+            invoiceKeys.Add(invoice);
+            if (itemUsers.TryGetValue(item, out var user)) users.TryAdd(invoice, user);
+        }
 
         foreach (var group in invoiceKeys.GroupBy(k => users.GetValueOrDefault(k, FiscalCoverageLinkSync.SystemUserName)))
             FiscalCoverageLinkSync.ApplyDetected(context, group.ToList(), startDate.Date, group.Key);

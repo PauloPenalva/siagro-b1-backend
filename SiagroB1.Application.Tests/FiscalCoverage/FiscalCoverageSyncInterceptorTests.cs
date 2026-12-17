@@ -417,27 +417,61 @@ public class FiscalCoverageSyncInterceptorTests
         Assert.Equal((10_000m, 20_000.00m), (on46.Quantity, on46.Amount));
     }
 
-    /// <summary>Até a tarefa 4 (movimentação de contrato), a realocação não mexe nos vínculos vigentes.</summary>
+    // ---- "Sem NF" depois de confirmado (SalesInvoicesSetDocumentNumberService) ----
+
+    private static Task SetDocumentNumberAsync(FiscalCoverageSeed seed, Guid invoiceKey, string? number, bool withoutTaxDocument)
+    {
+        var db = seed.NewDb();
+        return new Services.SalesInvoices.SalesInvoicesSetDocumentNumberService(db, new Services.SalesInvoices.SalesInvoicesChangeLogService(db.Context))
+            .ExecuteAsync(invoiceKey, number, number is null ? null : "1", null, "maria", withoutTaxDocument);
+    }
+
     [Fact]
-    public async Task Reallocation_leaves_the_live_links_untouched()
+    public async Task Switching_to_without_tax_document_reverses_and_switching_back_recreates()
     {
         var seed = await FiscalCoverageSeed.CreateAsync();
-        var invoice = await seed.InvoiceAsync(40_000m, seed.Contract45, NfeStatus.Authorized);
-        var before = Assert.Single(await seed.LinksAsync());
+        var invoice = await seed.InvoiceAsync(40_000m, seed.Contract45);
+        var original = Assert.Single(await seed.LinksAsync());
 
-        
-        {
-            var db = seed.NewDb();
-            var group = Guid.NewGuid();
-            var itemKey = invoice.Items.Single().Key!.Value;
-            db.Context.SalesContractsAllocations.AddRange(
-                new SalesContractAllocation { SalesContractKey = seed.Contract45.Key, SalesInvoiceItemKey = itemKey, Volume = -40_000m, ReallocationGroupKey = group, Origin = SalesContractAllocationOrigin.Reallocation },
-                new SalesContractAllocation { SalesContractKey = seed.Contract46.Key, SalesInvoiceItemKey = itemKey, Volume = 40_000m, ReallocationGroupKey = group, Origin = SalesContractAllocationOrigin.Reallocation });
-            await db.SaveChangesAsync();
-        }
+        await SetDocumentNumberAsync(seed, invoice.Key, null, withoutTaxDocument: true);
 
-        var after = Assert.Single(await seed.LinksAsync());
-        Assert.Equal((before.Key, FiscalCoverageStatus.Active, seed.Contract45.Key), (after.Key, after.Status, after.SalesContractKey));
+        var reversed = Assert.Single(await seed.LinksAsync());
+        Assert.Equal(original.Key, reversed.Key);
+        Assert.Equal((FiscalCoverageStatus.Reversed, "Documento sem NF", "maria"),
+            (reversed.Status, reversed.ReversalReason, reversed.ReversedBy));
+        Assert.False(reversed.ReversedManually);
+
+        await SetDocumentNumberAsync(seed, invoice.Key, "000555", withoutTaxDocument: false);
+
+        var links = await seed.LinksAsync();
+        Assert.Equal(2, links.Count);
+        var fresh = Assert.Single(links, l => l.Status != FiscalCoverageStatus.Reversed);
+        Assert.Equal((FiscalCoverageStatus.Pending, 40_000m, 80_000.00m), (fresh.Status, fresh.Quantity, fresh.Amount));
+    }
+
+    [Fact]
+    public async Task Changing_the_tax_document_kind_to_other_reverses_the_live_links()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var invoice = await seed.InvoiceAsync(40_000m, seed.Contract45);
+
+        await MutateAsync(seed, invoice.Key, i => i.TaxDocumentKind = TaxDocumentKind.Other);
+
+        var link = Assert.Single(await seed.LinksAsync());
+        Assert.Equal((FiscalCoverageStatus.Reversed, "Documento sem NF"), (link.Status, link.ReversalReason));
+    }
+
+    [Fact]
+    public async Task Without_tax_document_before_the_start_date_keeps_todays_behavior()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var invoice = await seed.InvoiceAsync(40_000m, seed.Contract45,
+            configure: (i, _) => i.InvoiceDate = FiscalCoverageSeed.StartDate.AddDays(-1));
+
+        await SetDocumentNumberAsync(seed, invoice.Key, null, withoutTaxDocument: true);
+        await SetDocumentNumberAsync(seed, invoice.Key, "000555", withoutTaxDocument: false);
+
+        Assert.Empty(await seed.LinksAsync());
     }
 
     /// <summary>

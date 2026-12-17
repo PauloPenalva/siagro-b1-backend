@@ -10,14 +10,15 @@ namespace SiagroB1.Infra.FiscalCoverage;
 /// Vínculos automáticos da cobertura fiscal (GAC-1226 §5.3): compara, por documento de saída, os vínculos vigentes com
 /// os esperados e grava a diferença no change tracker de quem está gravando. Não chama SaveChanges. Idempotente.
 /// <list type="bullet">
-/// <item>Documento morto (cancelado, nota cancelada no SAP, confirmação estornada): estorna todos os vigentes da tabela de
-/// vínculos — as alocações já foram ou estão sendo apagadas, não servem de base.</item>
+/// <item>Documento morto (cancelado, nota cancelada no SAP, confirmação estornada) ou que virou "Sem NF": estorna todos os
+/// vigentes da tabela de vínculos — as alocações já foram ou estão sendo apagadas, não servem de base.</item>
 /// <item>Documento vivo: <c>Pending → Active</c> quando a NF existe; nunca volta. Cria só para o item sem vínculo vigente
 /// nem estornado à mão: o kg da linha (pelo fator da conciliação de compras) e o <c>Total</c> repartidos pelo volume
 /// líquido das alocações por contrato. Devolução cria <c>Return</c> negativo apontando a entrega de origem.</item>
+/// <item>Entrega movida de contrato (linhas com <c>ReallocationGroupKey</c> criadas ou apagadas nesta gravação): estorna os
+/// vínculos <c>Invoice</c> vigentes da entrega nos contratos que perderam volume e os recria nas novas proporções
+/// (<see cref="Move"/>).</item>
 /// </list>
-/// Item que já tem vínculo vigente não é tocado: a movimentação de contrato (realocação) é outra regra (§5.3, última
-/// linha da tabela), que estorna e recria pelo grupo da realocação.
 /// A leitura mescla banco e change tracker (valores correntes, linhas adicionadas e apagadas), para valer no meio de
 /// qualquer gravação. Consultas só por chave.
 /// </summary>
@@ -69,7 +70,9 @@ public static class FiscalCoverageLinkSync
             return;
 
         var states = invoices.ToDictionary(i => i.Key, i => FiscalCoverageRules.StateOf(i, startDate));
-        var relevant = invoices.Where(i => states[i.Key].State != CoverageDocumentState.None).ToList();
+        var relevant = invoices
+            .Where(i => states[i.Key].State != CoverageDocumentState.None || FiscalCoverageRules.ReversesLinks(states[i.Key]))
+            .ToList();
         if (relevant.Count == 0)
             return;
 
@@ -81,23 +84,23 @@ public static class FiscalCoverageLinkSync
         var links = LoadLinks(context, itemKeys);
         var now = DateTime.Now;
 
+        var movedItemKeys = context.ChangeTracker.Entries<SalesContractAllocation>()
+            .Where(e => e.State is EntityState.Added or EntityState.Deleted && e.Entity.ReallocationGroupKey != null)
+            .Select(e => e.Entity.SalesInvoiceItemKey)
+            .ToHashSet();
+
         var creating = new List<(SalesInvoice Invoice, SalesInvoiceItem Item, CoverageDocumentState State)>();
+        var moving = new List<Guid>();
         foreach (var invoice in relevant)
         {
             var (state, reason) = states[invoice.Key];
             var invoiceItems = items.Where(i => i.SalesInvoiceKey == invoice.Key).ToList();
             var invoiceLinks = links.Where(l => invoiceItems.Any(i => i.Key == l.SalesInvoiceItemKey)).ToList();
 
-            if (state == CoverageDocumentState.Dead)
+            if (FiscalCoverageRules.ReversesLinks(states[invoice.Key]))
             {
                 foreach (var link in invoiceLinks.Where(l => l.Status != FiscalCoverageStatus.Reversed))
-                {
-                    link.Status = FiscalCoverageStatus.Reversed;
-                    link.ReversedAt = now;
-                    link.ReversedBy = userName;
-                    link.ReversalReason = reason;
-                    context.Entry(link).DetectChanges();
-                }
+                    Reverse(context, link, now, userName, reason!);
                 continue;
             }
 
@@ -111,6 +114,9 @@ public static class FiscalCoverageLinkSync
             if (invoice.InvoiceType is not (SalesInvoiceType.Normal or SalesInvoiceType.Return))
                 continue;
 
+            if (invoice.InvoiceType == SalesInvoiceType.Normal)
+                moving.AddRange(invoiceItems.Select(i => i.Key!.Value).Where(movedItemKeys.Contains));
+
             foreach (var item in invoiceItems)
             {
                 var itemLinks = invoiceLinks.Where(l => l.SalesInvoiceItemKey == item.Key);
@@ -122,8 +128,124 @@ public static class FiscalCoverageLinkSync
             }
         }
 
+        // A movimentação vem antes da criação: o item sem vínculo vigente não tem o que mover e é criado pela regra normal,
+        // já nas proporções novas; o item com vínculo vigente não entra na criação.
+        if (moving.Count > 0)
+            Move(context, moving, now, userName);
+
         if (creating.Count > 0)
             Create(context, creating, now, userName);
+    }
+
+    private static void Reverse(DbContext context, FiscalCoverageLink link, DateTime now, string userName, string reason)
+    {
+        link.Status = FiscalCoverageStatus.Reversed;
+        link.ReversedAt = now;
+        link.ReversedBy = userName;
+        link.ReversalReason = reason;
+        context.Entry(link).DetectChanges();
+    }
+
+    /// <summary>
+    /// Entrega movida de contrato, ou a movimentação estornada (§5.3, RS5). Para cada entrega D: <c>antes(c)</c> é o volume
+    /// líquido das alocações do próprio item D por contrato no banco; <c>depois(c)</c>, o mesmo com o change tracker. A
+    /// devolução tem a alocação no item dela, então o que já voltou não entra em nenhum dos dois: a fração movida é a do que
+    /// D ainda consome. Contrato que perde: <c>f = (antes − depois) / antes</c>; cada vínculo <c>Invoice</c> vigente da
+    /// entrega nele é estornado e repartido pelo <see cref="FiscalCoverageRules.Split{TKey}"/>: <c>1 − f</c> fica, <c>f</c>
+    /// vai para os contratos que ganharam, na proporção do ganho. Partes do mesmo (linha, entrega, contrato, carga, origem)
+    /// viram um vínculo só; a parte do sistema soma também o vínculo do sistema vigente da mesma combinação (estornado
+    /// junto: vínculo é imutável e o índice único só admite um). Sinal, origem e situação se mantêm; <c>ReplacesLinkKey</c>
+    /// aponta o estornado de maior quantidade. <c>Return</c> não se move: segue a alocação do próprio item.
+    /// </summary>
+    private static void Move(DbContext context, List<Guid> deliveryKeys, DateTime now, string userName)
+    {
+        var before = context.Set<SalesContractAllocation>().AsNoTracking()
+            .Where(a => deliveryKeys.Contains(a.SalesInvoiceItemKey))
+            .GroupBy(a => new { a.SalesInvoiceItemKey, a.SalesContractKey })
+            .Select(g => new { g.Key.SalesInvoiceItemKey, g.Key.SalesContractKey, Volume = g.Sum(a => a.Volume) })
+            .ToList();
+        var after = LoadAllocations(context, deliveryKeys);
+        var deliveryLinks = LoadDeliveryLinks(context, deliveryKeys);
+
+        foreach (var deliveryKey in deliveryKeys.Distinct())
+        {
+            var was = before.Where(b => b.SalesInvoiceItemKey == deliveryKey)
+                .ToDictionary(b => b.SalesContractKey, b => b.Volume);
+            var current = after.Where(a => a.SalesInvoiceItemKey == deliveryKey)
+                .GroupBy(a => a.SalesContractKey)
+                .ToDictionary(g => g.Key, g => g.Sum(a => a.Volume));
+            var contracts = was.Keys.Union(current.Keys).OrderBy(k => k).ToList();
+
+            var losers = new Dictionary<Guid, decimal>();
+            var gainers = new List<(Guid Contract, decimal Gain)>();
+            foreach (var contract in contracts)
+            {
+                var b = was.GetValueOrDefault(contract);
+                var a = current.GetValueOrDefault(contract);
+                if (b > 0 && a < b) losers[contract] = Math.Min(1m, (b - a) / b);
+                else if (a > b) gainers.Add((contract, a - b));
+            }
+            if (losers.Count == 0 || gainers.Count == 0)
+                continue;
+
+            var live = deliveryLinks.Where(l => l.DeliveryItemKey == deliveryKey && l.Status != FiscalCoverageStatus.Reversed).ToList();
+            var reversing = live.Where(l => losers.ContainsKey(l.SalesContractKey)).ToList();
+            if (reversing.Count == 0)
+                continue;
+
+            var codes = ContractCodes(context, losers.Keys.Concat(gainers.Select(g => g.Contract)).ToList());
+            var reason = FiscalCoverageRules.MovedReason(
+                string.Join(", ", losers.Keys.Select(k => codes.GetValueOrDefault(k, k.ToString())).Order(StringComparer.Ordinal)),
+                string.Join(", ", gainers.Select(g => codes.GetValueOrDefault(g.Contract, g.Contract.ToString())).Order(StringComparer.Ordinal)));
+            var totalGain = gainers.Sum(g => g.Gain);
+
+            // A situação de cada parte é a do vínculo de origem, lida antes do estorno.
+            var parts = new List<(FiscalCoverageLink Source, FiscalCoverageStatus Status, Guid Contract, decimal Quantity, decimal Amount)>();
+            foreach (var link in reversing)
+            {
+                var f = losers[link.SalesContractKey];
+                var weights = new List<(Guid Key, decimal Weight)> { (link.SalesContractKey, 1m - f) };
+                weights.AddRange(gainers.Select(g => (g.Contract, f * g.Gain / totalGain)));
+                foreach (var (contract, quantity, amount) in FiscalCoverageRules.Split(link.Quantity, link.Amount, weights))
+                    if (quantity != 0 || amount != 0)
+                        parts.Add((link, link.Status, contract, quantity, amount));
+                Reverse(context, link, now, userName, reason);
+            }
+
+            foreach (var group in parts.GroupBy(p => (p.Source.SalesInvoiceItemKey, p.Source.DeliveryItemKey, p.Contract,
+                         p.Source.ShipmentLoadKey, p.Source.Origin)))
+            {
+                var members = group.ToList();
+                if (group.Key.Origin == FiscalCoverageOrigin.System
+                    && live.FirstOrDefault(l => l.Status != FiscalCoverageStatus.Reversed
+                                                && l.Origin == FiscalCoverageOrigin.System
+                                                && l.SalesInvoiceItemKey == group.Key.SalesInvoiceItemKey
+                                                && l.SalesContractKey == group.Key.Contract
+                                                && l.ShipmentLoadKey == group.Key.ShipmentLoadKey) is { } existing)
+                {
+                    members.Add((existing, existing.Status, existing.SalesContractKey, existing.Quantity, existing.Amount));
+                    Reverse(context, existing, now, userName, reason);
+                }
+
+                var largest = members.MaxBy(m => Math.Abs(m.Source.Quantity));
+                context.Set<FiscalCoverageLink>().Add(new FiscalCoverageLink
+                {
+                    Key = Guid.NewGuid(),
+                    SalesInvoiceItemKey = group.Key.SalesInvoiceItemKey,
+                    SalesContractKey = group.Key.Contract,
+                    DeliveryItemKey = group.Key.DeliveryItemKey,
+                    ShipmentLoadKey = group.Key.ShipmentLoadKey,
+                    Quantity = members.Sum(m => m.Quantity),
+                    Amount = members.Sum(m => m.Amount),
+                    Kind = FiscalCoverageKind.Invoice,
+                    Origin = group.Key.Origin,
+                    Status = largest.Status,
+                    CreatedAt = now,
+                    CreatedBy = userName,
+                    ReplacesLinkKey = largest.Source.Key,
+                });
+            }
+        }
     }
 
     private static void Create(DbContext context,
@@ -251,6 +373,33 @@ public static class FiscalCoverageLinkSync
 
         return links;
     }
+
+    /// <summary>Vínculos <c>Invoice</c> das entregas, rastreados + os adicionados nesta gravação; o filtro de situação é refeito
+    /// sobre os valores correntes.</summary>
+    private static List<FiscalCoverageLink> LoadDeliveryLinks(DbContext context, List<Guid> deliveryKeys)
+    {
+        var links = context.Set<FiscalCoverageLink>()
+            .Where(l => deliveryKeys.Contains(l.DeliveryItemKey)
+                        && l.Kind == FiscalCoverageKind.Invoice
+                        && l.Status != FiscalCoverageStatus.Reversed)
+            .ToList();
+
+        var known = links.Select(l => l.Key).ToHashSet();
+        foreach (var entry in context.ChangeTracker.Entries<FiscalCoverageLink>())
+            if (entry.State == EntityState.Added && deliveryKeys.Contains(entry.Entity.DeliveryItemKey)
+                && entry.Entity.Kind == FiscalCoverageKind.Invoice && known.Add(entry.Entity.Key))
+                links.Add(entry.Entity);
+
+        return links.Where(l => l.Status != FiscalCoverageStatus.Reversed).ToList();
+    }
+
+    /// <summary>Código dos contratos, para o motivo do estorno.</summary>
+    private static Dictionary<Guid, string> ContractCodes(DbContext context, List<Guid> keys) =>
+        context.Set<SalesContract>().AsNoTracking()
+            .Where(c => keys.Contains(c.Key))
+            .Select(c => new { c.Key, c.Code })
+            .ToList()
+            .ToDictionary(c => c.Key, c => c.Code ?? c.Key.ToString());
 
     /// <summary>Alocações dos itens: banco + rastreadas (correntes), sem as apagadas.</summary>
     private static List<SalesContractAllocation> LoadAllocations(DbContext context, List<Guid> itemKeys)

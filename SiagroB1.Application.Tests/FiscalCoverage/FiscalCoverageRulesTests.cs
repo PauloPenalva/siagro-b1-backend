@@ -25,8 +25,9 @@ public class FiscalCoverageRulesTests
 
     public static IEnumerable<object[]> Cases() => new[]
     {
-        new object[] { "other", Inv(i => i.TaxDocumentKind = TaxDocumentKind.Other), CoverageDocumentState.None, null! },
-        new object[] { "sem NF", Inv(i => i.WithoutTaxDocument = true), CoverageDocumentState.None, null! },
+        new object[] { "other", Inv(i => i.TaxDocumentKind = TaxDocumentKind.Other), CoverageDocumentState.None, "Documento sem NF" },
+        new object[] { "sem NF", Inv(i => i.WithoutTaxDocument = true), CoverageDocumentState.None, "Documento sem NF" },
+        new object[] { "sem NF antes do início", Inv(i => { i.WithoutTaxDocument = true; i.InvoiceDate = new DateTime(2025, 12, 31); }), CoverageDocumentState.None, null! },
         new object[] { "antes do início", Inv(i => i.InvoiceDate = new DateTime(2025, 12, 31)), CoverageDocumentState.None, null! },
         new object[] { "status cancelada", Inv(i => i.InvoiceStatus = InvoiceStatus.Cancelled), CoverageDocumentState.Dead, "NF cancelada" },
         new object[] { "nfe cancelada", Inv(i => i.NfeStatus = NfeStatus.Cancelled), CoverageDocumentState.Dead, "NF cancelada" },

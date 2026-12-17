@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.SalesInvoices;
 using SiagroB1.Application.Services.ShipmentLoads;
 using SiagroB1.Domain.Dtos.Nfe;
@@ -326,6 +327,7 @@ public class SapInvoiceSyncService(
             logger.LogWarning(e, "Sincronização das invoices do SAP adiada: pedidos de cancelamento do Siagro indisponíveis.");
             // O ramo do Documento de Entrada não depende disso (K3): roda assim mesmo; a rodada segue sem carimbo, como sempre.
             await SyncPurchaseInvoicesAsync(serviceLayerDown, withServiceLayer, ct);
+            await SweepFiscalCoverageAsync(settings, ct);
             return;
         }
 
@@ -343,6 +345,7 @@ public class SapInvoiceSyncService(
             logger.LogWarning(e, "Sincronização das invoices do SAP adiada: SAP ou add-on fiscal indisponível.");
             // O ramo do Documento de Entrada não depende da leitura da venda (K3): roda assim mesmo, sem carimbo.
             await SyncPurchaseInvoicesAsync(serviceLayerDown, withServiceLayer, ct);
+            await SweepFiscalCoverageAsync(settings, ct);
             return;
         }
 
@@ -368,6 +371,8 @@ public class SapInvoiceSyncService(
 
         if (withServiceLayer && !serviceLayerDown)
             await CleanOrphanDraftsAsync(ct);
+
+        await SweepFiscalCoverageAsync(settings, ct);
 
         if (settings is null)
         {
@@ -718,6 +723,32 @@ public class SapInvoiceSyncService(
             // Recusa de regra de negócio (título baixado, devolução...): o documento fica intacto e a
             // tentativa se repete na próxima rodada. O contexto do cancelamento está sujo: escopo novo.
             await MarkCancelPendingAsync(item.Key, e.Message, ct);
+        }
+    }
+
+    /// <summary>
+    /// GAC-1226 cobertura fiscal (Review Focus 1): no fim da rodada, mesmo depois de falha num documento, estorna o vínculo
+    /// vigente que sobrou em documento morto. Escopo próprio (contexto limpo); falha dela só vai para o log.
+    /// </summary>
+    private async Task SweepFiscalCoverageAsync(SapIntegrationSettings? settings, CancellationToken ct)
+    {
+        if (settings is not { FiscalCoverageEnabled: true })
+            return;
+
+        try
+        {
+            await RunInCompanyScopeAsync(async sp =>
+            {
+                var reversed = await ActivatorUtilities.GetServiceOrCreateInstance<FiscalCoverageSweepService>(sp)
+                    .ExecuteAsync(ct);
+                if (reversed > 0)
+                    logger.LogWarning("Cobertura fiscal: {Count} vínculo(s) vigente(s) de documento morto estornado(s) pela varredura.",
+                        reversed);
+            });
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            logger.LogError(e, "Falha na varredura da cobertura fiscal; a rodada segue.");
         }
     }
 
