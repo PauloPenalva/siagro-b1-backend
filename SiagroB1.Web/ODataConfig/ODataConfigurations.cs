@@ -1997,6 +1997,11 @@ public static class ODataConfigurations
         shipmentLoadsGetPendingRefusal.Parameter<Guid>("Key");
         shipmentLoadsGetPendingRefusal.ReturnsCollection<ShipmentLoadPendingRefusalReturnDto>();
 
+        // GAC-1226 §7.1: liberações planejadas da carga para a NF antecipada; vazia com a emissão antecipada desligada.
+        var shipmentLoadsGetAdvanceReleases = modelBuilder.Function("ShipmentLoadsGetAdvanceReleases");
+        shipmentLoadsGetAdvanceReleases.Parameter<Guid>("Key");
+        shipmentLoadsGetAdvanceReleases.ReturnsCollection<SalesShipmentReleaseAvailableDto>();
+
         var shipmentLoadsGetPurchaseLegs = modelBuilder.Function("ShipmentLoadsGetPurchaseLegs");
         shipmentLoadsGetPurchaseLegs.Parameter<Guid>("Key");
         shipmentLoadsGetPurchaseLegs.ReturnsCollection<ShipmentLoadPurchaseLegDto>();

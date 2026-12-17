@@ -356,6 +356,10 @@ public class ShipmentLoadsRefuseService(
             throw new ApplicationException(
                 $"A carga {load.Code} ainda está apenas planejada — não há faturamento a recusar.");
 
+        // GAC-1226 §7.2: a NF antecipada existe, mas nada saiu — a recusa espera o romaneio.
+        if (load.Status == ShipmentLoadStatus.AdvanceInvoiced)
+            throw new ApplicationException(ShipmentLoadAdvanceBilling.NotShippedMessage(load.Code));
+
         // GAC-1171: a carga descarregada foi ACEITA no destino — há ticket em toda linha entregue.
         // Uma recusa por cima contradiria o ticket, então o caminho é excluí-lo primeiro.
         if (load.Status is ShipmentLoadStatus.Discharged)

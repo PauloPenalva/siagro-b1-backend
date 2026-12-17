@@ -22,7 +22,7 @@ public static class LogisticsReportText
         ShipmentLoadStatus.Open, ShipmentLoadStatus.PartiallyInvoiced, ShipmentLoadStatus.Invoiced,
         ShipmentLoadStatus.Planned, ShipmentLoadStatus.Returned, ShipmentLoadStatus.Completed,
         ShipmentLoadStatus.InTransshipment, ShipmentLoadStatus.Discharged, ShipmentLoadStatus.RefusalPending,
-        ShipmentLoadStatus.TransitLoss,
+        ShipmentLoadStatus.TransitLoss, ShipmentLoadStatus.AdvanceInvoiced,
     ];
 
     private static readonly ReleaseStatus[] DefaultReleaseStatuses =
@@ -94,6 +94,7 @@ public static class LogisticsReportText
         ShipmentLoadStatus.Discharged => "Descarregada",
         ShipmentLoadStatus.RefusalPending => "Recusa aguardando NF-e",
         ShipmentLoadStatus.TransitLoss => "Quebra de trajeto",
+        ShipmentLoadStatus.AdvanceInvoiced => "Faturada antecipada",
         _ => status.ToString(),
     };
 

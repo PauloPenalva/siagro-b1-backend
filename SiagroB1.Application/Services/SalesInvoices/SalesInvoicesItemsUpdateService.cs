@@ -91,6 +91,10 @@ public class SalesInvoicesItemsUpdateService(
                     "Não é possível encerrar a entrega com peso líquido zerado ou negativo. " +
                     "Informe a quantidade entregue e o desconto antes de encerrar.");
 
+            // GAC-1226 §7.2: a NF antecipada da carga ainda não expedida não tem o que conferir.
+            if (deliveryChanged)
+                await EnsureLoadShippedAsync(storedInvoiceKey);
+
             // Troca nota: as travas do contrato de compra (encerrado, sobra acima do saldo) rodam
             // AQUI, antes de qualquer gravação — recusar depois deixaria a conferência encerrada
             // sem o acerto do fornecedor.
@@ -221,6 +225,18 @@ public class SalesInvoicesItemsUpdateService(
         }
 
         return entity;
+    }
+
+    /// <summary>Conferência de entrega em documento de carga "Faturada antecipada": recusada até haver romaneio.</summary>
+    private async Task EnsureLoadShippedAsync(Guid? invoiceKey)
+    {
+        var load = await db.Context.SalesInvoices.AsNoTracking()
+            .Where(i => i.Key == invoiceKey && i.ShipmentLoad != null)
+            .Select(i => new { i.ShipmentLoad!.Code, i.ShipmentLoad.Status })
+            .FirstOrDefaultAsync();
+
+        if (load?.Status == ShipmentLoadStatus.AdvanceInvoiced)
+            throw new DefaultException(ShipmentLoadAdvanceBilling.NotShippedMessage(load.Code));
     }
 
     /// <summary>

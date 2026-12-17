@@ -103,12 +103,21 @@ public class ShipmentBillingCreateSalesInvoiceService(
         var quantity = decimal.Round(
             salesInvoice.Items.Sum(i => i.Quantity), 3, MidpointRounding.ToEven);
 
+        // A carga RASTREADA antes da guarda: a RowVersion lida aqui é a que a gravação confere. Lida depois, uma emissão
+        // concorrente gravada entre a guarda e esta leitura passaria despercebida (Review Focus 4).
+        ShipmentLoad? load = null;
+        var advance = false;
+
         if (loadKey.HasValue)
         {
+            load = await db.Context.ShipmentLoads.FirstOrDefaultAsync(x => x.Key == loadKey.Value);
+
             // Saldo FÍSICO da carga, decidido sobre o recalculado. Antes de qualquer escrita:
-            // uma tentativa recusada não pode deixar efeito no banco.
-            await loadGuard.EnsureCanBillAsync(
-                loadKey.Value, quantity, salesInvoice.TruckingCompanyCode, allowLoadExcess);
+            // uma tentativa recusada não pode deixar efeito no banco. A emissão antecipada (GAC-1226 §7.1) é só do
+            // faturamento manual: o vínculo de NF do SAP e o modo Deferred não passam a liberação.
+            advance = await loadGuard.EnsureCanBillAsync(
+                loadKey.Value, quantity, salesInvoice.TruckingCompanyCode, allowLoadExcess,
+                sapLink is null && commitMode == CommitMode.Auto ? releaseKey : null);
         }
         else
         {
@@ -122,6 +131,15 @@ public class ShipmentBillingCreateSalesInvoiceService(
 
         // Bloqueia faturar contra liberação finalizada/cancelada/pausada.
         await movementGuard.EnsureCanBillAsync(releaseKey);
+
+        if (advance)
+        {
+            // Sem romaneio não há pesagem: o peso do documento é o faturado, na unidade da linha, e o veículo é o
+            // planejado na carga.
+            salesInvoice.GrossWeight = quantity;
+            salesInvoice.NetWeight = quantity;
+            salesInvoice.TruckCode = load!.TruckCode;
+        }
 
         // Dados da carga nas observações da nota (GAC-1226 parte B). ANTES da transação: o limite de 5000
         // caracteres recusa sem ter gravado nada, e o texto do contrato entra na frente na criação
@@ -138,7 +156,20 @@ public class ShipmentBillingCreateSalesInvoiceService(
             // erro na tela — convidando o usuário a refaturar.
             if (commitMode == CommitMode.Auto) await db.BeginTransactionAsync();
 
+            // A linha da carga é a PRIMEIRA gravação da transação, sozinha: o UPDATE confere a RowVersion lida antes da
+            // guarda e derruba a segunda de duas emissões simultâneas antes de documento, alocação, saldo e esboço no
+            // SAP. No SQL Server ele também prende a linha até o commit: a outra emissão espera e cai aqui.
+            if (load is not null)
+            {
+                load.UpdatedAt = DateTime.Now;
+                await db.SaveChangesAsync();
+            }
+
             await salesInvoicesCreateService.ExecuteAsync(salesInvoice, username);
+
+            // DEPOIS da criação, que zera o campo (é do servidor). Grava no SaveChanges do Confirmado, logo abaixo.
+            if (advance)
+                salesInvoice.IsAdvanceBilling = true;
 
             // DEPOIS da criação: ela zera os campos do SAP (ResetIssuanceFields) e apaga o CFOP da linha quando
             // a tributação está inativa. O SaveChanges do Confirmado, logo abaixo, grava o vínculo.
@@ -172,8 +203,6 @@ public class ShipmentBillingCreateSalesInvoiceService(
                 // vivas, e leria o estado anterior se a nota ainda não estivesse gravada.
                 await loadRecalc.RecalculateAsync(loadKey.Value);
 
-                var load = await db.Context.ShipmentLoads.FirstAsync(x => x.Key == loadKey.Value);
-
                 // Cliente e local de entrega no movimento: é o que faz a narrativa do frete
                 // registrar PARA ONDE a carga foi em cada faturamento. Numa carga recusada e
                 // refaturada, são estas duas linhas — a de antes e a de depois da recusa — que
@@ -182,7 +211,7 @@ public class ShipmentBillingCreateSalesInvoiceService(
                     loadKey.Value,
                     ShipmentLoadMovementType.Billed,
                     -quantity,
-                    load.AvailableQuantity,
+                    load!.AvailableQuantity,
                     $"Documento de saída {salesInvoice.InvoiceNumber} emitido: {quantity:N3}.",
                     username,
                     salesInvoice.Key,
@@ -207,8 +236,25 @@ public class ShipmentBillingCreateSalesInvoiceService(
             if (draftsInErp) await erpDraft!.CompensateAsync(salesInvoice, username);
             if (commitMode == CommitMode.Auto) await db.RollbackAsync();
             logger.LogError(e, e.Message);
+
+            // Outra emissão (ou outra mudança) gravou a carga entre a guarda e esta gravação: nada daqui ficou.
+            if (IsConcurrencyConflict(e) && load is not null)
+                throw new ApplicationException(
+                    $"A carga {load.Code} foi alterada por outra operação enquanto o documento era emitido. " +
+                    "Nada foi gravado: confira a carga e fature de novo.", e);
+
             throw new ApplicationException(e.Message, e);
         }
+    }
+
+    /// <summary>O conflito chega embrulhado: <c>SalesInvoicesCreateService</c> relança como ApplicationException.</summary>
+    private static bool IsConcurrencyConflict(Exception? e)
+    {
+        for (; e is not null; e = e.InnerException)
+            if (e is DbUpdateConcurrencyException)
+                return true;
+
+        return false;
     }
 
     internal static void ApplySapLink(SalesInvoice salesInvoice, SapInvoiceLink sapLink)

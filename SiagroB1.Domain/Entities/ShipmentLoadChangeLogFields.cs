@@ -82,6 +82,7 @@ public static class ShipmentLoadChangeLogFields
         ShipmentLoadStatus.Discharged => "Descarregada",
         ShipmentLoadStatus.RefusalPending => "Recusa aguardando NF-e",
         ShipmentLoadStatus.TransitLoss => "Quebra de trajeto",
+        ShipmentLoadStatus.AdvanceInvoiced => "Faturada antecipada",
         _ => status.ToString(),
     };
 

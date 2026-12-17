@@ -142,6 +142,9 @@ public class ShipmentLoadsRecalculateInvoicedService(
         var hasOpenTransshipment = await ShipmentLoadsRecalculateTransshippedService
             .HasOpenTransshipmentAsync(context, shipmentLoadKey);
 
+        // GAC-1226 §7.2: com NF antecipada viva e nada expedido, a carga é "Faturada antecipada".
+        var hasAdvanceInvoice = await ShipmentLoadAdvanceBilling.HasLiveAsync(context, shipmentLoadKey, excludedInvoiceKeys);
+
         var hasPendingRefusal = await context.ShipmentLoadRefusals
             .AnyAsync(x => x.ShipmentLoadKey == shipmentLoadKey && x.Status == ShipmentLoadRefusalStatus.Pending);
 
@@ -153,7 +156,8 @@ public class ShipmentLoadsRecalculateInvoicedService(
         var baseStatus = ResolveStatus(
             load.TotalQuantity, invoiced, returned, transshipped, transitLoss, hasOpenTransshipment, hasPendingRefusal,
             endsAtFinalTransshipment: lastTransshipment?.FinalDestinationAt != null,
-            invoiceDivergenceQuantity: invoiceDivergence);
+            invoiceDivergenceQuantity: invoiceDivergence,
+            hasAdvanceInvoice: hasAdvanceInvoice);
 
         // Só o ramo Faturada usa a Conferência e os tickets: fora dele a consulta seria trabalho à toa.
         var closure = baseStatus == ShipmentLoadStatus.Invoiced
@@ -165,6 +169,10 @@ public class ShipmentLoadsRecalculateInvoicedService(
         load.TransshippedQuantity = transshipped;
         load.TransitLossQuantity = transitLoss;
         load.InvoiceDivergenceQuantity = invoiceDivergence;
+        load.InvoiceExcessQuantity = ResolveInvoiceExcess(
+            hasAdvanceInvoice, load.TotalQuantity,
+            ShipmentLoad.CalculateAvailableQuantity(
+                load.TotalQuantity, invoiced, returned, transshipped, transitLoss, invoiceDivergence));
         load.Status = ResolveClosure(baseStatus, closure.AllDischarged, closure.AllDeliveriesClosed);
         load.IsInTransfer = load.Status == ShipmentLoadStatus.InTransshipment &&
                             lastTransshipment?.Type == TransshipmentType.Transfer;
@@ -208,6 +216,13 @@ public class ShipmentLoadsRecalculateInvoicedService(
             shipment.UpdatedAt = DateTime.Now;
         }
     }
+
+    /// <summary>
+    /// Sobra da NF antecipada (GAC-1226 §7.3): o faturado acima do expedido, só com nota antecipada viva e volume
+    /// expedido. Sem romaneio não há o que comparar; sem nota antecipada, faturar acima do expedido já é recusado.
+    /// </summary>
+    public static decimal ResolveInvoiceExcess(bool hasAdvanceInvoice, decimal totalQuantity, decimal available) =>
+        hasAdvanceInvoice && totalQuantity > Tolerance ? Math.Max(decimal.Zero, -available) : decimal.Zero;
 
     /// <summary>
     /// Situação da carga de remoção: só volume, sem saldo.
@@ -305,7 +320,8 @@ public class ShipmentLoadsRecalculateInvoicedService(
         bool hasOpenTransshipment,
         bool hasPendingRefusal = false,
         bool endsAtFinalTransshipment = false,
-        decimal invoiceDivergenceQuantity = 0m)
+        decimal invoiceDivergenceQuantity = 0m,
+        bool hasAdvanceInvoice = false)
     {
         // Spec 2026-10-09: a recusa aguardando NF-e vence tudo — a carga fica travada até concluir ou cancelar.
         // Não colide com o transbordo: a recusa para Transbordo exige que não haja transbordo aberto.
@@ -315,8 +331,11 @@ public class ShipmentLoadsRecalculateInvoicedService(
         if (hasOpenTransshipment)
             return ShipmentLoadStatus.InTransshipment;
 
+        // GAC-1226 §7.2: nada expedido, mas já há NF antecipada viva consumindo a carga.
         if (totalQuantity <= Tolerance)
-            return ShipmentLoadStatus.Planned;
+            return hasAdvanceInvoice && invoicedQuantity > Tolerance
+                ? ShipmentLoadStatus.AdvanceInvoiced
+                : ShipmentLoadStatus.Planned;
 
         var available = totalQuantity
             - invoicedQuantity
@@ -471,19 +490,26 @@ public class ShipmentLoadsRecalculateInvoicedService(
     /// contrato e existe pelo mesmo motivo: <c>SumAsync</c> agrega NO SERVIDOR e leria o
     /// estado antigo quando a nota é removida na mesma transação.
     /// </summary>
+    /// <summary>
+    /// Situações em que a nota da carga está VIVA (consome a carga): Pendente, Confirmada e Retornada. Ver
+    /// <see cref="CalculateInvoicedAsync"/>. InvoiceStatus é anulável na entidade: a lista precisa ser do MESMO tipo,
+    /// senão o Contains não traduz para SQL.
+    /// </summary>
+    public static readonly InvoiceStatus?[] LiveInvoiceStatuses =
+        [InvoiceStatus.Pending, InvoiceStatus.Confirmed, InvoiceStatus.Returned];
+
+    /// <summary>Notas normais vivas da carga — a única definição de "nota viva da carga".</summary>
+    public static IQueryable<SalesInvoice> LiveNormalInvoices(AppDbContext context, Guid shipmentLoadKey) =>
+        context.SalesInvoices.Where(i => i.ShipmentLoadKey == shipmentLoadKey
+                                         && i.InvoiceType == SalesInvoiceType.Normal
+                                         && LiveInvoiceStatuses.Contains(i.InvoiceStatus));
+
     public static async Task<decimal> CalculateInvoicedAsync(
         AppDbContext context,
         Guid shipmentLoadKey,
         ICollection<Guid>? excludedInvoiceKeys)
     {
-        // InvoiceStatus é anulável na entidade: a lista precisa ser do MESMO tipo, senão o
-        // Contains não traduz para SQL.
-        var liveStatuses = new InvoiceStatus?[] { InvoiceStatus.Pending, InvoiceStatus.Confirmed, InvoiceStatus.Returned };
-
-        var normalInvoices = context.SalesInvoices
-            .Where(i => i.ShipmentLoadKey == shipmentLoadKey
-                        && i.InvoiceType == SalesInvoiceType.Normal
-                        && liveStatuses.Contains(i.InvoiceStatus));
+        var normalInvoices = LiveNormalInvoices(context, shipmentLoadKey);
 
         if (excludedInvoiceKeys is { Count: > 0 })
             normalInvoices = normalInvoices.Where(i => !excludedInvoiceKeys.Contains(i.Key));

@@ -37,6 +37,11 @@ public class ShipmentLoadsDeleteService(
                        .FirstOrDefaultAsync(x => x.Key == key) ??
                    throw new NotFoundException($"Shipment load not found key {key}");
 
+        // GAC-1226: a Faturada antecipada tem NF e nenhum romaneio — a mesma recusa da carga com documento de saída.
+        if (load.Status == ShipmentLoadStatus.AdvanceInvoiced)
+            throw new ApplicationException(
+                $"A carga {load.Code} possui documentos de saída e não pode ser excluída.");
+
         if (load.Status != ShipmentLoadStatus.Planned)
             throw new ApplicationException(
                 $"Somente uma carga apenas planejada pode ser excluída. A carga {load.Code} " +

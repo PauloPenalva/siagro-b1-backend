@@ -61,11 +61,11 @@ public class ShipmentLoadsUpdateService(
             EnsurePlanningFieldsUnchanged(load, input);
 
         // Descarregada e Concluída são estados POSTERIORES a Faturada (GAC-1171): os campos
-        // fiscais seguem travados.
+        // fiscais seguem travados. A Faturada antecipada (GAC-1226) também: a NF já foi emitida.
         var fiscalFieldsLocked = load.Status is ShipmentLoadStatus.PartiallyInvoiced
             or ShipmentLoadStatus.Invoiced or ShipmentLoadStatus.Discharged
             or ShipmentLoadStatus.Completed or ShipmentLoadStatus.RefusalPending
-            or ShipmentLoadStatus.TransitLoss;
+            or ShipmentLoadStatus.TransitLoss or ShipmentLoadStatus.AdvanceInvoiced;
 
         if (fiscalFieldsLocked)
             EnsureFiscalFieldsUnchanged(load, input);

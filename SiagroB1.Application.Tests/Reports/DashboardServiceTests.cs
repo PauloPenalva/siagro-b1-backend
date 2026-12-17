@@ -195,7 +195,8 @@ public class DashboardServiceTests
 
         var l = (await Service(db).BuildAsync(Today)).LoadsInProgress;
 
-        Assert.Equal((6, 1, 2, 1, 1, 1), (l.Total, l.Planned, l.Loading, l.InTransshipment, l.InTransit, l.RefusalPending));
+        Assert.Equal((7, 1, 2, 1, 1, 1, 1),
+            (l.Total, l.Planned, l.Loading, l.InTransshipment, l.InTransit, l.RefusalPending, l.AdvanceInvoiced));
     }
 
     [Fact]
@@ -207,6 +208,7 @@ public class DashboardServiceTests
             Load(ShipmentLoadStatus.Open, Today.AddDays(-1), 20_000m),
             Load(ShipmentLoadStatus.Open, Today.AddDays(-1), 10_000m),
             Load(ShipmentLoadStatus.Planned, Today.AddDays(-1)),
+            Load(ShipmentLoadStatus.AdvanceInvoiced, Today.AddDays(-1)),
             Load(ShipmentLoadStatus.Cancelled, Today.AddDays(-2)),
             Load(ShipmentLoadStatus.Invoiced, Today.AddDays(-6), 5_000m),
             Load(ShipmentLoadStatus.Open, Today.AddDays(-7)));

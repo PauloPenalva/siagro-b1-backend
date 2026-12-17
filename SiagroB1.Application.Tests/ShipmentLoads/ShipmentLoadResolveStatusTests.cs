@@ -220,4 +220,31 @@ public class ShipmentLoadResolveStatusTests
             total, invoiced, returned, transshipped, loss, hasOpenTransshipment: false,
             endsAtFinalTransshipment: endsAtFinalTransshipment));
     }
+
+    /// <summary>
+    /// GAC-1226 §7.2: NF antecipada viva e nada expedido — "Faturada antecipada". Sem a nota antecipada, ou com volume
+    /// expedido, o resultado de antes não muda.
+    /// </summary>
+    [Theory]
+    [InlineData(0, 40_000, true, ShipmentLoadStatus.AdvanceInvoiced)]
+    [InlineData(0, 0.001, true, ShipmentLoadStatus.Planned)]          // faturado dentro da tolerância
+    [InlineData(0, 0, true, ShipmentLoadStatus.Planned)]
+    [InlineData(0, 40_000, false, ShipmentLoadStatus.Planned)]        // sem nota antecipada: como antes
+    [InlineData(0.001, 40_000, true, ShipmentLoadStatus.AdvanceInvoiced)] // total dentro da tolerância
+    [InlineData(50_000, 40_000, true, ShipmentLoadStatus.PartiallyInvoiced)]
+    [InlineData(38_000, 40_000, true, ShipmentLoadStatus.Invoiced)]
+    public void ResolveStatus_WithAdvanceInvoice(decimal total, decimal invoiced, bool hasAdvanceInvoice, ShipmentLoadStatus expected)
+    {
+        Assert.Equal(expected, ShipmentLoadsRecalculateInvoicedService.ResolveStatus(
+            total, invoiced, 0m, 0m, 0m, hasOpenTransshipment: false, hasAdvanceInvoice: hasAdvanceInvoice));
+    }
+
+    [Fact]
+    public void Pending_refusal_and_open_transshipment_still_win_over_the_advance_note()
+    {
+        Assert.Equal(ShipmentLoadStatus.RefusalPending, ShipmentLoadsRecalculateInvoicedService.ResolveStatus(
+            0m, 40_000m, 0m, 0m, 0m, hasOpenTransshipment: false, hasPendingRefusal: true, hasAdvanceInvoice: true));
+        Assert.Equal(ShipmentLoadStatus.InTransshipment, ShipmentLoadsRecalculateInvoicedService.ResolveStatus(
+            0m, 40_000m, 0m, 0m, 0m, hasOpenTransshipment: true, hasAdvanceInvoice: true));
+    }
 }

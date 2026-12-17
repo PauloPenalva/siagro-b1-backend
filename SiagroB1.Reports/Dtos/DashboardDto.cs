@@ -60,6 +60,8 @@ public class DashboardLoadsInProgressDto
     /// <summary>Invoiced: faturada e ainda não descarregada.</summary>
     public int InTransit { get; set; }
     public int RefusalPending { get; set; }
+    /// <summary>GAC-1226: NF emitida antes da expedição, nada expedido ainda.</summary>
+    public int AdvanceInvoiced { get; set; }
 }
 
 public class DashboardDayLoadsDto

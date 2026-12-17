@@ -98,6 +98,10 @@ public static class ShipmentLoadDischargeRules
             throw new DefaultException("Carga cancelada não aceita registro de descarga.");
 
         ShipmentLoadRefusalRules.EnsureNoPendingRefusal(load);
+
+        // GAC-1226 §7.2: com a NF antecipada e nada expedido, não há descarga a registrar.
+        if (load.Status == ShipmentLoadStatus.AdvanceInvoiced)
+            throw new DefaultException(ShipmentLoadAdvanceBilling.NotShippedMessage(load.Code));
     }
 
     /// <summary>
