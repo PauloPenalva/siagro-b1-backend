@@ -688,6 +688,15 @@ public static class ODataConfigurations
         sapIntegrationSettingsSave.Parameter<bool>("InvoiceSyncEnabled");
         sapIntegrationSettingsSave.Parameter<int>("InvoiceSyncIntervalMinutes");
         sapIntegrationSettingsSave.Parameter<string>("RuralProducerGroupCodes").Optional();
+        // Cobertura fiscal (GAC-1226): opcionais; nulo mantém o gravado. Decimais como double (o OData recusa string).
+        sapIntegrationSettingsSave.Parameter<bool?>("FiscalCoverageEnabled").Optional();
+        sapIntegrationSettingsSave.Parameter<DateTimeOffset?>("FiscalCoverageStartDate").Optional();
+        sapIntegrationSettingsSave.Parameter<bool?>("AdvanceBillingEnabled").Optional();
+        sapIntegrationSettingsSave.Parameter<bool?>("CoverageRequireSameItem").Optional();
+        sapIntegrationSettingsSave.Parameter<double?>("CoverageToleranceQuantity").Optional();
+        sapIntegrationSettingsSave.Parameter<double?>("CoverageToleranceAmount").Optional();
+        sapIntegrationSettingsSave.Parameter<int?>("NfeCancellationDeadlineHours").Optional();
+        sapIntegrationSettingsSave.Parameter<string>("NfeCancellationWarningText").Optional();
         sapIntegrationSettingsSave.Returns<SapIntegrationSettingsModel>();
 
         // "Sincronizar agora": roda a sincronização da empresa corrente sem esperar o intervalo e devolve a

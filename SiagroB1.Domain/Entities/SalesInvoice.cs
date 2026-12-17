@@ -218,6 +218,15 @@ public class SalesInvoice : DocumentEntity, INfeDocument, IAccountingAssignment
     /// </summary>
     public DateTime? SapCancelDetectedAt { get; set; }
 
+    /// <summary>NF emitida antes da expedição (GAC-1226 cobertura fiscal).</summary>
+    public bool IsAdvanceBilling { get; set; }
+
+    /// <summary>Quando o cancelamento da nota no SAP foi confirmado.</summary>
+    public DateTime? SapNoteCancelledAt { get; set; }
+
+    /// <summary>Quando a chave de acesso foi conferida contra o SAP.</summary>
+    public DateTime? FiscalKeyVerifiedAt { get; set; }
+
     /// <summary>Documento vinculado a uma invoice de venda do SAP. Derivado; não entra no banco nem no EDM.</summary>
     [NotMapped]
     public bool IsSapLinked => SapDocEntry != null;

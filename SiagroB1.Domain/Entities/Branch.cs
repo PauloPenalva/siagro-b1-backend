@@ -114,5 +114,8 @@ namespace SiagroB1.Domain.Entities
 
         /// <summary>Emite contra-nota de produtor (só SAPB1, GAC-1226 fatia 4). Padrão false.</summary>
         public bool IssuesProducerCounterNote { get; set; }
+
+    /// <summary>Prazo de cancelamento da NF-e desta filial, em horas; nulo = o da configuração SAP (GAC-1226).</summary>
+    public int? NfeCancellationDeadlineHours { get; set; }
     }
 }

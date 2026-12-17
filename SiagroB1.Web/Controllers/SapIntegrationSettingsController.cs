@@ -35,6 +35,20 @@ public class SapIntegrationSettingsController(
         return null;
     }
 
+    private static T? Optional<T>(ODataActionParameters p, string name) where T : struct =>
+        p.TryGetValue(name, out var v) && v is not null ? (T)Convert.ChangeType(v, typeof(T), System.Globalization.CultureInfo.InvariantCulture) : null;
+
+    private static decimal? OptionalDecimal(ODataActionParameters p, string name) =>
+        p.TryGetValue(name, out var v) && v is not null ? Convert.ToDecimal(v, System.Globalization.CultureInfo.InvariantCulture) : null;
+
+    private static DateTime? OptionalDate(ODataActionParameters p, string name) => p.TryGetValue(name, out var v) ? v switch
+    {
+        DateTimeOffset o => o.DateTime,
+        DateTime d => d,
+        DateOnly d => d.ToDateTime(TimeOnly.MinValue),
+        _ => null,
+    } : null;
+
     [HttpGet("odata/SapIntegrationSettingsGet")]
     public async Task<IActionResult> GetAsync()
     {
@@ -62,6 +76,15 @@ public class SapIntegrationSettingsController(
                 InvoiceSyncIntervalMinutes = Convert.ToInt32(interval),
                 // Opcional: ausente ou nulo mantém o gravado.
                 RuralProducerGroupCodes = parameters.TryGetValue("RuralProducerGroupCodes", out var groups) ? groups as string : null,
+                // Cobertura fiscal (GAC-1226): opcionais; decimais chegam como double (o OData recusa decimal como string).
+                FiscalCoverageEnabled = Optional<bool>(parameters, "FiscalCoverageEnabled"),
+                FiscalCoverageStartDate = OptionalDate(parameters, "FiscalCoverageStartDate"),
+                AdvanceBillingEnabled = Optional<bool>(parameters, "AdvanceBillingEnabled"),
+                CoverageRequireSameItem = Optional<bool>(parameters, "CoverageRequireSameItem"),
+                CoverageToleranceQuantity = OptionalDecimal(parameters, "CoverageToleranceQuantity"),
+                CoverageToleranceAmount = OptionalDecimal(parameters, "CoverageToleranceAmount"),
+                NfeCancellationDeadlineHours = Optional<int>(parameters, "NfeCancellationDeadlineHours"),
+                NfeCancellationWarningText = parameters.TryGetValue("NfeCancellationWarningText", out var warning) ? warning as string : null,
             }));
         }
         catch (DefaultException e)

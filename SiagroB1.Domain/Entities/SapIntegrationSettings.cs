@@ -33,4 +33,36 @@ public class SapIntegrationSettings
     /// <summary>Grupos de parceiro do SAP (OCRG.GroupCode) que são produtor rural, separados por vírgula ("112,113,114").</summary>
     [Column(TypeName = "VARCHAR(200)")]
     public string? RuralProducerGroupCodes { get; set; }
+
+    public const string DefaultCancellationWarningText =
+        "O prazo regular de cancelamento pode variar por estado; em São Paulo é de 24 horas. Cancelar fora do prazo, ou depois de a mercadoria sair, pode gerar multa. Confirme com a contabilidade.";
+
+    public const int DefaultNfeCancellationDeadlineHours = 24;
+
+    /// <summary>Liga a cobertura fiscal da saída pela carga (GAC-1226). Desligada, nada muda.</summary>
+    public bool FiscalCoverageEnabled { get; set; }
+
+    /// <summary>Só NFs a partir desta data entram na cobertura. Fixa depois que existe vínculo.</summary>
+    public DateTime? FiscalCoverageStartDate { get; set; }
+
+    /// <summary>Permite emitir a NF antes da expedição. Exige <see cref="FiscalCoverageEnabled"/>.</summary>
+    public bool AdvanceBillingEnabled { get; set; }
+
+    /// <summary>A NF só cobre entrega do mesmo produto.</summary>
+    public bool CoverageRequireSameItem { get; set; } = true;
+
+    /// <summary>Tolerância de kg na cobertura.</summary>
+    [Column(TypeName = "DECIMAL(18,3)")]
+    public decimal CoverageToleranceQuantity { get; set; }
+
+    /// <summary>Tolerância de R$ na cobertura.</summary>
+    [Column(TypeName = "DECIMAL(18,2)")]
+    public decimal CoverageToleranceAmount { get; set; }
+
+    /// <summary>Prazo regular de cancelamento da NF-e, em horas (a filial pode sobrepor).</summary>
+    public int NfeCancellationDeadlineHours { get; set; } = DefaultNfeCancellationDeadlineHours;
+
+    /// <summary>Aviso exibido ao cancelar NF-e fora do prazo; nulo = texto padrão.</summary>
+    [Column(TypeName = "NVARCHAR(1000)")]
+    public string? NfeCancellationWarningText { get; set; }
 }

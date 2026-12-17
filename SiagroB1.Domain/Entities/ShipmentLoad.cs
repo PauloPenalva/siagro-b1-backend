@@ -177,6 +177,16 @@ public class ShipmentLoad : DocumentEntity
     [Column(TypeName = "DECIMAL(18,3) DEFAULT 0")]
     public decimal InvoiceDivergenceQuantity { get; set; }
 
+    /// <summary>Persistido-derivado (GAC-1226 cobertura fiscal): kg faturado acima do efetivo da carga.</summary>
+    [Column(TypeName = "DECIMAL(18,3) DEFAULT 0")]
+    public decimal InvoiceExcessQuantity { get; set; }
+
+    /// <summary>Alerta fiscal da carga, exibido na tela.</summary>
+    [Column(TypeName = "NVARCHAR(500)")]
+    public string? FiscalAlert { get; set; }
+
+    public DateTime? FiscalAlertAt { get; set; }
+
     /// <summary>Registros de divergência entre o efetivo da carga e as NFs do SAP vinculadas.</summary>
     public virtual ICollection<SalesInvoiceDivergence> InvoiceDivergences { get; } = [];
 

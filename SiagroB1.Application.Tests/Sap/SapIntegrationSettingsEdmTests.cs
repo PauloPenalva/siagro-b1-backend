@@ -25,7 +25,11 @@ public class SapIntegrationSettingsEdmTests
 
         var type = Assert.IsAssignableFrom<IEdmComplexType>(function.ReturnType.Definition);
         Assert.Equal(
-            ["InvoiceSyncEnabled", "InvoiceSyncIntervalMinutes", "InvoiceSyncLastRunAt", "RuralProducerGroupCodes"],
+            [
+                "AdvanceBillingEnabled", "CoverageRequireSameItem", "CoverageToleranceAmount", "CoverageToleranceQuantity",
+                "FiscalCoverageEnabled", "FiscalCoverageStartDate", "InvoiceSyncEnabled", "InvoiceSyncIntervalMinutes",
+                "InvoiceSyncLastRunAt", "NfeCancellationDeadlineHours", "NfeCancellationWarningText", "RuralProducerGroupCodes",
+            ],
             type.StructuralProperties().Select(p => p.Name).OrderBy(n => n));
     }
 
@@ -41,6 +45,31 @@ public class SapIntegrationSettingsEdmTests
         var groups = action.Parameters.Single(p => p.Name == "RuralProducerGroupCodes");
         Assert.Equal("Edm.String", groups.Type.FullName());
         Assert.IsAssignableFrom<IEdmOptionalParameter>(groups);
+    }
+
+    [Fact]
+    public void SapIntegrationSettingsSave_takes_the_coverage_fields_as_optional_parameters_with_double_decimals()
+    {
+        var action = Model().SchemaElements.OfType<IEdmAction>().Single(a => a.Name == "SapIntegrationSettingsSave");
+
+        var expected = new Dictionary<string, string>
+        {
+            ["FiscalCoverageEnabled"] = "Edm.Boolean",
+            ["FiscalCoverageStartDate"] = "Edm.DateTimeOffset",
+            ["AdvanceBillingEnabled"] = "Edm.Boolean",
+            ["CoverageRequireSameItem"] = "Edm.Boolean",
+            ["CoverageToleranceQuantity"] = "Edm.Double",
+            ["CoverageToleranceAmount"] = "Edm.Double",
+            ["NfeCancellationDeadlineHours"] = "Edm.Int32",
+            ["NfeCancellationWarningText"] = "Edm.String",
+        };
+
+        foreach (var (name, type) in expected)
+        {
+            var parameter = action.Parameters.Single(p => p.Name == name);
+            Assert.Equal(type, parameter.Type.FullName());
+            Assert.IsAssignableFrom<IEdmOptionalParameter>(parameter);
+        }
     }
 
     [Fact]
