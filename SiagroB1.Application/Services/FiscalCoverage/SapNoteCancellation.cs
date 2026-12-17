@@ -103,6 +103,31 @@ public static class SapNoteCancellation
 
     public sealed record DeadNote(string? TaxDocumentNumber, string? InvoiceNumber, string? Reason);
 
+    /// <summary>
+    /// Notas da consulta na hora (tarefa 12) de uma carga: os documentos vivos com nota no SAP — os da carga e as
+    /// devoluções sem carga cuja origem é dela, como em <see cref="FindLiveDeadNoteAsync"/>.
+    /// </summary>
+    public static Task<List<Guid>> LiveLoadNoteKeysAsync(AppDbContext context, Guid loadKey, CancellationToken ct = default) =>
+        context.SalesInvoices.AsNoTracking()
+            .Where(i => i.SapDocEntry != null
+                        && ShipmentLoadsRecalculateInvoicedService.LiveInvoiceStatuses.Contains(i.InvoiceStatus)
+                        && (i.ShipmentLoadKey == loadKey
+                            || (i.InvoiceType == SalesInvoiceType.Return && i.ShipmentLoadKey == null
+                                && context.SalesInvoices.Any(o => o.Key == i.SalesInvoiceOriginKey && o.ShipmentLoadKey == loadKey))))
+            .Select(i => i.Key)
+            .ToListAsync(ct);
+
+    /// <summary>Notas da consulta na hora de um contrato de venda: os documentos vivos com nota no SAP e alocação nele.</summary>
+    public static Task<List<Guid>> LiveContractNoteKeysAsync(AppDbContext context, Guid contractKey,
+        CancellationToken ct = default) =>
+        context.SalesInvoices.AsNoTracking()
+            .Where(i => i.SapDocEntry != null
+                        && ShipmentLoadsRecalculateInvoicedService.LiveInvoiceStatuses.Contains(i.InvoiceStatus)
+                        && i.Items.Any(item => context.SalesContractsAllocations
+                            .Any(a => a.SalesContractKey == contractKey && a.SalesInvoiceItemKey == item.Key)))
+            .Select(i => i.Key)
+            .ToListAsync(ct);
+
     /// <summary>Motivo sem o ponto final: a frase de fora já põe o dela.</summary>
     private static string Sentence(string? reason) => (reason ?? string.Empty).Trim().TrimEnd('.');
 

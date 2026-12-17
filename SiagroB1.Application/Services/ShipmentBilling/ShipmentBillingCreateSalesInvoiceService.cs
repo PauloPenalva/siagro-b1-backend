@@ -1,6 +1,8 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using SiagroB1.Application.Interfaces;
+using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.Financials;
 using SiagroB1.Application.Services.SalesContracts;
 using SiagroB1.Application.Services.SalesInvoices;
@@ -53,7 +55,8 @@ public class ShipmentBillingCreateSalesInvoiceService(
     FiscalStockPeriodGuard? periodGuard = null,
     IConfiguration? configuration = null,
     SalesInvoiceLoadRemarksService? loadRemarks = null,
-    ISalesInvoiceErpDraft? erpDraft = null)
+    ISalesInvoiceErpDraft? erpDraft = null,
+    IFiscalDocumentLiveCheck? liveCheck = null)
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
@@ -102,6 +105,15 @@ public class ShipmentBillingCreateSalesInvoiceService(
         var loadKey = salesInvoice.ShipmentLoadKey;
         var quantity = decimal.Round(
             salesInvoice.Items.Sum(i => i.Quantity), 3, MidpointRounding.ToEven);
+
+        // GAC-1226 §8: antes de emitir outra NF na carga, as notas vivas dela são conferidas no SAP e no add-on. PRIMEIRO,
+        // sem nada rastreado nem transação: o cancelamento achado é gravado em escopo próprio, e tudo daqui em diante
+        // (carga, guarda, saldo) é lido depois dele. Só o faturamento manual: o vínculo de NF do SAP e o modo Deferred
+        // chegam com a transação de quem chama aberta.
+        if (loadKey.HasValue && sapLink is null && commitMode == CommitMode.Auto && liveCheck is not null && isSapB1
+            && await SapNoteCancellation.IsCoverageOnAsync(db.Context))
+            await liveCheck.EnsureAsync(
+                await SapNoteCancellation.LiveLoadNoteKeysAsync(db.Context, loadKey.Value), recentOnly: false);
 
         // Com a emissão antecipada ativa, a carga é lida RASTREADA antes da guarda: a RowVersion lida aqui é a que a
         // gravação confere, e uma emissão concorrente gravada entre a guarda e a gravação derruba esta (Review Focus 4).

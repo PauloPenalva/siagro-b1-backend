@@ -145,6 +145,10 @@ switch (erp.ToUpper().Trim())
         builder.Services.AddScoped<SiagroB1.Application.Services.SAP.SapInvoiceDraftKeyLookup>();
         builder.Services.AddScoped<SiagroB1.Application.Services.SAP.ISapInvoiceSyncLock, SiagroB1.Application.Services.SAP.SqlServerSapInvoiceSyncLock>();
         builder.Services.AddScoped<SiagroB1.Application.Jobs.SapInvoiceSyncJob>();
+        // Consulta na hora ao SAP e ao add-on antes de faturar a carga, cancelar, encerrar contrato e concluir a conferência
+        // (GAC-1226 §8). Os serviços a recebem como opcional: fora deste modo, nada consulta.
+        builder.Services.AddScoped<SiagroB1.Application.Interfaces.IFiscalDocumentLiveCheck,
+            SiagroB1.Application.Services.FiscalCoverage.SapFiscalDocumentLiveCheck>();
 
         // Gravação no SAP pela Service Layer (GAC-1226 parte B). Singleton: o B1SLayer exige uma
         // única conexão por empresa/usuário. A guarda de ambiente (CompanyDB = banco do SapDB) é

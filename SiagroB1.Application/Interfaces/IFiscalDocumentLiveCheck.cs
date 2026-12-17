@@ -1,0 +1,33 @@
+using SiagroB1.Domain.Exceptions;
+
+namespace SiagroB1.Application.Interfaces;
+
+/// <summary>Resposta da consulta na hora: <paramref name="Available"/> = SAP e add-on responderam por todas as notas.</summary>
+/// <param name="CancelledNotes">Número (da NF, ou do documento) de cada nota achada cancelada no SAP.</param>
+public record LiveCheckResult(bool Available, IReadOnlyList<string> CancelledNotes);
+
+/// <summary>
+/// Consulta na hora ao SAP e ao add-on fiscal (SEFAZ) antes das ações críticas (GAC-1226 §8): as notas continuam
+/// válidas? A nota achada cancelada tem o cancelamento aplicado na hora, em escopo próprio e gravado, mesmo que a ação
+/// de quem chama pare. Só existe no SAPB1; quem chama só pergunta com a cobertura fiscal ligada.
+/// </summary>
+/// <remarks>
+/// Quem chama não pode segurar transação, entidade rastreada nem a trava do documento: o cancelamento aplicado aqui
+/// leria dado velho ou esperaria pela própria trava. Depois de uma consulta sem problema, quem chama relê o que precisa.
+/// </remarks>
+public interface IFiscalDocumentLiveCheck
+{
+    /// <param name="invoiceKeys">Documentos de saída; os sem nota no SAP (<c>SapDocEntry</c>) ficam de fora.</param>
+    /// <param name="recentOnly">Todas no SAP; no add-on, só as autorizadas há até 7 dias.</param>
+    Task<LiveCheckResult> CheckAsync(IReadOnlyCollection<Guid> invoiceKeys, bool recentOnly, CancellationToken ct = default);
+
+    /// <summary>
+    /// Recusa com <see cref="DefaultException"/> quando alguma nota foi achada cancelada (o aviso da nota morta) e com
+    /// <see cref="FiscalDocumentsUncheckedException"/> quando SAP ou add-on não responderam.
+    /// </summary>
+    Task EnsureAsync(IReadOnlyCollection<Guid> invoiceKeys, bool recentOnly, CancellationToken ct = default);
+}
+
+/// <summary>A consulta na hora ficou sem resposta do SAP ou do add-on fiscal.</summary>
+public class FiscalDocumentsUncheckedException()
+    : DefaultException("Não foi possível conferir as notas no SAP e na SEFAZ agora. Tente novamente em instantes.");

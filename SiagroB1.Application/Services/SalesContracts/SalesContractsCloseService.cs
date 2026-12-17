@@ -1,7 +1,9 @@
 using System.Globalization;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using SiagroB1.Application.Interfaces;
 using SiagroB1.Application.Services.Financials;
+using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.PurchaseContracts;
 using SiagroB1.Application.Services.Notifications;
 using Microsoft.EntityFrameworkCore;
@@ -17,13 +19,20 @@ public class SalesContractsCloseService(
     SalesContractsFixedVolumeService fixedVolumeService,
     ContractNotificationOutboxService notificationOutbox,
     IConfiguration configuration,
-    ILogger<SalesContractsCloseService> logger)
+    ILogger<SalesContractsCloseService> logger,
+    IFiscalDocumentLiveCheck? liveCheck = null)
 {
     /// <summary>Spec 2026-10-15 (regra 16): data de corte PRÓPRIA da venda (yyyy-MM-dd) — o deploy da venda tem outra data.</summary>
     public const string CutoverDateKey = "Financial:SalesFirmReceivablesCutoverDate";
 
     public async Task ExecuteAsync(Guid key, string userName)
     {
+        // GAC-1226 §8: as notas vivas com alocação no contrato são conferidas ANTES de ler o contrato rastreado — o
+        // cancelamento achado grava em escopo próprio e muda o saldo. Todas no SAP, no add-on só as recentes (uma chamada
+        // por nota). A consulta só é registrada no SAPB1.
+        if (liveCheck is not null && await SapNoteCancellation.IsCoverageOnAsync(context))
+            await liveCheck.EnsureAsync(await SapNoteCancellation.LiveContractNoteKeysAsync(context, key), recentOnly: true);
+
         var contract = await context.SalesContracts
                            .FirstOrDefaultAsync(x => x.Key == key && x.Status == ContractStatus.Approved)
                        ?? throw new NotFoundException("Contrato não encontrado ou não está aprovado.");

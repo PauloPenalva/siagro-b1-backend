@@ -781,6 +781,9 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ShipmentLoadsPendingRefusalService>();
         services.AddScoped<ShipmentLoadsGetAdvanceReleasesService>();
         services.AddScoped<ShipmentLoadsDismissFiscalAlertService>();
+        // Encerrar a conferência que conclui a carga consulta antes SAP e add-on (GAC-1226 §8); a consulta é opcional e só
+        // existe no SAPB1 (Program.cs).
+        services.AddScoped<ShipmentLoadsDeliveryClosingCheckService>();
         services.AddScoped<ShipmentLoadsPurchaseLegsService>();
         services.AddScoped<ShipmentLoadsCompositionGuardService>();
         services.AddScoped<ShipmentLoadsChangeLogService>();

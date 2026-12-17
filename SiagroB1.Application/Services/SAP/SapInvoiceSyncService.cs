@@ -221,10 +221,13 @@ public class SapInvoiceSyncService(
     /// resposta do add-on: a não perguntada (fonte por nota, fora da janela) e a perguntada sem resposta (503, timeout,
     /// entidade não resolvida) ficam de fora.
     /// </summary>
+    /// <param name="AddonUnanswered">Só na consulta na hora (<see cref="RefreshManyAsync"/>): o add-on de uma chamada por
+    /// nota deixou alguma nota perguntada sem resposta, e as seguintes nem foram perguntadas.</param>
     private sealed record SapRead(
         Dictionary<SapDocKey, SapInvoiceStatus> Rows,
         Dictionary<SapDocKey, SapFiscalDocumentInfo> Infos,
-        Dictionary<SapDocKey, IReadOnlyList<SapFiscalDocumentInfo>> AllInfos);
+        Dictionary<SapDocKey, IReadOnlyList<SapFiscalDocumentInfo>> AllInfos,
+        bool AddonUnanswered = false);
 
     /// <summary>Documento emitido pelo Siagro com esboço ainda não efetivado em nota.</summary>
     private sealed record DraftOnlyInvoice(Guid Key, int DraftEntry, SapMarketingDocument Kind = SapMarketingDocument.Invoice);
@@ -503,8 +506,11 @@ public class SapInvoiceSyncService(
     /// </summary>
     /// <param name="applyWindow">Rodada periódica: com a fonte por nota, o add-on só é perguntado pelas invoices de
     /// <see cref="NeedsFiscalQuery"/>. O "Atualizar situação" pergunta sempre. O OINV é lido para todas.</param>
+    /// <param name="stopAtFirstUnanswered">Consulta na hora (<see cref="RefreshManyAsync"/>): com a fonte por nota, cada nota
+    /// vai sozinha e a primeira sem resposta encerra as perguntas — a consulta já ficou "sem resposta", e cada pergunta à
+    /// API pendurada esperaria o timeout inteiro (o mesmo que o "Atualizar situação" aceita para uma nota).</param>
     private async Task<SapRead> ReadSapAsync(IReadOnlyCollection<LinkedInvoice> linked, CancellationToken ct,
-        bool applyWindow = true)
+        bool applyWindow = true, bool stopAtFirstUnanswered = false)
     {
         var sapRows = new Dictionary<SapDocKey, SapInvoiceStatus>();
         var infos = new Dictionary<SapDocKey, SapFiscalDocumentInfo>();
@@ -533,43 +539,57 @@ public class SapInvoiceSyncService(
         // A nota do cliente não tem NF-e nossa: o add-on nunca é perguntado por ela (nem pela janela, nem no "Atualizar").
         queried.ExceptWith(linked.Where(x => x.IsCustomerNote).Select(x => x.DocKey));
 
+        // A fonte de banco (InvOne) responde em lote: nota fora do resultado é resposta ("não está lá"). A de uma chamada
+        // por nota (TaxPlus) engole a falha de cada nota: na consulta na hora, nota fora do resultado é "sem resposta".
+        var perNote = stopAtFirstUnanswered && fiscal.QueriesPerDocument;
+        var chunkSize = perNote ? 1 : ChunkSize;
+        var unanswered = false;
+
         if (fiscal.IsAvailable)
         {
             var issued = linked.Where(x => x.DraftEntry is not null).Select(x => x.DocKey).ToHashSet();
             bool Asked(SapDocKey key, SapMarketingDocument kind, bool issuedBySiagro) =>
                 key.Kind == kind && queried.Contains(key) && issued.Contains(key) == issuedBySiagro;
+            bool Missing<T>(KeyValuePair<SapDocKey, SapInvoiceStatus>[] chunk, IReadOnlyDictionary<int, T> found) =>
+                perNote && chunk.Any(r => !found.ContainsKey(r.Key.DocEntry));
 
             // Vínculo antigo: a linha única de sempre (só nota de saída: a devolução nasce sempre com esboço).
-            foreach (var chunk in sapRows.Where(r => Asked(r.Key, SapMarketingDocument.Invoice, false)).Chunk(ChunkSize))
+            foreach (var chunk in sapRows.Where(r => Asked(r.Key, SapMarketingDocument.Invoice, false)).Chunk(chunkSize))
             {
+                if (unanswered) break;
                 var found = await fiscal.GetForInvoicesAsync(
                     chunk.Select(r => new SapInvoiceRef(r.Key.DocEntry, r.Value.BranchId)).ToList(), ct);
                 foreach (var (docEntry, info) in found)
                     infos[new SapDocKey(SapMarketingDocument.Invoice, docEntry)] = info;
+                unanswered = Missing(chunk, found);
             }
 
             // Emitido pelo Siagro: todas as linhas; a escolha é pela chave da nota (R16).
-            foreach (var chunk in sapRows.Where(r => Asked(r.Key, SapMarketingDocument.Invoice, true)).Chunk(ChunkSize))
+            foreach (var chunk in sapRows.Where(r => Asked(r.Key, SapMarketingDocument.Invoice, true)).Chunk(chunkSize))
             {
+                if (unanswered) break;
                 var found = await fiscal.GetAllForInvoicesAsync(
                     chunk.Select(r => new SapInvoiceRef(r.Key.DocEntry, r.Value.BranchId)).ToList(), ct);
                 foreach (var (docEntry, rows) in found)
                     allInfos[new SapDocKey(SapMarketingDocument.Invoice, docEntry)] = rows;
+                unanswered = Missing(chunk, found);
             }
 
             // Nota de crédito da NF-e própria da devolução: a fonte de nota de crédito (TaxPlus tipo 14, InvOne DocType
             // 14), nunca a de nota de saída — o DocEntry de ORIN é outra sequência. A linha devolvida entra como a única
             // linha da nota; a escolha pela chave (BelongsToDocument) continua valendo.
-            foreach (var chunk in sapRows.Where(r => Asked(r.Key, SapMarketingDocument.CreditMemo, true)).Chunk(ChunkSize))
+            foreach (var chunk in sapRows.Where(r => Asked(r.Key, SapMarketingDocument.CreditMemo, true)).Chunk(chunkSize))
             {
+                if (unanswered) break;
                 var found = await fiscal.GetForCreditMemosAsync(
                     chunk.Select(r => new SapInvoiceRef(r.Key.DocEntry, r.Value.BranchId)).ToList(), ct);
                 foreach (var (docEntry, info) in found)
                     allInfos[new SapDocKey(SapMarketingDocument.CreditMemo, docEntry)] = [info];
+                unanswered = Missing(chunk, found);
             }
         }
 
-        return new SapRead(sapRows, infos, allInfos);
+        return new SapRead(sapRows, infos, allInfos, unanswered);
     }
 
     /// <summary>
@@ -623,11 +643,16 @@ public class SapInvoiceSyncService(
     }
 
     /// <summary>Documentos vinculados vivos (Pendente ou Confirmado), inclusive os já marcados como pendentes.</summary>
-    private async Task<List<LinkedInvoice>> LoadLinkedInvoicesAsync(CancellationToken ct)
+    /// <param name="keys">Só estes documentos (consulta na hora); nulo = todos (a rodada).</param>
+    private async Task<List<LinkedInvoice>> LoadLinkedInvoicesAsync(CancellationToken ct, IReadOnlyCollection<Guid>? keys = null)
     {
-        var rows = await context.SalesInvoices.AsNoTracking()
+        var query = context.SalesInvoices.AsNoTracking()
             .Where(x => x.SapDocEntry != null
-                        && (x.InvoiceStatus == InvoiceStatus.Pending || x.InvoiceStatus == InvoiceStatus.Confirmed))
+                        && (x.InvoiceStatus == InvoiceStatus.Pending || x.InvoiceStatus == InvoiceStatus.Confirmed));
+        if (keys is not null)
+            query = query.Where(x => keys.Contains(x.Key));
+
+        var rows = await query
             .OrderBy(x => x.SapDocEntry)
             .Select(x => new
             {
@@ -1008,6 +1033,103 @@ public class SapInvoiceSyncService(
 
         var current = await context.SalesInvoices.AsNoTracking().FirstAsync(x => x.Key == invoiceKey, ct);
         return NfeIssueOutcomeDto.From(current);
+    }
+
+    /// <summary>
+    /// Consulta na hora (GAC-1226 §8, <c>SapFiscalDocumentLiveCheck</c>): a lógica da rodada só para estes documentos, sem
+    /// olhar o liga/desliga nem o intervalo e sem carimbar a última execução. O OINV/ORIN é lido em lote; o add-on, pela
+    /// janela da rodada quando <paramref name="applyWindow"/> (só as autorizadas há até
+    /// <see cref="PerDocumentAuthorizedWindowDays"/> dias), senão por todas. O cancelamento achado é aplicado em escopo
+    /// próprio, como na rodada.
+    /// </summary>
+    /// <remarks>
+    /// Mesma trava da empresa que a rodada e o "Atualizar situação". Documento sem <c>SapDocEntry</c> fica de fora; sem
+    /// nenhum, nada é consultado. Documento com cancelamento pedido pelo Siagro em aberto também fica de fora: quem o
+    /// continua é a rodada (ou o "Atualizar"). Recusa com <see cref="DefaultException"/> quando não houve resposta: trava
+    /// ocupada ou indisponível, SAP ou add-on fora do ar, nota sem resposta do add-on de uma chamada por nota, gravação
+    /// concorrente, ou nota cancelada no SAP cujo documento ficou sem tratamento (trava do documento ocupada, busca das
+    /// outras notas do esboço falhou). O que já foi aplicado antes da recusa fica gravado.
+    /// </remarks>
+    public async Task RefreshManyAsync(IReadOnlyCollection<Guid> invoiceKeys, bool applyWindow, CancellationToken ct)
+    {
+        _company = companyContext.Current
+                   ?? throw new InvalidOperationException(
+                       "Consulta das notas no SAP sem empresa definida: não pode rodar no banco padrão.");
+
+        if (invoiceKeys.Count == 0)
+            return;
+
+        var linked = await LoadLinkedInvoicesAsync(ct, invoiceKeys);
+        if (linked.Count == 0)
+            return;
+
+        IAsyncDisposable? acquired;
+        try
+        {
+            acquired = await syncLock.TryAcquireAsync(_company.Code, ct);
+        }
+        catch (Exception e) when (e is DbException or TimeoutException)
+        {
+            logger.LogWarning(e, "Consulta na hora das notas no SAP: trava indisponível.");
+            throw new DefaultException(LockUnavailableMessage);
+        }
+
+        await using var held = acquired;
+        if (held is null)
+            throw new DefaultException(BusyMessage);
+
+        if (siagroCancel is not null)
+        {
+            var open = (await siagroCancel.FindOpenRequestsAsync(ct)).ToHashSet();
+            linked = linked.Where(x => !open.Contains(x.Key)).ToList();
+            if (linked.Count == 0)
+                return;
+        }
+
+        SapRead read;
+        try
+        {
+            read = await ReadSapAsync(linked, ct, applyWindow, stopAtFirstUnanswered: true);
+        }
+        catch (Exception e) when (e is DbException or TimeoutException)
+        {
+            logger.LogWarning(e, "Consulta na hora das notas no SAP: SAP ou add-on fiscal indisponível.");
+            throw new DefaultException(SapUnavailableMessage);
+        }
+
+        // Todas as notas lidas são tratadas, mesmo com o add-on sem resposta numa delas: o cancelamento no SAP vale sozinho.
+        var concurrent = false;
+        foreach (var item in linked)
+        {
+            try
+            {
+                await SyncOneAsync(item, read, ct);
+            }
+            catch (DbUpdateConcurrencyException e)
+            {
+                logger.LogWarning(e, "Consulta na hora do documento {Key}: gravação concorrente.", item.Key);
+                concurrent = true;
+            }
+        }
+
+        if (concurrent)
+            throw new DefaultException(ConcurrentChangeMessage);
+
+        if (read.AddonUnanswered)
+            throw new DefaultException(SapUnavailableMessage);
+
+        // Cancelada no SAP (nota desta filial, num caminho que cancela) e ainda viva sem pendência nem a marca da nota
+        // morta: o tratamento ficou para depois (trava do documento ocupada, busca das outras notas do esboço falhou). A
+        // consulta não pode dizer "válida". A outra nota viva do esboço vira pendência e não cai aqui.
+        var cancelledInSap = linked
+            .Where(x => read.Rows.TryGetValue(x.DocKey, out var row) && row.Canceled == "Y"
+                        && string.Equals(row.BranchId?.ToString(), x.BranchCode?.Trim(), StringComparison.Ordinal)
+                        && (x.DraftEntry is not null || x.Kind == SapMarketingDocument.Invoice))
+            .Select(x => x.Key).ToList();
+        if (cancelledInSap.Count > 0 && await context.SalesInvoices.AsNoTracking()
+                .AnyAsync(x => cancelledInSap.Contains(x.Key) && x.SapNoteCancelledAt == null && !x.SapCancelPending
+                               && (x.InvoiceStatus == InvoiceStatus.Pending || x.InvoiceStatus == InvoiceStatus.Confirmed), ct))
+            throw new DefaultException(SapUnavailableMessage);
     }
 
     /// <summary>Documento do "Atualizar situação", sem rastreio (relido depois de continuar o pedido do Siagro).</summary>

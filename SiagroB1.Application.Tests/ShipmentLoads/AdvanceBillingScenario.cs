@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
+using SiagroB1.Application.Interfaces;
 using SiagroB1.Application.Services;
 using SiagroB1.Application.Services.SalesContracts;
 using SiagroB1.Application.Services.SalesInvoices;
@@ -108,8 +109,9 @@ public sealed class AdvanceBillingScenario
 
     /// <param name="billingDb">Só o do serviço de faturamento (ex.: um que grava Begin/Commit/Rollback); os de dentro
     /// usam <paramref name="db"/>.</param>
+    /// <param name="liveCheck">Consulta na hora ao SAP e ao add-on (GAC-1226 §8, tarefa 12).</param>
     public ShipmentBillingCreateSalesInvoiceService Billing(UnitOfWork? db = null, ISalesInvoiceErpDraft? erpDraft = null,
-        IUnitOfWork? billingDb = null)
+        IUnitOfWork? billingDb = null, IFiscalDocumentLiveCheck? liveCheck = null)
     {
         db ??= Db;
         var usages = new UsageService(db, NullLogger<UsageService>.Instance);
@@ -137,7 +139,8 @@ public sealed class AdvanceBillingScenario
             new ShipmentLoadsMovementLogService(db.Context),
             NullLogger<ShipmentBillingCreateSalesInvoiceService>.Instance,
             configuration: config,
-            erpDraft: erpDraft);
+            erpDraft: erpDraft,
+            liveCheck: liveCheck);
     }
 
     /// <summary>Documento de saída da carga como a tela manda: liberação planejada, transportadora da carga.</summary>
