@@ -64,17 +64,14 @@ public class ShipmentLoadsDetachTransactionsService(
 
         var distinctKeys = storageTransactionKeys.Distinct().ToList();
 
-        // GAC-1226 §7.3: o expedido que FICA na carga, pelo mesmo critério do total (romaneios do tipo da carga).
-        var expectedType = ShipmentLoadsAttachTransactionsService.ExpectedTransactionType(load.LoadType);
-        var remainingShipped = decimal.Round(
-            (await db.Context.StorageTransactions
-                .Where(x => x.ShipmentLoadKey == load.Key && x.TransactionType == expectedType &&
-                            !distinctKeys.Contains(x.Key))
-                .Select(x => x.GrossWeight)
-                .ToListAsync()).Sum(),
-            3, MidpointRounding.ToEven);
+        // GAC-1226 §7.3: o expedido que FICA na carga, pela mesma soma do total, e se a seleção leva a saída de um
+        // transbordo (que repõe o volume transbordado e, com nota viva, segue a trava de hoje).
+        var remainingShipped = await ShipmentLoadsRecalculateTotalService.SumAsync(db.Context, load, distinctKeys);
+        var detachesTransshipmentExit = await db.Context.StorageTransactions
+            .AnyAsync(x => distinctKeys.Contains(x.Key) && x.ShipmentLoadKey == load.Key &&
+                           x.ShipmentLoadTransshipmentKey != null);
 
-        await compositionGuard.EnsureCanDetachAsync(load, remainingShipped);
+        var advance = await compositionGuard.EnsureCanDetachAsync(load, remainingShipped, detachesTransshipmentExit);
 
         var shipments = await db.Context.StorageTransactions
             .Where(x => distinctKeys.Contains(x.Key))
@@ -96,6 +93,14 @@ public class ShipmentLoadsDetachTransactionsService(
         try
         {
             await db.BeginTransactionAsync();
+
+            // Pela NF antecipada, a linha da carga é a PRIMEIRA gravação, sozinha (como no vínculo): a RowVersion lida
+            // antes da guarda derruba o segundo de dois desvínculos simultâneos antes de soltar romaneio.
+            if (advance)
+            {
+                load.UpdatedAt = DateTime.Now;
+                await db.SaveChangesAsync();
+            }
 
             foreach (var shipment in shipments)
             {
@@ -142,6 +147,13 @@ public class ShipmentLoadsDetachTransactionsService(
             await db.SaveChangesAsync();
 
             await db.CommitAsync();
+        }
+        catch (DbUpdateConcurrencyException e) when (advance)
+        {
+            await db.RollbackAsync();
+            throw new ApplicationException(
+                $"A carga {load.Code} foi alterada por outra operação enquanto os romaneios eram desvinculados. " +
+                "Nada foi gravado: confira a carga e desvincule de novo.", e);
         }
         catch
         {

@@ -93,7 +93,12 @@ public class ShipmentLoadsCompositionGuardService(AppDbContext context)
     /// GAC-1226 §7.3: com NF antecipada viva o faturado veio antes do expedido, e tirar romaneio só aumenta a sobra — a
     /// nota antecipada não depende do romaneio. O que precisa continuar coberto é o faturado pelas notas que NÃO são
     /// antecipadas: essas foram emitidas contra o expedido (regra de hoje) e não podem ficar sem ele.
-    /// <paramref name="remainingShipped"/> é o expedido que fica na carga depois da desvinculação.
+    /// <paramref name="remainingShipped"/> é o expedido BRUTO que fica na carga depois da desvinculação; a comparação é
+    /// sobre ele LÍQUIDO do que o saldo desconta (transbordo, devolução ao armazém, quebra, divergência da NF do SAP).
+    /// <para>
+    /// <paramref name="detachesTransshipmentExit"/>: a saída de um transbordo (planejado ou nascido de recusa) repõe o
+    /// volume transbordado. Tirá-la com nota viva deixaria o saldo negativo, então segue a trava de hoje.
+    /// </para>
     /// <para>
     /// Recusa pendente continua na trava de hoje: a carga está esperando a NF-e de entrada da recusa. Devolução ao
     /// armazém e quebra de trajeto também, pelos motivos de <see cref="EnsureCanChangeCompositionAsync"/>.
@@ -103,24 +108,36 @@ public class ShipmentLoadsCompositionGuardService(AppDbContext context)
     /// exige cancelar a NF antes.
     /// </para>
     /// </remarks>
-    public async Task EnsureCanDetachAsync(ShipmentLoad load, decimal remainingShipped)
+    /// <returns>Verdadeiro quando a desvinculação passou pela regra da NF antecipada.</returns>
+    public async Task<bool> EnsureCanDetachAsync(
+        ShipmentLoad load, decimal remainingShipped, bool detachesTransshipmentExit)
     {
-        if (load.Status == ShipmentLoadStatus.RefusalPending ||
+        if (load.Status == ShipmentLoadStatus.RefusalPending || detachesTransshipmentExit ||
             !await ShipmentLoadAdvanceBilling.HasLiveAsync(context, load.Key))
         {
             await EnsureCanChangeCompositionAsync(load);
-            return;
+            return false;
         }
 
         var nonAdvance = await ShipmentLoadAdvanceBilling.NonAdvanceInvoicedAsync(context, load.Key);
 
-        if (remainingShipped < nonAdvance - Tolerance)
+        // Os mesmos abatimentos do saldo da carga, menos o faturado: o que sobra é o que pode cobrir as notas normais.
+        var remainingNet = ShipmentLoad.CalculateAvailableQuantity(
+            remainingShipped,
+            decimal.Zero,
+            await ShipmentLoadsRecalculateReturnedService.CalculateReturnedToWarehouseAsync(context, load.Key),
+            await ShipmentLoadsRecalculateTransshippedService.CalculateTransshippedAsync(context, load.Key),
+            await ShipmentLoadsRecalculateTransitLossService.CalculateTransitLossAsync(context, load.Key),
+            await ShipmentLoadsRecalculateDivergenceService.CalculateAsync(context, load.Key, excludedInvoiceKeys: null));
+
+        if (remainingNet < nonAdvance - Tolerance)
             throw new ApplicationException(
-                $"A carga {load.Code} ficaria com {remainingShipped.ToString("N3", PtBr)} expedido(s), abaixo dos " +
-                $"{nonAdvance.ToString("N3", PtBr)} faturado(s) por documentos de saída que não são NF antecipada. " +
-                "Cancele ou devolva esses documentos antes.");
+                $"A carga {load.Code} ficaria com {Math.Max(decimal.Zero, remainingNet).ToString("N3", PtBr)} expedido(s), " +
+                $"abaixo dos {nonAdvance.ToString("N3", PtBr)} faturado(s) por documentos de saída que não são NF " +
+                "antecipada. Cancele ou devolva esses documentos antes.");
 
         await EnsureNoPhysicalExitAsync(load);
+        return true;
     }
 
     private static readonly System.Globalization.CultureInfo PtBr = new("pt-BR");

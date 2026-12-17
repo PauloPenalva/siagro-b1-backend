@@ -504,12 +504,23 @@ public class ShipmentLoadsRecalculateInvoicedService(
                                          && i.InvoiceType == SalesInvoiceType.Normal
                                          && LiveInvoiceStatuses.Contains(i.InvoiceStatus));
 
-    public static async Task<decimal> CalculateInvoicedAsync(
+    public static Task<decimal> CalculateInvoicedAsync(
         AppDbContext context,
         Guid shipmentLoadKey,
-        ICollection<Guid>? excludedInvoiceKeys)
+        ICollection<Guid>? excludedInvoiceKeys) =>
+        NetBilledAsync(context, LiveNormalInvoices(context, shipmentLoadKey), excludedInvoiceKeys);
+
+    /// <summary>
+    /// Σ itens de <paramref name="notes"/> − Σ itens das devoluções Confirmadas cuja origem está entre elas: a fórmula de
+    /// <see cref="CalculateInvoicedAsync"/> sobre qualquer recorte das notas da carga (ex.: só as não antecipadas,
+    /// GAC-1226 §7.3).
+    /// </summary>
+    public static async Task<decimal> NetBilledAsync(
+        AppDbContext context,
+        IQueryable<SalesInvoice> notes,
+        ICollection<Guid>? excludedInvoiceKeys = null)
     {
-        var normalInvoices = LiveNormalInvoices(context, shipmentLoadKey);
+        var normalInvoices = notes;
 
         if (excludedInvoiceKeys is { Count: > 0 })
             normalInvoices = normalInvoices.Where(i => !excludedInvoiceKeys.Contains(i.Key));

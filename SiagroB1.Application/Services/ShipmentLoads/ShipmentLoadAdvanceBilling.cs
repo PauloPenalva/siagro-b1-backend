@@ -200,40 +200,28 @@ public static class ShipmentLoadAdvanceBilling
             && hasLiveAdvance);
 
     /// <summary>
-    /// <see cref="AcceptsShipments"/> consultando a nota viva só quando a situação pode aceitar: as demais cargas não
-    /// ganham consulta nova.
+    /// <see cref="AcceptsShipments"/> consultando a nota viva só quando a carga pode aceitar: Faturada antecipada não
+    /// precisa da consulta, e Faturada/Descarregada só com sobra. As demais cargas não ganham consulta nova.
     /// </summary>
-    public static async Task<bool> AcceptsShipmentsAsync(AppDbContext context, ShipmentLoad load) =>
-        (load.Status is ShipmentLoadStatus.AdvanceInvoiced or ShipmentLoadStatus.Invoiced or ShipmentLoadStatus.Discharged)
-        && AcceptsShipments(load, await HasLiveAsync(context, load.Key));
+    public static async Task<bool> AcceptsShipmentsAsync(AppDbContext context, ShipmentLoad load)
+    {
+        if (load.Status == ShipmentLoadStatus.AdvanceInvoiced)
+            return true;
+
+        if (load.Status is not (ShipmentLoadStatus.Invoiced or ShipmentLoadStatus.Discharged)
+            || load.InvoiceExcessQuantity <= Tolerance)
+            return false;
+
+        return AcceptsShipments(load, await HasLiveAsync(context, load.Key));
+    }
 
     /// <summary>
     /// Faturado LÍQUIDO (menos devoluções confirmadas) pelas notas normais vivas da carga que NÃO são antecipadas: é o que
     /// o expedido precisa cobrir quando um romaneio sai da carga (§7.3).
     /// </summary>
-    public static async Task<decimal> NonAdvanceInvoicedAsync(AppDbContext context, Guid loadKey)
-    {
-        var keys = await ShipmentLoadsRecalculateInvoicedService.LiveNormalInvoices(context, loadKey)
-            .Where(i => !i.IsAdvanceBilling)
-            .Select(i => (Guid?)i.Key)
-            .ToListAsync();
-
-        if (keys.Count == 0)
-            return decimal.Zero;
-
-        var billed = await context.SalesInvoicesItems
-            .Where(item => keys.Contains(item.SalesInvoiceKey))
-            .SumAsync(item => (decimal?)item.Quantity) ?? decimal.Zero;
-
-        var returned = await context.SalesInvoices
-            .Where(i => i.InvoiceType == SalesInvoiceType.Return
-                        && i.InvoiceStatus == InvoiceStatus.Confirmed
-                        && keys.Contains(i.SalesInvoiceOriginKey))
-            .SelectMany(i => i.Items)
-            .SumAsync(item => (decimal?)item.Quantity) ?? decimal.Zero;
-
-        return decimal.Round(billed - returned, 3, MidpointRounding.ToEven);
-    }
+    public static Task<decimal> NonAdvanceInvoicedAsync(AppDbContext context, Guid loadKey) =>
+        ShipmentLoadsRecalculateInvoicedService.NetBilledAsync(
+            context, ShipmentLoadsRecalculateInvoicedService.LiveNormalInvoices(context, loadKey).Where(i => !i.IsAdvanceBilling));
 
     private static readonly System.Globalization.CultureInfo PtBr = new("pt-BR");
 }

@@ -361,7 +361,122 @@ public class ShipmentLoadAdvanceShippingTests
         Assert.Equal(expected, ShipmentLoadAdvanceBilling.AcceptsShipments(load, hasLive));
     }
 
+    /// <summary>
+    /// Revisão 1: a saída do transbordo devolve à carga o volume transbordado. Tirá-la com nota viva (antecipada ou não)
+    /// deixaria o saldo negativo: continua a recusa de hoje, também no transbordo nascido de uma recusa.
+    /// </summary>
+    [Theory]
+    [InlineData(TransshipmentOrigin.Planned)]
+    [InlineData(TransshipmentOrigin.Refusal)]
+    public async Task Detaching_a_transshipment_exit_keeps_todays_refusal(TransshipmentOrigin origin)
+    {
+        var (s, _, exit) = await TransshippedLoadAsync(origin);
+
+        var e = await Assert.ThrowsAsync<ApplicationException>(() =>
+            Detach(s.NewDb()).ExecuteAsync(s.Load.Key, [exit], "tester"));
+
+        Assert.StartsWith($"A carga CG000001 ainda tem {45_000m:N3} consumido(s) pelo documento de saída", e.Message);
+        Assert.EndsWith("Cancele ou devolva o documento antes.", e.Message);
+        Assert.Equal(s.Load.Key, (await ShipmentAsync(s, exit)).ShipmentLoadKey);
+    }
+
+    /// <summary>
+    /// Revisão 1: o expedido que fica precisa cobrir as notas não antecipadas DEPOIS do que o saldo desconta
+    /// (transbordo, devolução ao armazém, quebra, divergência). Tirar a origem de 45.000 deixa a saída de 5.000, que só
+    /// repõe os 5.000 transbordados: nada sobra para a NF normal de 5.000.
+    /// </summary>
+    [Fact]
+    public async Task Detach_uses_the_shipped_net_of_transshipment()
+    {
+        var (s, originShipment, _) = await TransshippedLoadAsync(TransshipmentOrigin.Planned);
+
+        var e = await Assert.ThrowsAsync<ApplicationException>(() =>
+            Detach(s.NewDb()).ExecuteAsync(s.Load.Key, [originShipment], "tester"));
+
+        Assert.Equal(
+            "A carga CG000001 ficaria com 0,000 expedido(s), abaixo dos 5.000,000 faturado(s) por documentos de saída " +
+            "que não são NF antecipada. Cancele ou devolva esses documentos antes.", e.Message);
+    }
+
+    /// <summary>
+    /// Revisão 1: dois desvínculos simultâneos na carga com NF antecipada — o segundo cai na RowVersion da carga, com
+    /// mensagem de negócio, e nada dele fica.
+    /// </summary>
+    [Fact]
+    public async Task Two_simultaneous_detaches_get_a_business_message()
+    {
+        var s = await AdvanceBillingScenario.CreateAsync();
+        await s.BillAsync(40_000m);
+        var first = await NewShipmentAsync(s, 20_000m);
+        var second = await NewShipmentAsync(s, 18_000m);
+        await Attach(s.NewDb()).ExecuteAsync(s.Load.Key, [first, second], null, "tester");
+
+        var race = new BeforeFirstSaveInterceptor(() => Detach(s.NewDb()).ExecuteAsync(s.Load.Key, [first], "first"));
+
+        var e = await Assert.ThrowsAsync<ApplicationException>(() =>
+            Detach(s.NewDb(race)).ExecuteAsync(s.Load.Key, [second], "second"));
+
+        Assert.True(race.Fired);
+        Assert.Equal(
+            "A carga CG000001 foi alterada por outra operação enquanto os romaneios eram desvinculados. Nada foi gravado: " +
+            "confira a carga e desvincule de novo.", e.Message);
+        Assert.Equal(s.Load.Key, (await ShipmentAsync(s, second)).ShipmentLoadKey);
+        Assert.Equal(18_000m, (await s.LoadAsync()).TotalQuantity);
+    }
+
     // ── apoio ──
+
+    /// <summary>
+    /// NF antecipada de 40.000, origem de 45.000, transbordo de 5.000 (o saldo) com a saída de 5.000 vinculada pelo
+    /// papel, e NF normal de 5.000 sobre o saldo que a saída repôs.
+    /// </summary>
+    private static async Task<(AdvanceBillingScenario S, Guid Origin, Guid Exit)> TransshippedLoadAsync(TransshipmentOrigin origin)
+    {
+        var s = await AdvanceBillingScenario.CreateAsync();
+        await s.BillAsync(40_000m);
+        var originShipment = await NewShipmentAsync(s, 45_000m);
+        await Attach(s.NewDb()).ExecuteAsync(s.Load.Key, [originShipment], null, "tester");
+
+        var transshipmentKey = Guid.NewGuid();
+        await s.ChangeAsync((c, _) =>
+        {
+            var entry = new StorageTransaction
+            {
+                Key = Guid.NewGuid(), Code = "E" + Guid.NewGuid().ToString("N")[..6], CardCode = AdvanceBillingScenario.CardCode,
+                ItemCode = "SOJA", UnitOfMeasureCode = "KG", WarehouseCode = "ARM02", BranchCode = "01",
+                TruckCode = AdvanceBillingScenario.Truck, GrossWeight = 5_000m, NetWeight = 5_000m,
+                TransactionType = StorageTransactionType.TransshipmentReceipt,
+                TransactionStatus = StorageTransactionsStatus.Confirmed,
+            };
+            c.StorageTransactions.Add(entry);
+            c.ShipmentLoadsTransshipments.Add(new ShipmentLoadTransshipment
+            {
+                Key = transshipmentKey, ShipmentLoadKey = s.Load.Key, Sequence = 1, Origin = origin,
+                WarehouseCode = "ARM02", OutgoingQuantity = 5_000m, EntryQuantity = 5_000m,
+                EntryStorageTransactionKey = entry.Key, CreatedBy = "tester",
+            });
+        });
+        await Recalculate(s);
+        Assert.Equal(ShipmentLoadStatus.InTransshipment, (await s.LoadAsync()).Status);
+
+        var db = s.NewDb();
+        var exit = new StorageTransaction
+        {
+            Key = Guid.NewGuid(), Code = "R" + Guid.NewGuid().ToString("N")[..6], CardCode = AdvanceBillingScenario.CardCode,
+            ItemCode = "SOJA", UnitOfMeasureCode = "KG", WarehouseCode = "ARM02", BranchCode = "01",
+            TruckCode = AdvanceBillingScenario.Truck, GrossWeight = 5_000m, NetWeight = 5_000m,
+            TransactionType = StorageTransactionType.SalesShipment, TransactionStatus = StorageTransactionsStatus.Confirmed,
+        };
+        db.Context.StorageTransactions.Add(exit);
+        await db.SaveChangesAsync();
+        await Attach(s.NewDb()).ExecuteAsync(s.Load.Key, [exit.Key], transshipmentKey, "tester");
+        Assert.Equal(5_000m, (await s.LoadAsync()).AvailableQuantity);
+
+        Assert.False((await s.BillAsync(5_000m)).IsAdvanceBilling);
+        Assert.Equal(ShipmentLoadStatus.Invoiced, (await s.LoadAsync()).Status);
+
+        return (s, originShipment, exit.Key);
+    }
 
     private static ShipmentLoadsAttachTransactionsService Attach(UnitOfWork db) =>
         new(db, new ShipmentLoadsMovementLogService(db.Context));
