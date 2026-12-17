@@ -506,6 +506,34 @@ public class ShippingTransactionsChangeReleaseServiceTests
         Assert.Equal(-20m, movement.Quantity);
     }
 
+    /// <summary>
+    /// GAC-1226 §7.3: com NF antecipada viva o faturado pode passar do expedido (sobra). A Expedição nova não cresce até
+    /// o faturado: baixaria do contrato de compra e do estoque o que nunca saiu do armazém.
+    /// </summary>
+    [Fact]
+    public async Task SingleCurrentShipment_WithAdvanceNoteExcess_NewQuantityIsTheShipped()
+    {
+        var (c1, r1) = await SeedReleaseAsync("PC-001", "F0001");
+        var (_, r2) = await SeedReleaseAsync("PC-002", "F0002");
+        var (shipping, load) = await ShipIntoInvoicedLoadAsync(c1, r1, 1000m, invoicedQuantity: 1020m);
+        (await _db.Context.SalesInvoices.SingleAsync()).IsAdvanceBilling = true;
+        await _db.Context.SaveChangesAsync();
+        await ShipmentLoadsRecalculateInvoicedService.RecalculateAsync(_db.Context, load.Key, null);
+        await _db.Context.SaveChangesAsync();
+        Assert.Equal(20m, (await LoadOf(load.Key)).InvoiceExcessQuantity);
+
+        await Service().ExecuteAsync([new(shipping.SalesStorageTransactionKey, r2.Key)], "motivo", "tester");
+
+        var change = await ChangeOf(shipping.SalesStorageTransactionKey);
+        Assert.Equal(1000m, change.NewQuantity);
+        Assert.Equal(1000m, (await Tx(change.NewSalesStorageTransactionKey)).GrossWeight);
+
+        var loadAfter = await LoadOf(load.Key);
+        Assert.Equal(1000m, loadAfter.TotalQuantity);
+        Assert.Equal(20m, loadAfter.InvoiceExcessQuantity);
+        Assert.Equal(ShipmentLoadStatus.Invoiced, loadAfter.Status);
+    }
+
     [Fact]
     public async Task SingleCurrentShipment_WithoutInvoicedQuantity_Rejects()
     {

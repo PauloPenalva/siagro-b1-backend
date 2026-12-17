@@ -321,6 +321,11 @@ public class ShippingTransactionsChangeReleaseService(
         if (invoiced <= decimal.Zero)
             throw new ApplicationException("Carga sem faturamento: desvincule e estorne a Expedição.");
 
+        // GAC-1226 §7.3: com NF antecipada viva o faturado pode passar do expedido (sobra). A Expedição nova não cresce
+        // além da original: baixaria do contrato de compra e do armazém o que nunca saiu de lá.
+        if (await ShipmentLoadAdvanceBilling.HasLiveAsync(db.Context, plan.Load.Key))
+            return Math.Min(invoiced, plan.Sales.GrossWeight);
+
         return invoiced;
     }
 

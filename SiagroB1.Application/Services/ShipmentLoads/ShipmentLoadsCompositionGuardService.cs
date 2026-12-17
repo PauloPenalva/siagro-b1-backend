@@ -7,7 +7,7 @@ namespace SiagroB1.Application.Services.ShipmentLoads;
 
 /// <summary>
 /// Decide se a COMPOSIÇÃO de uma carga ainda pode mudar — desvincular romaneios ou cancelar a
-/// carga. Fonte única de <c>ShipmentLoadsDetachTransactionsService</c> e
+/// carga. Fonte única de <c>ShipmentLoadsDetachTransactionsService</c> (por <see cref="EnsureCanDetachAsync"/>) e
 /// <c>ShipmentLoadsCancelService</c>.
 /// </summary>
 /// <remarks>
@@ -59,6 +59,12 @@ public class ShipmentLoadsCompositionGuardService(AppDbContext context)
                 "ser alterada. Cancele ou devolva o documento antes.");
         }
 
+        await EnsureNoPhysicalExitAsync(load);
+    }
+
+    /// <summary>Devolução ao armazém e quebra de trajeto: a mercadoria já saiu da carga por outro caminho.</summary>
+    private async Task EnsureNoPhysicalExitAsync(ShipmentLoad load)
+    {
         var returned = await ShipmentLoadsRecalculateReturnedService
             .CalculateReturnedToWarehouseAsync(context, load.Key);
 
@@ -79,6 +85,45 @@ public class ShipmentLoadsCompositionGuardService(AppDbContext context)
                 "composição não pode mais ser alterada.");
         }
     }
+
+    /// <summary>
+    /// Trava da DESVINCULAÇÃO de romaneios. Sem NF antecipada viva é exatamente <see cref="EnsureCanChangeCompositionAsync"/>.
+    /// </summary>
+    /// <remarks>
+    /// GAC-1226 §7.3: com NF antecipada viva o faturado veio antes do expedido, e tirar romaneio só aumenta a sobra — a
+    /// nota antecipada não depende do romaneio. O que precisa continuar coberto é o faturado pelas notas que NÃO são
+    /// antecipadas: essas foram emitidas contra o expedido (regra de hoje) e não podem ficar sem ele.
+    /// <paramref name="remainingShipped"/> é o expedido que fica na carga depois da desvinculação.
+    /// <para>
+    /// Recusa pendente continua na trava de hoje: a carga está esperando a NF-e de entrada da recusa. Devolução ao
+    /// armazém e quebra de trajeto também, pelos motivos de <see cref="EnsureCanChangeCompositionAsync"/>.
+    /// </para>
+    /// <para>
+    /// Cancelar e excluir a carga NÃO passam por aqui: seguem em <see cref="EnsureCanChangeCompositionAsync"/>, que
+    /// exige cancelar a NF antes.
+    /// </para>
+    /// </remarks>
+    public async Task EnsureCanDetachAsync(ShipmentLoad load, decimal remainingShipped)
+    {
+        if (load.Status == ShipmentLoadStatus.RefusalPending ||
+            !await ShipmentLoadAdvanceBilling.HasLiveAsync(context, load.Key))
+        {
+            await EnsureCanChangeCompositionAsync(load);
+            return;
+        }
+
+        var nonAdvance = await ShipmentLoadAdvanceBilling.NonAdvanceInvoicedAsync(context, load.Key);
+
+        if (remainingShipped < nonAdvance - Tolerance)
+            throw new ApplicationException(
+                $"A carga {load.Code} ficaria com {remainingShipped.ToString("N3", PtBr)} expedido(s), abaixo dos " +
+                $"{nonAdvance.ToString("N3", PtBr)} faturado(s) por documentos de saída que não são NF antecipada. " +
+                "Cancele ou devolva esses documentos antes.");
+
+        await EnsureNoPhysicalExitAsync(load);
+    }
+
+    private static readonly System.Globalization.CultureInfo PtBr = new("pt-BR");
 
     /// <summary>
     /// Trava de cancelamento/exclusão (GAC-1181): carga com transbordo em curso não pode ser

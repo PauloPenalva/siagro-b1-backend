@@ -55,8 +55,9 @@ public static class ShipmentLoadAdvanceBilling
     /// dos Contratos Planejados: zero.
     /// </summary>
     /// <remarks>
-    /// A devolução confirmada NÃO devolve planejado: sem romaneio não há recusa, e a NF devolvida continua viva
-    /// (<c>Returned</c>). Errar para o lado de recusar uma NF é recuperável; faturar acima do planejado não.
+    /// O faturado é LÍQUIDO das devoluções CONFIRMADAS de cada nota (<see cref="NetBilledForReleaseAsync"/>): a NF
+    /// devolvida continua viva (<c>Returned</c>), mas o que voltou devolve o planejado. Devolução ainda pendente não
+    /// devolve nada.
     /// </remarks>
     public static async Task<decimal> RemainingForReleaseAsync(AppDbContext context, Guid loadKey, Guid releaseKey)
     {
@@ -181,6 +182,57 @@ public static class ShipmentLoadAdvanceBilling
 
         foreach (var row in planned)
             await EnsureCanRemovePlannedAsync(context, row.ShipmentLoadKey, row.SalesShipmentReleaseKey, row.ContractCode);
+    }
+
+    /// <summary>
+    /// GAC-1226 §7.2/§7.3: a carga já faturada aceita romaneio (vincular ou "Expedir") enquanto o expedido for menor que
+    /// o faturado por NF antecipada viva — na Faturada antecipada (nada expedido) ou na Faturada/Descarregada com sobra.
+    /// </summary>
+    /// <remarks>
+    /// Depende da nota viva, não da configuração: desligar a emissão antecipada depois de emitir não pode deixar a carga
+    /// sem como expedir. A NF antecipada devolvida inteira não consome nada: a carga volta a Planejada e recebe romaneio
+    /// por esse caminho, sem sobra.
+    /// </remarks>
+    public static bool AcceptsShipments(ShipmentLoad load, bool hasLiveAdvance) =>
+        load.Status == ShipmentLoadStatus.AdvanceInvoiced
+        || (load.Status is ShipmentLoadStatus.Invoiced or ShipmentLoadStatus.Discharged
+            && load.InvoiceExcessQuantity > Tolerance
+            && hasLiveAdvance);
+
+    /// <summary>
+    /// <see cref="AcceptsShipments"/> consultando a nota viva só quando a situação pode aceitar: as demais cargas não
+    /// ganham consulta nova.
+    /// </summary>
+    public static async Task<bool> AcceptsShipmentsAsync(AppDbContext context, ShipmentLoad load) =>
+        (load.Status is ShipmentLoadStatus.AdvanceInvoiced or ShipmentLoadStatus.Invoiced or ShipmentLoadStatus.Discharged)
+        && AcceptsShipments(load, await HasLiveAsync(context, load.Key));
+
+    /// <summary>
+    /// Faturado LÍQUIDO (menos devoluções confirmadas) pelas notas normais vivas da carga que NÃO são antecipadas: é o que
+    /// o expedido precisa cobrir quando um romaneio sai da carga (§7.3).
+    /// </summary>
+    public static async Task<decimal> NonAdvanceInvoicedAsync(AppDbContext context, Guid loadKey)
+    {
+        var keys = await ShipmentLoadsRecalculateInvoicedService.LiveNormalInvoices(context, loadKey)
+            .Where(i => !i.IsAdvanceBilling)
+            .Select(i => (Guid?)i.Key)
+            .ToListAsync();
+
+        if (keys.Count == 0)
+            return decimal.Zero;
+
+        var billed = await context.SalesInvoicesItems
+            .Where(item => keys.Contains(item.SalesInvoiceKey))
+            .SumAsync(item => (decimal?)item.Quantity) ?? decimal.Zero;
+
+        var returned = await context.SalesInvoices
+            .Where(i => i.InvoiceType == SalesInvoiceType.Return
+                        && i.InvoiceStatus == InvoiceStatus.Confirmed
+                        && keys.Contains(i.SalesInvoiceOriginKey))
+            .SelectMany(i => i.Items)
+            .SumAsync(item => (decimal?)item.Quantity) ?? decimal.Zero;
+
+        return decimal.Round(billed - returned, 3, MidpointRounding.ToEven);
     }
 
     private static readonly System.Globalization.CultureInfo PtBr = new("pt-BR");

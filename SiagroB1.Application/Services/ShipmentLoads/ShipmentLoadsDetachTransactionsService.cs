@@ -22,6 +22,11 @@ namespace SiagroB1.Application.Services.ShipmentLoads;
 /// oscila.
 /// </para>
 /// <para>
+/// GAC-1226 §7.3: com NF antecipada viva a desvinculação é permitida enquanto o expedido restante cobrir as notas que
+/// não são antecipadas (<see cref="ShipmentLoadsCompositionGuardService.EnsureCanDetachAsync"/>); sem romaneio, a carga
+/// volta a "Faturada antecipada". A sobra é recalculada pelo recálculo do faturado, o escritor único.
+/// </para>
+/// <para>
 /// Devolver o romaneio é zerar <c>ShipmentLoadKey</c> e voltar o <c>TransactionStatus</c> para
 /// <c>Confirmed</c>, que é o filtro da tela de vinculação. Romaneio <c>Cancelled</c> ou
 /// <c>Returned</c> nunca é reescrito: esses estados são dele, não projeção da carga.
@@ -57,9 +62,19 @@ public class ShipmentLoadsDetachTransactionsService(
             throw new ApplicationException(
                 $"A carga {load.Code} está cancelada — seus romaneios já foram devolvidos.");
 
-        await compositionGuard.EnsureCanChangeCompositionAsync(load);
-
         var distinctKeys = storageTransactionKeys.Distinct().ToList();
+
+        // GAC-1226 §7.3: o expedido que FICA na carga, pelo mesmo critério do total (romaneios do tipo da carga).
+        var expectedType = ShipmentLoadsAttachTransactionsService.ExpectedTransactionType(load.LoadType);
+        var remainingShipped = decimal.Round(
+            (await db.Context.StorageTransactions
+                .Where(x => x.ShipmentLoadKey == load.Key && x.TransactionType == expectedType &&
+                            !distinctKeys.Contains(x.Key))
+                .Select(x => x.GrossWeight)
+                .ToListAsync()).Sum(),
+            3, MidpointRounding.ToEven);
+
+        await compositionGuard.EnsureCanDetachAsync(load, remainingShipped);
 
         var shipments = await db.Context.StorageTransactions
             .Where(x => distinctKeys.Contains(x.Key))
