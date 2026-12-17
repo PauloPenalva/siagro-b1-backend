@@ -679,6 +679,20 @@ public static class ODataConfigurations
         emailSettingsSendTest.Parameter<string>("To");
         emailSettingsSendTest.Returns<EmailSendResult>();
 
+        // Cobertura fiscal (GAC-1226 §6 e §9): Real, Fiscal e Saldo por carga, contrato e documento, e as chaves que as
+        // telas precisam (a configuração SAP é só do ADMIN). Leitura liberada a qualquer usuário autenticado.
+        modelBuilder.ComplexType<FiscalCoverageLinkDto>();
+        modelBuilder.ComplexType<FiscalCoverageDeliveryDto>();
+        modelBuilder.ComplexType<FiscalCoverageSummaryDto>();
+        modelBuilder.ComplexType<FiscalCoverageOptionsDto>();
+        foreach (var name in new[] { "FiscalCoverageForLoad", "FiscalCoverageForContract", "FiscalCoverageForInvoice" })
+        {
+            var fiscalCoverageSummary = modelBuilder.Function(name);
+            fiscalCoverageSummary.Parameter<Guid>("Key");
+            fiscalCoverageSummary.Returns<FiscalCoverageSummaryDto>();
+        }
+        modelBuilder.Function("FiscalCoverageOptions").Returns<FiscalCoverageOptionsDto>();
+
         // Integração SAP (SAPB1, ADMIN): sincronização do cancelamento das invoices vinculadas (GAC-1226).
         // InvoiceSyncLastRunAt é só leitura: o servidor ignora o que vier do cliente.
         var sapIntegrationSettingsGet = modelBuilder.Function("SapIntegrationSettingsGet");

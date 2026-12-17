@@ -1,0 +1,558 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using SiagroB1.Application.Interfaces;
+using SiagroB1.Application.Services.SalesContracts;
+using SiagroB1.Domain.Dtos;
+using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
+using SiagroB1.Domain.Exceptions;
+using SiagroB1.Infra;
+using SiagroB1.Infra.Context;
+using SiagroB1.Infra.FiscalCoverage;
+using SiagroB1.Infra.Queries;
+
+namespace SiagroB1.Application.Services.FiscalCoverage;
+
+/// <summary>
+/// Real, Fiscal e Saldo da cobertura fiscal (GAC-1226 §6), calculados na leitura e nunca gravados, por carga, contrato
+/// e documento de saída.
+/// <list type="bullet">
+/// <item><b>Real</b> por entrega e contrato: o consumo das linhas do ledger da entrega e das devoluções dela pela mesma
+/// regra do saldo do contrato (<see cref="SalesContractsRecalculateBalanceService.EffectiveVolume"/>: só a linha dona
+/// desconta a quebra). Entrega só com ticket: a linha dona desconta a quebra provisória (faturado − devolvido − ticket).
+/// R$ = esse volume × preço confirmado do contrato que recebeu a entrega.</item>
+/// <item><b>Fiscal</b>: vínculos <c>Active</c> cuja NF não está morta nem "Sem NF" (segunda defesa contra vínculo que a
+/// varredura ainda não estornou).</item>
+/// <item>Entrega sem apuração fica fora dos dois lados do Saldo; entrega de documento anterior ao início fica fora de tudo.</item>
+/// </list>
+/// Em STANDALONE nada é consultado; com a cobertura desligada, só a configuração. Número fixo de consultas por chamada,
+/// sem consulta por linha, e nenhuma navegação para entidade do SAP.
+/// </summary>
+public class FiscalCoverageSummaryService(
+    AppDbContext context,
+    SalesContractsFixedVolumeService fixedVolume,
+    IConfiguration configuration,
+    IUserPermissions permissions)
+{
+    private const int SettingsKey = 1;
+
+    private sealed record Coverage(DateTime StartDate, bool AdvanceBillingEnabled, decimal ToleranceQuantity, decimal ToleranceAmount);
+
+    private sealed record LoadInfo(Guid Key, string? Code, decimal TotalQuantity, decimal InvoiceExcessQuantity);
+
+    private sealed class DeliveryRow
+    {
+        public Guid Key { get; init; }
+        public Guid InvoiceKey { get; init; }
+        public string? InvoiceNumber { get; init; }
+        public string? TaxDocumentNumber { get; init; }
+        public DateTime? InvoiceDate { get; init; }
+        public Guid? ShipmentLoadKey { get; init; }
+        public string? LoadCode { get; init; }
+        public required string ItemCode { get; init; }
+        public required string UnitOfMeasureCode { get; init; }
+        public decimal Quantity { get; init; }
+        public decimal ReturnedQuantity { get; init; }
+        public decimal DeliveredQuantity { get; init; }
+        public decimal QuantityLoss { get; init; }
+        public decimal TicketDeliveredQuantity { get; init; }
+        public SalesInvoiceDeliveryStatus DeliveryStatus { get; init; }
+    }
+
+    /// <summary>Linhas do ledger somadas por item, contrato e dona, com o que <see cref="SalesContractsRecalculateBalanceService.EffectiveVolume"/> lê do item.</summary>
+    private sealed class AllocationGroup
+    {
+        public Guid ItemKey { get; init; }
+        public Guid DeliveryKey { get; init; }
+        public Guid ContractKey { get; init; }
+        public string? ContractCode { get; init; }
+        public bool Owns { get; init; }
+        public required string ItemCode { get; init; }
+        public required string UnitOfMeasureCode { get; init; }
+        public decimal Quantity { get; init; }
+        public decimal ReturnedQuantityAtDelivery { get; init; }
+        public decimal DeliveredQuantity { get; init; }
+        public decimal QuantityLoss { get; init; }
+        public SalesInvoiceDeliveryStatus DeliveryStatus { get; init; }
+        public decimal Volume { get; init; }
+    }
+
+    private sealed class LinkRow
+    {
+        public required FiscalCoverageLink Link { get; init; }
+        public Guid InvoiceKey { get; init; }
+        public string? ContractCode { get; init; }
+        public string? LoadCode { get; init; }
+
+        // Campos da NF que cobre, para FiscalCoverageRules.StateOf.
+        public string? InvoiceNumber { get; init; }
+        public string? TaxDocumentNumber { get; init; }
+        public string? AccessKey { get; init; }
+        public DateTime? InvoiceDate { get; init; }
+        public SalesInvoiceType InvoiceType { get; init; }
+        public InvoiceStatus? InvoiceStatus { get; init; }
+        public NfeStatus NfeStatus { get; init; }
+        public DateTime? SapNoteCancelledAt { get; init; }
+        public DateTime? FiscalKeyVerifiedAt { get; init; }
+        public bool WithoutTaxDocument { get; init; }
+        public TaxDocumentKind TaxDocumentKind { get; init; }
+        public bool TaxDocumentIssuedByThirdParty { get; init; }
+    }
+
+    public async Task<FiscalCoverageOptionsDto> OptionsAsync(string userName)
+    {
+        var coverage = await CoverageAsync();
+        if (coverage is null)
+            return new FiscalCoverageOptionsDto();
+
+        // Papel ADMIN via perfil (HasRoleAsync), não a flag IsAdmin.
+        var canManage = await permissions.HasAsync(userName, PermissionCodes.FiscalCoverageManage)
+                        || await permissions.HasRoleAsync(userName, Domain.Constants.Roles.Admin);
+
+        return new FiscalCoverageOptionsDto
+        {
+            Enabled = true,
+            AdvanceBillingEnabled = coverage.AdvanceBillingEnabled,
+            StartDate = coverage.StartDate,
+            CanManage = canManage,
+        };
+    }
+
+    public async Task<FiscalCoverageSummaryDto> ForLoadAsync(Guid loadKey)
+    {
+        if (await CoverageAsync() is not { } coverage)
+            return new FiscalCoverageSummaryDto();
+
+        var load = await LoadAsync(loadKey) ?? throw new NotFoundException("Carga não encontrada.");
+
+        var deliveryKeys = await context.SalesInvoicesItems
+            .Where(i => i.SalesInvoice!.ShipmentLoadKey == loadKey && i.SalesInvoice.InvoiceType == SalesInvoiceType.Normal)
+            .Select(i => i.Key!.Value)
+            .Union(context.FiscalCoverageLinks.Where(l => l.ShipmentLoadKey == loadKey).Select(l => l.DeliveryItemKey))
+            .ToListAsync();
+
+        return await SummarizeAsync(coverage, deliveryKeys, contractKey: null, coveringInvoiceKey: null, load);
+    }
+
+    public async Task<FiscalCoverageSummaryDto> ForContractAsync(Guid contractKey)
+    {
+        if (await CoverageAsync() is not { } coverage)
+            return new FiscalCoverageSummaryDto();
+
+        if (!await context.SalesContracts.AnyAsync(c => c.Key == contractKey))
+            throw new NotFoundException("Contrato não encontrado.");
+
+        // Entregas com linha no ledger do contrato (a devolução conta para a entrega de origem) ou com vínculo nele.
+        var deliveryKeys = await context.SalesContractsAllocations
+            .Where(a => a.SalesContractKey == contractKey)
+            .Select(a => a.SalesInvoiceItem!.SalesInvoice!.InvoiceType == SalesInvoiceType.Return
+                         && a.SalesInvoiceItem.SalesInvoiceItemOriginKey != null
+                ? a.SalesInvoiceItem.SalesInvoiceItemOriginKey.Value
+                : a.SalesInvoiceItemKey)
+            .Union(context.FiscalCoverageLinks.Where(l => l.SalesContractKey == contractKey).Select(l => l.DeliveryItemKey))
+            .ToListAsync();
+
+        // O expedido é da carga, não do contrato: fica 0 aqui (§9 mostra no contrato só Real, Fiscal e Saldo).
+        return await SummarizeAsync(coverage, deliveryKeys, contractKey, coveringInvoiceKey: null, load: null);
+    }
+
+    public async Task<FiscalCoverageSummaryDto> ForInvoiceAsync(Guid invoiceKey)
+    {
+        if (await CoverageAsync() is not { } coverage)
+            return new FiscalCoverageSummaryDto();
+
+        var invoice = await context.SalesInvoices.AsNoTracking()
+                          .Where(i => i.Key == invoiceKey)
+                          .Select(i => new { i.ShipmentLoadKey })
+                          .FirstOrDefaultAsync()
+                      ?? throw new NotFoundException("Documento de saída não encontrado.");
+
+        // As entregas que as linhas do documento cobrem, mais as do próprio documento (a de origem, na devolução).
+        var deliveryKeys = await context.FiscalCoverageLinks
+            .Where(l => l.SalesInvoiceItem!.SalesInvoiceKey == invoiceKey)
+            .Select(l => l.DeliveryItemKey)
+            .Union(context.SalesInvoicesItems
+                .Where(i => i.SalesInvoiceKey == invoiceKey)
+                .Select(i => i.SalesInvoice!.InvoiceType == SalesInvoiceType.Return && i.SalesInvoiceItemOriginKey != null
+                    ? i.SalesInvoiceItemOriginKey.Value
+                    : i.Key!.Value))
+            .ToListAsync();
+
+        var load = invoice.ShipmentLoadKey is { } loadKey ? await LoadAsync(loadKey) : null;
+        return await SummarizeAsync(coverage, deliveryKeys, contractKey: null, invoiceKey, load);
+    }
+
+    /// <summary>Nulo em STANDALONE (sem consulta) ou com a cobertura desligada ou sem data de início.</summary>
+    private async Task<Coverage?> CoverageAsync()
+    {
+        if (!ErpMode.IsSapB1(configuration))
+            return null;
+
+        var settings = await context.SapIntegrationSettings.AsNoTracking()
+            .Where(s => s.Key == SettingsKey)
+            .Select(s => new
+            {
+                s.FiscalCoverageEnabled, s.FiscalCoverageStartDate, s.AdvanceBillingEnabled,
+                s.CoverageToleranceQuantity, s.CoverageToleranceAmount,
+            })
+            .FirstOrDefaultAsync();
+
+        return settings is { FiscalCoverageEnabled: true, FiscalCoverageStartDate: { } start }
+            ? new Coverage(start.Date, settings.AdvanceBillingEnabled, settings.CoverageToleranceQuantity, settings.CoverageToleranceAmount)
+            : null;
+    }
+
+    private Task<LoadInfo?> LoadAsync(Guid loadKey) =>
+        context.ShipmentLoads.AsNoTracking()
+            .Where(l => l.Key == loadKey)
+            .Select(l => new LoadInfo(l.Key, l.Code, l.TotalQuantity, l.InvoiceExcessQuantity))
+            .FirstOrDefaultAsync();
+
+    /// <param name="contractKey">Escopo do contrato: só as linhas e vínculos dele.</param>
+    /// <param name="coveringInvoiceKey">Escopo do documento: a lista de vínculos é a das linhas dele.</param>
+    private async Task<FiscalCoverageSummaryDto> SummarizeAsync(Coverage coverage, List<Guid> deliveryKeys,
+        Guid? contractKey, Guid? coveringInvoiceKey, LoadInfo? load)
+    {
+        var summary = new FiscalCoverageSummaryDto
+        {
+            Enabled = true,
+            StartDate = coverage.StartDate,
+            ShippedQuantity = load?.TotalQuantity ?? 0m,
+            InvoiceExcessQuantity = load?.InvoiceExcessQuantity ?? 0m,
+            WithinTolerance = true,
+        };
+        if (deliveryKeys.Count == 0)
+            return summary;
+
+        var deliveries = await DeliveriesAsync(deliveryKeys);
+        var allocations = await AllocationsAsync(deliveryKeys, contractKey);
+        var links = await LinksAsync(deliveryKeys, contractKey);
+
+        // Documento anterior ao início: fora de tudo, mesmo com vínculo (mesma regra de FiscalCoverageRules.StateOf).
+        var older = deliveries.Values
+            .Where(d => (d.InvoiceDate ?? DateTime.MinValue).Date < coverage.StartDate)
+            .Select(d => d.Key)
+            .ToHashSet();
+        summary.HasOlderDeliveries = older.Count > 0;
+        allocations.RemoveAll(a => older.Contains(a.DeliveryKey) || !deliveries.ContainsKey(a.DeliveryKey));
+        links.RemoveAll(l => older.Contains(l.Link.DeliveryItemKey) || !deliveries.ContainsKey(l.Link.DeliveryItemKey));
+
+        var prices = await fixedVolume.ConfirmedUnitPricesAsync(allocations.Select(a => a.ContractKey).Distinct().ToList());
+        var factors = await KgFactorsAsync(allocations.Select(a => (a.ItemCode, a.UnitOfMeasureCode))
+            .Concat(deliveries.Values.Select(d => (d.ItemCode, d.UnitOfMeasureCode))));
+
+        var live = links.Where(l => !FiscalCoverageRules.ReversesLinks(FiscalCoverageRules.StateOf(Invoice(l), coverage.StartDate)))
+            .ToList();
+        var vigent = live.Where(l => l.Link.Status != FiscalCoverageStatus.Reversed).ToList();
+        var fiscal = live.Where(l => l.Link.Status == FiscalCoverageStatus.Active).ToList();
+
+        var contractCodes = allocations.Select(a => (a.ContractKey, a.ContractCode))
+            .Concat(links.Select(l => (ContractKey: l.Link.SalesContractKey, l.ContractCode)))
+            .GroupBy(c => c.ContractKey)
+            .ToDictionary(g => g.Key, g => g.First().ContractCode ?? string.Empty);
+
+        // Linha da entrega num contrato: a que tem volume líquido no ledger ou vínculo vigente.
+        var pairs = allocations.GroupBy(a => (a.DeliveryKey, a.ContractKey))
+            .Where(g => g.Sum(a => a.Volume) != 0m)
+            .Select(g => g.Key)
+            .Union(links.Where(l => l.Link.Status != FiscalCoverageStatus.Reversed)
+                .Select(l => (DeliveryKey: l.Link.DeliveryItemKey, ContractKey: l.Link.SalesContractKey)))
+            .ToList();
+
+        var rows = new List<(FiscalCoverageDeliveryDto Dto, DeliveryRow Delivery, bool MissingKg)>();
+        foreach (var (deliveryKey, rowContractKey) in pairs)
+        {
+            var delivery = deliveries[deliveryKey];
+            var assessment = AssessmentOf(delivery);
+            var pairFiscal = fiscal.Where(l => l.Link.DeliveryItemKey == deliveryKey && l.Link.SalesContractKey == rowContractKey).ToList();
+
+            var dto = new FiscalCoverageDeliveryDto
+            {
+                DeliveryItemKey = deliveryKey,
+                SalesInvoiceKey = delivery.InvoiceKey,
+                SalesContractKey = rowContractKey,
+                ShipmentLoadKey = delivery.ShipmentLoadKey,
+                InvoiceNumber = delivery.InvoiceNumber ?? string.Empty,
+                TaxDocumentNumber = delivery.TaxDocumentNumber ?? string.Empty,
+                LoadCode = delivery.LoadCode ?? string.Empty,
+                ContractCode = contractCodes.GetValueOrDefault(rowContractKey, string.Empty),
+                Assessment = assessment,
+                FiscalQuantity = pairFiscal.Sum(l => l.Link.Quantity),
+                FiscalAmount = pairFiscal.Sum(l => l.Link.Amount),
+            };
+
+            var missingKg = false;
+            if (assessment != CoverageAssessment.None)
+            {
+                decimal units = 0m, kg = 0m;
+                foreach (var group in allocations.Where(a => a.DeliveryKey == deliveryKey && a.ContractKey == rowContractKey))
+                {
+                    var consumed = RealOf(group, delivery, assessment);
+                    units += consumed;
+                    if (factors.GetValueOrDefault((group.ItemCode, group.UnitOfMeasureCode)) is { } factor)
+                        kg += consumed * factor;
+                    else
+                        missingKg = true;
+                }
+
+                if (!missingKg)
+                {
+                    dto.RealQuantity = Kg(kg);
+                    dto.BalanceQuantity = Kg(kg - dto.FiscalQuantity);
+                    if (prices.GetValueOrDefault(rowContractKey) is { } price)
+                    {
+                        dto.RealAmount = Money(units * price);
+                        dto.BalanceAmount = Money(dto.RealAmount.Value - dto.FiscalAmount);
+                    }
+                }
+            }
+
+            rows.Add((dto, delivery, missingKg));
+        }
+
+        var assessed = rows.Where(r => r.Dto.Assessment != CoverageAssessment.None).ToList();
+        var unassessed = rows.Where(r => r.Dto.Assessment == CoverageAssessment.None).ToList();
+
+        summary.InvoicedQuantity = vigent.Sum(l => l.Link.Quantity);
+        summary.InvoicedAmount = vigent.Sum(l => l.Link.Amount);
+        summary.AuthorizedCount = vigent.Where(l => l.Link is { Kind: FiscalCoverageKind.Invoice, Status: FiscalCoverageStatus.Active })
+            .Select(l => l.InvoiceKey).Distinct().Count();
+        summary.PendingCount = vigent.Where(l => l.Link is { Kind: FiscalCoverageKind.Invoice, Status: FiscalCoverageStatus.Pending })
+            .Select(l => l.InvoiceKey).Distinct().Count();
+
+        var items = rows.Select(r => r.Delivery).DistinctBy(d => d.Key).ToList();
+        var discharged = items.Sum(d => d.TicketDeliveredQuantity * (factors.GetValueOrDefault((d.ItemCode, d.UnitOfMeasureCode)) ?? 0m));
+        summary.DischargedQuantity = items.Any(d => d.TicketDeliveredQuantity > 0m) ? Kg(discharged) : null;
+        var closed = items.Where(d => d.DeliveryStatus == SalesInvoiceDeliveryStatus.Closed).ToList();
+        summary.CheckedQuantity = closed.Count > 0
+            ? Kg(closed.Sum(d => (d.DeliveredQuantity - d.QuantityLoss) * (factors.GetValueOrDefault((d.ItemCode, d.UnitOfMeasureCode)) ?? 0m)))
+            : null;
+
+        if (assessed.Count > 0)
+        {
+            summary.Assessment = assessed.Min(r => r.Dto.Assessment);
+            summary.FiscalQuantity = assessed.Sum(r => r.Dto.FiscalQuantity);
+            summary.FiscalAmount = assessed.Sum(r => r.Dto.FiscalAmount);
+            summary.MissingPrice = assessed.Any(r => !r.MissingKg && r.Dto.RealAmount is null);
+            if (assessed.All(r => !r.MissingKg))
+            {
+                summary.RealQuantity = Kg(assessed.Sum(r => r.Dto.RealQuantity!.Value));
+                summary.BalanceQuantity = Kg(summary.RealQuantity.Value - summary.FiscalQuantity);
+                if (!summary.MissingPrice)
+                {
+                    summary.RealAmount = Money(assessed.Sum(r => r.Dto.RealAmount!.Value));
+                    summary.BalanceAmount = Money(summary.RealAmount.Value - summary.FiscalAmount);
+                }
+            }
+
+            summary.WithinTolerance = summary.BalanceQuantity is not { } balanceKg
+                                      || (Math.Abs(balanceKg) <= coverage.ToleranceQuantity + FiscalCoverageRules.QuantityTolerance
+                                          && (summary.BalanceAmount is not { } balanceAmount
+                                              || Math.Abs(balanceAmount) <= coverage.ToleranceAmount));
+        }
+
+        summary.UnassessedCount = unassessed.Select(r => r.Dto.SalesInvoiceKey).Distinct().Count();
+        summary.UnassessedQuantity = unassessed.Sum(r => r.Dto.FiscalQuantity);
+        summary.UnassessedAmount = unassessed.Sum(r => r.Dto.FiscalAmount);
+
+        summary.Deliveries = rows.Select(r => r.Dto)
+            .OrderBy(d => d.InvoiceNumber, StringComparer.Ordinal)
+            .ThenBy(d => d.ContractCode, StringComparer.Ordinal)
+            .ToList();
+        summary.Links = links
+            .Where(l => coveringInvoiceKey is null || l.InvoiceKey == coveringInvoiceKey)
+            .OrderBy(l => l.Link.CreatedAt)
+            .Select(ToDto)
+            .ToList();
+
+        return summary;
+    }
+
+    private static CoverageAssessment AssessmentOf(DeliveryRow delivery) =>
+        delivery.DeliveryStatus == SalesInvoiceDeliveryStatus.Closed ? CoverageAssessment.Final
+        : delivery.TicketDeliveredQuantity > 0m ? CoverageAssessment.Provisional
+        : CoverageAssessment.None;
+
+    /// <summary>
+    /// Consumo das linhas somadas, na unidade da linha: a regra do saldo do contrato; com a entrega só no ticket, a linha
+    /// dona da própria entrega desconta a quebra provisória (o ticket já vem líquido da devolução).
+    /// </summary>
+    private static decimal RealOf(AllocationGroup group, DeliveryRow delivery, CoverageAssessment assessment)
+    {
+        var effective = SalesContractsRecalculateBalanceService.EffectiveVolume(
+            new SalesContractAllocation { SalesInvoiceItemKey = group.ItemKey, Volume = group.Volume, OwnsDeliveryDifference = group.Owns },
+            new SalesInvoiceItem
+            {
+                Key = group.ItemKey, ItemCode = group.ItemCode, UnitOfMeasureCode = group.UnitOfMeasureCode,
+                Quantity = group.Quantity, ReturnedQuantityAtDelivery = group.ReturnedQuantityAtDelivery,
+                DeliveredQuantity = group.DeliveredQuantity, QuantityLoss = group.QuantityLoss, DeliveryStatus = group.DeliveryStatus,
+            });
+
+        if (assessment == CoverageAssessment.Provisional && group.Owns && group.ItemKey == delivery.Key)
+            effective -= delivery.Quantity - delivery.ReturnedQuantity - delivery.TicketDeliveredQuantity;
+
+        return effective;
+    }
+
+    private async Task<Dictionary<Guid, DeliveryRow>> DeliveriesAsync(List<Guid> deliveryKeys) =>
+        await context.SalesInvoicesItems.AsNoTracking()
+            .Where(i => deliveryKeys.Contains(i.Key!.Value))
+            .Select(i => new DeliveryRow
+            {
+                Key = i.Key!.Value,
+                InvoiceKey = i.SalesInvoiceKey!.Value,
+                InvoiceNumber = i.SalesInvoice!.InvoiceNumber,
+                TaxDocumentNumber = i.SalesInvoice.TaxDocumentNumber,
+                InvoiceDate = i.SalesInvoice.InvoiceDate,
+                ShipmentLoadKey = i.SalesInvoice.ShipmentLoadKey,
+                LoadCode = i.SalesInvoice.ShipmentLoad!.Code,
+                ItemCode = i.ItemCode,
+                UnitOfMeasureCode = i.UnitOfMeasureCode,
+                Quantity = i.Quantity,
+                ReturnedQuantity = i.ReturnedQuantity,
+                DeliveredQuantity = i.DeliveredQuantity,
+                QuantityLoss = i.QuantityLoss,
+                TicketDeliveredQuantity = i.TicketDeliveredQuantity,
+                DeliveryStatus = i.DeliveryStatus,
+            })
+            .ToDictionaryAsync(d => d.Key);
+
+    /// <summary>Ledger da entrega e das devoluções dela, somado no servidor por item, contrato e dona.</summary>
+    private async Task<List<AllocationGroup>> AllocationsAsync(List<Guid> deliveryKeys, Guid? contractKey)
+    {
+        var lines = context.SalesContractsAllocations.AsNoTracking()
+            .Where(a => deliveryKeys.Contains(a.SalesInvoiceItemKey)
+                        || (a.SalesInvoiceItem!.SalesInvoice!.InvoiceType == SalesInvoiceType.Return
+                            && a.SalesInvoiceItem.SalesInvoiceItemOriginKey != null
+                            && deliveryKeys.Contains(a.SalesInvoiceItem.SalesInvoiceItemOriginKey.Value)));
+        if (contractKey is { } key)
+            lines = lines.Where(a => a.SalesContractKey == key);
+
+        return await lines
+            .Select(a => new
+            {
+                ItemKey = a.SalesInvoiceItemKey,
+                DeliveryKey = a.SalesInvoiceItem!.SalesInvoice!.InvoiceType == SalesInvoiceType.Return
+                              && a.SalesInvoiceItem.SalesInvoiceItemOriginKey != null
+                    ? a.SalesInvoiceItem.SalesInvoiceItemOriginKey.Value
+                    : a.SalesInvoiceItemKey,
+                ContractKey = a.SalesContractKey,
+                ContractCode = a.SalesContract!.Code,
+                Owns = a.OwnsDeliveryDifference,
+                a.SalesInvoiceItem.ItemCode,
+                a.SalesInvoiceItem.UnitOfMeasureCode,
+                a.SalesInvoiceItem.Quantity,
+                a.SalesInvoiceItem.ReturnedQuantityAtDelivery,
+                a.SalesInvoiceItem.DeliveredQuantity,
+                a.SalesInvoiceItem.QuantityLoss,
+                a.SalesInvoiceItem.DeliveryStatus,
+                a.Volume,
+            })
+            .GroupBy(a => new
+            {
+                a.ItemKey, a.DeliveryKey, a.ContractKey, a.ContractCode, a.Owns, a.ItemCode, a.UnitOfMeasureCode, a.Quantity,
+                a.ReturnedQuantityAtDelivery, a.DeliveredQuantity, a.QuantityLoss, a.DeliveryStatus,
+            })
+            .Select(g => new AllocationGroup
+            {
+                ItemKey = g.Key.ItemKey,
+                DeliveryKey = g.Key.DeliveryKey,
+                ContractKey = g.Key.ContractKey,
+                ContractCode = g.Key.ContractCode,
+                Owns = g.Key.Owns,
+                ItemCode = g.Key.ItemCode,
+                UnitOfMeasureCode = g.Key.UnitOfMeasureCode,
+                Quantity = g.Key.Quantity,
+                ReturnedQuantityAtDelivery = g.Key.ReturnedQuantityAtDelivery,
+                DeliveredQuantity = g.Key.DeliveredQuantity,
+                QuantityLoss = g.Key.QuantityLoss,
+                DeliveryStatus = g.Key.DeliveryStatus,
+                Volume = g.Sum(a => a.Volume),
+            })
+            .ToListAsync();
+    }
+
+    /// <summary>Todos os vínculos das entregas (o histórico estornado vai para a lista; os totais filtram).</summary>
+    private async Task<List<LinkRow>> LinksAsync(List<Guid> deliveryKeys, Guid? contractKey)
+    {
+        var links = context.FiscalCoverageLinks.AsNoTracking().Where(l => deliveryKeys.Contains(l.DeliveryItemKey));
+        if (contractKey is { } key)
+            links = links.Where(l => l.SalesContractKey == key);
+
+        return await links
+            .Select(l => new LinkRow
+            {
+                Link = l,
+                InvoiceKey = l.SalesInvoiceItem!.SalesInvoiceKey!.Value,
+                ContractCode = l.SalesContract!.Code,
+                LoadCode = l.ShipmentLoad!.Code,
+                InvoiceNumber = l.SalesInvoiceItem.SalesInvoice!.InvoiceNumber,
+                TaxDocumentNumber = l.SalesInvoiceItem.SalesInvoice.TaxDocumentNumber,
+                AccessKey = l.SalesInvoiceItem.SalesInvoice.ChaveNFe,
+                InvoiceDate = l.SalesInvoiceItem.SalesInvoice.InvoiceDate,
+                InvoiceType = l.SalesInvoiceItem.SalesInvoice.InvoiceType,
+                InvoiceStatus = l.SalesInvoiceItem.SalesInvoice.InvoiceStatus,
+                NfeStatus = l.SalesInvoiceItem.SalesInvoice.NfeStatus,
+                SapNoteCancelledAt = l.SalesInvoiceItem.SalesInvoice.SapNoteCancelledAt,
+                FiscalKeyVerifiedAt = l.SalesInvoiceItem.SalesInvoice.FiscalKeyVerifiedAt,
+                WithoutTaxDocument = l.SalesInvoiceItem.SalesInvoice.WithoutTaxDocument,
+                TaxDocumentKind = l.SalesInvoiceItem.SalesInvoice.TaxDocumentKind,
+                TaxDocumentIssuedByThirdParty = l.SalesInvoiceItem.SalesInvoice.TaxDocumentIssuedByThirdParty,
+            })
+            .ToListAsync();
+    }
+
+    /// <summary>Fator de kg por produto e unidade (<see cref="PurchaseFiscalReconciliationRules.KgFactor"/>); nulo sem fator.</summary>
+    private async Task<Dictionary<(string ItemCode, string Unit), decimal?>> KgFactorsAsync(IEnumerable<(string ItemCode, string Unit)> lines)
+    {
+        var distinct = lines.Distinct().ToList();
+        var codes = distinct.Where(l => PurchaseFiscalReconciliationRules.KgFactor(l.Unit, null) is null)
+            .Select(l => l.ItemCode).Distinct().ToList();
+        var complements = codes.Count == 0
+            ? []
+            : await context.ItemComplements.AsNoTracking().Where(c => codes.Contains(c.ItemCode)).ToListAsync();
+
+        return distinct.ToDictionary(l => l, l => PurchaseFiscalReconciliationRules.KgFactor(l.Unit,
+            complements.FirstOrDefault(c => c.ItemCode == l.ItemCode)));
+    }
+
+    /// <summary>Documento só com o que <see cref="FiscalCoverageRules.StateOf"/> lê.</summary>
+    private static SalesInvoice Invoice(LinkRow l) => new()
+    {
+        Key = l.InvoiceKey, CardCode = string.Empty, InvoiceDate = l.InvoiceDate, InvoiceType = l.InvoiceType,
+        InvoiceStatus = l.InvoiceStatus, NfeStatus = l.NfeStatus, SapNoteCancelledAt = l.SapNoteCancelledAt,
+        FiscalKeyVerifiedAt = l.FiscalKeyVerifiedAt, WithoutTaxDocument = l.WithoutTaxDocument,
+        TaxDocumentKind = l.TaxDocumentKind, TaxDocumentIssuedByThirdParty = l.TaxDocumentIssuedByThirdParty,
+        TaxDocumentNumber = l.TaxDocumentNumber,
+    };
+
+    private static FiscalCoverageLinkDto ToDto(LinkRow row) => new()
+    {
+        Key = row.Link.Key,
+        SalesInvoiceKey = row.InvoiceKey,
+        SalesInvoiceItemKey = row.Link.SalesInvoiceItemKey,
+        DeliveryItemKey = row.Link.DeliveryItemKey,
+        SalesContractKey = row.Link.SalesContractKey,
+        ShipmentLoadKey = row.Link.ShipmentLoadKey,
+        InvoiceNumber = row.InvoiceNumber ?? string.Empty,
+        TaxDocumentNumber = row.TaxDocumentNumber ?? string.Empty,
+        AccessKey = row.AccessKey ?? string.Empty,
+        ContractCode = row.ContractCode ?? string.Empty,
+        LoadCode = row.LoadCode ?? string.Empty,
+        Kind = row.Link.Kind.ToString(),
+        Origin = row.Link.Origin.ToString(),
+        Status = row.Link.Status.ToString(),
+        NfeStatus = row.NfeStatus.ToString(),
+        Quantity = row.Link.Quantity,
+        Amount = row.Link.Amount,
+        CreatedAt = row.Link.CreatedAt,
+        CreatedBy = row.Link.CreatedBy,
+        ReversedAt = row.Link.ReversedAt,
+        ReversedBy = row.Link.ReversedBy,
+        ReversalReason = row.Link.ReversalReason,
+    };
+
+    private static decimal Kg(decimal value) => decimal.Round(value, 3, MidpointRounding.ToEven);
+
+    private static decimal Money(decimal value) => decimal.Round(value, 2, MidpointRounding.ToEven);
+}

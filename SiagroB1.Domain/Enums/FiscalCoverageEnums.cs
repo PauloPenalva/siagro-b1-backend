@@ -14,6 +14,17 @@ public enum FiscalCoverageOrigin
     Manual = 1,
 }
 
+/// <summary>
+/// Apuração da entrega (GAC-1226 §6, RS4): sem ticket nem conferência; provisória, pelo ticket; definitiva, pela
+/// conferência encerrada. A ordem importa: o resumo mostra a menos avançada.
+/// </summary>
+public enum CoverageAssessment
+{
+    None = 0,
+    Provisional = 1,
+    Final = 2,
+}
+
 /// <summary>Ciclo do vínculo: nunca é apagado nem editado, só avança Pending → Active → Reversed.</summary>
 public enum FiscalCoverageStatus
 {
