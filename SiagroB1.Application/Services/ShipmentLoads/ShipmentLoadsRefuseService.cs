@@ -176,18 +176,18 @@ public class ShipmentLoadsRefuseService(
                 shippedShare);
 
             // Os efeitos do destino, UMA vez, aqui — com ou sem acompanhamento de nota. Com NF antecipada e nada mais
-            // a mover (o que saiu já voltou por recusas anteriores), só a carga é recalculada.
+            // a mover (o que saiu já voltou por recusas anteriores), só o recálculo e a linha zerada na movimentação.
+            var effectsInput = new RefusalEffectsInput(
+                load, request.Destination, warehouse?.Code, warehouse?.Name,
+                lines.Select(l => l.Invoice).ToList(), physicalQuantity, request.Reason,
+                // O tipo da quebra só vale para o próprio destino; nos outros é ignorado.
+                request.Destination == RefusalDestination.TransitLoss ? request.TransitLossReason : null,
+                returns);
+
             if (shippedShare is null || physicalQuantity > Tolerance)
-                await effects.ApplyAsync(
-                    new RefusalEffectsInput(
-                        load, request.Destination, warehouse?.Code, warehouse?.Name,
-                        lines.Select(l => l.Invoice).ToList(), physicalQuantity, request.Reason,
-                        // O tipo da quebra só vale para o próprio destino; nos outros é ignorado.
-                        request.Destination == RefusalDestination.TransitLoss ? request.TransitLossReason : null,
-                        returns),
-                    userName);
+                await effects.ApplyAsync(effectsInput, userName);
             else
-                await ShipmentLoadsRecalculateInvoicedService.RecalculateAsync(db.Context, load.Key, excludedInvoiceKeys: null);
+                await effects.RegisterNothingMovedAsync(effectsInput, userName);
 
             load.UpdatedAt = DateTime.Now;
             load.UpdatedBy = userName;

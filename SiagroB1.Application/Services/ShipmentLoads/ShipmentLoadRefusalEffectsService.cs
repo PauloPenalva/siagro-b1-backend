@@ -59,6 +59,41 @@ public class ShipmentLoadRefusalEffectsService(
     }
 
     /// <summary>
+    /// GAC-1226 §7.4: recusa em carga com NF antecipada cujo expedido já voltou todo por recusas anteriores. Nada se
+    /// move (nem romaneio, nem transbordo); a carga é recalculada e a movimentação ganha uma linha de quantidade zero que
+    /// explica por quê.
+    /// </summary>
+    public async Task RegisterNothingMovedAsync(RefusalEffectsInput input, string userName)
+    {
+        var load = input.Load;
+
+        await ShipmentLoadsRecalculateInvoicedService.RecalculateAsync(db.Context, load.Key, excludedInvoiceKeys: null);
+
+        var movementType = input.Destination switch
+        {
+            RefusalDestination.Transshipment => ShipmentLoadMovementType.TransshipmentStarted,
+            RefusalDestination.TransitLoss => ShipmentLoadMovementType.TransitLoss,
+            _ => ShipmentLoadMovementType.ReturnedToWarehouse,
+        };
+
+        movementLog.Register(
+            load.Key,
+            movementType,
+            decimal.Zero,
+            load.AvailableQuantity,
+            $"{ShipmentLoadRefusalRules.NothingMovedText}: o que saiu na carga para o(s) documento(s) " +
+            $"{FormatInvoiceNumbers(input.RefusedInvoices)} já voltou por recusas anteriores. " +
+            "Nenhum romaneio foi gerado (0,000).",
+            userName,
+            movementContext: new ShipmentLoadMovementContext(
+                CardCode: input.RefusedInvoices[0].CardCode,
+                CardName: input.RefusedInvoices[0].CardName,
+                WarehouseCode: input.WarehouseCode,
+                WarehouseName: input.WarehouseName,
+                Reason: input.Reason));
+    }
+
+    /// <summary>
     /// Registra a mercadoria perdida no trajeto (GAC-1213): um romaneio
     /// <see cref="StorageTransactionType.TransitLoss"/> confirmado, só de registro, que retira o
     /// volume da carga pelo quinto termo do saldo.

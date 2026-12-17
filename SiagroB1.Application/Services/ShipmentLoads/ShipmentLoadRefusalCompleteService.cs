@@ -101,12 +101,14 @@ public class ShipmentLoadRefusalCompleteService(
             var physicalQuantity = await ShipmentLoadRefusalRules.PhysicalQuantityAsync(
                 db.Context, refusal.Destination, totalQuantity, refusedDocuments, shippedShare);
 
+            var effectsInput = new RefusalEffectsInput(
+                load, refusal.Destination, refusal.DestinationWarehouseCode, refusal.DestinationWarehouseName,
+                origins, physicalQuantity, refusal.Reason, refusal.TransitLossReason, returns);
+
             if (shippedShare is null || physicalQuantity > Tolerance)
-                await effects.ApplyAsync(
-                    new RefusalEffectsInput(
-                        load, refusal.Destination, refusal.DestinationWarehouseCode, refusal.DestinationWarehouseName,
-                        origins, physicalQuantity, refusal.Reason, refusal.TransitLossReason, returns),
-                    userName);
+                await effects.ApplyAsync(effectsInput, userName);
+            else
+                await effects.RegisterNothingMovedAsync(effectsInput, userName);
         }
 
         await ShipmentLoadsRecalculateInvoicedService.RecalculateAsync(db.Context, load.Key, excludedInvoiceKeys: null);

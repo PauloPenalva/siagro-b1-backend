@@ -21,6 +21,7 @@ public class SalesInvoicesItemsUpdateAdvanceTests
     private readonly PurchaseDischargeTestContext _ctx = new();
     private SalesContract _contract = null!;
     private SalesShipmentRelease _release = null!;
+    private Guid _secondLineKey;
 
     private SalesInvoicesItemsUpdateService Service() => new(
         _ctx.Db,
@@ -51,11 +52,14 @@ public class SalesInvoicesItemsUpdateAdvanceTests
         _ctx.Db.Context.AddRange(_contract, _release, line);
 
         if (secondLine > 0m)
+        {
+            _secondLineKey = Guid.NewGuid();
             _ctx.Db.Context.SalesInvoicesItems.Add(new SalesInvoiceItem
             {
-                Key = Guid.NewGuid(), SalesInvoiceKey = _ctx.Invoice.Key, ItemCode = "SOJA", UnitOfMeasureCode = "KG",
+                Key = _secondLineKey, SalesInvoiceKey = _ctx.Invoice.Key, ItemCode = "SOJA", UnitOfMeasureCode = "KG",
                 Quantity = secondLine,
             });
+        }
 
         await _ctx.Db.Context.SaveChangesAsync();
         _ctx.Db.Context.ChangeTracker.Clear();
@@ -91,12 +95,13 @@ public class SalesInvoicesItemsUpdateAdvanceTests
         _ctx.Db.Context.ChangeTracker.Clear();
     }
 
-    private async Task ConferAsync(decimal delivered)
+    private async Task ConferAsync(decimal delivered, Guid? itemKey = null)
     {
-        var tracked = await _ctx.Db.Context.SalesInvoicesItems.SingleAsync(x => x.Key == _ctx.Item.Key);
+        var key = itemKey ?? _ctx.Item.Key!.Value;
+        var tracked = await _ctx.Db.Context.SalesInvoicesItems.SingleAsync(x => x.Key == key);
         tracked.DeliveredQuantity = delivered;
         tracked.DeliveryStatus = SalesInvoiceDeliveryStatus.Closed;
-        await Service().ExecuteAsync(_ctx.Item.Key!.Value, tracked, "tester");
+        await Service().ExecuteAsync(key, tracked, "tester");
     }
 
     private async Task<(StorageTransactionType Type, decimal Weight)> DischargeAsync()
@@ -183,17 +188,39 @@ public class SalesInvoicesItemsUpdateAdvanceTests
     }
 
     /// <summary>
-    /// Recusa parcial ao armazém (12.000 da NF, 11.400 movidos) e depois a conferência: a base é o expedido que sobrou para
-    /// a NF, 38.000 − 11.400 = 26.600, abaixo dos 28.000 que restam na NF.
+    /// Recusa parcial de 12.000 ao armazém e depois a conferência: a base é o expedido que sobrou para a NF,
+    /// 38.000 − 12.000 = 26.000, abaixo dos 28.000 que restam na NF.
     /// </summary>
     [Fact]
     public async Task Partial_refusal_to_warehouse_then_conference_uses_what_is_left_of_the_shipped()
     {
         await SeedAsync();
-        await ReturnAsync(12_000m, toWarehouse: 11_400m);
+        await ReturnAsync(12_000m, toWarehouse: 12_000m);
 
-        await ConferAsync(26_500m);
+        await ConferAsync(25_900m);
 
         Assert.Equal((StorageTransactionType.PurchaseDischargeLoss, 100m), await DischargeAsync());
+    }
+
+    /// <summary>
+    /// NF de duas linhas (20.000 + 20.000), recusa parcial de 10.000 da primeira ao armazém. O expedido da NF
+    /// (38.000 − 10.000 = 28.000) se reparte pelo que resta em cada linha (10.000 e 20.000), não pela NF:
+    /// 9.333,333 e 18.666,667 (Split). Conferidos 9.500 e 18.500 (os 28.000 que estavam no caminhão): sobra de
+    /// 166,667 numa linha e quebra de 166,667 na outra, que se anulam no fornecedor.
+    /// </summary>
+    [Fact]
+    public async Task Shipped_share_follows_what_is_left_on_each_line_after_a_partial_refusal()
+    {
+        await SeedAsync(secondLine: 20_000m);
+        await ReturnAsync(10_000m, toWarehouse: 10_000m);
+
+        await ConferAsync(9_500m);
+        await ConferAsync(18_500m, _secondLineKey);
+
+        var discharges = await _ctx.DischargesAsync();
+        var first = Assert.Single(discharges, d => d.DischargeSalesInvoiceItemKey == _ctx.Item.Key);
+        var second = Assert.Single(discharges, d => d.DischargeSalesInvoiceItemKey == _secondLineKey);
+        Assert.Equal((StorageTransactionType.PurchaseDischargeGain, 166.667m), (first.TransactionType, first.NetWeight));
+        Assert.Equal((StorageTransactionType.PurchaseDischargeLoss, 166.667m), (second.TransactionType, second.NetWeight));
     }
 }

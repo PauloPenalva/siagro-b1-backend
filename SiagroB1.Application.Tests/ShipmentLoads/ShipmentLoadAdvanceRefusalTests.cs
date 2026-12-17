@@ -219,6 +219,59 @@ public class ShipmentLoadAdvanceRefusalTests
         Assert.Equal(ShipmentLoadStatus.Returned, load.Status);
         Assert.Equal(0m, load.InvoiceExcessQuantity);
         Assert.Equal(0m, load.AvailableQuantity);
+        await AssertNothingMovedLoggedAsync(s);
+    }
+
+    /// <summary>A recusa que não move nada deixa a linha na movimentação da carga, com quantidade zero.</summary>
+    private static async Task AssertNothingMovedLoggedAsync(AdvanceBillingScenario s)
+    {
+        await using var read = s.Read();
+        var movement = Assert.Single(await read.ShipmentLoadMovements.AsNoTracking()
+            .Where(m => m.ShipmentLoadKey == s.Load.Key && m.MovementType == ShipmentLoadMovementType.ReturnedToWarehouse
+                        && m.Quantity == 0m)
+            .ToListAsync());
+        Assert.StartsWith(ShipmentLoadRefusalRules.NothingMovedText, movement.Description);
+    }
+
+    /// <summary>
+    /// Recusa concluída que não moveu nada (sem romaneio): cancelar a NF-e da devolução a desfaz normalmente — não
+    /// responde que o volume foi faturado de novo, porque nada saiu da carga por ela.
+    /// </summary>
+    [Fact]
+    public async Task Reopening_a_refusal_that_moved_nothing_undoes_it()
+    {
+        var s = await AdvanceBillingScenario.CreateAsync();
+        var note = await s.BillAsync(40_000m);
+        await s.ShipAsync(38_000m);
+        await RefuseAsync(s, RefusalDestination.Warehouse, (note.Key, 39_000m));
+        await RefuseAsync(s, RefusalDestination.Warehouse, (note.Key, 1_000m));
+
+        var db = s.NewDb();
+        var refusal = new ShipmentLoadRefusal
+        {
+            ShipmentLoadKey = s.Load.Key, Destination = RefusalDestination.Warehouse, DestinationWarehouseCode = Destination,
+            Reason = "Recusado", Status = ShipmentLoadRefusalStatus.Completed, CreatedBy = "tester",
+            CompletedAt = DateTime.Now, CompletedBy = "tester",
+        };
+        db.Context.ShipmentLoadRefusals.Add(refusal);
+        var last = (await ReturnsAsync(s))[1];
+        var tracked = await db.Context.SalesInvoices.SingleAsync(i => i.Key == last.Key);
+        tracked.ShipmentLoadRefusalKey = refusal.Key;
+        await db.SaveChangesAsync();
+
+        var outcome = await new ShipmentLoadRefusalReopenService(
+                db, new ShipmentReleasesRecalculateShippedService(db.Context), new ShipmentLoadsMovementLogService(db.Context))
+            .ReopenAsync(tracked, "tester");
+
+        Assert.NotNull(outcome);
+        Assert.Null(outcome.KeptReason);
+        Assert.Null(outcome.EntryKey);
+        await using var read = s.Read();
+        Assert.Equal(ShipmentLoadRefusalStatus.Pending,
+            (await read.ShipmentLoadRefusals.AsNoTracking().SingleAsync(r => r.Key == refusal.Key)).Status);
+        // O romaneio da recusa anterior (38.000) não é tocado.
+        Assert.Equal(StorageTransactionsStatus.Confirmed,
+            Assert.Single(await EntriesAsync(s, StorageTransactionType.SalesShipmentReturn)).TransactionStatus);
     }
 
     [Fact]
@@ -342,6 +395,40 @@ public class ShipmentLoadAdvanceRefusalTests
         var load = await s.LoadAsync();
         Assert.Equal(ShipmentLoadStatus.Returned, load.Status);
         Assert.Equal(0m, load.InvoiceExcessQuantity);
+    }
+
+    /// <summary>Conclusão em dois tempos sem nada a mover (o expedido já voltou todo): só a linha zerada na movimentação.</summary>
+    [Fact]
+    public async Task Pending_refusal_with_nothing_left_to_move_logs_a_zero_movement()
+    {
+        var s = await AdvanceBillingScenario.CreateAsync();
+        var note = await s.BillAsync(40_000m);
+        await s.ShipAsync(38_000m);
+        await RefuseAsync(s, RefusalDestination.Warehouse, (note.Key, 39_000m));
+
+        var db = s.NewDb();
+        var refusal = new ShipmentLoadRefusal
+        {
+            ShipmentLoadKey = s.Load.Key, Destination = RefusalDestination.Warehouse, DestinationWarehouseCode = Destination,
+            DestinationWarehouseName = "ARMAZEM RETAGUARDA", Reason = "Recusado", CreatedBy = "tester",
+        };
+        db.Context.ShipmentLoadRefusals.Add(refusal);
+        await db.SaveChangesAsync();
+        var origin = await db.Context.SalesInvoices.Include(i => i.Items).SingleAsync(i => i.Key == note.Key);
+        var returned = SalesInvoiceReturnFactory.CreateFrom(
+            origin, "tester", new Dictionary<Guid, decimal> { [origin.Items.Single().Key!.Value] = 1_000m });
+        await Create(db).ExecuteAsync(returned, "tester", CommitMode.Deferred);
+        returned.ShipmentLoadRefusalKey = refusal.Key;
+        await db.SaveChangesAsync();
+
+        var confirmDb = s.NewDb();
+        await Confirm(confirmDb, new ShipmentLoadRefusalCompleteService(
+                confirmDb, Effects(confirmDb), new ShipmentLoadsMovementLogService(confirmDb.Context)))
+            .ExecuteAsync(returned.Key, "tester");
+
+        Assert.Equal(38_000m, Assert.Single(await EntriesAsync(s, StorageTransactionType.SalesShipmentReturn)).NetWeight);
+        Assert.Equal(ShipmentLoadStatus.Returned, (await s.LoadAsync()).Status);
+        await AssertNothingMovedLoggedAsync(s);
     }
 
     [Fact]

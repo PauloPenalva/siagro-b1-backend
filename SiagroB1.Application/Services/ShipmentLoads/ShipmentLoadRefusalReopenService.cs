@@ -288,7 +288,10 @@ public class ShipmentLoadRefusalReopenService(
 
         // Sem romaneio (Refaturamento, Transbordo já estornado), o volume devolvido voltou ao saldo da carga e a
         // origem volta a consumi-lo. Com romaneio o efeito é neutro: ele sai e a origem volta, na mesma quantidade.
-        if (keptReason is null && entry is null)
+        // GAC-1226 §7.4: a recusa ao armazém ou de quebra de trajeto da carga com NF antecipada que não moveu nada (o
+        // expedido já tinha voltado todo) também não tem romaneio, mas nada saiu da carga por ela: desfaz como as outras,
+        // e a origem volta a consumir como sobra da NF antecipada.
+        if (keptReason is null && entry is null && !await MovedNothingAsync(refusal, load, returnInvoice))
         {
             var quantity = await db.Context.SalesInvoicesItems
                 .Where(i => i.SalesInvoiceKey == returnInvoice.Key)
@@ -365,6 +368,15 @@ public class ShipmentLoadRefusalReopenService(
                 "Acione o suporte."),
         };
     }
+
+    /// <summary>
+    /// Recusa ao armazém ou de quebra de trajeto, sem romaneio ligado à devolução, em carga com NF antecipada viva: a que
+    /// <see cref="ShipmentLoadRefusalEffectsService.RegisterNothingMovedAsync"/> concluiu sem mover nada.
+    /// </summary>
+    private async Task<bool> MovedNothingAsync(ShipmentLoadRefusal refusal, ShipmentLoad load, SalesInvoice returnInvoice) =>
+        refusal.Destination is RefusalDestination.Warehouse or RefusalDestination.TransitLoss
+        && returnInvoice.RefusalStorageTransactionKey is null
+        && await ShipmentLoadAdvanceBilling.HasLiveAsync(db.Context, load.Key);
 
     /// <summary>Corta no VARCHAR(500) da coluna <c>Comments</c>.</summary>
     private static string Truncate(string text) => text.Length <= 500 ? text : text[..500];

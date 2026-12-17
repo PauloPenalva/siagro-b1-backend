@@ -81,8 +81,14 @@ public static class ShipmentLoadShippedShare
     /// <summary>
     /// Base da quebra lançada na compra (§7.5) para uma linha de NF conferida: na carga com NF antecipada viva,
     /// <c>min(<paramref name="lineQuantity"/>, expedido da linha)</c>, com o expedido da NF repartido entre as linhas dela
-    /// pela quantidade. Nas outras cargas (ou documento fora delas), <paramref name="lineQuantity"/> como veio.
+    /// pelo que resta em cada uma (quantidade − devoluções CONFIRMADAS da linha). Nas outras cargas (ou documento fora
+    /// delas), <paramref name="lineQuantity"/> como veio.
     /// </summary>
+    /// <remarks>
+    /// O expedido da NF já é líquido das devoluções, e a recusa as tira das linhas em ordem (uma linha pode ficar sem
+    /// nada). Repartir pela quantidade cheia deixaria parte do que está no caminhão sem linha, e o fornecedor seria
+    /// debitado numa linha e creditado na outra sem quebra nenhuma.
+    /// </remarks>
     /// <param name="lineQuantity">Quantidade da linha menos o devolvido antes da conferência.</param>
     public static async Task<decimal> PurchaseLossBaseAsync(
         AppDbContext context, Guid invoiceKey, Guid itemKey, decimal lineQuantity)
@@ -104,10 +110,24 @@ public static class ShipmentLoadShippedShare
             .Select(x => new { Key = x.Key!.Value, x.Quantity })
             .ToListAsync();
 
-        if (lines.Sum(l => l.Quantity) <= decimal.Zero || lines.All(l => l.Key != itemKey))
+        var lineKeys = lines.Select(l => (Guid?)l.Key).ToList();
+        var returned = (await context.SalesInvoicesItems.AsNoTracking()
+                .Where(x => lineKeys.Contains(x.SalesInvoiceItemOriginKey)
+                            && x.SalesInvoice!.InvoiceType == SalesInvoiceType.Return
+                            && x.SalesInvoice.InvoiceStatus == InvoiceStatus.Confirmed)
+                .Select(x => new { Origin = x.SalesInvoiceItemOriginKey!.Value, x.Quantity })
+                .ToListAsync())
+            .GroupBy(r => r.Origin)
+            .ToDictionary(g => g.Key, g => g.Sum(r => r.Quantity));
+
+        var weights = lines
+            .Select(l => (l.Key, Weight: Math.Max(decimal.Zero, l.Quantity - returned.GetValueOrDefault(l.Key))))
+            .ToList();
+
+        if (weights.Sum(w => w.Weight) <= decimal.Zero || weights.All(w => w.Key != itemKey))
             return lineQuantity;
 
-        var lineShare = FiscalCoverageRules.Split(noteShare, decimal.Zero, lines.Select(l => (l.Key, l.Quantity)).ToList())
+        var lineShare = FiscalCoverageRules.Split(noteShare, decimal.Zero, weights)
             .Single(p => p.Key == itemKey).Quantity;
 
         return Math.Min(lineQuantity, lineShare);

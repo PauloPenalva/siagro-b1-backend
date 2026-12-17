@@ -88,6 +88,9 @@ public static class ShipmentLoadRefusalRules
         return document.RemainingAfterRefusal <= Tolerance ? shipped : Math.Min(document.Quantity, shipped);
     }
 
+    /// <summary>Início do texto da movimentação da recusa que não moveu mercadoria (carga com NF antecipada).</summary>
+    public const string NothingMovedText = "Recusa sem mercadoria a mover";
+
     private const decimal Tolerance = 0.001m;
 }
 
