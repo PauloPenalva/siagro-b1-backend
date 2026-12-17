@@ -83,7 +83,8 @@ public class SapInvoiceSyncService(
     SapDocumentRequestLog? requests = null,
     SapServiceLayerOptions? serviceLayerOptions = null,
     SapInvoiceDraftKeyLookup? draftKeyLookup = null,
-    SapSalesInvoiceCancelService? siagroCancel = null)
+    SapSalesInvoiceCancelService? siagroCancel = null,
+    ITaxPlusApiClient? taxPlus = null)
 {
     /// <summary>Resposta do "Sincronizar agora" quando outra execução da mesma empresa está em andamento.</summary>
     public const string BusyMessage = "Já existe uma sincronização em andamento. Tente novamente em instantes.";
@@ -327,7 +328,7 @@ public class SapInvoiceSyncService(
             logger.LogWarning(e, "Sincronização das invoices do SAP adiada: pedidos de cancelamento do Siagro indisponíveis.");
             // O ramo do Documento de Entrada não depende disso (K3): roda assim mesmo; a rodada segue sem carimbo, como sempre.
             await SyncPurchaseInvoicesAsync(serviceLayerDown, withServiceLayer, ct);
-            await SweepFiscalCoverageAsync(settings, ct);
+            await RunFiscalCoverageAsync(settings, ct);
             return;
         }
 
@@ -345,7 +346,7 @@ public class SapInvoiceSyncService(
             logger.LogWarning(e, "Sincronização das invoices do SAP adiada: SAP ou add-on fiscal indisponível.");
             // O ramo do Documento de Entrada não depende da leitura da venda (K3): roda assim mesmo, sem carimbo.
             await SyncPurchaseInvoicesAsync(serviceLayerDown, withServiceLayer, ct);
-            await SweepFiscalCoverageAsync(settings, ct);
+            await RunFiscalCoverageAsync(settings, ct);
             return;
         }
 
@@ -372,7 +373,7 @@ public class SapInvoiceSyncService(
         if (withServiceLayer && !serviceLayerDown)
             await CleanOrphanDraftsAsync(ct);
 
-        await SweepFiscalCoverageAsync(settings, ct);
+        await RunFiscalCoverageAsync(settings, ct);
 
         if (settings is null)
         {
@@ -723,6 +724,36 @@ public class SapInvoiceSyncService(
             // Recusa de regra de negócio (título baixado, devolução...): o documento fica intacto e a
             // tentativa se repete na próxima rodada. O contexto do cancelamento está sujo: escopo novo.
             await MarkCancelPendingAsync(item.Key, e.Message, ct);
+        }
+    }
+
+    /// <summary>Passos da cobertura fiscal no fim da rodada: conferência das chaves informadas à mão e varredura.</summary>
+    private async Task RunFiscalCoverageAsync(SapIntegrationSettings? settings, CancellationToken ct)
+    {
+        await VerifyHandKeysAsync(settings, ct);
+        await SweepFiscalCoverageAsync(settings, ct);
+    }
+
+    /// <summary>
+    /// GAC-1226 §5.3: confere no TaxPlus a chave das notas informadas à mão (até 20 por rodada). Só com a cobertura ligada e
+    /// a API do TaxPlus registrada; escopo próprio e nunca derruba a rodada.
+    /// </summary>
+    private async Task VerifyHandKeysAsync(SapIntegrationSettings? settings, CancellationToken ct)
+    {
+        // Sem a API do TaxPlus registrada nem se abre escopo.
+        if (taxPlus is null || settings is not { FiscalCoverageEnabled: true })
+            return;
+
+        try
+        {
+            await RunInCompanyScopeAsync(async sp =>
+            {
+                await ActivatorUtilities.GetServiceOrCreateInstance<FiscalKeyVerificationService>(sp).VerifyPendingAsync(ct);
+            });
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            logger.LogError(e, "Falha na conferência das chaves da cobertura fiscal; a rodada segue.");
         }
     }
 

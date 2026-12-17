@@ -94,6 +94,32 @@ public class TaxPlusApiClientTests
     }
 
     [Fact]
+    public async Task GetDocumentByKey_calls_consultar_with_the_key()
+    {
+        var (client, handler) = CreateJson(Fixture("consultar-authorized.json"));
+        const string key = "35261111735975000265550010001982361835483678";
+
+        var doc = await client.GetDocumentByKeyAsync(key);
+
+        Assert.NotNull(doc);
+        Assert.Equal(4, doc.StatusId);
+        Assert.Equal(key, doc.AccessKey);
+        Assert.Equal(HttpMethod.Get, handler.Request!.Method);
+        Assert.Equal(
+            $"http://taxplus.local:5000/api/v3/SBO_X/invent/docs/consultar?chave={key}&modelo=55",
+            handler.Request.RequestUri!.ToString());
+        Assert.Equal(Token, handler.Request.Headers.GetValues("Authorization").Single());
+    }
+
+    [Fact]
+    public async Task GetDocumentByKey_returns_null_for_an_empty_list()
+    {
+        var (client, _) = CreateJson(Fixture("consultar-empty.json"));
+
+        Assert.Null(await client.GetDocumentByKeyAsync("35261111735975000265550010001982361835483678"));
+    }
+
+    [Fact]
     public async Task GetIssuers_maps_digits_only_tax_id()
     {
         var (client, handler) = CreateJson(Fixture("entidadesemissoras.json"));

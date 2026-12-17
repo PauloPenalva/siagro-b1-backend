@@ -44,7 +44,13 @@ public sealed class TaxPlusApiClient : ITaxPlusApiClient
     public async Task<TaxPlusDocument?> GetDocumentAsync(string batchId, CancellationToken ct = default)
     {
         using var root = await SendJsonAsync(HttpMethod.Get, $"consultar?batchId={Uri.EscapeDataString(batchId)}&modelo={Model}", null, ct);
-        if (!root.RootElement.TryGetProperty("documentosFiscais", out var docs)
+        return ReadDocument(root.RootElement, batchId);
+    }
+
+    /// <summary>Primeiro documento de <c>documentosFiscais</c>; lista vazia = <c>null</c>.</summary>
+    private static TaxPlusDocument? ReadDocument(JsonElement root, string batchId)
+    {
+        if (!root.TryGetProperty("documentosFiscais", out var docs)
             || docs.ValueKind != JsonValueKind.Array
             || docs.GetArrayLength() == 0)
         {
@@ -76,6 +82,12 @@ public sealed class TaxPlusApiClient : ITaxPlusApiClient
             NullIfEmpty(Str(doc, "serie")),
             NullIfEmpty(Str(doc, "cardCode")),
             history);
+    }
+
+    public async Task<TaxPlusDocument?> GetDocumentByKeyAsync(string accessKey, CancellationToken ct = default)
+    {
+        using var root = await SendJsonAsync(HttpMethod.Get, $"consultar?chave={Uri.EscapeDataString(accessKey)}&modelo={Model}", null, ct);
+        return ReadDocument(root.RootElement, "");
     }
 
     public async Task<byte[]> GetXmlAsync(string batchId, CancellationToken ct = default)

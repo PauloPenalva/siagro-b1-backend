@@ -218,7 +218,7 @@ public class SalesInvoicesCancelService(
             {
                 existingInvoice.TaxDocumentNumber = null;
                 existingInvoice.TaxDocumentSeries = null;
-                existingInvoice.ChaveNFe = null;
+                existingInvoice.ChangeAccessKey(null);
                 existingInvoice.TaxDocumentIssueDate = null;
                 existingInvoice.TaxDocumentIssuedByThirdParty = false;
             }

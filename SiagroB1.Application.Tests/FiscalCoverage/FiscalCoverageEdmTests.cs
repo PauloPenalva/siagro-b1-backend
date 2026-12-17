@@ -88,6 +88,10 @@ public class FiscalCoverageEdmTests
             reverse.Parameters.Select(p => (p.Name, p.Type.FullName())));
         Assert.True(reverse.Parameters.Single(p => p.Name == "Reason").Type.IsNullable);
 
+        var verifyKey = Model.SchemaElements.OfType<IEdmAction>().Single(a => a.Name == "FiscalCoverageVerifyKey");
+        Assert.Equal([("Key", "Edm.Guid")], verifyKey.Parameters.Select(p => (p.Name, p.Type.FullName())));
+        Assert.Equal("Edm.String", verifyKey.ReturnType.FullName());
+
         var create = Model.SchemaElements.OfType<IEdmAction>().Single(a => a.Name == "FiscalCoverageCreateLink");
         Assert.Equal(
             [("SalesInvoiceItemKey", "Edm.Guid"), ("DeliveryItemKey", "Edm.Guid"), ("SalesContractKey", "Edm.Guid"),

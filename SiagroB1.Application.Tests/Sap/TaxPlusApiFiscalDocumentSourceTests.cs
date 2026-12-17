@@ -54,6 +54,8 @@ public class TaxPlusApiFiscalDocumentSourceTests
             return Task.FromResult(Documents.GetValueOrDefault(batchId));
         }
 
+        public Task<TaxPlusDocument?> GetDocumentByKeyAsync(string accessKey, CancellationToken ct = default) => throw new NotSupportedException();
+
         public Task<byte[]> GetXmlAsync(string batchId, CancellationToken ct = default) => Task.FromResult(Xml[batchId]);
         public Task<byte[]> GetPdfAsync(string batchId, CancellationToken ct = default) => throw new NotSupportedException();
         public Task RequestCancellationAsync(string batchId, string reason, CancellationToken ct = default) => throw new NotSupportedException();

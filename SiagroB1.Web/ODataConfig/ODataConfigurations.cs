@@ -708,6 +708,11 @@ public static class ODataConfigurations
         fiscalCoverageCreateLink.Parameter<double>("Amount");
         fiscalCoverageCreateLink.Returns<Guid>();
 
+        // Conferir a chave da nota informada à mão no TaxPlus (§5.3): devolve o nome de FiscalKeyVerification.
+        var fiscalCoverageVerifyKey = modelBuilder.Action("FiscalCoverageVerifyKey");
+        fiscalCoverageVerifyKey.Parameter<Guid>("Key");
+        fiscalCoverageVerifyKey.Returns<string>();
+
         // Entregas que a linha da NF (Key) pode cobrir, com Real, Fiscal e Saldo.
         var fiscalCoverageLinkable = modelBuilder.Function("FiscalCoverageLinkableDeliveries");
         fiscalCoverageLinkable.Parameter<Guid>("Key");

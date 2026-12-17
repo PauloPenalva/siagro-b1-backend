@@ -140,6 +140,8 @@ public class SapSalesInvoiceCancelServiceTests
             return Task.FromResult<TaxPlusDocument?>(_last());
         }
 
+        public Task<TaxPlusDocument?> GetDocumentByKeyAsync(string accessKey, CancellationToken ct = default) => throw new NotSupportedException();
+
         public Task<byte[]> GetXmlAsync(string batchId, CancellationToken ct = default) => throw new NotSupportedException();
 
         public Task<byte[]> GetPdfAsync(string batchId, CancellationToken ct = default) => throw new NotSupportedException();

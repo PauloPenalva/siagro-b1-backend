@@ -12,7 +12,8 @@ namespace SiagroB1.Infra.FiscalCoverage;
 /// <list type="bullet">
 /// <item>Documento morto (cancelado, nota cancelada no SAP, confirmação estornada) ou que virou "Sem NF": estorna todos os
 /// vigentes da tabela de vínculos — as alocações já foram ou estão sendo apagadas, não servem de base.</item>
-/// <item>Documento vivo: <c>Pending → Active</c> quando a NF existe; nunca volta. Cria só para o item sem vínculo vigente
+/// <item>Documento vivo: <c>Pending → Active</c> quando a NF existe; nunca volta — exceto a nota de venda cuja chave informada
+/// à mão mudou nesta gravação (conferência limpa) (<see cref="FiscalCoverageRules.KeyChangedReason"/>): o vínculo é estornado e refeito Pending. Cria só para o item sem vínculo vigente
 /// nem estornado à mão: o kg da linha (pelo fator da conciliação de compras) e o <c>Total</c> repartidos pelo volume
 /// líquido das alocações por contrato. Devolução cria <c>Return</c> negativo apontando a entrega de origem.</item>
 /// <item>Entrega movida de contrato (linhas com <c>ReallocationGroupKey</c> criadas ou apagadas nesta gravação): estorna os
@@ -186,10 +187,38 @@ public static class FiscalCoverageLinkSync
                     context.Entry(link).DetectChanges();
                 }
 
+            // Vínculo nunca volta a Pending: a nota de venda cuja chave informada à mão mudou (a conferência no TaxPlus foi
+            // limpa) e não tem outro motivo para valer deixa de contar. O vínculo vigente é estornado e refeito Pending,
+            // igual, apontando o estornado; o TaxPlus precisa confirmar a chave nova.
+            var reopened = new HashSet<Guid>();
+            if (state == CoverageDocumentState.Pending && invoice.InvoiceType == SalesInvoiceType.Normal
+                && KeyVerificationCleared(context, invoice.Key))
+                foreach (var link in invoiceLinks.Where(l => l.Status == FiscalCoverageStatus.Active))
+                {
+                    reopened.Add(link.SalesInvoiceItemKey);
+                    Reverse(context, link, now, userName, FiscalCoverageRules.KeyChangedReason);
+                    context.Set<FiscalCoverageLink>().Add(new FiscalCoverageLink
+                    {
+                        Key = Guid.NewGuid(),
+                        SalesInvoiceItemKey = link.SalesInvoiceItemKey,
+                        SalesContractKey = link.SalesContractKey,
+                        DeliveryItemKey = link.DeliveryItemKey,
+                        ShipmentLoadKey = link.ShipmentLoadKey,
+                        Quantity = link.Quantity,
+                        Amount = link.Amount,
+                        Kind = link.Kind,
+                        Origin = link.Origin,
+                        Status = FiscalCoverageStatus.Pending,
+                        CreatedAt = now,
+                        CreatedBy = userName,
+                        ReplacesLinkKey = link.Key,
+                    });
+                }
+
             if (invoice.InvoiceType is not (SalesInvoiceType.Normal or SalesInvoiceType.Return))
                 continue;
 
-            foreach (var item in invoiceItems)
+            foreach (var item in invoiceItems.Where(i => !reopened.Contains(i.Key!.Value)))
             {
                 var itemLinks = invoiceLinks.Where(l => l.SalesInvoiceItemKey == item.Key);
                 // Vínculo estornado à mão continua fora enquanto a NF viver, mesmo depois de estornar e refazer a
@@ -202,6 +231,11 @@ public static class FiscalCoverageLinkSync
 
         return creating;
     }
+
+    /// <summary>A conferência da chave foi limpa NESTA gravação (a chave informada à mão mudou), não a nota que nunca foi conferida.</summary>
+    private static bool KeyVerificationCleared(DbContext context, Guid invoiceKey) =>
+        context.ChangeTracker.Entries<SalesInvoice>().FirstOrDefault(e => e.Entity.Key == invoiceKey) is { State: EntityState.Modified } entry
+        && entry.Property(nameof(SalesInvoice.FiscalKeyVerifiedAt)) is { IsModified: true, OriginalValue: not null, CurrentValue: null };
 
     private static void Reverse(DbContext context, FiscalCoverageLink link, DateTime now, string userName, string reason)
     {

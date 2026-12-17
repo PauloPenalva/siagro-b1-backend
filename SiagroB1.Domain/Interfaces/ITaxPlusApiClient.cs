@@ -48,6 +48,9 @@ public interface ITaxPlusApiClient
     /// <summary><c>null</c> = não encontrado.</summary>
     Task<TaxPlusDocument?> GetDocumentAsync(string batchId, CancellationToken ct = default);
 
+    /// <summary>Consulta pela chave de acesso (44 dígitos), sem lote. <c>null</c> = nenhum documento com essa chave.</summary>
+    Task<TaxPlusDocument?> GetDocumentByKeyAsync(string accessKey, CancellationToken ct = default);
+
     /// <summary>nfeProc em UTF-8.</summary>
     Task<byte[]> GetXmlAsync(string batchId, CancellationToken ct = default);
 

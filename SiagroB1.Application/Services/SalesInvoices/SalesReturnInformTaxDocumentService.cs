@@ -104,7 +104,7 @@ public class SalesReturnInformTaxDocumentService(
 
         invoice.TaxDocumentNumber = normalized.Number;
         invoice.TaxDocumentSeries = normalized.Series;
-        invoice.ChaveNFe = accessKey;
+        invoice.ChangeAccessKey(accessKey);
         invoice.TaxDocumentIssueDate = request.IssueDate;
         invoice.TaxDocumentIssuedByThirdParty = true;
 
@@ -160,7 +160,7 @@ public class SalesReturnInformTaxDocumentService(
 
         invoice.TaxDocumentNumber = null;
         invoice.TaxDocumentSeries = null;
-        invoice.ChaveNFe = null;
+        invoice.ChangeAccessKey(null);
         invoice.TaxDocumentIssueDate = null;
         invoice.TaxDocumentIssuedByThirdParty = false;
         await db.SaveChangesAsync();
