@@ -25,6 +25,15 @@ public sealed class SapFiscalDocumentLiveCheck(
     IServiceProvider services,
     ILogger<SapFiscalDocumentLiveCheck>? logger = null) : IFiscalDocumentLiveCheck
 {
+    /// <summary>
+    /// Prazo total da consulta. O "Atualizar situação" de uma nota (RefreshOneAsync) espera hoje, só na chamada ao
+    /// TaxPlus, o timeout do cliente (30 s), fora a leitura do SAP: a consulta inteira não passa disso. Estourou: "sem
+    /// resposta", e a trava da sincronização é solta.
+    /// </summary>
+    public static readonly TimeSpan DefaultDeadline = TimeSpan.FromSeconds(30);
+
+    public TimeSpan Deadline { get; init; } = DefaultDeadline;
+
     public async Task<LiveCheckResult> CheckAsync(IReadOnlyCollection<Guid> invoiceKeys, bool recentOnly,
         CancellationToken ct = default)
     {
@@ -32,13 +41,17 @@ public sealed class SapFiscalDocumentLiveCheck(
         return result;
     }
 
-    public async Task EnsureAsync(IReadOnlyCollection<Guid> invoiceKeys, bool recentOnly, CancellationToken ct = default)
+    public async Task EnsureAsync(IReadOnlyCollection<Guid> invoiceKeys, bool recentOnly,
+        Func<SapNoteCancellation.DeadNote, string>? heldRefusal = null, CancellationToken ct = default)
     {
         var (result, alerts) = await RunAsync(invoiceKeys, recentOnly, ct);
 
         // A nota achada cancelada vence a falta de resposta: o cancelamento já foi aplicado e o usuário precisa saber.
         if (alerts.Count > 0)
             throw new DefaultException(string.Join(" ", alerts));
+        // A nota segurada pela outra viva do esboço também é resposta: a pendência gravada diz o que conferir no SAP.
+        if (heldRefusal is not null && result.Held is [var held, ..])
+            throw new DefaultException(heldRefusal(held));
         if (!result.Available)
             throw new FiscalDocumentsUncheckedException();
     }
@@ -55,14 +68,20 @@ public sealed class SapFiscalDocumentLiveCheck(
             return (new LiveCheckResult(true, []), []);
 
         var available = true;
+        IReadOnlyList<Guid> heldKeys = [];
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(Deadline);
         try
         {
-            await services.GetRequiredService<SapInvoiceSyncService>()
-                .RefreshManyAsync(asked.Select(d => d.Key).ToList(), recentOnly, ct);
+            var refresh = await services.GetRequiredService<SapInvoiceSyncService>()
+                .RefreshManyAsync(asked.Select(d => d.Key).ToList(), recentOnly, deadline.Token);
+            available = refresh.Answered;
+            heldKeys = refresh.HeldWithLiveSibling;
         }
-        catch (Exception e) when (e is DefaultException or DbException or TimeoutException)
+        catch (Exception e) when (e is DefaultException or DbException or TimeoutException
+                                  || (e is OperationCanceledException && !ct.IsCancellationRequested))
         {
-            // Trava ocupada, SAP ou add-on fora do ar, gravação concorrente: "sem resposta".
+            // Trava ocupada, SAP ou add-on fora do ar, prazo total estourado: "sem resposta".
             logger?.LogWarning(e, "Consulta na hora de {Count} nota(s) no SAP e no add-on fiscal sem resposta.", asked.Count);
             available = false;
         }
@@ -73,6 +92,7 @@ public sealed class SapFiscalDocumentLiveCheck(
 
         var cancelled = new List<string>();
         var alerts = new List<string>();
+        var held = new List<SapNoteCancellation.DeadNote>();
         foreach (var old in asked)
         {
             var now = after.GetValueOrDefault(old.Key);
@@ -81,8 +101,12 @@ public sealed class SapFiscalDocumentLiveCheck(
             // recusa própria de cada fluxo (a do faturamento, por exemplo) e não é notícia.
             var marked = now is { SapNoteCancelledAt: not null } && old.SapNoteCancelledAt is null;
             if (!gone && !marked)
+            {
+                if (now is not null && heldKeys.Contains(old.Key))
+                    held.Add(new SapNoteCancellation.DeadNote(now.TaxDocumentNumber, now.InvoiceNumber,
+                        now.SapCancelPendingReason));
                 continue;
-
+            }
             if (!coverageRead)
             {
                 coverageStart = await SapNoteCancellation.CoverageStartAsync(context, ct);
@@ -98,7 +122,7 @@ public sealed class SapFiscalDocumentLiveCheck(
                 : SapNoteCancellation.PendingAlert(number, current.InvoiceNumber, current.SapCancelPendingReason, hadLinks));
         }
 
-        return (new LiveCheckResult(available, cancelled), alerts);
+        return (new LiveCheckResult(available, cancelled, held), alerts);
     }
 
     /// <summary>Pendente e Confirmado: os documentos que a sincronização acompanha.</summary>

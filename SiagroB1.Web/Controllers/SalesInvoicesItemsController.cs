@@ -20,6 +20,9 @@ public class SalesInvoicesItemsController(
     )
     :ODataController
 {
+    /// <summary>Cancelamento da requisição (sem HttpContext, nos testes, nenhum).</summary>
+    private CancellationToken RequestAborted => HttpContext?.RequestAborted ?? CancellationToken.None;
+
     [EnableQuery]
     public ActionResult<IEnumerable<SalesInvoiceItem>> Get()
     {
@@ -109,14 +112,14 @@ public class SalesInvoicesItemsController(
         {
             // GAC-1226 §8: encerrar a entrega que conclui a carga confere antes as notas dela no SAP e no add-on.
             var uncheckedLoad = entity.DeliveryStatus == SalesInvoiceDeliveryStatus.Closed
-                ? await closingCheck.BeforeClosingAsync(key)
+                ? await closingCheck.BeforeClosingAsync(key, RequestAborted)
                 : null;
 
             var userName = User.Identity?.Name ?? "Unknown";
             await updateService.ExecuteAsync(key, entity, userName);
 
             if (uncheckedLoad is { } loadKey)
-                await closingCheck.AfterClosingAsync(loadKey);
+                await closingCheck.AfterClosingAsync(loadKey, RequestAborted);
         }
         catch (KeyNotFoundException)
         {
@@ -181,7 +184,7 @@ public class SalesInvoicesItemsController(
         {
             uncheckedLoad = patch.TryGetPropertyValue(nameof(SalesInvoiceItem.DeliveryStatus), out var status)
                             && status is SalesInvoiceDeliveryStatus.Closed
-                ? await closingCheck.BeforeClosingAsync(key)
+                ? await closingCheck.BeforeClosingAsync(key, RequestAborted)
                 : null;
         }
         catch (DefaultException ex)
@@ -203,7 +206,7 @@ public class SalesInvoicesItemsController(
             await updateService.ExecuteAsync(key, t, userName);
 
             if (uncheckedLoad is { } loadKey)
-                await closingCheck.AfterClosingAsync(loadKey);
+                await closingCheck.AfterClosingAsync(loadKey, RequestAborted);
         }
         catch (KeyNotFoundException)
         {

@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Interfaces;
 using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Domain.Enums;
@@ -8,19 +9,22 @@ namespace SiagroB1.Application.Services.ShipmentLoads;
 
 /// <summary>
 /// GAC-1226 §8: encerrar a conferência que CONCLUI a carga consulta antes as notas vivas dela no SAP e no add-on fiscal.
-/// Nota achada cancelada: a conferência para com o aviso (o cancelamento já foi aplicado). Sem resposta: a conferência
-/// segue e, se a carga ficou Concluída, ela recebe o aviso <see cref="UncheckedAlert"/>. Sem a consulta registrada
+/// Nota achada cancelada: a conferência para com o aviso (o cancelamento já foi aplicado). Nota adotada cancelada com
+/// outra nota viva do esboço: para com a pendência gravada. Sem resposta: a conferência segue e, se a carga ficou
+/// Concluída, ela recebe o aviso <see cref="UncheckedAlert"/> (o de nota morta já gravado fica). Sem a consulta registrada
 /// (STANDALONE) ou com a cobertura desligada, nada.
 /// </summary>
 /// <remarks>
 /// Chamado pelo controller da linha ANTES de carregar a linha do PATCH: a consulta grava em escopo próprio, e a linha,
-/// o documento e a carga são lidos depois dela. "Conclui a carga" é a regra de <c>EvaluateClosureAsync</c> com esta linha
-/// já encerrada: carga Faturada ou Descarregada (o único ramo que a conferência leva a Concluída), nenhuma nota Normal
-/// Pendente e todas as outras linhas das notas Normais Confirmadas já encerradas. Várias linhas encerradas num $batch: as
-/// requisições correm uma depois da outra e só a última conclui, então só ela consulta.
+/// o documento e a carga são lidos depois dela. O $batch do OData passa todas as requisições pelo MESMO escopo (conferido
+/// rodando o pipeline do OData 9.4.1): o que uma requisição anterior deixou rastreado seria lido velho depois da
+/// consulta, então o rastreio é limpo depois dela. "Conclui a carga" é a cópia de
+/// <see cref="ShipmentLoadsRecalculateInvoicedService.EvaluateClosureAsync"/> com esta linha já encerrada (ver
+/// <see cref="CompletedLoadAsync"/>). Várias linhas encerradas num $batch: as requisições correm uma depois da outra e
+/// só a última conclui, então só ela consulta.
 /// </remarks>
 public class ShipmentLoadsDeliveryClosingCheckService(AppDbContext context, TimeProvider clock,
-    IFiscalDocumentLiveCheck? liveCheck = null)
+    IFiscalDocumentLiveCheck? liveCheck = null, ILogger<ShipmentLoadsDeliveryClosingCheckService>? logger = null)
 {
     public const string UncheckedAlert =
         "Não foi possível conferir no SAP e na SEFAZ se as notas da carga continuam válidas.";
@@ -38,42 +42,69 @@ public class ShipmentLoadsDeliveryClosingCheckService(AppDbContext context, Time
         try
         {
             await liveCheck.EnsureAsync(await SapNoteCancellation.LiveLoadNoteKeysAsync(context, loadKey, ct),
-                recentOnly: false, ct);
+                recentOnly: false, SapNoteCancellation.StillLiveRefusal, ct);
             return null;
         }
         catch (FiscalDocumentsUncheckedException)
         {
             return loadKey;
         }
+        finally
+        {
+            ForgetTrackedRows();
+        }
     }
 
     /// <summary>
     /// Depois da conferência gravada sem resposta: a carga Concluída recebe o aviso. O aviso de nota morta ainda
-    /// pendente na carga (documento vivo com a nota cancelada no SAP) fica: é o mais importante.
+    /// pendente na carga (documento vivo com a nota cancelada no SAP) fica: é o mais importante. Falha ao gravar o aviso
+    /// vai para o log e não sobe: a conferência já está gravada.
     /// </summary>
     public async Task AfterClosingAsync(Guid loadKey, CancellationToken ct = default)
     {
-        var load = await context.ShipmentLoads.FirstOrDefaultAsync(l => l.Key == loadKey, ct);
-        if (load is not { Status: ShipmentLoadStatus.Completed })
-            return;
-
-        if (load.FiscalAlert is not null && await SapNoteCancellation.FindLiveDeadNoteAsync(context, loadKey) is not null)
-            return;
-
-        load.FiscalAlert = UncheckedAlert;
-        load.FiscalAlertAt = clock.GetLocalNow().DateTime;
         try
         {
+            var load = await context.ShipmentLoads.FirstOrDefaultAsync(l => l.Key == loadKey, ct);
+            if (load is not { Status: ShipmentLoadStatus.Completed })
+                return;
+
+            if (load.FiscalAlert is not null && await SapNoteCancellation.FindLiveDeadNoteAsync(context, loadKey, ct) is not null)
+                return;
+
+            load.FiscalAlert = UncheckedAlert;
+            load.FiscalAlertAt = clock.GetLocalNow().DateTime;
             await context.SaveChangesAsync(ct);
         }
-        catch (DbUpdateConcurrencyException)
+        catch (Exception e)
         {
-            // A conferência já está gravada: outra edição da carga no meio só leva o aviso, nunca a conferência.
+            logger?.LogWarning(e,
+                "Conferência da carga {LoadKey} gravada sem resposta do SAP e do add-on, mas o aviso na carga não foi gravado.",
+                loadKey);
         }
     }
 
-    /// <summary>A carga que esta linha conclui ao ser encerrada; nulo quando não conclui.</summary>
-    private async Task<Guid?> CompletedLoadAsync(Guid itemKey, CancellationToken ct)
+    /// <summary>
+    /// A consulta gravou em outro escopo: o que este contexto já rastreava (requisição anterior do mesmo $batch) ficou
+    /// velho. Sem alteração pendente, o rastreio é limpo e tudo é relido do banco; com alteração (não acontece no
+    /// controller, que grava a cada requisição), nada é descartado.
+    /// </summary>
+    private void ForgetTrackedRows()
+    {
+        if (!context.ChangeTracker.HasChanges())
+            context.ChangeTracker.Clear();
+        else
+            logger?.LogWarning("Consulta na hora na conferência com alteração pendente no contexto: rastreio mantido.");
+    }
+
+    /// <summary>
+    /// A carga que esta linha conclui ao ser encerrada; nulo quando não conclui. Cópia da regra de
+    /// <see cref="ShipmentLoadsRecalculateInvoicedService.EvaluateClosureAsync"/> (com
+    /// <see cref="ShipmentLoadsRecalculateInvoicedService.ResolveClosure"/>), sem rastreio e com esta linha já encerrada:
+    /// carga Faturada ou Descarregada (o único ramo que a conferência leva a Concluída), nenhuma nota Normal Pendente e
+    /// todas as outras linhas das notas Normais Confirmadas já encerradas. Mudou lá, muda aqui: o teste
+    /// <c>Completed_load_rule_matches_the_recalculation</c> confere as duas nos mesmos dados.
+    /// </summary>
+    public async Task<Guid?> CompletedLoadAsync(Guid itemKey, CancellationToken ct = default)
     {
         var line = await context.SalesInvoicesItems.AsNoTracking()
             .Where(i => i.Key == itemKey)

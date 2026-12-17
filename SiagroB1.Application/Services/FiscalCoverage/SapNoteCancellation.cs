@@ -40,10 +40,25 @@ public static class SapNoteCancellation
                 : $"A NF {noteNumber} foi cancelada no SAP, mas o documento {invoiceNumber} ") +
             $"ainda não pôde ser cancelado: {Sentence(reason)}.");
 
+    /// <summary>
+    /// A nota cancelada no SAP com o documento ainda vivo e o motivo (a pendência gravada nele). Base das recusas de cada
+    /// fluxo; sozinha, é a recusa do encerramento da conferência.
+    /// </summary>
+    public static string StillLiveRefusal(string noteNumber, string? invoiceNumber, string? reason) =>
+        $"A NF {noteNumber} foi cancelada no SAP, mas o documento {invoiceNumber} ainda não pôde ser cancelado: " +
+        $"{Sentence(reason)}.";
+
+    public static string StillLiveRefusal(DeadNote note) =>
+        StillLiveRefusal(NoteNumber(note.TaxDocumentNumber, note.InvoiceNumber), note.InvoiceNumber, note.Reason);
+
     /// <summary>Recusa de faturamento da carga enquanto o documento da nota morta estiver vivo.</summary>
     public static string BillingRefusal(string noteNumber, string? invoiceNumber, string? reason) =>
-        $"A NF {noteNumber} foi cancelada no SAP, mas o documento {invoiceNumber} ainda não pôde ser cancelado: " +
-        $"{Sentence(reason)}. Resolva antes de emitir outra.";
+        StillLiveRefusal(noteNumber, invoiceNumber, reason) + " Resolva antes de emitir outra.";
+
+    public static string BillingRefusal(DeadNote note) => StillLiveRefusal(note) + " Resolva antes de emitir outra.";
+
+    /// <summary>Recusa do encerramento do contrato enquanto o documento da nota morta estiver vivo.</summary>
+    public static string ContractClosingRefusal(DeadNote note) => StillLiveRefusal(note) + " Resolva antes de encerrar o contrato.";
 
     /// <summary>Cobertura ligada (com início) na configuração SAP. Só para quem já está no modo SAPB1 (a sincronização).</summary>
     public static async Task<bool> IsCoverageOnAsync(AppDbContext context, CancellationToken ct = default) =>
@@ -90,7 +105,7 @@ public static class SapNoteCancellation
     /// O documento vivo mais antigo da carga com a nota morta no SAP (<c>SapNoteCancelledAt</c>): a nota da carga ou a
     /// devolução de uma nota dela. Nulo quando não há.
     /// </summary>
-    public static Task<DeadNote?> FindLiveDeadNoteAsync(AppDbContext context, Guid loadKey) =>
+    public static Task<DeadNote?> FindLiveDeadNoteAsync(AppDbContext context, Guid loadKey, CancellationToken ct = default) =>
         context.SalesInvoices.AsNoTracking()
             .Where(i => i.SapNoteCancelledAt != null
                         && ShipmentLoadsRecalculateInvoicedService.LiveInvoiceStatuses.Contains(i.InvoiceStatus)
@@ -99,8 +114,24 @@ public static class SapNoteCancellation
                                 && context.SalesInvoices.Any(o => o.Key == i.SalesInvoiceOriginKey && o.ShipmentLoadKey == loadKey))))
             .OrderBy(i => i.SapNoteCancelledAt)
             .Select(i => new DeadNote(i.TaxDocumentNumber, i.InvoiceNumber, i.SapCancelPendingReason))
-            .FirstOrDefaultAsync();
+            .FirstOrDefaultAsync(ct);
 
+    /// <summary>
+    /// O documento vivo mais antigo com alocação no contrato de venda e a nota morta no SAP (<c>SapNoteCancelledAt</c>).
+    /// Nulo quando não há.
+    /// </summary>
+    public static Task<DeadNote?> FindLiveDeadContractNoteAsync(AppDbContext context, Guid contractKey,
+        CancellationToken ct = default) =>
+        context.SalesInvoices.AsNoTracking()
+            .Where(i => i.SapNoteCancelledAt != null
+                        && ShipmentLoadsRecalculateInvoicedService.LiveInvoiceStatuses.Contains(i.InvoiceStatus)
+                        && i.Items.Any(item => context.SalesContractsAllocations
+                            .Any(a => a.SalesContractKey == contractKey && a.SalesInvoiceItemKey == item.Key)))
+            .OrderBy(i => i.SapNoteCancelledAt)
+            .Select(i => new DeadNote(i.TaxDocumentNumber, i.InvoiceNumber, i.SapCancelPendingReason))
+            .FirstOrDefaultAsync(ct);
+
+    /// <summary>Documento vivo com a nota cancelada no SAP: números e a pendência gravada nele.</summary>
     public sealed record DeadNote(string? TaxDocumentNumber, string? InvoiceNumber, string? Reason);
 
     /// <summary>

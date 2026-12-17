@@ -113,7 +113,8 @@ public class ShipmentBillingCreateSalesInvoiceService(
         if (loadKey.HasValue && sapLink is null && commitMode == CommitMode.Auto && liveCheck is not null && isSapB1
             && await SapNoteCancellation.IsCoverageOnAsync(db.Context))
             await liveCheck.EnsureAsync(
-                await SapNoteCancellation.LiveLoadNoteKeysAsync(db.Context, loadKey.Value), recentOnly: false);
+                await SapNoteCancellation.LiveLoadNoteKeysAsync(db.Context, loadKey.Value), recentOnly: false,
+                SapNoteCancellation.BillingRefusal);
 
         // Com a emissão antecipada ativa, a carga é lida RASTREADA antes da guarda: a RowVersion lida aqui é a que a
         // gravação confere, e uma emissão concorrente gravada entre a guarda e a gravação derruba esta (Review Focus 4).

@@ -1,10 +1,14 @@
+using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Domain.Exceptions;
 
 namespace SiagroB1.Application.Interfaces;
 
 /// <summary>Resposta da consulta na hora: <paramref name="Available"/> = SAP e add-on responderam por todas as notas.</summary>
 /// <param name="CancelledNotes">Número (da NF, ou do documento) de cada nota achada cancelada no SAP.</param>
-public record LiveCheckResult(bool Available, IReadOnlyList<string> CancelledNotes);
+/// <param name="Held">Nota adotada cancelada no SAP com outra nota viva do mesmo esboço: o documento segue vivo, com a
+/// pendência gravada. É resposta (não conta em <paramref name="Available"/>); cada fluxo decide se recusa.</param>
+public record LiveCheckResult(bool Available, IReadOnlyList<string> CancelledNotes,
+    IReadOnlyList<SapNoteCancellation.DeadNote>? Held = null);
 
 /// <summary>
 /// Consulta na hora ao SAP e ao add-on fiscal (SEFAZ) antes das ações críticas (GAC-1226 §8): as notas continuam
@@ -22,10 +26,13 @@ public interface IFiscalDocumentLiveCheck
     Task<LiveCheckResult> CheckAsync(IReadOnlyCollection<Guid> invoiceKeys, bool recentOnly, CancellationToken ct = default);
 
     /// <summary>
-    /// Recusa com <see cref="DefaultException"/> quando alguma nota foi achada cancelada (o aviso da nota morta) e com
+    /// Recusa com <see cref="DefaultException"/> quando alguma nota foi achada cancelada (o aviso da nota morta); depois,
+    /// com o texto de <paramref name="heldRefusal"/> quando há documento segurado pela outra nota viva do esboço (sem ele,
+    /// o segurado não recusa: o "Cancelar" do próprio documento segue como antes); por fim, com
     /// <see cref="FiscalDocumentsUncheckedException"/> quando SAP ou add-on não responderam.
     /// </summary>
-    Task EnsureAsync(IReadOnlyCollection<Guid> invoiceKeys, bool recentOnly, CancellationToken ct = default);
+    Task EnsureAsync(IReadOnlyCollection<Guid> invoiceKeys, bool recentOnly,
+        Func<SapNoteCancellation.DeadNote, string>? heldRefusal = null, CancellationToken ct = default);
 }
 
 /// <summary>A consulta na hora ficou sem resposta do SAP ou do add-on fiscal.</summary>

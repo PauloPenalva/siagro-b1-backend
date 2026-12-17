@@ -162,7 +162,8 @@ public class SapSalesInvoiceCancelService(
     public async Task<NfeIssueOutcomeDto> CancelAsync(Guid key, string? justification, string userName)
     {
         // GAC-1226 §8: a nota é conferida no SAP e no add-on ANTES da trava do documento — a nota já cancelada no SAP tem
-        // o cancelamento aplicado pela sincronização, que toma essa mesma trava, e o usuário recebe o aviso dela.
+        // o cancelamento aplicado pela sincronização, que toma essa mesma trava, e o usuário recebe o aviso dela. A nota
+        // segurada pela outra nota viva do esboço não recusa aqui (sem heldRefusal): o "Cancelar" segue como antes.
         if (liveCheck is not null && await SapNoteCancellation.IsCoverageOnAsync(db.Context))
             await liveCheck.EnsureAsync([key], recentOnly: false);
 

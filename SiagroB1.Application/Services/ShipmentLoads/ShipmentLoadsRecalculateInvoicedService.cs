@@ -418,6 +418,8 @@ public class ShipmentLoadsRecalculateInvoicedService(
     /// de uma linha e recalcula antes de salvar leria, com o filtro no WHERE, o valor antigo do banco.
     /// Com a consulta rastreada, o EF devolve as instâncias já rastreadas com os valores atuais. É o
     /// que faz o ticket e a Descarregada entrarem no mesmo SaveChanges. São poucas notas por carga.
+    /// A conferência copia esta regra, sem rastreio, para saber ANTES de gravar se a linha conclui a carga:
+    /// <see cref="ShipmentLoadsDeliveryClosingCheckService.CompletedLoadAsync"/>. Mudou aqui, muda lá.
     /// </remarks>
     public static async Task<ClosureFacts> EvaluateClosureAsync(
         AppDbContext context,

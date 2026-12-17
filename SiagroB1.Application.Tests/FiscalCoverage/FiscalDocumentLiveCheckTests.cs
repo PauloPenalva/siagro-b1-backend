@@ -1,4 +1,8 @@
 using System.Data.Common;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.OData.Deltas;
+using Microsoft.AspNetCore.OData.Results;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
@@ -22,6 +26,7 @@ using SiagroB1.Infra;
 using SiagroB1.Infra.Companies;
 using SiagroB1.Infra.Context;
 using SiagroB1.Infra.Sap;
+using SiagroB1.Web.Controllers;
 
 namespace SiagroB1.Application.Tests.FiscalCoverage;
 
@@ -56,6 +61,7 @@ public class FiscalDocumentLiveCheckTests
     /// <summary>Trava do documento como a do SQL Server: não reentrante (quem a segura e pede de novo é recusado).</summary>
     private readonly FakeNfeNumberReservationService _emission = new() { NonReentrant = true };
     private Exception? _sapFailure;
+    private TimeSpan _deadline = SapFiscalDocumentLiveCheck.DefaultDeadline;
     private ServiceProvider _provider = null!;
 
     private DateTime Now => _clock.GetLocalNow().DateTime;
@@ -399,17 +405,384 @@ public class FiscalDocumentLiveCheckTests
         Assert.Empty(_fiscal.Asked);
     }
 
+    // ---------- revisão 1, Important 1: contrato com nota morta já conhecida ----------
+
+    /// <summary>
+    /// Documento vivo com alocação no contrato e a nota já marcada morta (pendência gravada antes): o encerramento é recusado
+    /// com o texto da recusa de faturamento, trocando só o fim. A trava do documento ocupada segura o documento vivo.
+    /// </summary>
+    [Fact]
+    public async Task Closing_the_contract_with_a_known_dead_note_is_refused()
+    {
+        var seed = await CoverageScenarioAsync();
+        var invoice = await IssuedAsync(seed, InvoiceEntry, Number, configure: i =>
+        {
+            i.SapNoteCancelledAt = Now.AddHours(-1);
+            i.SapCancelPending = true;
+            i.SapCancelPendingReason = "Título baixado.";
+        });
+        await SapInvoiceAsync(InvoiceEntry, "Y");
+        _emission.EmissionBusy = true;
+
+        var e = await Assert.ThrowsAnyAsync<Exception>(() => CloseContract(seed).ExecuteAsync(seed.Contract45.Key, "tester"));
+
+        Assert.Equal($"A NF 198300 foi cancelada no SAP, mas o documento {invoice.InvoiceNumber} ainda não pôde ser " +
+                     "cancelado: Título baixado. Resolva antes de encerrar o contrato.", e.Message);
+        Assert.Equal(ContractStatus.Approved,
+            (await seed.NewDb().Context.SalesContracts.AsNoTracking().SingleAsync(c => c.Key == seed.Contract45.Key)).Status);
+    }
+
+    /// <summary>Contrato inexistente ou não aprovado: recusa sem perguntar nada ao SAP.</summary>
+    [Fact]
+    public async Task Closing_a_contract_that_is_not_approved_asks_nothing()
+    {
+        var seed = await CoverageScenarioAsync();
+        await IssuedAsync(seed, InvoiceEntry, Number);
+        await SapInvoiceAsync(InvoiceEntry, "N");
+        var db = seed.NewDb();
+        (await db.Context.SalesContracts.SingleAsync(c => c.Key == seed.Contract45.Key)).Status = ContractStatus.Finished;
+        await db.SaveChangesAsync();
+
+        await Assert.ThrowsAsync<NotFoundException>(() => CloseContract(seed).ExecuteAsync(seed.Contract45.Key, "tester"));
+        await Assert.ThrowsAsync<NotFoundException>(() => CloseContract(seed).ExecuteAsync(Guid.NewGuid(), "tester"));
+
+        Assert.Empty(_sapReads);
+        Assert.Empty(_fiscal.Asked);
+    }
+
+    // ---------- revisão 1, Important 2: "não encontrada" é resposta; só falha é "sem resposta" ----------
+
+    /// <summary>Vínculo manual antigo que o TaxPlus não conhece (a API respondeu "não há o lote"): o faturamento segue.</summary>
+    [Fact]
+    public async Task Billing_with_an_old_manual_link_unknown_to_taxplus_goes_on()
+    {
+        var api = new FakeTaxPlusApiClient("93", TaxId, "9313999999", 999999, AccessKey, Number, FiscalCoverageSeed.Customer);
+        var s = await BillingScenarioAsync(extra: services => services.AddScoped<ISapFiscalDocumentSource>(sp =>
+            new TaxPlusApiFiscalDocumentSource(api, new TaxPlusBatchResolver(),
+                new TaxPlusInvoiceProbeBuilder(_sap, sp.GetRequiredService<AppDbContext>()),
+                NullLogger<TaxPlusApiFiscalDocumentSource>.Instance)));
+        var prior = await PriorNoteAsync(s);
+        await ChangeInvoiceAsync(s.DatabaseName, prior.Key, i => (i.SapDraftEntry, i.ChaveNFe) = (null, null));
+        await SapInvoiceAsync(InvoiceEntry, "N", customer: AdvanceBillingScenario.CardCode);
+
+        await s.Billing(s.NewDb(), liveCheck: LiveCheck()).ExecuteAsync(s.Invoice(10_000m), "tester");
+
+        Assert.True(api.DocumentQueries > 0);
+        Assert.Equal(20_000m, (await s.LoadAsync()).InvoicedQuantity);
+    }
+
+    [Fact]
+    public async Task Addon_not_found_is_an_answer_and_failure_is_not()
+    {
+        var s = await BillingScenarioAsync();
+        var prior = await PriorNoteAsync(s);
+        await SapInvoiceAsync(InvoiceEntry, "N");
+
+        _fiscal.Unknown.Add(InvoiceEntry);
+        Assert.True((await LiveCheck().CheckAsync([prior.Key], recentOnly: false)).Available);
+
+        _fiscal.Unknown.Clear();
+        _fiscal.Silent.Add(InvoiceEntry);
+        Assert.False((await LiveCheck().CheckAsync([prior.Key], recentOnly: false)).Available);
+    }
+
+    // ---------- revisão 1, Important 3: cancelada no SAP nunca sai "válida" ----------
+
+    /// <summary>
+    /// Pendência sem relação (gravada antes) + trava do documento ocupada + nota cancelada no SAP: o documento não foi
+    /// tratado; a consulta não diz "válida".
+    /// </summary>
+    [Fact]
+    public async Task Cancelled_in_sap_with_an_unrelated_pendency_and_busy_document_is_no_answer()
+    {
+        var seed = await CoverageScenarioAsync();
+        var invoice = await IssuedAsync(seed, InvoiceEntry, Number, configure: i =>
+        {
+            i.SapCancelPending = true;
+            i.SapCancelPendingReason = "O total da nota no SAP difere do documento.";
+        });
+        await SapInvoiceAsync(InvoiceEntry, "Y");
+        _emission.EmissionBusy = true;
+
+        var result = await LiveCheck().CheckAsync([invoice.Key], recentOnly: false);
+
+        Assert.False(result.Available);
+        Assert.Empty(result.CancelledNotes);
+        var stored = await InvoiceAsync(seed.DatabaseName, invoice.Key);
+        Assert.Equal(InvoiceStatus.Confirmed, stored.InvoiceStatus);
+        Assert.Null(stored.SapNoteCancelledAt);
+        var e = await Assert.ThrowsAnyAsync<DefaultException>(() => CloseContract(seed).ExecuteAsync(seed.Contract45.Key, "tester"));
+        Assert.Equal(Unavailable, e.Message);
+    }
+
+    /// <summary>
+    /// Nota adotada cancelada no SAP com outra nota viva do mesmo esboço: o documento fica vivo com a pendência. Faturar e
+    /// encerrar o contrato são recusados com o texto dela; o "Cancelar" do próprio documento segue como antes.
+    /// </summary>
+    [Fact]
+    public async Task Adopted_note_cancelled_with_a_live_sibling_refuses_billing_and_contract_with_the_pendency()
+    {
+        var s = await BillingScenarioAsync(extra: services => services.AddScoped(_ => new SapInvoiceDraftKeyLookup(_sap)));
+        var prior = await PriorNoteAsync(s);
+        await SapInvoiceAsync(InvoiceEntry, "Y", draftKey: DraftEntry);
+        await SapInvoiceAsync(InvoiceEntry + 1, "N", draftKey: DraftEntry);
+        var pendency = SapInvoicePendencies.AdoptedCancelledWithSiblingMessage(
+            SapInvoicePendencies.InvoiceLabel(InvoiceEntry, InvoiceEntry),
+            [SapInvoicePendencies.InvoiceLabel(InvoiceEntry + 1, InvoiceEntry + 1)]);
+
+        var billing = await Assert.ThrowsAnyAsync<DefaultException>(() =>
+            s.Billing(s.NewDb(), liveCheck: LiveCheck()).ExecuteAsync(s.Invoice(10_000m), "tester"));
+
+        Assert.Equal($"A NF 198300 foi cancelada no SAP, mas o documento DS000009 ainda não pôde ser cancelado: " +
+                     $"{pendency.TrimEnd('.')}. Resolva antes de emitir outra.", billing.Message);
+        var stored = await InvoiceAsync(s.DatabaseName, prior.Key);
+        Assert.Equal(InvoiceStatus.Confirmed, stored.InvoiceStatus);
+        Assert.Equal(pendency, stored.SapCancelPendingReason);
+        Assert.Null(stored.SapNoteCancelledAt);
+
+        var contract = await Assert.ThrowsAnyAsync<DefaultException>(() =>
+            ContractClose(s).ExecuteAsync(s.Contract.Key, "tester"));
+        Assert.Equal($"A NF 198300 foi cancelada no SAP, mas o documento DS000009 ainda não pôde ser cancelado: " +
+                     $"{pendency.TrimEnd('.')}. Resolva antes de encerrar o contrato.", contract.Message);
+
+        // O "Cancelar" do documento não é recusado pela consulta: segue para o cancelamento de sempre.
+        var cancel = await LiveCheck().CheckAsync([prior.Key], recentOnly: false);
+        Assert.True(cancel.Available);
+        Assert.Empty(cancel.CancelledNotes);
+        await LiveCheck().EnsureAsync([prior.Key], recentOnly: false);
+    }
+
+    // ---------- revisão 1, minor 4: prazo total da consulta ----------
+
+    [Fact]
+    public async Task Live_check_has_a_total_deadline_counted_as_no_answer_and_releases_the_sync_lock()
+    {
+        var s = await BillingScenarioAsync();
+        var prior = await PriorNoteAsync(s);
+        await SapInvoiceAsync(InvoiceEntry, "N");
+        _fiscal.Hang = true;
+        _deadline = TimeSpan.FromMilliseconds(300);
+        BuildProvider(() => s.NewDb().Context);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+
+        var result = await LiveCheck().CheckAsync([prior.Key], recentOnly: false);
+
+        Assert.False(result.Available);
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(10), $"demorou {watch.Elapsed}");
+        await using var lockAgain = await _lock.TryAcquireAsync(new FakeCompanyContext().Current!.Code);
+        Assert.NotNull(lockAgain);
+        Assert.Equal(TimeSpan.FromSeconds(30), SapFiscalDocumentLiveCheck.DefaultDeadline);
+    }
+
+    // ---------- revisão 1, minor 5: a regra "conclui a carga" bate com a do recálculo ----------
+
+    /// <summary>
+    /// A cópia da regra em <see cref="ShipmentLoadsDeliveryClosingCheckService.CompletedLoadAsync"/> contra
+    /// <see cref="ShipmentLoadsRecalculateInvoicedService.EvaluateClosureAsync"/> (pelo recálculo), nos mesmos dados.
+    /// </summary>
+    [Theory]
+    [InlineData("uma nota, uma linha")]
+    [InlineData("outra nota com linha aberta")]
+    [InlineData("outra nota já encerrada")]
+    [InlineData("outra nota pendente")]
+    [InlineData("outra nota cancelada com linha aberta")]
+    [InlineData("carga não faturada")]
+    [InlineData("linha já encerrada")]
+    [InlineData("devolução sem carga")]
+    public async Task Completed_load_rule_matches_the_recalculation(string dataSet)
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var first = await seed.InvoiceAsync(1_000m, seed.Contract45);
+        var total = 1_000m;
+        var lineKey = first.Items.Single().Key!.Value;
+        switch (dataSet)
+        {
+            case "outra nota com linha aberta":
+                await seed.InvoiceAsync(1_000m, seed.Contract45);
+                total = 2_000m;
+                break;
+            case "outra nota já encerrada":
+                await seed.InvoiceAsync(1_000m, seed.Contract45, configure: (_, item) =>
+                    (item.DeliveryStatus, item.DeliveredQuantity) = (SalesInvoiceDeliveryStatus.Closed, item.Quantity));
+                total = 2_000m;
+                break;
+            case "outra nota pendente":
+                await seed.InvoiceAsync(1_000m, seed.Contract45, configure: (i, _) => i.InvoiceStatus = InvoiceStatus.Pending);
+                total = 2_000m;
+                break;
+            case "outra nota cancelada com linha aberta":
+                await seed.InvoiceAsync(1_000m, seed.Contract45, configure: (i, _) => i.InvoiceStatus = InvoiceStatus.Cancelled);
+                break;
+            case "carga não faturada":
+                total = 50_000m;
+                break;
+            case "linha já encerrada":
+                await ChangeItemAsync(seed, lineKey, item =>
+                    (item.DeliveryStatus, item.DeliveredQuantity) = (SalesInvoiceDeliveryStatus.Closed, item.Quantity));
+                break;
+            case "devolução sem carga":
+                var back = await seed.ReturnAsync(first, 100m, (i, _) => i.ShipmentLoadKey = null);
+                lineKey = back.Items.Single().Key!.Value;
+                break;
+        }
+
+        await ChangeLoadAsync(seed, l => l.TotalQuantity = total);
+        var db = seed.NewDb();
+        await ShipmentLoadsRecalculateInvoicedService.RecalculateAsync(db.Context, seed.Load.Key, excludedInvoiceKeys: null);
+        await db.SaveChangesAsync();
+        var statusBefore = (await seed.NewDb().Context.ShipmentLoads.AsNoTracking().SingleAsync(l => l.Key == seed.Load.Key)).Status;
+
+        var copy = await new ShipmentLoadsDeliveryClosingCheckService(seed.NewDb().Context, _clock).CompletedLoadAsync(lineKey);
+
+        // A regra do recálculo: encerra a linha (sem gravar) e recalcula a carga no mesmo contexto.
+        var truth = seed.NewDb();
+        var line = await truth.Context.SalesInvoicesItems.SingleAsync(i => i.Key == lineKey);
+        (line.DeliveryStatus, line.DeliveredQuantity) = (SalesInvoiceDeliveryStatus.Closed, line.Quantity);
+        await ShipmentLoadsRecalculateInvoicedService.RecalculateAsync(truth.Context, seed.Load.Key, excludedInvoiceKeys: null);
+        var completes = statusBefore != ShipmentLoadStatus.Completed
+                        && (await truth.Context.ShipmentLoads.SingleAsync(l => l.Key == seed.Load.Key)).Status
+                        == ShipmentLoadStatus.Completed;
+
+        Assert.Equal(completes, copy == seed.Load.Key);
+        Assert.Equal(dataSet is "uma nota, uma linha" or "outra nota já encerrada" or "outra nota cancelada com linha aberta",
+            completes);
+    }
+
+    // ---------- revisão 1, minor 6: o controller da linha ----------
+
+    [Fact]
+    public async Task Patch_that_finds_the_note_cancelled_answers_bad_request_with_the_alert()
+    {
+        var seed = await CoverageScenarioAsync();
+        var invoice = await IssuedAsync(seed, InvoiceEntry, Number);
+        await InvoicedLoadAsync(seed, 1_000m);
+        await SapInvoiceAsync(InvoiceEntry, "Y");
+        var itemKey = invoice.Items.Single().Key!.Value;
+
+        var result = await Controller(seed.NewDb()).Patch(itemKey, ClosingPatch(1_000m));
+
+        Assert.Equal(Reopened, Assert.IsType<BadRequestODataResult>(result).Error.Message);
+        Assert.Equal(InvoiceStatus.Cancelled, (await InvoiceAsync(seed.DatabaseName, invoice.Key)).InvoiceStatus);
+        Assert.Equal(SalesInvoiceDeliveryStatus.Open, (await ItemAsync(seed, itemKey)).DeliveryStatus);
+    }
+
+    [Fact]
+    public async Task Put_that_finds_the_note_cancelled_answers_bad_request_with_the_alert()
+    {
+        var seed = await CoverageScenarioAsync();
+        var invoice = await IssuedAsync(seed, InvoiceEntry, Number);
+        await InvoicedLoadAsync(seed, 1_000m);
+        await SapInvoiceAsync(InvoiceEntry, "Y");
+        var itemKey = invoice.Items.Single().Key!.Value;
+        var entity = await ItemAsync(seed, itemKey);
+        (entity.DeliveryStatus, entity.DeliveredQuantity) = (SalesInvoiceDeliveryStatus.Closed, entity.Quantity);
+
+        var result = await Controller(seed.NewDb()).Put(itemKey, entity);
+
+        Assert.Equal(Reopened, Assert.IsType<BadRequestODataResult>(result).Error.Message);
+        Assert.Equal(SalesInvoiceDeliveryStatus.Open, (await ItemAsync(seed, itemKey)).DeliveryStatus);
+    }
+
+    [Fact]
+    public async Task Patch_with_sap_down_closes_and_then_writes_the_alert()
+    {
+        var seed = await CoverageScenarioAsync();
+        var invoice = await IssuedAsync(seed, InvoiceEntry, Number);
+        await InvoicedLoadAsync(seed, 1_000m);
+        await SapInvoiceAsync(InvoiceEntry, "N");
+        _sapFailure = new FakeDbException();
+        var itemKey = invoice.Items.Single().Key!.Value;
+
+        var result = await Controller(seed.NewDb()).Patch(itemKey, ClosingPatch(1_000m));
+
+        Assert.IsType<NoContentResult>(result);
+        var load = await seed.NewDb().Context.ShipmentLoads.AsNoTracking().SingleAsync(l => l.Key == seed.Load.Key);
+        Assert.Equal(ShipmentLoadStatus.Completed, load.Status);
+        Assert.Equal(UncheckedAlert, load.FiscalAlert);
+    }
+
+    [Fact]
+    public async Task Put_with_sap_down_closes_and_then_writes_the_alert()
+    {
+        var seed = await CoverageScenarioAsync();
+        var invoice = await IssuedAsync(seed, InvoiceEntry, Number);
+        await InvoicedLoadAsync(seed, 1_000m);
+        await SapInvoiceAsync(InvoiceEntry, "N");
+        _sapFailure = new FakeDbException();
+        var itemKey = invoice.Items.Single().Key!.Value;
+        var entity = await ItemAsync(seed, itemKey);
+        (entity.DeliveryStatus, entity.DeliveredQuantity) = (SalesInvoiceDeliveryStatus.Closed, entity.Quantity);
+
+        var result = await Controller(seed.NewDb()).Put(itemKey, entity);
+
+        Assert.IsType<NoContentResult>(result);
+        var load = await seed.NewDb().Context.ShipmentLoads.AsNoTracking().SingleAsync(l => l.Key == seed.Load.Key);
+        Assert.Equal(ShipmentLoadStatus.Completed, load.Status);
+        Assert.Equal(UncheckedAlert, load.FiscalAlert);
+    }
+
+    /// <summary>
+    /// Dois PATCHes no mesmo AppDbContext (o $batch do OData divide o escopo entre as requisições: conferido rodando o
+    /// pipeline do OData 9.4.1). O primeiro rastreia as notas da carga (o recálculo); no segundo, que conclui a carga, a
+    /// consulta grava em outro escopo a pendência do add-on na outra nota. O contexto compartilhado não pode seguir com a
+    /// nota velha.
+    /// </summary>
+    [Fact]
+    public async Task Two_patches_sharing_one_context_see_what_the_live_check_wrote()
+    {
+        var seed = await CoverageScenarioAsync();
+        var first = await IssuedAsync(seed, InvoiceEntry, Number);
+        var second = await IssuedAsync(seed, InvoiceEntry + 1, "198301");
+        await InvoicedLoadAsync(seed, 2_000m);
+        await SapInvoiceAsync(InvoiceEntry, "N");
+        await SapInvoiceAsync(InvoiceEntry + 1, "N");
+        _fiscal.Keys[InvoiceEntry + 1] = AccessKey.Replace("000198300", "000198301");
+        _fiscal.Cancelled.Add(InvoiceEntry + 1);
+        var shared = seed.NewDb();
+        var controller = Controller(shared);
+
+        Assert.IsType<NoContentResult>(await controller.Patch(first.Items.Single().Key!.Value, ClosingPatch(1_000m)));
+        Assert.Empty(_sapReads);
+        Assert.IsType<NoContentResult>(await controller.Patch(second.Items.Single().Key!.Value, ClosingPatch(1_000m)));
+
+        Assert.Single(_sapReads);
+        Assert.True((await InvoiceAsync(seed.DatabaseName, second.Key)).SapCancelPending);
+        var tracked = await shared.Context.SalesInvoices.SingleAsync(i => i.Key == second.Key);
+        Assert.True(tracked.SapCancelPending);
+        Assert.Equal(ShipmentLoadStatus.Completed,
+            (await seed.NewDb().Context.ShipmentLoads.AsNoTracking().SingleAsync(l => l.Key == seed.Load.Key)).Status);
+    }
+
+    // ---------- revisão 1, minor 7: falha ao gravar o aviso ----------
+
+    [Fact]
+    public async Task After_closing_logs_and_swallows_a_failure_to_save_the_alert()
+    {
+        var seed = await CoverageScenarioAsync();
+        var invoice = await IssuedAsync(seed, InvoiceEntry, Number);
+        await InvoicedLoadAsync(seed, 1_000m);
+        await CloseDeliveryAsync(seed, invoice.Items.Single().Key!.Value);
+        var logger = new TestLogger<ShipmentLoadsDeliveryClosingCheckService>();
+        var failing = TestDb.CreateUnitOfWork(seed.DatabaseName, new FailingSave()).Context;
+
+        await new ShipmentLoadsDeliveryClosingCheckService(failing, _clock, LiveCheck(), logger).AfterClosingAsync(seed.Load.Key);
+
+        Assert.Single(logger.Entries, e => e.Message.Contains(seed.Load.Key.ToString()));
+        Assert.Null((await seed.NewDb().Context.ShipmentLoads.AsNoTracking().SingleAsync(l => l.Key == seed.Load.Key)).FiscalAlert);
+    }
+
     // ---------- cenários ----------
 
     /// <summary>Carga com 30 t expedidas (sem emissão antecipada) e o provedor dos escopos da sincronização.</summary>
-    private async Task<AdvanceBillingScenario> BillingScenarioAsync(bool coverageEnabled = true, string erp = "SAPB1")
+    private async Task<AdvanceBillingScenario> BillingScenarioAsync(bool coverageEnabled = true, string erp = "SAPB1",
+        Action<IServiceCollection>? extra = null)
     {
         var s = await AdvanceBillingScenario.CreateAsync(advanceEnabled: false, coverageEnabled: coverageEnabled, erp: erp);
         await s.ShipAsync(30_000m);
         var db = s.NewDb();
         db.Context.Branchs.Add(new Branch { Code = "3", BranchName = "Filial 3", TaxId = TaxId });
         await db.SaveChangesAsync();
-        BuildProvider(() => s.NewDb().Context);
+        BuildProvider(() => s.NewDb().Context, extra);
         return s;
     }
 
@@ -444,9 +817,10 @@ public class FiscalDocumentLiveCheckTests
         services.AddSingleton<TimeProvider>(_clock);
         services.AddSingleton<NfeNumberReservationService>(_emission);
         services.AddScoped<SapInvoiceSyncService>(sp => new TestSync(this, sp.GetRequiredService<AppDbContext>(),
-            sp.GetRequiredService<IServiceScopeFactory>(), sp.GetService<SapSalesInvoiceCancelService>()));
+            sp.GetRequiredService<IServiceScopeFactory>(), sp.GetService<SapSalesInvoiceCancelService>(),
+            sp.GetService<ISapFiscalDocumentSource>(), sp.GetService<SapInvoiceDraftKeyLookup>()));
         services.AddScoped<IFiscalDocumentLiveCheck>(sp =>
-            new SapFiscalDocumentLiveCheck(sp.GetRequiredService<AppDbContext>(), sp));
+            new SapFiscalDocumentLiveCheck(sp.GetRequiredService<AppDbContext>(), sp) { Deadline = _deadline });
         extra?.Invoke(services);
         _provider = services.BuildServiceProvider();
     }
@@ -514,12 +888,12 @@ public class FiscalDocumentLiveCheckTests
             configure?.Invoke(i);
         });
 
-    private async Task SapInvoiceAsync(int docEntry, string canceled)
+    private async Task SapInvoiceAsync(int docEntry, string canceled, string? customer = null, int? draftKey = null)
     {
         _sap.SapInvoices.Add(new SapInvoice
         {
-            DocEntry = docEntry, DocNum = docEntry, CardCode = FiscalCoverageSeed.Customer, BPLId = 3,
-            Canceled = canceled, Serial = docEntry, SeriesStr = "1",
+            DocEntry = docEntry, DocNum = docEntry, CardCode = customer ?? FiscalCoverageSeed.Customer, BPLId = 3,
+            Canceled = canceled, Serial = docEntry, SeriesStr = "1", DraftKey = draftKey,
         });
         await _sap.SaveChangesAsync();
     }
@@ -545,6 +919,61 @@ public class FiscalDocumentLiveCheckTests
         await db.SaveChangesAsync();
         await ShipmentLoadsRecalculateInvoicedService.RecalculateAsync(db.Context, seed.Load.Key, excludedInvoiceKeys: null);
         await db.SaveChangesAsync();
+    }
+
+    private SalesContractsCloseService ContractClose(AdvanceBillingScenario s)
+    {
+        var db = s.NewDb();
+        return new SalesContractsCloseService(db.Context, new SalesContractsFixedVolumeService(db.Context),
+            TestNotificationOutbox.For(db.Context), TestConfiguration.Empty(),
+            NullLogger<SalesContractsCloseService>.Instance, LiveCheck());
+    }
+
+    /// <summary>O controller da linha como o container o monta: serviços e consulta sobre o MESMO contexto (um escopo).</summary>
+    private SalesInvoicesItemsController Controller(UnitOfWork db) =>
+        new(null!, new SalesInvoicesItemsGetService(db, NullLogger<SalesInvoicesItemsGetService>.Instance),
+            new SalesInvoicesItemsUpdateService(db,
+                new FakeItemService(new Dictionary<string, string> { [FiscalCoverageSeed.Product] = "SOJA EM GRAOS" }),
+                new ShipmentLoadsClosureHookService(db.Context, new ShipmentLoadsChangeLogService(db.Context)),
+                TaxTestServices.InactiveApply(db), TaxTestServices.InactiveFiscalComplement(db),
+                PurchaseDischargeTestServices.Sync(db), NullLogger<SalesInvoicesUpdateService>.Instance),
+            null!, new ShipmentLoadsDeliveryClosingCheckService(db.Context, _clock, LiveCheck()))
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
+        };
+
+    /// <summary>O PATCH da conferência: entrega encerrada com a quantidade entregue.</summary>
+    private static Delta<SalesInvoiceItem> ClosingPatch(decimal delivered)
+    {
+        var patch = new Delta<SalesInvoiceItem>();
+        patch.TrySetPropertyValue(nameof(SalesInvoiceItem.DeliveredQuantity), delivered);
+        patch.TrySetPropertyValue(nameof(SalesInvoiceItem.DeliveryStatus), SalesInvoiceDeliveryStatus.Closed);
+        return patch;
+    }
+
+    private static async Task<SalesInvoiceItem> ItemAsync(FiscalCoverageSeed seed, Guid itemKey) =>
+        await seed.NewDb().Context.SalesInvoicesItems.AsNoTracking().SingleAsync(i => i.Key == itemKey);
+
+    private static async Task ChangeItemAsync(FiscalCoverageSeed seed, Guid itemKey, Action<SalesInvoiceItem> change)
+    {
+        var db = seed.NewDb();
+        change(await db.Context.SalesInvoicesItems.SingleAsync(i => i.Key == itemKey));
+        await db.SaveChangesAsync();
+    }
+
+    private static async Task ChangeInvoiceAsync(string databaseName, Guid key, Action<SalesInvoice> change)
+    {
+        await using var c = new AppDbContext(TestDb.Options(databaseName));
+        change(await c.SalesInvoices.SingleAsync(i => i.Key == key));
+        await c.SaveChangesAsync();
+    }
+
+    /// <summary>Toda gravação falha (banco fora do ar no meio).</summary>
+    private sealed class FailingSave : SaveChangesInterceptor
+    {
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default) =>
+            throw new FakeDbException();
     }
 
     private static async Task ChangeLoadAsync(FiscalCoverageSeed seed, Action<ShipmentLoad> change)
@@ -599,9 +1028,10 @@ public class FiscalDocumentLiveCheckTests
 
     /// <summary>A sincronização com o SAP em memória, contando as leituras do OINV e simulando o banco fora do ar.</summary>
     private sealed class TestSync(FiscalDocumentLiveCheckTests t, AppDbContext context, IServiceScopeFactory scopes,
-        SapSalesInvoiceCancelService? siagroCancel)
-        : SapInvoiceSyncService(context, t._sap, t._fiscal, scopes, t._clock, NullLogger<SapInvoiceSyncService>.Instance,
-            new FakeCompanyContext(), t._lock, siagroCancel: siagroCancel)
+        SapSalesInvoiceCancelService? siagroCancel, ISapFiscalDocumentSource? fiscal, SapInvoiceDraftKeyLookup? draftKeyLookup)
+        : SapInvoiceSyncService(context, t._sap, fiscal ?? t._fiscal, scopes, t._clock,
+            NullLogger<SapInvoiceSyncService>.Instance, new FakeCompanyContext(), t._lock, draftKeyLookup: draftKeyLookup,
+            siagroCancel: siagroCancel)
     {
         protected override Task<List<SapInvoiceStatus>> ReadSapChunkAsync(int[] docEntries, CancellationToken ct)
         {
@@ -613,32 +1043,47 @@ public class FiscalDocumentLiveCheckTests
     }
 
     /// <summary>
-    /// Add-on de uma chamada por nota (como o TaxPlus): anota cada nota perguntada; a de <see cref="Silent"/> fica sem
-    /// resposta (a API falhou nela), as demais respondem autorizada.
+    /// Add-on de uma chamada por nota (como o TaxPlus): anota cada nota perguntada. A de <see cref="Silent"/> fica sem
+    /// resposta porque a API FALHOU nela (vai em <see cref="LastFailedDocEntries"/>); a de <see cref="Unknown"/> a API
+    /// respondeu "não encontrada" (fica fora do resultado, mas é resposta); as demais respondem autorizada, com a chave
+    /// de <see cref="Keys"/> (sem ela, chave nula) ou cancelada quando em <see cref="Cancelled"/>. <see cref="Hang"/>: a
+    /// API não responde até a consulta ser cancelada.
     /// </summary>
     private sealed class CountingFiscal : ISapFiscalDocumentSource
     {
+        private readonly List<int> _failed = [];
         public List<int> Asked { get; } = [];
         public HashSet<int> Silent { get; } = [];
+        public HashSet<int> Unknown { get; } = [];
+        public HashSet<int> Cancelled { get; } = [];
+        public Dictionary<int, string> Keys { get; } = [];
+        public bool Hang { get; set; }
         /// <summary>Falso = nenhum add-on configurado (a fonte nula do SAPB1).</summary>
         public bool Configured { get; set; } = true;
         public bool IsAvailable => Configured;
         public bool QueriesPerDocument => true;
+        public IReadOnlyCollection<int> LastFailedDocEntries => _failed;
 
-        public Task<IReadOnlyDictionary<int, SapFiscalDocumentInfo>> GetForInvoicesAsync(
+        public async Task<IReadOnlyDictionary<int, SapFiscalDocumentInfo>> GetForInvoicesAsync(
             IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default) =>
-            Task.FromResult<IReadOnlyDictionary<int, SapFiscalDocumentInfo>>(Answer(invoices));
+            await AnswerAsync(invoices, ct);
 
-        public Task<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>> GetAllForInvoicesAsync(
+        public async Task<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>> GetAllForInvoicesAsync(
             IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default) =>
-            Task.FromResult<IReadOnlyDictionary<int, IReadOnlyList<SapFiscalDocumentInfo>>>(Answer(invoices)
-                .ToDictionary(p => p.Key, p => (IReadOnlyList<SapFiscalDocumentInfo>)[p.Value]));
+            (await AnswerAsync(invoices, ct)).ToDictionary(p => p.Key, p => (IReadOnlyList<SapFiscalDocumentInfo>)[p.Value]);
 
-        private Dictionary<int, SapFiscalDocumentInfo> Answer(IReadOnlyCollection<SapInvoiceRef> invoices)
+        private async Task<Dictionary<int, SapFiscalDocumentInfo>> AnswerAsync(IReadOnlyCollection<SapInvoiceRef> invoices,
+            CancellationToken ct)
         {
+            _failed.Clear();
             Asked.AddRange(invoices.Select(r => r.DocEntry));
-            return invoices.Where(r => !Silent.Contains(r.DocEntry))
-                .ToDictionary(r => r.DocEntry, r => new SapFiscalDocumentInfo(r.DocEntry, null, true, false, null));
+            if (Hang)
+                await Task.Delay(Timeout.Infinite, ct);
+            _failed.AddRange(invoices.Select(r => r.DocEntry).Where(Silent.Contains));
+            return invoices.Where(r => !Silent.Contains(r.DocEntry) && !Unknown.Contains(r.DocEntry))
+                .ToDictionary(r => r.DocEntry, r => Cancelled.Contains(r.DocEntry)
+                    ? new SapFiscalDocumentInfo(r.DocEntry, Keys.GetValueOrDefault(r.DocEntry), false, true, null)
+                    : new SapFiscalDocumentInfo(r.DocEntry, Keys.GetValueOrDefault(r.DocEntry), true, false, null));
         }
     }
 
