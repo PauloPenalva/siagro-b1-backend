@@ -1,0 +1,84 @@
+using System.Globalization;
+using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
+using SiagroB1.Domain.Exceptions;
+
+namespace SiagroB1.Infra.FiscalCoverage;
+
+/// <summary>Situação da NF para fins de cobertura fiscal (GAC-1226).</summary>
+public enum CoverageDocumentState { None, Pending, Active, Dead }
+
+/// <summary>Regras puras da cobertura fiscal: sem acesso a banco, usadas pela sincronização, vínculos manuais e leituras.</summary>
+public static class FiscalCoverageRules
+{
+    public const decimal QuantityTolerance = 0.001m;
+    public const string CancelledReason = "NF cancelada";
+    public const string ConfirmationReversedReason = "Confirmação estornada";
+
+    private static readonly CultureInfo PtBr = CultureInfo.GetCultureInfo("pt-BR");
+
+    public static string MovedReason(string fromCode, string toCode) =>
+        $"Entrega movida do contrato {fromCode} para o {toCode}";
+
+    /// <summary>None = não gera vínculo. Reason só quando Dead.</summary>
+    public static (CoverageDocumentState State, string? Reason) StateOf(SalesInvoice invoice, DateTime startDate)
+    {
+        if (invoice.TaxDocumentKind == TaxDocumentKind.Other
+            || invoice.WithoutTaxDocument
+            || (invoice.InvoiceDate ?? DateTime.MinValue).Date < startDate)
+            return (CoverageDocumentState.None, null);
+
+        if (invoice.InvoiceStatus == InvoiceStatus.Cancelled
+            || invoice.NfeStatus == NfeStatus.Cancelled
+            || invoice.SapNoteCancelledAt != null)
+            return (CoverageDocumentState.Dead, CancelledReason);
+
+        if (invoice.InvoiceStatus is null or InvoiceStatus.Pending)
+            return (CoverageDocumentState.Dead, ConfirmationReversedReason);
+
+        var returnByThirdParty = invoice.InvoiceType == SalesInvoiceType.Return
+            && invoice.TaxDocumentIssuedByThirdParty
+            && !string.IsNullOrWhiteSpace(invoice.TaxDocumentNumber);
+
+        if (invoice.NfeStatus == NfeStatus.Authorized || invoice.FiscalKeyVerifiedAt != null || returnByThirdParty)
+            return (CoverageDocumentState.Active, null);
+
+        return (CoverageDocumentState.Pending, null);
+    }
+
+    /// <summary>Reparte kg (3 casas) e R$ (2 casas) pelos pesos; o resto do arredondamento vai para a maior parte (a última em empate).</summary>
+    public static IReadOnlyList<(TKey Key, decimal Quantity, decimal Amount)> Split<TKey>(
+        decimal quantity, decimal amount, IReadOnlyList<(TKey Key, decimal Weight)> weights)
+    {
+        if (weights.Count == 0)
+            throw new ArgumentException("É preciso ao menos uma parte.", nameof(weights));
+        var total = weights.Sum(w => w.Weight);
+        if (total == 0)
+            throw new ArgumentException("A soma dos pesos não pode ser zero.", nameof(weights));
+
+        var qty = new decimal[weights.Count];
+        var amt = new decimal[weights.Count];
+        var largest = 0;
+        for (var i = 0; i < weights.Count; i++)
+        {
+            qty[i] = Math.Round(quantity * weights[i].Weight / total, 3, MidpointRounding.ToEven);
+            amt[i] = Math.Round(amount * weights[i].Weight / total, 2, MidpointRounding.ToEven);
+            if (weights[i].Weight >= weights[largest].Weight) largest = i;
+        }
+        qty[largest] += Math.Round(quantity, 3, MidpointRounding.ToEven) - qty.Sum();
+        amt[largest] += Math.Round(amount, 2, MidpointRounding.ToEven) - amt.Sum();
+
+        return weights.Select((w, i) => (w.Key, qty[i], amt[i])).ToList();
+    }
+
+    /// <summary>Exige os dois saldos: kg acima de 0,001 ou qualquer centavo a mais recusa. Devolução (negativa) compara em módulo.</summary>
+    public static void EnsureWithinLine(decimal lineKg, decimal lineAmount, decimal linkedKg, decimal linkedAmount,
+        decimal newKg, decimal newAmount)
+    {
+        var availableKg = Math.Abs(lineKg) - Math.Abs(linkedKg);
+        var availableAmount = Math.Abs(lineAmount) - Math.Abs(linkedAmount);
+        if (Math.Abs(newKg) - availableKg > QuantityTolerance || Math.Abs(newAmount) > availableAmount)
+            throw new DefaultException(
+                $"O vínculo passa do saldo da NF. Disponível: {availableKg.ToString("N3", PtBr)} kg e R$ {availableAmount.ToString("N2", PtBr)}.");
+    }
+}
