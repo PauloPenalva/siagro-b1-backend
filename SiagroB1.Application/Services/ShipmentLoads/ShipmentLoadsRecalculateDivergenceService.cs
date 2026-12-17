@@ -46,9 +46,7 @@ public static class ShipmentLoadsRecalculateDivergenceService
         if (divergences.Count == 0)
             return decimal.Zero;
 
-        // InvoiceStatus é anulável na entidade: a lista precisa ser do MESMO tipo, senão o
-        // Contains não traduz para SQL.
-        var liveStatuses = new InvoiceStatus?[] { InvoiceStatus.Pending, InvoiceStatus.Confirmed, InvoiceStatus.Returned };
+        var liveStatuses = ShipmentLoadsRecalculateInvoicedService.LiveInvoiceStatuses;
         var divergenceInvoiceKeys = divergences.Select(d => d.SalesInvoiceKey).Distinct().ToList();
 
         var liveInvoices = context.SalesInvoices

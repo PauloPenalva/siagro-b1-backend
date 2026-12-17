@@ -103,17 +103,18 @@ public class ShipmentBillingCreateSalesInvoiceService(
         var quantity = decimal.Round(
             salesInvoice.Items.Sum(i => i.Quantity), 3, MidpointRounding.ToEven);
 
-        // A carga RASTREADA antes da guarda: a RowVersion lida aqui é a que a gravação confere. Lida depois, uma emissão
-        // concorrente gravada entre a guarda e esta leitura passaria despercebida (Review Focus 4).
+        // Com a emissão antecipada ativa, a carga é lida RASTREADA antes da guarda: a RowVersion lida aqui é a que a
+        // gravação confere, e uma emissão concorrente gravada entre a guarda e a gravação derruba esta (Review Focus 4).
+        // Desligada (ou STANDALONE), a carga é lida onde e como era antes: pelo recálculo, depois do documento.
         ShipmentLoad? load = null;
         var advance = false;
-        // Com a emissão antecipada desligada (ou STANDALONE) o caminho grava exatamente o que gravava antes dela.
         var advanceActive = false;
 
         if (loadKey.HasValue)
         {
-            load = await db.Context.ShipmentLoads.FirstOrDefaultAsync(x => x.Key == loadKey.Value);
             advanceActive = await ShipmentLoadAdvanceBilling.IsEnabledAsync(db.Context, configuration);
+            if (advanceActive)
+                load = await db.Context.ShipmentLoads.FirstOrDefaultAsync(x => x.Key == loadKey.Value);
 
             // Saldo FÍSICO da carga, decidido sobre o recalculado. Antes de qualquer escrita:
             // uma tentativa recusada não pode deixar efeito no banco. A emissão antecipada (GAC-1226 §7.1) é só do
@@ -138,7 +139,7 @@ public class ShipmentBillingCreateSalesInvoiceService(
         if (advance)
         {
             // Sem romaneio não há pesagem: o peso do documento é o faturado, na unidade da linha, e o veículo é o
-            // planejado na carga.
+            // planejado na carga. A unidade da linha é a da carga (KG no SAPB1).
             salesInvoice.GrossWeight = quantity;
             salesInvoice.NetWeight = quantity;
             salesInvoice.TruckCode = load!.TruckCode;
@@ -162,7 +163,7 @@ public class ShipmentBillingCreateSalesInvoiceService(
             // A linha da carga é a PRIMEIRA gravação da transação, sozinha: o UPDATE confere a RowVersion lida antes da
             // guarda e derruba a segunda de duas emissões simultâneas antes de documento, alocação, saldo e esboço no
             // SAP. No SQL Server ele também prende a linha até o commit: a outra emissão espera e cai aqui.
-            if (load is not null && advanceActive)
+            if (load is not null)
             {
                 load.UpdatedAt = DateTime.Now;
                 await db.SaveChangesAsync();
@@ -206,6 +207,8 @@ public class ShipmentBillingCreateSalesInvoiceService(
                 // vivas, e leria o estado anterior se a nota ainda não estivesse gravada.
                 await loadRecalc.RecalculateAsync(loadKey.Value);
 
+                load ??= await db.Context.ShipmentLoads.FirstAsync(x => x.Key == loadKey.Value);
+
                 // Cliente e local de entrega no movimento: é o que faz a narrativa do frete
                 // registrar PARA ONDE a carga foi em cada faturamento. Numa carga recusada e
                 // refaturada, são estas duas linhas — a de antes e a de depois da recusa — que
@@ -214,7 +217,7 @@ public class ShipmentBillingCreateSalesInvoiceService(
                     loadKey.Value,
                     ShipmentLoadMovementType.Billed,
                     -quantity,
-                    load!.AvailableQuantity,
+                    load.AvailableQuantity,
                     $"Documento de saída {salesInvoice.InvoiceNumber} emitido: {quantity:N3}.",
                     username,
                     salesInvoice.Key,
@@ -241,7 +244,7 @@ public class ShipmentBillingCreateSalesInvoiceService(
             logger.LogError(e, e.Message);
 
             // Outra emissão (ou outra mudança) gravou a carga entre a guarda e esta gravação: nada daqui ficou.
-            if (IsConcurrencyConflict(e) && load is not null)
+            if (advanceActive && IsConcurrencyConflict(e) && load is not null)
                 throw new ApplicationException(
                     $"A carga {load.Code} foi alterada por outra operação enquanto o documento era emitido. " +
                     "Nada foi gravado: confira a carga e fature de novo.", e);

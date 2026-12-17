@@ -95,9 +95,13 @@ public class ShipmentLoadsBillingGuardService(AppDbContext context, IConfigurati
         // Recusa por STATUS, não pela comparação de saldo abaixo. A carga planejada tem volume
         // zero e cairia lá de qualquer jeito, mas com a mensagem errada ("quantidade maior que
         // o saldo... Total da carga: 0,000"), que manda o usuário procurar um problema de
-        // quantidade quando o que falta é vincular romaneio. A Faturada antecipada com a emissão
-        // antecipada desligada depois cai aqui também: o que falta é o romaneio.
-        if (load.Status is ShipmentLoadStatus.Planned or ShipmentLoadStatus.AdvanceInvoiced)
+        // quantidade quando o que falta é vincular romaneio. A Faturada antecipada fora do ramo acima
+        // (emissão antecipada desligada depois, ou vínculo de NF do SAP) também espera o romaneio.
+        if (load.Status == ShipmentLoadStatus.AdvanceInvoiced)
+            throw new ApplicationException(
+                $"A carga {load.Code} já tem NF antecipada e ainda não foi expedida. Vincule os romaneios antes de faturar.");
+
+        if (load.Status == ShipmentLoadStatus.Planned)
             throw new ApplicationException(
                 $"A carga {load.Code} ainda está apenas planejada. Vincule os romaneios de " +
                 "embarque antes de faturá-la.");

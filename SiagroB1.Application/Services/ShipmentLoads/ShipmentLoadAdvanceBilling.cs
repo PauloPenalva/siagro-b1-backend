@@ -61,16 +61,8 @@ public static class ShipmentLoadAdvanceBilling
     public static async Task<decimal> RemainingForReleaseAsync(AppDbContext context, Guid loadKey, Guid releaseKey)
     {
         var planned = await PlannedForReleaseAsync(context, loadKey, releaseKey) ?? decimal.Zero;
-
-        var liveKeys = await ShipmentLoadsRecalculateInvoicedService.LiveNormalInvoices(context, loadKey)
-            .Select(i => (Guid?)i.Key)
-            .ToListAsync();
-
-        var billed = liveKeys.Count == 0
-            ? decimal.Zero
-            : await context.SalesInvoicesItems
-                .Where(item => liveKeys.Contains(item.SalesInvoiceKey) && item.SalesShipmentReleaseKey == releaseKey)
-                .SumAsync(item => (decimal?)item.Quantity) ?? decimal.Zero;
+        var billed = await NetBilledForReleaseAsync(
+            context, ShipmentLoadsRecalculateInvoicedService.LiveNormalInvoices(context, loadKey), releaseKey);
 
         // Nunca negativo: planejado abaixo do faturado (dado antigo, ou gravado por fora das telas) é "nada a faturar".
         return Math.Max(decimal.Zero, decimal.Round(planned - billed, 3, MidpointRounding.ToEven));
@@ -122,19 +114,50 @@ public static class ShipmentLoadAdvanceBilling
     }
 
     /// <summary>Faturado pelas NFs ANTECIPADAS vivas da carga naquela liberação.</summary>
-    public static async Task<decimal> BilledInAdvanceAsync(AppDbContext context, Guid loadKey, Guid releaseKey)
+    public static Task<decimal> BilledInAdvanceAsync(AppDbContext context, Guid loadKey, Guid releaseKey) =>
+        NetBilledForReleaseAsync(
+            context,
+            ShipmentLoadsRecalculateInvoicedService.LiveNormalInvoices(context, loadKey).Where(i => i.IsAdvanceBilling),
+            releaseKey);
+
+    /// <summary>
+    /// Faturado pelas notas na liberação, LÍQUIDO das devoluções CONFIRMADAS de cada nota (mesmo critério do faturado da
+    /// carga): a NF antecipada devolvida inteira não prende o planejado. A devolução aponta a nota, não a liberação: o
+    /// devolvido de cada nota é repartido entre as liberações dela na proporção das linhas.
+    /// </summary>
+    private static async Task<decimal> NetBilledForReleaseAsync(
+        AppDbContext context, IQueryable<SalesInvoice> notes, Guid releaseKey)
     {
-        var keys = await ShipmentLoadsRecalculateInvoicedService.LiveNormalInvoices(context, loadKey)
-            .Where(i => i.IsAdvanceBilling)
-            .Select(i => (Guid?)i.Key)
+        var lines = await notes
+            .SelectMany(i => i.Items, (i, item) => new { NoteKey = i.Key, item.SalesShipmentReleaseKey, item.Quantity })
             .ToListAsync();
 
-        if (keys.Count == 0)
+        if (lines.Count == 0)
             return decimal.Zero;
 
-        return await context.SalesInvoicesItems
-            .Where(item => keys.Contains(item.SalesInvoiceKey) && item.SalesShipmentReleaseKey == releaseKey)
-            .SumAsync(item => (decimal?)item.Quantity) ?? decimal.Zero;
+        var noteKeys = lines.Select(l => (Guid?)l.NoteKey).Distinct().ToList();
+        var returned = (await context.SalesInvoices
+                .Where(i => i.InvoiceType == SalesInvoiceType.Return
+                            && i.InvoiceStatus == InvoiceStatus.Confirmed
+                            && noteKeys.Contains(i.SalesInvoiceOriginKey))
+                .SelectMany(i => i.Items, (i, item) => new { Origin = i.SalesInvoiceOriginKey!.Value, item.Quantity })
+                .ToListAsync())
+            .GroupBy(r => r.Origin)
+            .ToDictionary(g => g.Key, g => g.Sum(r => r.Quantity));
+
+        var net = decimal.Zero;
+        foreach (var note in lines.GroupBy(l => l.NoteKey))
+        {
+            var total = note.Sum(l => l.Quantity);
+            var inRelease = note.Where(l => l.SalesShipmentReleaseKey == releaseKey).Sum(l => l.Quantity);
+            if (total <= decimal.Zero || inRelease <= decimal.Zero)
+                continue;
+
+            var back = Math.Min(total, returned.GetValueOrDefault(note.Key)) * inRelease / total;
+            net += inRelease - back;
+        }
+
+        return decimal.Round(net, 3, MidpointRounding.ToEven);
     }
 
     /// <summary>
@@ -158,25 +181,6 @@ public static class ShipmentLoadAdvanceBilling
 
         foreach (var row in planned)
             await EnsureCanRemovePlannedAsync(context, row.ShipmentLoadKey, row.SalesShipmentReleaseKey, row.ContractCode);
-    }
-
-    /// <summary>
-    /// Nova quantidade planejada da liberação (nula = sem quantidade): nunca abaixo do já faturado antecipadamente. Hoje
-    /// nenhuma tela altera a quantidade de uma linha planejada (só inclui e retira); a regra fica aqui para quem vier.
-    /// </summary>
-    public static async Task EnsurePlannedQuantityAsync(
-        AppDbContext context, Guid loadKey, Guid releaseKey, string? contractCode, decimal? quantity)
-    {
-        var billed = await BilledInAdvanceAsync(context, loadKey, releaseKey);
-
-        if (billed > Tolerance && (quantity ?? decimal.Zero) < billed - Tolerance)
-        {
-            var unit = await context.ShipmentLoads.AsNoTracking()
-                .Where(l => l.Key == loadKey).Select(l => l.UnitOfMeasureCode).FirstOrDefaultAsync();
-            throw new ApplicationException(
-                $"A quantidade planejada do contrato {contractCode} não pode ficar abaixo do já faturado " +
-                $"antecipadamente ({billed.ToString("N3", PtBr)} {unit}).");
-        }
     }
 
     private static readonly System.Globalization.CultureInfo PtBr = new("pt-BR");
