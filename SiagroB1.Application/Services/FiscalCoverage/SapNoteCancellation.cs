@@ -1,0 +1,103 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using SiagroB1.Application.Services.SalesInvoices;
+using SiagroB1.Application.Services.ShipmentLoads;
+using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
+using SiagroB1.Infra;
+using SiagroB1.Infra.Context;
+
+namespace SiagroB1.Application.Services.FiscalCoverage;
+
+/// <summary>
+/// Nota cancelada no SAP com a cobertura fiscal ligada (GAC-1226 §5.3 e §8): os textos do aviso da carga e da recusa de
+/// faturamento, a carga que recebe o aviso e a pergunta "a cobertura está ligada". Com a cobertura desligada ou em
+/// STANDALONE nada daqui age: sem <c>SapNoteCancelledAt</c>, sem aviso, sem recusa.
+/// </summary>
+public static class SapNoteCancellation
+{
+    private const int SettingsKey = 1;
+    private const int AlertMaxLength = 500;
+
+    /// <summary>NF como o usuário a vê: o número da nota; sem ele, o do documento.</summary>
+    public static string NoteNumber(SalesInvoice invoice) => NoteNumber(invoice.TaxDocumentNumber, invoice.InvoiceNumber);
+
+    public static string NoteNumber(string? taxDocumentNumber, string? invoiceNumber) =>
+        (string.IsNullOrWhiteSpace(taxDocumentNumber) ? invoiceNumber : taxDocumentNumber)?.Trim() ?? string.Empty;
+
+    /// <summary>Aviso da carga quando o documento foi cancelado junto com a nota.</summary>
+    public static string ReopenedAlert(string noteNumber) =>
+        Cut($"A NF {noteNumber} foi cancelada no SAP. Os vínculos foram estornados e a carga foi reaberta.");
+
+    /// <summary>Aviso da carga quando o Siagro recusou cancelar o documento (a pendência de hoje).</summary>
+    public static string PendingAlert(string noteNumber, string? invoiceNumber, string reason) =>
+        Cut($"A NF {noteNumber} foi cancelada no SAP. Os vínculos foram estornados, mas o documento {invoiceNumber} ainda não " +
+            $"pôde ser cancelado: {Sentence(reason)}.");
+
+    /// <summary>Recusa de faturamento da carga enquanto o documento da nota morta estiver vivo.</summary>
+    public static string BillingRefusal(string noteNumber, string? invoiceNumber, string? reason) =>
+        $"A NF {noteNumber} foi cancelada no SAP, mas o documento {invoiceNumber} ainda não pôde ser cancelado: " +
+        $"{Sentence(reason)}. Resolva antes de emitir outra.";
+
+    /// <summary>Cobertura ligada (com início) na configuração SAP. Só para quem já está no modo SAPB1 (a sincronização).</summary>
+    public static async Task<bool> IsCoverageOnAsync(AppDbContext context, CancellationToken ct = default) =>
+        await context.SapIntegrationSettings.AsNoTracking()
+            .Where(s => s.Key == SettingsKey)
+            .Select(s => s.FiscalCoverageEnabled && s.FiscalCoverageStartDate != null)
+            .FirstOrDefaultAsync(ct);
+
+    /// <summary>Cobertura ligada: SAPB1 e a chave na configuração. STANDALONE não consulta nada.</summary>
+    public static async Task<bool> IsCoverageOnAsync(AppDbContext context, IConfiguration? configuration,
+        CancellationToken ct = default) =>
+        ErpMode.IsSapB1(configuration) && await IsCoverageOnAsync(context, ct);
+
+    /// <summary>
+    /// Grava o aviso na carga do documento (a própria; na devolução sem carga, a da origem), no contexto de quem chama:
+    /// entra no mesmo SaveChanges do cancelamento ou da pendência. A carga já rastreada (o gancho de saldo do
+    /// cancelamento a carregou) é a mesma instância, com a RowVersion que ele leu.
+    /// </summary>
+    public static async Task WriteAlertAsync(AppDbContext context, SalesInvoice invoice, string alert, DateTime now)
+    {
+        if (await SalesInvoiceOriginResolver.ResolveShipmentLoadKeyAsync(context, invoice) is not { } loadKey)
+            return;
+
+        var load = await context.ShipmentLoads.FirstOrDefaultAsync(l => l.Key == loadKey);
+        if (load is null)
+            return;
+
+        load.FiscalAlert = alert;
+        load.FiscalAlertAt = now;
+    }
+
+    /// <summary>
+    /// O documento vivo mais antigo da carga com a nota morta no SAP (<c>SapNoteCancelledAt</c>): a nota da carga ou a
+    /// devolução de uma nota dela. Nulo quando não há.
+    /// </summary>
+    public static Task<DeadNote?> FindLiveDeadNoteAsync(AppDbContext context, Guid loadKey) =>
+        context.SalesInvoices.AsNoTracking()
+            .Where(i => i.SapNoteCancelledAt != null
+                        && ShipmentLoadsRecalculateInvoicedService.LiveInvoiceStatuses.Contains(i.InvoiceStatus)
+                        && (i.ShipmentLoadKey == loadKey
+                            || (i.InvoiceType == SalesInvoiceType.Return && i.ShipmentLoadKey == null
+                                && context.SalesInvoices.Any(o => o.Key == i.SalesInvoiceOriginKey && o.ShipmentLoadKey == loadKey))))
+            .OrderBy(i => i.SapNoteCancelledAt)
+            .Select(i => new DeadNote(i.TaxDocumentNumber, i.InvoiceNumber, i.SapCancelPendingReason))
+            .FirstOrDefaultAsync();
+
+    public sealed record DeadNote(string? TaxDocumentNumber, string? InvoiceNumber, string? Reason);
+
+    /// <summary>Motivo sem o ponto final: a frase de fora já põe o dela.</summary>
+    private static string Sentence(string? reason) => (reason ?? string.Empty).Trim().TrimEnd('.');
+
+    /// <summary>A coluna tem 500 caracteres: corta sem partir um par substituto e marca o corte.</summary>
+    internal static string Cut(string text)
+    {
+        if (text.Length <= AlertMaxLength)
+            return text;
+
+        var end = AlertMaxLength - 1;
+        if (char.IsHighSurrogate(text[end - 1]))
+            end--;
+        return text[..end] + "…";
+    }
+}

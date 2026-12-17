@@ -692,6 +692,12 @@ public static class ODataConfigurations
             fiscalCoverageSummary.Returns<FiscalCoverageSummaryDto>();
         }
         modelBuilder.Function("FiscalCoverageOptions").Returns<FiscalCoverageOptionsDto>();
+
+        // Aviso antes de confirmar o cancelamento da NF (§8, RG10): leitura de quem lê o documento; vazio fora da cobertura.
+        modelBuilder.ComplexType<NfeCancellationWarningDto>();
+        var salesInvoicesGetCancellationWarning = modelBuilder.Function("SalesInvoicesGetCancellationWarning");
+        salesInvoicesGetCancellationWarning.Parameter<Guid>("Key");
+        salesInvoicesGetCancellationWarning.Returns<NfeCancellationWarningDto>();
         modelBuilder.ComplexType<FiscalCoverageLineBalanceDto>();
 
         // Estornar e vincular à mão (§5.4): FISCAL_COVERAGE_MANAGE ou ADMIN, conferido no controller. Motivo pode vir nulo
@@ -1781,6 +1787,11 @@ public static class ODataConfigurations
         var shipmentLoadsReopen = modelBuilder.Action("ShipmentLoadsReopen");
         shipmentLoadsReopen.Parameter<Guid>("Key");
         shipmentLoadsReopen.Returns<IActionResult>();
+
+        // Dispensar o aviso fiscal da carga (GAC-1226 §8), com log.
+        var shipmentLoadsDismissFiscalAlert = modelBuilder.Action("ShipmentLoadsDismissFiscalAlert");
+        shipmentLoadsDismissFiscalAlert.Parameter<Guid>("Key");
+        shipmentLoadsDismissFiscalAlert.Returns<IActionResult>();
 
         var shipmentLoadsDelete = modelBuilder.Action("ShipmentLoadsDelete");
         shipmentLoadsDelete.Parameter<Guid>("Key");

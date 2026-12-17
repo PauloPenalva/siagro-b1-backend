@@ -702,7 +702,7 @@ public class SapInvoiceSyncService(
 
         if (row.Canceled == "Y" || info?.Cancelled == true)
         {
-            await FollowSapCancellationAsync(item, ct);
+            await FollowSapCancellationAsync(item, sapNoteCancelled: row.Canceled == "Y", ct);
             return;
         }
 
@@ -710,20 +710,29 @@ public class SapInvoiceSyncService(
             await BackfillAccessKeyAsync(item, info.AccessKey.Trim(), ct);
     }
 
-    private async Task FollowSapCancellationAsync(LinkedInvoice item, CancellationToken ct)
+    /// <param name="sapNoteCancelled">A nota está cancelada no SAP (<c>OINV.CANCELED = 'Y'</c>), não só a NF-e no add-on:
+    /// com a cobertura fiscal ligada, o cancelamento avisa a carga e a recusa grava <c>SapNoteCancelledAt</c> (GAC-1226 §8).</param>
+    private async Task FollowSapCancellationAsync(LinkedInvoice item, bool sapNoteCancelled, CancellationToken ct)
     {
         try
         {
             // O cancelamento limpa a pendência por conta própria; a exclusão leva o documento junto.
-            await RunInCompanyScopeAsync(sp => item.Status == InvoiceStatus.Confirmed
-                ? sp.GetRequiredService<SalesInvoicesCancelService>().ExecuteAsync(item.Key, SyncUser)
-                : sp.GetRequiredService<SalesInvoicesDeleteService>().ExecuteAsync(item.Key, SyncUser));
+            await RunInCompanyScopeAsync(sp =>
+            {
+                if (item.Status != InvoiceStatus.Confirmed)
+                    return sp.GetRequiredService<SalesInvoicesDeleteService>().ExecuteAsync(item.Key, SyncUser);
+
+                var cancel = sp.GetRequiredService<SalesInvoicesCancelService>();
+                return sapNoteCancelled
+                    ? cancel.CancelForSapCancelledNoteAsync(item.Key, SyncUser)
+                    : cancel.ExecuteAsync(item.Key, SyncUser);
+            });
         }
         catch (Exception e) when (e is DefaultException or BusinessException or ApplicationException)
         {
             // Recusa de regra de negócio (título baixado, devolução...): o documento fica intacto e a
             // tentativa se repete na próxima rodada. O contexto do cancelamento está sujo: escopo novo.
-            await MarkCancelPendingAsync(item.Key, e.Message, ct);
+            await MarkCancelPendingAsync(item.Key, e.Message, ct, sapNoteCancelled);
         }
     }
 
@@ -792,10 +801,15 @@ public class SapInvoiceSyncService(
         await work(scope.ServiceProvider);
     }
 
-    private Task MarkCancelPendingAsync(Guid key, string reason, CancellationToken ct) =>
-        RunInCompanyScopeAsync(sp => MarkCancelPendingAsync(sp.GetRequiredService<AppDbContext>(), key, reason, ct));
+    /// <param name="sapNoteCancelled">Só os três caminhos da nota cancelada no SAP (GAC-1226 §5.3): com a cobertura fiscal
+    /// ligada, a primeira recusa grava <c>SapNoteCancelledAt</c> (o interceptor estorna os vínculos) e o aviso na carga, no
+    /// mesmo SaveChanges da pendência. As rodadas seguintes não reescrevem o aviso (o usuário pode tê-lo dispensado).</param>
+    private Task MarkCancelPendingAsync(Guid key, string reason, CancellationToken ct, bool sapNoteCancelled = false) =>
+        RunInCompanyScopeAsync(sp =>
+            MarkCancelPendingAsync(sp.GetRequiredService<AppDbContext>(), key, reason, ct, sapNoteCancelled));
 
-    private async Task MarkCancelPendingAsync(AppDbContext db, Guid key, string reason, CancellationToken ct)
+    private async Task MarkCancelPendingAsync(AppDbContext db, Guid key, string reason, CancellationToken ct,
+        bool sapNoteCancelled = false)
     {
         var invoice = await db.SalesInvoices.FirstOrDefaultAsync(x => x.Key == key, ct);
 
@@ -803,25 +817,40 @@ public class SapInvoiceSyncService(
         if (invoice is null || invoice.InvoiceStatus is not (InvoiceStatus.Pending or InvoiceStatus.Confirmed))
             return;
 
+        var changed = false;
+
         // Prioridade num lugar só (SapInvoicePendencies): a pendência mais importante fica, e a rodada não alterna textos.
         if (!SapInvoicePendencies.CanReplace(invoice.SapCancelPending, invoice.SapCancelPendingReason, reason))
         {
             logger.LogInformation("Pendência SAP do documento {Key} mantida (\"{Current}\" vence \"{Reason}\").", key,
                 invoice.SapCancelPendingReason, reason);
-            return;
+        }
+        else
+        {
+            // Nunca troca uma pendência por outra em silêncio (ex.: a do total divergente da nota adotada).
+            if (invoice.SapCancelPending && invoice.SapCancelPendingReason is { } previous && previous != reason)
+                logger.LogWarning("Pendência SAP do documento {Key} substituída: \"{Previous}\" → \"{Reason}\".", key,
+                    previous, reason);
+
+            invoice.SapCancelPending = true;
+            invoice.SapCancelPendingReason = reason.Length > ReasonMaxLength ? reason[..ReasonMaxLength] : reason;
+            // A primeira detecção é a que vale para o usuário, mesmo que a recusa se repita.
+            invoice.SapCancelDetectedAt ??= clock.GetLocalNow().DateTime;
+            changed = true;
         }
 
-        // Nunca troca uma pendência por outra em silêncio (ex.: a do total divergente da nota adotada).
-        if (invoice.SapCancelPending && invoice.SapCancelPendingReason is { } previous && previous != reason)
-            logger.LogWarning("Pendência SAP do documento {Key} substituída: \"{Previous}\" → \"{Reason}\".", key, previous,
-                reason);
+        // A nota não existe mais, mesmo que outra pendência tenha ficado no texto: a marca vale do mesmo jeito.
+        if (sapNoteCancelled && invoice.SapNoteCancelledAt is null && await SapNoteCancellation.IsCoverageOnAsync(db, ct))
+        {
+            var now = clock.GetLocalNow().DateTime;
+            invoice.SapNoteCancelledAt = now;
+            await SapNoteCancellation.WriteAlertAsync(db, invoice,
+                SapNoteCancellation.PendingAlert(SapNoteCancellation.NoteNumber(invoice), invoice.InvoiceNumber, reason), now);
+            changed = true;
+        }
 
-        invoice.SapCancelPending = true;
-        invoice.SapCancelPendingReason = reason.Length > ReasonMaxLength ? reason[..ReasonMaxLength] : reason;
-        // A primeira detecção é a que vale para o usuário, mesmo que a recusa se repita.
-        invoice.SapCancelDetectedAt ??= clock.GetLocalNow().DateTime;
-
-        await db.SaveChangesAsync(ct);
+        if (changed)
+            await db.SaveChangesAsync(ct);
     }
 
     /// <summary>
@@ -1336,12 +1365,12 @@ public class SapInvoiceSyncService(
                 invoice.NfeStatusReason = CancelledInSapReason;
 
                 // Mesmo AppDbContext do escopo: o cancelamento lê a entidade rastreada, já com o NfeStatus novo.
-                await sp.GetRequiredService<SalesInvoicesCancelService>().CancelAfterNfeAsync(item.Key, SyncUser);
+                await sp.GetRequiredService<SalesInvoicesCancelService>().CancelAfterSapNoteCancelledAsync(item.Key, SyncUser);
             });
         }
         catch (Exception e) when (e is DefaultException or BusinessException or ApplicationException)
         {
-            await MarkCancelPendingAsync(item.Key, e.Message, ct);
+            await MarkCancelPendingAsync(item.Key, e.Message, ct, sapNoteCancelled: true);
         }
     }
 
@@ -1384,7 +1413,7 @@ public class SapInvoiceSyncService(
         catch (Exception e) when (e is DefaultException or BusinessException or ApplicationException)
         {
             // O contexto do cancelamento está sujo: a pendência vai por escopo novo.
-            await MarkCancelPendingAsync(item.Key, e.Message, ct);
+            await MarkCancelPendingAsync(item.Key, e.Message, ct, sapNoteCancelled: true);
         }
     }
 

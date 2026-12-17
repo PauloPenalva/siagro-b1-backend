@@ -150,3 +150,30 @@ public class FiscalCoverageOptionsDto
     /// <summary>Pode estornar e vincular à mão: FISCAL_COVERAGE_MANAGE ou papel ADMIN.</summary>
     public bool CanManage { get; set; }
 }
+
+/// <summary>
+/// Aviso antes de confirmar o cancelamento da NF (GAC-1226 §8, RG10). Avisa, não bloqueia: quem recusa por prazo é a
+/// SEFAZ. Vazio (sem texto, sem dependentes) em STANDALONE ou com a cobertura desligada. Horas na base do relógio local do
+/// servidor, a mesma de <c>SalesInvoice.NfeAuthorizedAt</c>.
+/// </summary>
+public class NfeCancellationWarningDto
+{
+    /// <summary>Autorização da NF-e; nula sem NF-e autorizada.</summary>
+    public DateTime? AuthorizedAt { get; set; }
+
+    /// <summary>Horas completas desde a autorização; nula sem autorização.</summary>
+    public int? HoursSinceAuthorization { get; set; }
+
+    /// <summary>Prazo regular de cancelamento: o da filial; sem ele, o da configuração SAP.</summary>
+    public int DeadlineHours { get; set; }
+
+    public bool PastDeadline { get; set; }
+    public bool LoadShipped { get; set; }
+    public bool LoadDischarged { get; set; }
+
+    /// <summary>Texto configurado do aviso (padrão quando não configurado).</summary>
+    public string Text { get; set; } = string.Empty;
+
+    /// <summary>Documentos que impedem o cancelamento, já descritos ("devolução 000123 (Confirmada)").</summary>
+    public List<string> Dependents { get; set; } = [];
+}

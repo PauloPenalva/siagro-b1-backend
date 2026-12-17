@@ -153,14 +153,15 @@ public class SalesInvoicesNfeCancelServiceTests
     public async Task Local_rule_refuses_before_calling_sefaz()
     {
         var returnScenario = await NfeReturnTestSeed.SeedAsync();
-        await NfeReturnTestSeed.CreateReturnAsync(returnScenario, 10m);
+        var created = await NfeReturnTestSeed.CreateReturnAsync(returnScenario, 10m);
         await AuthorizeSaleAsync(returnScenario.Sale.Db, returnScenario.Sale.InvoiceKey);
         var sefaz = new FakeNfeSefazClient();
 
         var ex = await Assert.ThrowsAsync<DefaultException>(() =>
             SalesCancel(returnScenario.Sale.Db, sefaz).ExecuteAsync(returnScenario.Sale.InvoiceKey, Reason, "tester"));
 
-        Assert.Equal("Documento de saída possui retorno.", ex.Message);
+        Assert.Equal($"A NF 000000001 tem documentos dependentes. Cancele antes: devolução {created.InvoiceNumber} (Pendente).",
+            ex.Message);
         Assert.Empty(sefaz.CancelRequests);
     }
 

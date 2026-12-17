@@ -191,7 +191,9 @@ public class SapInvoiceSyncServiceTests
         return ret;
     }
 
-    private const string ReturnRefusal = "Documento de saída possui retorno.";
+    /// <summary>A recusa dos dependentes (GAC-1226 §8): o documento sem número de NF é nomeado pelo número dele.</summary>
+    private const string ReturnRefusal =
+        "A NF DS000001 tem documentos dependentes. Cancele antes: devolução RET000001 (Pendente).";
 
     // ---------- configurações ----------
 

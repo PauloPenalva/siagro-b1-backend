@@ -682,6 +682,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageReverseLinkService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageCreateLinkService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageDocumentLockService>();
+        services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.NfeCancellationWarningService>();
         services.AddScoped<SalesInvoicesChangeLogsGetService>();
         services.AddScoped<SalesInvoicesCommentCreateService>();
         services.AddScoped<SalesInvoicesCommentUpdateService>();
@@ -779,6 +780,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ShipmentLoadsRefusableDocumentsService>();
         services.AddScoped<ShipmentLoadsPendingRefusalService>();
         services.AddScoped<ShipmentLoadsGetAdvanceReleasesService>();
+        services.AddScoped<ShipmentLoadsDismissFiscalAlertService>();
         services.AddScoped<ShipmentLoadsPurchaseLegsService>();
         services.AddScoped<ShipmentLoadsCompositionGuardService>();
         services.AddScoped<ShipmentLoadsChangeLogService>();

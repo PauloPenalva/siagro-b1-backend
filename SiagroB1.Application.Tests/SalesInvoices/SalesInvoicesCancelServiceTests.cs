@@ -38,12 +38,14 @@ public class SalesInvoicesCancelServiceTests
     public async Task Ensure_refuses_origin_with_an_active_nfe_return_without_changing_anything()
     {
         var scenario = await NfeReturnTestSeed.SeedAsync();
-        await NfeReturnTestSeed.CreateReturnAsync(scenario, 10000m);
+        var created = await NfeReturnTestSeed.CreateReturnAsync(scenario, 10000m);
 
         var ex = await Assert.ThrowsAsync<DefaultException>(() =>
             Service(scenario.Sale.Db).EnsureCanCancelAsync(scenario.Sale.InvoiceKey));
 
-        Assert.Equal("Documento de saída possui retorno.", ex.Message);
+        // GAC-1226 §8: a mesma condição de antes, agora listando a devolução (SalesInvoiceCancelDependentsTests).
+        Assert.Equal($"A NF 000000001 tem documentos dependentes. Cancele antes: devolução {created.InvoiceNumber} (Pendente).",
+            ex.Message);
     }
 
     [Fact]

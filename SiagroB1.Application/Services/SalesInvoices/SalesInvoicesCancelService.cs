@@ -1,6 +1,7 @@
 using SiagroB1.Application.Services.StorageInvoices;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.Financials;
 using SiagroB1.Application.Services.PurchaseDischarges;
 using SiagroB1.Application.Services.SalesContracts;
@@ -58,7 +59,19 @@ public class SalesInvoicesCancelService(
     /// <c>internal</c>: só a sincronização (mesmo assembly) a chama; nenhum controller a alcança.
     /// </summary>
     internal Task CancelForSapCancelledCreditMemoAsync(Guid key, int creditMemoDocEntry, string userName) =>
-        CancelAsync(key, userName, afterNfe: false, sapCancelledCreditMemo: creditMemoDocEntry);
+        CancelAsync(key, userName, afterNfe: false, sapCancelledCreditMemo: creditMemoDocEntry, sapNoteCancelled: true);
+
+    /// <summary>
+    /// GAC-1226 §8: a sincronização acompanha a nota do vínculo antigo cancelada no SAP (<c>OINV.CANCELED = 'Y'</c>). O
+    /// mesmo cancelamento do <see cref="ExecuteAsync"/>, e com a cobertura fiscal ligada a carga recebe o aviso na mesma
+    /// gravação. <c>internal</c>: só a sincronização a chama.
+    /// </summary>
+    internal Task CancelForSapCancelledNoteAsync(Guid key, string userName) =>
+        CancelAsync(key, userName, afterNfe: false, sapNoteCancelled: true);
+
+    /// <summary>O <see cref="CancelAfterNfeAsync"/> da nota emitida pelo Siagro cancelada no SAP, com o aviso da carga.</summary>
+    internal Task CancelAfterSapNoteCancelledAsync(Guid key, string userName) =>
+        CancelAsync(key, userName, afterNfe: true, sapNoteCancelled: true);
 
     /// <summary>Cancelamento pelo "Desvincular NFs do SAP" (GAC-1226), na transação de quem chama.</summary>
     public Task CancelForUnlinkAsync(Guid key, string userName) =>
@@ -90,7 +103,8 @@ public class SalesInvoicesCancelService(
 
     private async Task CancelAsync(Guid key, string userName, bool afterNfe,
         CommitMode commitMode = CommitMode.Auto, bool fromRefusal = false,
-        string divergenceVoidReason = SalesInvoiceDivergenceRules.CancelledReason, int? sapCancelledCreditMemo = null)
+        string divergenceVoidReason = SalesInvoiceDivergenceRules.CancelledReason, int? sapCancelledCreditMemo = null,
+        bool sapNoteCancelled = false)
     {
         var existingInvoice = await db.Context.SalesInvoices
                                   .Include(e => e.SalesTransactions)
@@ -153,6 +167,9 @@ public class SalesInvoicesCancelService(
                                             || SalesReturnTaxDocument.IsPending(existingInvoice))));
         if (!fromRefusal && !reopensRefusal)
             await SalesInvoicesRefusalLink.EnsureNotInCompletedRefusalAsync(db.Context, existingInvoice);
+
+        // Antes de qualquer mudança: a nota do cliente informada sai junto com a nota de crédito cancelada.
+        var noteNumber = SapNoteCancellation.NoteNumber(existingInvoice);
 
         var salesTransactionsKeys = existingInvoice.SalesTransactions?.Select(x => x.Key)
             .ToList() ?? [];
@@ -304,6 +321,15 @@ public class SalesInvoicesCancelService(
                 await db.SaveChangesAsync();
             }
 
+            // GAC-1226 §8: nota cancelada no SAP com a cobertura ligada — o aviso entra na carga na mesma transação do
+            // cancelamento, depois do gancho de saldo (a carga já rastreada é a mesma instância, com a RowVersion lida).
+            if (sapNoteCancelled && await SapNoteCancellation.IsCoverageOnAsync(db.Context))
+            {
+                await SapNoteCancellation.WriteAlertAsync(db.Context, existingInvoice,
+                    SapNoteCancellation.ReopenedAlert(noteNumber), DateTime.Now);
+                await db.SaveChangesAsync();
+            }
+
             // Recusa concluída cujos efeitos ficaram de pé: nasce a devolução que substitui a cancelada, Confirmada com a
             // nota pendente (GAC-1226). DEPOIS do cancelamento gravado — a origem precisa ter voltado a valer para ser
             // devolvida de novo.
@@ -385,8 +411,9 @@ public class SalesInvoicesCancelService(
             && !invoice.IsNfeReturn)
             throw new DefaultException("Documento do tipo retorno já está confirmado. Não é possivel cancelar.");
 
-        if (HasReturn(invoice))
-            throw new DefaultException("Documento de saída possui retorno.");
+        // GAC-1226 §8 (RG9): a mesma condição de antes (devolução não cancelada), listando cada uma. Vale para todos.
+        if (await SalesInvoiceDependents.ListAsync(db.Context, invoice.Key) is { Count: > 0 } dependents)
+            throw new DefaultException(SalesInvoiceDependents.Message(invoice, dependents));
 
         // Spec 2026-10-18 S9 (V6): complemento de ICMS não cancelado apontando para esta nota — vale para o documento e
         // para a NF-e (o ensaio do cancelamento da NF-e passa por aqui). Complemento cancelado não trava.
@@ -423,11 +450,5 @@ public class SalesInvoicesCancelService(
         var reverse = new FinancialDocumentsReverseSettlementService(db, accounting);
         foreach (var line in await SalesReturnAutoNetting.LiveAsync(db.Context, invoice.Key))
             await reverse.ExecuteAsync(line.SettlementKey, ReturnAutoNettingUndoneReason, userName, CommitMode.Deferred);
-    }
-
-    private bool HasReturn(SalesInvoice salesInvoice)
-    {
-        return db.Context.SalesInvoices.Any(x => x.SalesInvoiceOriginKey == salesInvoice.Key &&
-                                                 x.InvoiceType == SalesInvoiceType.Return && x.InvoiceStatus != InvoiceStatus.Cancelled);
     }
 }

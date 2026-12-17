@@ -209,6 +209,14 @@ public class ShipmentBillingCreateSalesInvoiceService(
 
                 load ??= await db.Context.ShipmentLoads.FirstAsync(x => x.Key == loadKey.Value);
 
+                // GAC-1226 §8: a NF emitida na carga encerra o aviso fiscal dela (nota cancelada no SAP). No mesmo
+                // SaveChanges do movimento, dentro da transação: some só se o faturamento gravar.
+                if (load.FiscalAlert is not null || load.FiscalAlertAt is not null)
+                {
+                    load.FiscalAlert = null;
+                    load.FiscalAlertAt = null;
+                }
+
                 // Cliente e local de entrega no movimento: é o que faz a narrativa do frete
                 // registrar PARA ONDE a carga foi em cada faturamento. Numa carga recusada e
                 // refaturada, são estas duas linhas — a de antes e a de depois da recusa — que

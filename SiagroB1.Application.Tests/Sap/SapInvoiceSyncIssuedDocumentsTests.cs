@@ -206,6 +206,10 @@ public class SapInvoiceSyncIssuedDocumentsTests
         return await fresh.SapDocumentRequests.AsNoTracking().OrderBy(r => r.CreatedAt).ToListAsync();
     }
 
+    /// <summary>A recusa dos dependentes (GAC-1226 §8) da NF 000198233 com a devolução de <see cref="AddBlockingReturnAsync"/>.</summary>
+    private const string ReturnRefusal =
+        "A NF 000198233 tem documentos dependentes. Cancele antes: devolução RET000001 (Pendente).";
+
     private async Task AddBlockingReturnAsync(Guid originKey)
     {
         _context.SalesInvoices.Add(new SalesInvoice
@@ -487,7 +491,7 @@ public class SapInvoiceSyncIssuedDocumentsTests
         Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
         Assert.Equal(NfeStatus.Authorized, saved.NfeStatus);
         Assert.True(saved.SapCancelPending);
-        Assert.Equal("Documento de saída possui retorno.", saved.SapCancelPendingReason);
+        Assert.Equal(ReturnRefusal, saved.SapCancelPendingReason);
         Assert.Equal(_clock.GetLocalNow().DateTime, saved.SapCancelDetectedAt);
     }
 
@@ -1432,10 +1436,10 @@ public class SapInvoiceSyncIssuedDocumentsTests
         var saved = await ReloadAsync(invoice.Key);
         Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
         Assert.True(saved.SapCancelPending);
-        Assert.Equal("Documento de saída possui retorno.", saved.SapCancelPendingReason);
+        Assert.Equal(ReturnRefusal, saved.SapCancelPendingReason);
 
         await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None, force: true);
-        Assert.Equal("Documento de saída possui retorno.", (await ReloadAsync(invoice.Key)).SapCancelPendingReason);
+        Assert.Equal(ReturnRefusal, (await ReloadAsync(invoice.Key)).SapCancelPendingReason);
     }
 
     [Fact]
@@ -1450,7 +1454,7 @@ public class SapInvoiceSyncIssuedDocumentsTests
 
         await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None, force: true);
 
-        Assert.Equal("Documento de saída possui retorno.", (await ReloadAsync(invoice.Key)).SapCancelPendingReason);
+        Assert.Equal(ReturnRefusal, (await ReloadAsync(invoice.Key)).SapCancelPendingReason);
     }
 
     [Fact]

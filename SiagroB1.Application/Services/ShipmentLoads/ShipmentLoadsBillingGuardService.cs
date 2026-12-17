@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Infra.Context;
@@ -71,6 +72,14 @@ public class ShipmentLoadsBillingGuardService(AppDbContext context, IConfigurati
             throw new ApplicationException($"A carga {load.Code} está cancelada e não pode ser faturada.");
 
         ShipmentLoadRefusalRules.EnsureNoPendingRefusal(load);
+
+        // GAC-1226 §5.3: nota cancelada no SAP cujo documento o Siagro ainda não conseguiu cancelar — o documento segue
+        // vivo no saldo da carga, sem nota. Nenhum faturamento passa (antecipado ou pelo saldo físico) até resolver.
+        // Só com a cobertura ligada: desligada, a marca nem é gravada.
+        if (await SapNoteCancellation.IsCoverageOnAsync(context, configuration)
+            && await SapNoteCancellation.FindLiveDeadNoteAsync(context, shipmentLoadKey) is { } dead)
+            throw new ApplicationException(SapNoteCancellation.BillingRefusal(
+                SapNoteCancellation.NoteNumber(dead.TaxDocumentNumber, dead.InvoiceNumber), dead.InvoiceNumber, dead.Reason));
 
         // GAC-1175: a carga de REMOÇÃO existe para dar documento ao frete de retirada e não tem
         // documento de saída nenhum. Recusada por TIPO e logo no começo: ela não tem
