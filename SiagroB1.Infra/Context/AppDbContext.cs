@@ -652,6 +652,8 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             b.HasIndex(x => new { x.SalesInvoiceItemKey, x.DeliveryItemKey, x.SalesContractKey, x.ShipmentLoadKey })
                 .IsUnique()
                 .HasFilter($"[Status] <> {(int)FiscalCoverageStatus.Reversed} AND [Origin] = {(int)FiscalCoverageOrigin.System}");
+            // Leitura por linha de NF (sincronização, saldo da linha): o índice único acima é filtrado e não a atende.
+            b.HasIndex(x => x.SalesInvoiceItemKey);
             b.HasIndex(x => x.DeliveryItemKey);
             b.HasIndex(x => x.SalesContractKey);
             b.HasIndex(x => x.ShipmentLoadKey);

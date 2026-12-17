@@ -2083,6 +2083,8 @@ namespace SiagroB1.Migrations.AppContext
 
                     b.HasIndex("SalesContractKey");
 
+                    b.HasIndex("SalesInvoiceItemKey");
+
                     b.HasIndex("ShipmentLoadKey");
 
                     b.HasIndex("SalesInvoiceItemKey", "DeliveryItemKey", "SalesContractKey", "ShipmentLoadKey")
