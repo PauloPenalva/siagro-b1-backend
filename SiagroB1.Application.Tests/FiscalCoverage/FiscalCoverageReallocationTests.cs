@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using SiagroB1.Application.Services.SalesContracts;
 using SiagroB1.Application.Services.SalesShipmentReleases;
+using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 
@@ -183,6 +184,91 @@ public class FiscalCoverageReallocationTests
         // Original, as duas partes da primeira movimentação: estornados. Nada some, nada sobra.
         Assert.Equal(3, links.Count(l => l.Status == FiscalCoverageStatus.Reversed));
         Assert.Equal(30_000m, links.Single(l => l.Key == on46.ReplacesLinkKey).Quantity);
+    }
+
+    /// <summary>
+    /// §5.4: a NF de outro documento cobre, por vínculo manual, uma entrega cujo documento não gera vínculo ("Sem NF" ou
+    /// anterior ao início). A entrega movida leva o vínculo da outra NF, e o total da linha dela não muda.
+    /// </summary>
+    [Theory]
+    [InlineData("sem NF", 40_000, 0, 0, 40_000, 80_000)]
+    [InlineData("sem NF", 10_000, 30_000, 60_000, 10_000, 20_000)]
+    [InlineData("antes do início", 40_000, 0, 0, 40_000, 80_000)]
+    [InlineData("antes do início", 10_000, 30_000, 60_000, 10_000, 20_000)]
+    public async Task Moving_a_delivery_without_own_coverage_moves_the_link_of_another_note(string kind, int moved,
+        int kg45, int amount45, int kg46, int amount46)
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var delivery = await seed.InvoiceAsync(40_000m, seed.Contract45, configure: (i, _) =>
+        {
+            if (kind == "sem NF") i.WithoutTaxDocument = true;
+            else i.InvoiceDate = FiscalCoverageSeed.StartDate.AddDays(-1);
+        });
+        Assert.Empty(await seed.LinksAsync());
+        var deliveryKey = delivery.Items.Single().Key!.Value;
+
+        // A outra NF: linha de 40.000 kg sem alocação própria, ligada à entrega pelo "Vincular saldo".
+        var note = seed.NewInvoice(SalesInvoiceType.Normal, 40_000m, NfeStatus.Authorized);
+        var noteLine = FiscalCoverageSeed.NewLine(40_000m, seed.Contract45.Price, seed.Contract45);
+        note.AddItem(noteLine);
+        seed.Db.Context.SalesInvoices.Add(note);
+        await seed.Db.SaveChangesAsync();
+        var manual = ManualLink(seed, noteLine.Key!.Value, 40_000m, 80_000.00m);
+        manual.DeliveryItemKey = deliveryKey;
+        manual.ShipmentLoadKey = seed.Load.Key;
+        seed.Db.Context.FiscalCoverageLinks.Add(manual);
+        await seed.Db.SaveChangesAsync();
+
+        await MoveAsync(seed, delivery, seed.Contract45, seed.Contract46, moved);
+
+        var links = await seed.LinksAsync();
+        Assert.Equal(FiscalCoverageStatus.Reversed, links.Single(l => l.Key == manual.Key).Status);
+        var live = Live(links);
+        Assert.All(live, l => Assert.Equal((noteLine.Key!.Value, deliveryKey, FiscalCoverageOrigin.Manual, manual.Key),
+            (l.SalesInvoiceItemKey, l.DeliveryItemKey, l.Origin, l.ReplacesLinkKey!.Value)));
+        Assert.Equal((kg45, amount45), ((int)LiveSum(links, seed.Contract45),
+            (int)live.Where(l => l.SalesContractKey == seed.Contract45.Key).Sum(l => l.Amount)));
+        Assert.Equal((kg46, amount46), ((int)LiveSum(links, seed.Contract46),
+            (int)live.Where(l => l.SalesContractKey == seed.Contract46.Key).Sum(l => l.Amount)));
+        Assert.Equal((40_000m, 80_000.00m), (live.Sum(l => l.Quantity), live.Sum(l => l.Amount)));
+    }
+
+    /// <summary>Um contrato perde e dois ganham, com arredondamento: chamada direta da sincronização, sem o interceptor.</summary>
+    [Fact]
+    public async Task One_loser_and_two_gaining_contracts_keep_kg_and_amount()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var invoice = await seed.InvoiceAsync(40_000m, seed.Contract45, NfeStatus.Authorized);
+        var original = Assert.Single(await seed.LinksAsync());
+        var itemKey = invoice.Items.Single().Key!.Value;
+        var contract47 = new SalesContract
+        {
+            Key = Guid.NewGuid(), Code = "CV000047", BranchCode = "01", CardCode = FiscalCoverageSeed.Customer,
+            ItemCode = FiscalCoverageSeed.Product, UnitOfMeasureCode = "KG", HarvestSeasonCode = "26/27", Volume = 500_000m,
+            TotalVolume = 500_000m, Price = 2.20m, Type = ContractType.Fixed, Status = ContractStatus.Approved,
+        };
+        seed.Db.Context.SalesContracts.Add(contract47);
+        await seed.Db.SaveChangesAsync();
+
+        var db = TestDb.CreateUnitOfWork(seed.DatabaseName);
+        var group = Guid.NewGuid();
+        db.Context.SalesContractsAllocations.AddRange(
+            new SalesContractAllocation { SalesContractKey = seed.Contract45.Key, SalesInvoiceItemKey = itemKey, Volume = -10_000m, ReallocationGroupKey = group, Origin = SalesContractAllocationOrigin.Reallocation },
+            new SalesContractAllocation { SalesContractKey = seed.Contract46.Key, SalesInvoiceItemKey = itemKey, Volume = 3_333.333m, ReallocationGroupKey = group, Origin = SalesContractAllocationOrigin.Reallocation },
+            new SalesContractAllocation { SalesContractKey = contract47.Key, SalesInvoiceItemKey = itemKey, Volume = 6_666.667m, ReallocationGroupKey = group, Origin = SalesContractAllocationOrigin.Reallocation });
+        SiagroB1.Infra.FiscalCoverage.FiscalCoverageLinkSync.Apply(db.Context, [invoice.Key], FiscalCoverageSeed.StartDate, User);
+        await db.SaveChangesAsync();
+
+        var links = await seed.LinksAsync();
+        var reversed = links.Single(l => l.Key == original.Key);
+        Assert.Equal("Entrega movida do contrato CV000045 para o CV000046, CV000047", reversed.ReversalReason);
+        var live = Live(links);
+        Assert.Equal(3, live.Count);
+        Assert.Equal((40_000m, 80_000.00m), (live.Sum(l => l.Quantity), live.Sum(l => l.Amount)));
+        Assert.Equal(30_000m, LiveSum(links, seed.Contract45));
+        Assert.Equal(3_333.333m, LiveSum(links, seed.Contract46));
+        Assert.Equal(6_666.667m, LiveSum(links, contract47));
+        Assert.All(live, l => Assert.Equal((FiscalCoverageStatus.Active, original.Key), (l.Status, l.ReplacesLinkKey!.Value)));
     }
 
     private static FiscalCoverageLink ManualLink(FiscalCoverageSeed seed, Guid itemKey, decimal kg, decimal amount) => new()

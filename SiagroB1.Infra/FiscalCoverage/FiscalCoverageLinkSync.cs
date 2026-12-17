@@ -69,28 +69,57 @@ public static class FiscalCoverageLinkSync
         if (invoices.Count == 0)
             return;
 
+        var now = DateTime.Now;
         var states = invoices.ToDictionary(i => i.Key, i => FiscalCoverageRules.StateOf(i, startDate));
+        var moving = MovedDeliveries(context, invoices);
         var relevant = invoices
             .Where(i => states[i.Key].State != CoverageDocumentState.None || FiscalCoverageRules.ReversesLinks(states[i.Key]))
             .ToList();
-        if (relevant.Count == 0)
-            return;
+        var creating = relevant.Count > 0
+            ? SyncDocuments(context, relevant, states, now, userName)
+            : [];
 
-        var items = LoadItems(context, relevant.Select(i => i.Key).ToList());
-        if (items.Count == 0)
-            return;
+        // A movimentação vem antes da criação: o item sem vínculo vigente não tem o que mover e é criado pela regra normal,
+        // já nas proporções novas; o item com vínculo vigente não entra na criação.
+        if (moving.Count > 0)
+            Move(context, moving, now, userName);
 
-        var itemKeys = items.Select(i => i.Key!.Value).ToList();
-        var links = LoadLinks(context, itemKeys);
-        var now = DateTime.Now;
+        if (creating.Count > 0)
+            Create(context, creating, now, userName);
+    }
 
+    /// <summary>
+    /// Entregas movidas de contrato nesta gravação: itens de documento Normal com linhas de <c>ReallocationGroupKey</c>
+    /// criadas ou apagadas, qualquer que seja a situação do documento da entrega na cobertura. A NF que cobre pode ser
+    /// outra (vínculo manual, §5.4): a entrega "Sem NF" ou anterior ao início também leva os vínculos dela.
+    /// </summary>
+    private static List<Guid> MovedDeliveries(DbContext context, List<SalesInvoice> invoices)
+    {
         var movedItemKeys = context.ChangeTracker.Entries<SalesContractAllocation>()
             .Where(e => e.State is EntityState.Added or EntityState.Deleted && e.Entity.ReallocationGroupKey != null)
             .Select(e => e.Entity.SalesInvoiceItemKey)
             .ToHashSet();
+        if (movedItemKeys.Count == 0)
+            return [];
 
+        var normal = invoices.Where(i => i.InvoiceType == SalesInvoiceType.Normal).Select(i => i.Key).ToList();
+        if (normal.Count == 0)
+            return [];
+
+        return LoadItems(context, normal).Select(i => i.Key!.Value).Where(movedItemKeys.Contains).ToList();
+    }
+
+    /// <summary>Estorna os vínculos do documento morto ou "Sem NF", ativa os pendentes e devolve os itens a criar.</summary>
+    private static List<(SalesInvoice Invoice, SalesInvoiceItem Item, CoverageDocumentState State)> SyncDocuments(
+        DbContext context, List<SalesInvoice> relevant,
+        Dictionary<Guid, (CoverageDocumentState State, string? Reason)> states, DateTime now, string userName)
+    {
         var creating = new List<(SalesInvoice Invoice, SalesInvoiceItem Item, CoverageDocumentState State)>();
-        var moving = new List<Guid>();
+        var items = LoadItems(context, relevant.Select(i => i.Key).ToList());
+        if (items.Count == 0)
+            return creating;
+
+        var links = LoadLinks(context, items.Select(i => i.Key!.Value).ToList());
         foreach (var invoice in relevant)
         {
             var (state, reason) = states[invoice.Key];
@@ -114,9 +143,6 @@ public static class FiscalCoverageLinkSync
             if (invoice.InvoiceType is not (SalesInvoiceType.Normal or SalesInvoiceType.Return))
                 continue;
 
-            if (invoice.InvoiceType == SalesInvoiceType.Normal)
-                moving.AddRange(invoiceItems.Select(i => i.Key!.Value).Where(movedItemKeys.Contains));
-
             foreach (var item in invoiceItems)
             {
                 var itemLinks = invoiceLinks.Where(l => l.SalesInvoiceItemKey == item.Key);
@@ -128,13 +154,7 @@ public static class FiscalCoverageLinkSync
             }
         }
 
-        // A movimentação vem antes da criação: o item sem vínculo vigente não tem o que mover e é criado pela regra normal,
-        // já nas proporções novas; o item com vínculo vigente não entra na criação.
-        if (moving.Count > 0)
-            Move(context, moving, now, userName);
-
-        if (creating.Count > 0)
-            Create(context, creating, now, userName);
+        return creating;
     }
 
     private static void Reverse(DbContext context, FiscalCoverageLink link, DateTime now, string userName, string reason)
@@ -226,6 +246,9 @@ public static class FiscalCoverageLinkSync
                     members.Add((existing, existing.Status, existing.SalesContractKey, existing.Quantity, existing.Amount));
                     Reverse(context, existing, now, userName, reason);
                 }
+
+                // Estornar e recriar a mesma combinação na mesma gravação depende de o EF mandar o UPDATE antes do INSERT
+                // (o índice único filtrado só admite um vigente do sistema). Conferido no SQL Server (GAC-1226 tarefa 4).
 
                 var largest = members.MaxBy(m => Math.Abs(m.Source.Quantity));
                 context.Set<FiscalCoverageLink>().Add(new FiscalCoverageLink
