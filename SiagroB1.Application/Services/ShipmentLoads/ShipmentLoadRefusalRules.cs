@@ -26,29 +26,71 @@ public static class ShipmentLoadRefusalRules
     }
 
     /// <summary>
-    /// GAC-1226: a quantidade FÍSICA que a recusa move — a devolvida (quantidade da NF) mais o ajuste do efetivo dos
-    /// documentos divergentes devolvidos por inteiro (<see cref="SalesInvoiceDivergenceRules.PhysicalAdjustmentAsync"/>).
+    /// GAC-1226 §7.4: o expedido que cabe a cada NF da carga com NF antecipada viva
+    /// (<see cref="ShipmentLoadShippedShare.CalculateAsync"/>), ou <c>null</c> na carga sem ela — que segue a conta de
+    /// sempre. Lido ANTES de a devolução mudar as bases: a recusa na hora o lê antes de gravar; a conclusão em dois tempos
+    /// passa as devoluções da própria recusa em <paramref name="ignoredReturnKeys"/> e chega ao mesmo número.
+    /// </summary>
+    public static async Task<IReadOnlyDictionary<Guid, decimal>?> AdvanceShippedShareAsync(
+        AppDbContext context, Guid loadKey, IReadOnlyCollection<Guid>? ignoredReturnKeys = null)
+    {
+        if (!await ShipmentLoadAdvanceBilling.HasLiveAsync(context, loadKey))
+            return null;
+
+        return await ShipmentLoadShippedShare.CalculateAsync(context, loadKey, ignoredReturnKeys);
+    }
+
+    /// <summary>
+    /// GAC-1226: a quantidade FÍSICA que a recusa move. Na carga sem NF antecipada (<paramref name="shippedShare"/>
+    /// nulo), a devolvida (quantidade da NF) mais o ajuste do efetivo dos documentos divergentes devolvidos por inteiro
+    /// (<see cref="SalesInvoiceDivergenceRules.PhysicalAdjustmentAsync"/>). Com NF antecipada, por documento: o devolvido
+    /// por inteiro leva o expedido que cabe a ele; o parcial, o informado, nunca acima desse expedido.
     /// </summary>
     /// <remarks>
     /// Só Warehouse, Transshipment e TransitLoss movem mercadoria. No "segue viagem" nada se move: a carga volta ao
     /// faturamento pelo saldo, e o termo de divergência sai sozinho quando o documento fica totalmente devolvido.
     /// As devoluções, o devolvido da origem e o contrato continuam na quantidade da NF — só o físico muda aqui.
+    /// <para>
+    /// O expedido da NF já desconta o que recusas anteriores dela moveram (o fundo da repartição sai do armazém, do
+    /// transbordo e da quebra): a última recusa leva o que sobrou, e a soma das recusas nunca passa do que saiu. Com NF
+    /// antecipada o resultado pode ser zero (tudo o que saiu já voltou): quem chama não aplica efeito físico.
+    /// </para>
     /// </remarks>
     public static async Task<decimal> PhysicalQuantityAsync(
         AppDbContext context,
         RefusalDestination destination,
         decimal returnedQuantity,
-        IReadOnlyCollection<(Guid SalesInvoiceKey, decimal RemainingAfterRefusal)> refusedDocuments)
+        IReadOnlyCollection<RefusedDocument> refusedDocuments,
+        IReadOnlyDictionary<Guid, decimal>? shippedShare = null)
     {
-        if (destination is not (RefusalDestination.Warehouse or RefusalDestination.Transshipment
-            or RefusalDestination.TransitLoss))
+        if (!MovesGoods(destination))
             return returnedQuantity;
 
-        var adjustment = await SalesInvoiceDivergenceRules.PhysicalAdjustmentAsync(context, refusedDocuments);
+        if (shippedShare is not null)
+            return decimal.Round(refusedDocuments.Sum(d => ShippedPhysical(d, shippedShare)), 3, MidpointRounding.ToEven);
+
+        var adjustment = await SalesInvoiceDivergenceRules.PhysicalAdjustmentAsync(
+            context, refusedDocuments.Select(d => (d.SalesInvoiceKey, d.RemainingAfterRefusal)).ToList());
         var physical = decimal.Round(returnedQuantity + adjustment, 3, MidpointRounding.ToEven);
 
         // Anomalia de dado: um registro de divergência negativa maior que o próprio documento zeraria (ou inverteria)
         // o que se move. Não se movimenta quantidade não positiva — fica a devolvida, sem ajuste.
         return physical > decimal.Zero ? physical : returnedQuantity;
     }
+
+    /// <summary>Warehouse, Transshipment e TransitLoss: os destinos que movem mercadoria.</summary>
+    public static bool MovesGoods(RefusalDestination destination) =>
+        destination is RefusalDestination.Warehouse or RefusalDestination.Transshipment or RefusalDestination.TransitLoss;
+
+    private static decimal ShippedPhysical(RefusedDocument document, IReadOnlyDictionary<Guid, decimal> shippedShare)
+    {
+        var shipped = shippedShare.GetValueOrDefault(document.SalesInvoiceKey);
+        return document.RemainingAfterRefusal <= Tolerance ? shipped : Math.Min(document.Quantity, shipped);
+    }
+
+    private const decimal Tolerance = 0.001m;
 }
+
+/// <summary>Um documento de origem na recusa: quanto ela devolve dele e o que resta devolvível depois dela.</summary>
+/// <param name="RemainingAfterRefusal">≤ 0,001 = devolução total.</param>
+public sealed record RefusedDocument(Guid SalesInvoiceKey, decimal Quantity, decimal RemainingAfterRefusal);
