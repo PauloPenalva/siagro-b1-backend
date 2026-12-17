@@ -26,7 +26,12 @@ public static class FiscalCoverageLinkSync
 {
     public const string SystemUserName = PurchaseFirmPayableRules.SystemUserName;
 
-    public static void Apply(DbContext context, IReadOnlyCollection<Guid> invoiceKeys, DateTime startDate, string userName)
+    /// <param name="sweep">
+    /// Varredura: o documento vem do banco já cancelado (sem situação original para comparar), e os vínculos de outras NFs
+    /// das entregas dele são estornados mesmo assim. Na gravação, só quando a situação muda nela.
+    /// </param>
+    public static void Apply(DbContext context, IReadOnlyCollection<Guid> invoiceKeys, DateTime startDate, string userName,
+        bool sweep = false)
     {
         if (invoiceKeys.Count == 0)
             return;
@@ -39,7 +44,8 @@ public static class FiscalCoverageLinkSync
         tracker.AutoDetectChangesEnabled = false;
         try
         {
-            Run(context, invoiceKeys.Distinct().ToList(), startDate, string.IsNullOrWhiteSpace(userName) ? SystemUserName : userName);
+            Run(context, invoiceKeys.Distinct().ToList(), startDate, string.IsNullOrWhiteSpace(userName) ? SystemUserName : userName,
+                sweep);
         }
         finally
         {
@@ -55,7 +61,7 @@ public static class FiscalCoverageLinkSync
         tracker.AutoDetectChangesEnabled = false;
         try
         {
-            Run(context, invoiceKeys.Distinct().ToList(), startDate, userName);
+            Run(context, invoiceKeys.Distinct().ToList(), startDate, userName, sweep: false);
         }
         finally
         {
@@ -63,7 +69,7 @@ public static class FiscalCoverageLinkSync
         }
     }
 
-    private static void Run(DbContext context, List<Guid> invoiceKeys, DateTime startDate, string userName)
+    private static void Run(DbContext context, List<Guid> invoiceKeys, DateTime startDate, string userName, bool sweep)
     {
         var invoices = LoadInvoices(context, invoiceKeys);
         if (invoices.Count == 0)
@@ -79,7 +85,9 @@ public static class FiscalCoverageLinkSync
             ? SyncDocuments(context, relevant, states, now, userName)
             : [];
 
-        var undelivered = invoices.Where(IsUndelivered).Select(i => i.Key).ToList();
+        // Só o documento que deixa de estar confirmado NESTA gravação (situação original Confirmed/Returned): o rascunho
+        // salvo de novo e o já cancelado não consultam nada. A varredura pega o que escapou.
+        var undelivered = invoices.Where(i => IsUndelivered(i) && (sweep || WasDelivered(context, i.Key))).Select(i => i.Key).ToList();
         if (undelivered.Count > 0)
             ReverseOtherNotesOfDeliveries(context, undelivered, now, userName);
 
@@ -116,7 +124,7 @@ public static class FiscalCoverageLinkSync
     /// <summary>
     /// Documento Normal que deixou de estar confirmado (cancelado, confirmação estornada): as entregas dele não existem mais.
     /// Os vínculos de OUTRAS NFs que as cobrem ficam sem o que cobrir. Não vale para a nota da entrega cancelada no SAP com o
-    /// documento confirmado nem para o "Sem NF": a mercadoria foi entregue. O documento recém-criado não tem vínculo.
+    /// documento confirmado nem para o "Sem NF": a mercadoria foi entregue.
     /// </summary>
     public static bool IsUndelivered(SalesInvoice invoice) =>
         invoice.InvoiceType == SalesInvoiceType.Normal
@@ -127,16 +135,12 @@ public static class FiscalCoverageLinkSync
     /// entregas são linhas destes documentos e cuja linha que cobre é de outro documento (os do próprio documento seguem
     /// <see cref="SyncDocuments"/>, com os motivos de sempre). A NF que cobre recupera o saldo. Não é estorno à mão.
     /// </summary>
-    private static void ReverseOtherNotesOfDeliveries(DbContext context, List<Guid> invoiceKeys, DateTime now, string userName)
-    {
-        var added = context.ChangeTracker.Entries<SalesInvoice>()
-            .Where(e => e.State == EntityState.Added)
-            .Select(e => e.Entity.Key)
-            .ToHashSet();
-        var keys = invoiceKeys.Where(k => !added.Contains(k)).ToList();
-        if (keys.Count == 0)
-            return;
+    private static bool WasDelivered(DbContext context, Guid invoiceKey) =>
+        context.ChangeTracker.Entries<SalesInvoice>().FirstOrDefault(e => e.Entity.Key == invoiceKey) is { State: EntityState.Modified } entry
+        && entry.Property(nameof(SalesInvoice.InvoiceStatus)).OriginalValue is InvoiceStatus.Confirmed or InvoiceStatus.Returned;
 
+    private static void ReverseOtherNotesOfDeliveries(DbContext context, List<Guid> keys, DateTime now, string userName)
+    {
         // Linhas de banco (as apagadas nesta gravação também foram entregas).
         var nullableKeys = keys.Select(k => (Guid?)k).ToList();
         var items = context.Set<SalesInvoiceItem>().AsNoTracking()

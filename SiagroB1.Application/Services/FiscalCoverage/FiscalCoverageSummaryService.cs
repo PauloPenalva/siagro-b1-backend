@@ -125,8 +125,9 @@ public class FiscalCoverageSummaryService(
     /// <summary>
     /// Entregas que a linha da NF pode cobrir no "Vincular saldo" (§5.4), por contrato, com Real, Fiscal e Saldo: linhas de
     /// documento Normal confirmado do mesmo cliente, a partir do início, com volume no contrato, que não sejam nota avulsa
-    /// de ajuste; com <c>RequireSameItem</c>, do mesmo produto. Vazia em STANDALONE ou com a cobertura desligada. A
-    /// criação confere tudo de novo, com a trava.
+    /// de ajuste; com <c>RequireSameItem</c>, do mesmo produto. Vazia em STANDALONE, com a cobertura desligada ou quando a
+    /// linha não pode cobrir (devolução, NF morta, "Sem NF", anterior ao início). Regras compartilhadas com a criação
+    /// (<see cref="FiscalCoverageManualGuard"/>), que confere tudo de novo, com a trava.
     /// </summary>
     public async Task<List<FiscalCoverageDeliveryDto>> LinkableDeliveriesAsync(Guid salesInvoiceItemKey)
     {
@@ -134,18 +135,23 @@ public class FiscalCoverageSummaryService(
             return [];
 
         var line = await context.SalesInvoicesItems.AsNoTracking()
-                       .Where(i => i.Key == salesInvoiceItemKey)
-                       .Select(i => new { i.ItemCode, i.SalesInvoice!.CardCode })
+                       .Where(i => i.Key == salesInvoiceItemKey && i.SalesInvoiceKey != null)
+                       .Select(i => new { i.ItemCode, InvoiceKey = i.SalesInvoiceKey!.Value })
                        .FirstOrDefaultAsync()
                    ?? throw new NotFoundException("Linha da NF não encontrada.");
+        var note = await context.SalesInvoices.AsNoTracking().FirstAsync(i => i.Key == line.InvoiceKey);
 
-        var candidates = context.SalesInvoicesItems.AsNoTracking()
-            .Where(i => i.SalesInvoice!.CardCode == line.CardCode
-                        && i.SalesInvoice.InvoiceType == SalesInvoiceType.Normal
-                        && (i.SalesInvoice.InvoiceStatus == InvoiceStatus.Confirmed || i.SalesInvoice.InvoiceStatus == InvoiceStatus.Returned)
-                        && i.SalesInvoice.InvoiceDate >= coverage.StartDate
-                        && !context.SalesContractsAllocations.Any(a => a.SalesInvoiceItemKey == i.Key!.Value
-                                                                       && a.Origin == SalesContractAllocationOrigin.FiscalAdjustment));
+        // As mesmas regras da criação (FiscalCoverageManualGuard): linha que não pode cobrir não oferece nada.
+        var rules = new FiscalCoverageManualGuard.Settings(coverage.StartDate, coverage.RequireSameItem);
+        if (FiscalCoverageManualGuard.CoveringNote(note, rules).Refusal is not null)
+            return [];
+
+        var candidates = context.SalesInvoices.AsNoTracking()
+            .Where(FiscalCoverageManualGuard.DeliveryDocument(coverage.StartDate))
+            .Where(d => d.CardCode == note.CardCode)
+            .SelectMany(d => d.Items)
+            .Where(i => !context.SalesContractsAllocations.Any(a => a.SalesInvoiceItemKey == i.Key!.Value
+                                                                    && a.Origin == SalesContractAllocationOrigin.FiscalAdjustment));
         if (coverage.RequireSameItem)
             candidates = candidates.Where(i => i.ItemCode == line.ItemCode);
         var deliveryKeys = await candidates.Select(i => i.Key!.Value).ToListAsync();

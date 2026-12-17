@@ -67,7 +67,7 @@ public class FiscalCoverageSweepService(AppDbContext context)
         if (dead.Count == 0)
             return 0;
 
-        FiscalCoverageLinkSync.Apply(context, dead, startDate.Date, FiscalCoverageLinkSync.SystemUserName);
+        FiscalCoverageLinkSync.Apply(context, dead, startDate.Date, FiscalCoverageLinkSync.SystemUserName, sweep: true);
         var reversed = context.ChangeTracker.Entries<Domain.Entities.FiscalCoverageLink>()
             .Count(e => e.State == EntityState.Modified);
         await context.SaveChangesAsync(ct);

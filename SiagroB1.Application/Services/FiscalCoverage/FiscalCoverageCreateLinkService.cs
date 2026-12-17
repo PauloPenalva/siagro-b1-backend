@@ -27,8 +27,6 @@ namespace SiagroB1.Application.Services.FiscalCoverage;
 /// </summary>
 public class FiscalCoverageCreateLinkService(AppDbContext context, IConfiguration configuration, NfeNumberReservationService reservation)
 {
-    private const string Date = "dd/MM/yyyy";
-
     private sealed record Line(Guid Key, Guid InvoiceKey, string ItemCode, string UnitOfMeasureCode, decimal Quantity, decimal UnitPrice);
 
     public async Task<Guid> ExecuteAsync(Guid salesInvoiceItemKey, Guid deliveryItemKey, Guid salesContractKey,
@@ -52,7 +50,9 @@ public class FiscalCoverageCreateLinkService(AppDbContext context, IConfiguratio
         noteLine = await LineAsync(salesInvoiceItemKey) ?? throw new NotFoundException("Linha da NF não encontrada.");
         deliveryLine = await LineAsync(deliveryItemKey) ?? throw new NotFoundException("Entrega não encontrada.");
 
-        var state = EnsureCoveringNote(note, settings);
+        var (state, refusal) = FiscalCoverageManualGuard.CoveringNote(note, settings);
+        if (refusal is not null)
+            throw new DefaultException(refusal);
         await EnsureDeliveryAsync(note, noteLine, delivery, deliveryLine, salesContractKey, settings);
 
         var complement = await context.ItemComplements.AsNoTracking().FirstOrDefaultAsync(c => c.ItemCode == noteLine.ItemCode);
@@ -87,36 +87,11 @@ public class FiscalCoverageCreateLinkService(AppDbContext context, IConfiguratio
         return link.Key;
     }
 
-    /// <summary>Situação da NF que cobre; recusa a que não pode cobrir, nomeando-a.</summary>
-    private static CoverageDocumentState EnsureCoveringNote(SalesInvoice note, FiscalCoverageManualGuard.Settings settings)
-    {
-        if (note.InvoiceType == SalesInvoiceType.Return)
-            throw new DefaultException("Linha de devolução não se vincula à mão: o vínculo dela segue a entrega de origem.");
-        if (note.InvoiceType != SalesInvoiceType.Normal)
-            throw new DefaultException("Só linha de NF de venda normal cobre entregas.");
-
-        var (state, reason) = FiscalCoverageRules.StateOf(note, settings.StartDate);
-        return state switch
-        {
-            CoverageDocumentState.Pending or CoverageDocumentState.Active => state,
-            CoverageDocumentState.Dead => throw new DefaultException(
-                $"A NF {NameOf(note)} está cancelada ou com a confirmação estornada e não pode cobrir entregas."),
-            _ when reason is null => throw new DefaultException(
-                $"A NF {NameOf(note)} é anterior ao início da cobertura fiscal ({settings.StartDate.ToString(Date)})."),
-            _ => throw new DefaultException($"O documento {note.InvoiceNumber} não tem NF e não pode cobrir entregas."),
-        };
-    }
-
     private async Task EnsureDeliveryAsync(SalesInvoice note, Line noteLine, SalesInvoice delivery, Line deliveryLine,
         Guid contractKey, FiscalCoverageManualGuard.Settings settings)
     {
-        if (delivery.InvoiceType != SalesInvoiceType.Normal)
-            throw new DefaultException($"O documento {delivery.InvoiceNumber} não é de entrega: escolha uma linha de documento de saída normal.");
-        if (delivery.InvoiceStatus is not (InvoiceStatus.Confirmed or InvoiceStatus.Returned))
-            throw new DefaultException($"O documento {delivery.InvoiceNumber} da entrega não está confirmado.");
-        if ((delivery.InvoiceDate ?? DateTime.MinValue).Date < settings.StartDate)
-            throw new DefaultException(
-                $"O documento {delivery.InvoiceNumber} da entrega é anterior ao início da cobertura fiscal ({settings.StartDate.ToString(Date)}).");
+        if (FiscalCoverageManualGuard.DeliveryRefusal(delivery, settings) is { } refusal)
+            throw new DefaultException(refusal);
 
         var allocations = await context.SalesContractsAllocations.AsNoTracking()
             .Where(a => a.SalesInvoiceItemKey == deliveryLine.Key)
@@ -148,8 +123,4 @@ public class FiscalCoverageCreateLinkService(AppDbContext context, IConfiguratio
     private async Task<SalesInvoice> InvoiceAsync(Guid key) =>
         await context.SalesInvoices.AsNoTracking().FirstOrDefaultAsync(i => i.Key == key)
         ?? throw new NotFoundException("Documento de saída não encontrado.");
-
-    /// <summary>A nota pelo número fiscal; sem ele, o número do documento.</summary>
-    private static string? NameOf(SalesInvoice invoice) =>
-        string.IsNullOrWhiteSpace(invoice.TaxDocumentNumber) ? invoice.InvoiceNumber : invoice.TaxDocumentNumber;
 }

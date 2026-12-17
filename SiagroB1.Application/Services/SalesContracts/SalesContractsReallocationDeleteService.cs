@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.Financials;
+using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.SalesShipmentReleases;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
@@ -18,10 +19,21 @@ namespace SiagroB1.Application.Services.SalesContracts;
 public class SalesContractsReallocationDeleteService(
     IUnitOfWork db,
     ILogger<SalesContractsReallocationDeleteService> logger,
-    FinancialDocumentsSalesFirmSyncService? salesFirmSync = null)
+    FinancialDocumentsSalesFirmSyncService? salesFirmSync = null,
+    FiscalCoverageDocumentLockService? coverageLock = null)
 {
     public async Task ExecuteWithTransactionAsync(Guid key, string userName)
     {
+        // Cobertura fiscal (GAC-1226): desfazer a movimentação move os vínculos da entrega de volta; trava do documento da
+        // entrega antes da transação e de qualquer leitura, solta depois do commit (ver a criação da realocação).
+        await using var coverageDocumentLock = coverageLock is null
+            ? null
+            : await coverageLock.LockIfCoverageOnAsync(await SalesContractsReallocationCreateService.DeliveryDocumentsAsync(db,
+                await db.Context.SalesContractsAllocations.AsNoTracking()
+                    .Where(a => a.Key == key)
+                    .Select(a => a.SalesInvoiceItemKey)
+                    .FirstOrDefaultAsync()));
+
         try
         {
             await db.BeginTransactionAsync();

@@ -6,7 +6,10 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using SiagroB1.Application.Interfaces;
 using SiagroB1.Application.Services.FiscalCoverage;
+using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.SalesContracts;
+using SiagroB1.Application.Services.SalesShipmentReleases;
+using Microsoft.Extensions.Logging.Abstractions;
 using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
@@ -30,11 +33,12 @@ public class FiscalCoverageManualLinkTests
     private static IConfiguration Erp(string erp = "SAPB1") =>
         new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["Erp"] = erp }).Build();
 
-    private static FiscalCoverageReverseLinkService Reverse(UnitOfWork db, string erp = "SAPB1") =>
-        new(db.Context, Erp(erp), new FakeNfeNumberReservationService { NonReentrant = true });
+    private static FiscalCoverageReverseLinkService Reverse(UnitOfWork db, string erp = "SAPB1",
+        NfeNumberReservationService? reservation = null) =>
+        new(db.Context, Erp(erp), reservation ?? new FakeNfeNumberReservationService { NonReentrant = true });
 
     private static FiscalCoverageCreateLinkService Create(UnitOfWork db, string erp = "SAPB1",
-        FakeNfeNumberReservationService? reservation = null) =>
+        NfeNumberReservationService? reservation = null) =>
         new(db.Context, Erp(erp), reservation ?? new FakeNfeNumberReservationService { NonReentrant = true });
 
     private static FiscalCoverageSummaryService Summary(UnitOfWork db, IUserPermissions? permissions = null) =>
@@ -486,6 +490,212 @@ public class FiscalCoverageManualLinkTests
         Assert.Equal((FiscalCoverageStatus.Reversed, FiscalCoverageRules.DeliveryCancelledReason), (link.Status, link.ReversalReason));
         Assert.Equal(FiscalCoverageRules.CancelledReason, own.ReversalReason);
         Assert.Equal(0, await new FiscalCoverageSweepService(seed.NewDb().Context).ExecuteAsync(CancellationToken.None));
+    }
+
+    // ---------------------------------------------------------------- travas (rodada de revisão 1)
+
+    /// <summary>Trava que registra as chaves na ordem em que foram pedidas; ocupada, recusa como a real.</summary>
+    private sealed class RecordingReservation() : NfeNumberReservationService(null!, null!)
+    {
+        public List<Guid> Acquired { get; } = [];
+        public bool Busy { get; set; }
+        public int Held { get; private set; }
+
+        public override Task<IAsyncDisposable> AcquireEmissionLockAsync(Guid invoiceKey)
+        {
+            if (Busy)
+                throw new DefaultException("A emissão deste documento já está em andamento. Aguarde e consulte a situação.");
+            Acquired.Add(invoiceKey);
+            Held++;
+            return Task.FromResult<IAsyncDisposable>(new Release(this));
+        }
+
+        private sealed class Release(RecordingReservation owner) : IAsyncDisposable
+        {
+            public ValueTask DisposeAsync()
+            {
+                owner.Held--;
+                return ValueTask.CompletedTask;
+            }
+        }
+    }
+
+    private static SalesContractsReallocationCreateService Reallocate(UnitOfWork db, NfeNumberReservationService reservation,
+        string erp = "SAPB1") =>
+        new(db, new SalesShipmentReleaseMovementGuardService(db.Context),
+            coverageLock: new FiscalCoverageDocumentLockService(db.Context, Erp(erp), reservation));
+
+    private static SalesContractsReallocationDeleteService Unallocate(UnitOfWork db, NfeNumberReservationService reservation,
+        string erp = "SAPB1") =>
+        new(db, NullLogger<SalesContractsReallocationDeleteService>.Instance,
+            coverageLock: new FiscalCoverageDocumentLockService(db.Context, Erp(erp), reservation));
+
+    private static async Task<Guid> LastMoveAsync(FiscalCoverageSeed seed) =>
+        (await seed.NewDb().Context.SalesContractsAllocations.AsNoTracking()
+            .Where(a => a.ReallocationGroupKey != null)
+            .OrderByDescending(a => a.ApprovedAt)
+            .FirstAsync()).Key;
+
+    [Fact]
+    public async Task Reallocation_and_its_reversal_take_the_delivery_lock_with_coverage_on()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var delivery = await seed.InvoiceAsync(40_000m, seed.Contract45, NfeStatus.Authorized);
+        var reservation = new RecordingReservation();
+
+        await Reallocate(seed.NewDb(), reservation).ExecuteWithTransactionAsync(ItemOf(delivery), seed.Contract45.Key,
+            seed.Contract46.Key, null, 10_000m, User);
+        await Unallocate(seed.NewDb(), reservation).ExecuteWithTransactionAsync(await LastMoveAsync(seed), User);
+
+        Assert.Equal([delivery.Key, delivery.Key], reservation.Acquired);
+        Assert.Equal(0, reservation.Held);
+    }
+
+    [Theory]
+    [InlineData("SAPB1", false)]
+    [InlineData("STANDALONE", true)]
+    public async Task Reallocation_takes_no_lock_with_coverage_off_or_in_standalone(string erp, bool enabled)
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync(coverageEnabled: enabled);
+        var delivery = await seed.InvoiceAsync(40_000m, seed.Contract45, NfeStatus.Authorized);
+        var reservation = new RecordingReservation { Busy = true };
+
+        await Reallocate(seed.NewDb(), reservation, erp).ExecuteWithTransactionAsync(ItemOf(delivery), seed.Contract45.Key,
+            seed.Contract46.Key, null, 10_000m, User);
+        await Unallocate(seed.NewDb(), reservation, erp).ExecuteWithTransactionAsync(await LastMoveAsync(seed), User);
+
+        Assert.Empty(reservation.Acquired);
+    }
+
+    [Fact]
+    public async Task Busy_delivery_refuses_the_reallocation_and_changes_nothing()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var delivery = await seed.InvoiceAsync(40_000m, seed.Contract45, NfeStatus.Authorized);
+        await Reallocate(seed.NewDb(), new RecordingReservation()).ExecuteWithTransactionAsync(ItemOf(delivery),
+            seed.Contract45.Key, seed.Contract46.Key, null, 10_000m, User);
+        var move = await LastMoveAsync(seed);
+        async Task<(int Allocations, int Links)> CountAsync()
+        {
+            var db = seed.NewDb();
+            return (await db.Context.SalesContractsAllocations.CountAsync(), await db.Context.FiscalCoverageLinks.CountAsync());
+        }
+        var before = await CountAsync();
+        var busy = new RecordingReservation { Busy = true };
+
+        var create = await Assert.ThrowsAsync<DefaultException>(() => Reallocate(seed.NewDb(), busy)
+            .ExecuteWithTransactionAsync(ItemOf(delivery), seed.Contract45.Key, seed.Contract46.Key, null, 5_000m, User));
+        var delete = await Assert.ThrowsAsync<DefaultException>(() => Unallocate(seed.NewDb(), busy)
+            .ExecuteWithTransactionAsync(move, User));
+
+        Assert.All(new[] { create, delete }, e =>
+            Assert.Equal("Outra operação está em andamento neste documento. Tente novamente em instantes.", e.Message));
+        Assert.Equal(before, await CountAsync());
+    }
+
+    [Fact]
+    public async Task Reversing_locks_the_note_and_the_delivery_in_key_order()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var note = await FreeNoteAsync(seed);
+        var delivery = await DeliveryAsync(seed);
+        var linking = new RecordingReservation();
+        var key = await Create(seed.NewDb(), reservation: linking).ExecuteAsync(ItemOf(note), ItemOf(delivery),
+            seed.Contract45.Key, 1_000m, 2_000m, User);
+        var reversing = new RecordingReservation();
+
+        await Reverse(seed.NewDb(), reservation: reversing).ExecuteAsync(key, "motivo", User);
+
+        var expected = new[] { note.Key, delivery.Key }.Order().ToList();
+        Assert.Equal(expected, linking.Acquired);
+        Assert.Equal(expected, reversing.Acquired);
+        Assert.Equal((0, 0), (linking.Held, reversing.Held));
+    }
+
+    [Fact]
+    public async Task Reversing_a_return_link_by_hand_is_allowed()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var origin = await seed.InvoiceAsync(40_000m, seed.Contract45, NfeStatus.Authorized);
+        var refusal = await seed.ReturnAsync(origin, 5_000m);
+        var link = (await seed.LinksAsync()).Single(l => l.Kind == FiscalCoverageKind.Return);
+
+        await Reverse(seed.NewDb()).ExecuteAsync(link.Key, "Devolução vinculada errado", User);
+
+        var reversed = (await seed.LinksAsync()).Single(l => l.Key == link.Key);
+        Assert.Equal((FiscalCoverageStatus.Reversed, true, "Devolução vinculada errado"),
+            (reversed.Status, reversed.ReversedManually, reversed.ReversalReason));
+        var line = Assert.Single((await Summary(seed.NewDb()).ForInvoiceAsync(refusal.Key)).LineBalances);
+        Assert.Equal((-5_000m, -10_000m, 0m, 0m), (line.LineQuantity, line.LineAmount, line.LinkedQuantity, line.LinkedAmount));
+    }
+
+    [Fact]
+    public async Task Reversing_with_a_reason_over_500_characters_is_refused()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        await seed.InvoiceAsync(40_000m, seed.Contract45, NfeStatus.Authorized);
+        var link = (await seed.LinksAsync()).Single();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Reverse(seed.NewDb()).ExecuteAsync(link.Key, new string('x', 501), User));
+
+        Assert.Equal("O motivo do estorno deve ter até 500 caracteres.", e.Message);
+        await Reverse(seed.NewDb()).ExecuteAsync(link.Key, new string('x', 500), User);
+    }
+
+    [Fact]
+    public async Task Every_offered_delivery_is_accepted_by_the_link()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var note = await FreeNoteAsync(seed);
+        await DeliveryAsync(seed);
+        await DeliveryAsync(seed, configure: (invoice, _) => invoice.InvoiceStatus = InvoiceStatus.Returned);
+        await seed.InvoiceAsync(10_000m, seed.Contract45);
+        await DeliveryAsync(seed, configure: (invoice, _) => invoice.InvoiceDate = FiscalCoverageSeed.StartDate);
+        await DeliveryAsync(seed, configure: (invoice, _) => invoice.InvoiceDate = FiscalCoverageSeed.StartDate.AddSeconds(-1));
+
+        var offered = await Summary(seed.NewDb()).LinkableDeliveriesAsync(ItemOf(note));
+
+        Assert.Equal(5, offered.Count);
+        foreach (var delivery in offered)
+            await Create(seed.NewDb()).ExecuteAsync(ItemOf(note), delivery.DeliveryItemKey, delivery.SalesContractKey, 1m, 1m, User);
+    }
+
+    [Fact]
+    public async Task Ineligible_covering_line_offers_no_delivery()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var origin = await seed.InvoiceAsync(40_000m, seed.Contract45, NfeStatus.Authorized);
+        var refusal = await seed.ReturnAsync(origin, 5_000m);
+        var withoutNote = await DeliveryAsync(seed);
+        var cancelled = await FreeNoteAsync(seed);
+        await seed.CancelAsync(cancelled.Key, User);
+
+        foreach (var line in new[] { refusal, withoutNote, cancelled })
+            Assert.Empty(await Summary(seed.NewDb()).LinkableDeliveriesAsync(ItemOf(line)));
+        Assert.NotEmpty(await Summary(seed.NewDb()).LinkableDeliveriesAsync(ItemOf(origin)));
+    }
+
+    [Theory]
+    [InlineData("abc", 1d)]
+    [InlineData(1d, "abc")]
+    [InlineData(double.NaN, 1d)]
+    [InlineData(1d, double.PositiveInfinity)]
+    public async Task Non_numeric_quantity_or_amount_is_a_bad_request(object quantity, object amount)
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var note = await FreeNoteAsync(seed);
+        var delivery = await DeliveryAsync(seed);
+        var db = seed.NewDb();
+        var controller = WithUser(new FiscalCoverageCreateLinkController(Create(db),
+            Summary(db, new FakeUserPermissions(PermissionCodes.FiscalCoverageManage))));
+
+        var result = await controller.PostAsync(new ODataActionParameters
+        {
+            ["SalesInvoiceItemKey"] = ItemOf(note), ["DeliveryItemKey"] = ItemOf(delivery),
+            ["SalesContractKey"] = seed.Contract45.Key, ["Quantity"] = quantity, ["Amount"] = amount,
+        });
+
+        Assert.Equal(400, Assert.IsAssignableFrom<IStatusCodeActionResult>(result).StatusCode);
     }
 
     // ---------------------------------------------------------------- entregas oferecidas

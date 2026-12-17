@@ -11,8 +11,8 @@ namespace SiagroB1.Application.Services.FiscalCoverage;
 /// <summary>
 /// "Estornar vínculo" (GAC-1226 §5.4): motivo obrigatório; não cancela a NF, devolve o saldo da linha e reabre a
 /// pendência. Marca <see cref="FiscalCoverageLink.ReversedManually"/>: a sincronização não recria o vínculo enquanto a NF
-/// viver. Vale para qualquer vínculo vigente, devolução inclusive. A situação é lida do banco com a trava do documento da
-/// NF tomada.
+/// viver. Vale para qualquer vínculo vigente, devolução inclusive. A situação é lida do banco com as travas dos documentos
+/// da NF e da entrega tomadas.
 /// </summary>
 public class FiscalCoverageReverseLinkService(AppDbContext context, IConfiguration configuration, NfeNumberReservationService reservation)
 {
@@ -30,11 +30,13 @@ public class FiscalCoverageReverseLinkService(AppDbContext context, IConfigurati
 
         var owner = await context.FiscalCoverageLinks.AsNoTracking()
                         .Where(l => l.Key == linkKey)
-                        .Select(l => new { l.SalesInvoiceItem!.SalesInvoiceKey })
+                        .Select(l => new { Note = l.SalesInvoiceItem!.SalesInvoiceKey, Delivery = l.DeliveryItem!.SalesInvoiceKey })
                         .FirstOrDefaultAsync()
                     ?? throw new NotFoundException("Vínculo não encontrado.");
 
-        await using var documentLock = await FiscalCoverageManualGuard.LockAsync(reservation, owner.SalesInvoiceKey!.Value);
+        // A NF e a entrega: a realocação da entrega (que move os vínculos dela) toma a mesma trava do documento da entrega.
+        await using var documentLock = await FiscalCoverageManualGuard.LockAsync(reservation,
+            new[] { owner.Note, owner.Delivery }.Where(k => k != null).Select(k => k!.Value).ToArray());
 
         var link = await FreshAsync(linkKey) ?? throw new NotFoundException("Vínculo não encontrado.");
         if (link.Status == FiscalCoverageStatus.Reversed)
