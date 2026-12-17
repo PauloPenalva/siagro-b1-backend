@@ -35,16 +35,17 @@ public sealed class SapFiscalDocumentLiveCheck(
     public TimeSpan Deadline { get; init; } = DefaultDeadline;
 
     public async Task<LiveCheckResult> CheckAsync(IReadOnlyCollection<Guid> invoiceKeys, bool recentOnly,
-        CancellationToken ct = default)
+        CancellationToken ct = default, bool skipOpenCancellations = false)
     {
-        var (result, _) = await RunAsync(invoiceKeys, recentOnly, ct);
+        var (result, _) = await RunAsync(invoiceKeys, recentOnly, skipOpenCancellations, ct);
         return result;
     }
 
     public async Task EnsureAsync(IReadOnlyCollection<Guid> invoiceKeys, bool recentOnly,
-        Func<SapNoteCancellation.DeadNote, string>? heldRefusal = null, CancellationToken ct = default)
+        Func<SapNoteCancellation.DeadNote, string>? heldRefusal = null, CancellationToken ct = default,
+        bool skipOpenCancellations = false)
     {
-        var (result, alerts) = await RunAsync(invoiceKeys, recentOnly, ct);
+        var (result, alerts) = await RunAsync(invoiceKeys, recentOnly, skipOpenCancellations, ct);
 
         // A nota achada cancelada vence a falta de resposta: o cancelamento já foi aplicado e o usuário precisa saber.
         if (alerts.Count > 0)
@@ -57,7 +58,7 @@ public sealed class SapFiscalDocumentLiveCheck(
     }
 
     private async Task<(LiveCheckResult Result, List<string> Alerts)> RunAsync(IReadOnlyCollection<Guid> invoiceKeys,
-        bool recentOnly, CancellationToken ct)
+        bool recentOnly, bool skipOpenCancellations, CancellationToken ct)
     {
         var keys = invoiceKeys.Distinct().ToList();
         var before = keys.Count == 0 ? [] : await ReadAsync(keys, ct);
@@ -74,7 +75,7 @@ public sealed class SapFiscalDocumentLiveCheck(
         try
         {
             var refresh = await services.GetRequiredService<SapInvoiceSyncService>()
-                .RefreshManyAsync(asked.Select(d => d.Key).ToList(), recentOnly, deadline.Token);
+                .RefreshManyAsync(asked.Select(d => d.Key).ToList(), recentOnly, deadline.Token, skipOpenCancellations);
             available = refresh.Answered;
             heldKeys = refresh.HeldWithLiveSibling;
         }

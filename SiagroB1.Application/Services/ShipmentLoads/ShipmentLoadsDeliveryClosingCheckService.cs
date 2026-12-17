@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Interfaces;
 using SiagroB1.Application.Services.FiscalCoverage;
+using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Infra.Context;
 
@@ -62,9 +63,10 @@ public class ShipmentLoadsDeliveryClosingCheckService(AppDbContext context, Time
     /// </summary>
     public async Task AfterClosingAsync(Guid loadKey, CancellationToken ct = default)
     {
+        ShipmentLoad? load = null;
         try
         {
-            var load = await context.ShipmentLoads.FirstOrDefaultAsync(l => l.Key == loadKey, ct);
+            load = await context.ShipmentLoads.FirstOrDefaultAsync(l => l.Key == loadKey, ct);
             if (load is not { Status: ShipmentLoadStatus.Completed })
                 return;
 
@@ -80,6 +82,11 @@ public class ShipmentLoadsDeliveryClosingCheckService(AppDbContext context, Time
             logger?.LogWarning(e,
                 "Conferência da carga {LoadKey} gravada sem resposta do SAP e do add-on, mas o aviso na carga não foi gravado.",
                 loadKey);
+
+            // O aviso que não gravou sai do rastreio: a próxima requisição do mesmo $batch (mesmo contexto) não tenta
+            // gravá-lo de novo junto com o que for dela.
+            if (load is not null)
+                context.Entry(load).State = EntityState.Detached;
         }
     }
 

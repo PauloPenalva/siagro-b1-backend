@@ -1066,8 +1066,10 @@ public class SapInvoiceSyncService(
     /// falso quando o add-on de uma chamada por nota falhou numa nota, houve gravação concorrente ou uma nota cancelada no
     /// SAP ficou com o documento vivo sem tratamento. O que já foi aplicado fica gravado.
     /// </remarks>
+    /// <param name="skipOpenCancellationRule">Só o "Cancelar" do próprio documento: o documento com cancelamento pedido
+    /// pelo Siagro em aberto fica de fora sem nem ler o SAP (a máquina do cancelamento o retoma e conclui).</param>
     public async Task<RefreshManyResult> RefreshManyAsync(IReadOnlyCollection<Guid> invoiceKeys, bool applyWindow,
-        CancellationToken ct)
+        CancellationToken ct, bool skipOpenCancellationRule = false)
     {
         _company = companyContext.Current
                    ?? throw new InvalidOperationException(
@@ -1097,18 +1099,28 @@ public class SapInvoiceSyncService(
         if (held is null)
             throw new DefaultException(BusyMessage);
 
+        // Cancelamento pedido pelo Siagro em aberto: o documento é da máquina do cancelamento e não é tratado aqui. A linha
+        // dele no SAP é lida mesmo assim: nota já cancelada lá, com o documento vivo, deixa a consulta sem resposta (nunca
+        // "válida"); nota viva no SAP não muda nada. Só o "Cancelar" do próprio documento pula a regra.
+        List<LinkedInvoice> openCancellations = [];
         if (siagroCancel is not null)
         {
             var open = (await siagroCancel.FindOpenRequestsAsync(ct)).ToHashSet();
+            if (!skipOpenCancellationRule)
+                openCancellations = linked.Where(x => open.Contains(x.Key)).ToList();
             linked = linked.Where(x => !open.Contains(x.Key)).ToList();
-            if (linked.Count == 0)
+            if (linked.Count == 0 && openCancellations.Count == 0)
                 return nothing;
         }
 
         SapRead read;
+        Dictionary<SapDocKey, SapInvoiceStatus> openRows;
         try
         {
-            read = await ReadSapAsync(linked, ct, applyWindow, stopAtFirstUnanswered: true);
+            read = linked.Count == 0
+                ? new SapRead([], [], [])
+                : await ReadSapAsync(linked, ct, applyWindow, stopAtFirstUnanswered: true);
+            openRows = await ReadSapRowsAsync(openCancellations, ct);
         }
         catch (Exception e) when (e is DbException or TimeoutException)
         {
@@ -1133,16 +1145,20 @@ public class SapInvoiceSyncService(
 
         var heldKeys = _heldWithLiveSibling.Where(k => linked.Any(x => x.Key == k)).ToList();
 
+        if (openCancellations.Any(x => IsCancelledInSap(x, openRows)))
+        {
+            logger.LogWarning(
+                "Consulta na hora: nota cancelada no SAP com cancelamento pedido pelo Siagro ainda em aberto; sem resposta.");
+            answered = false;
+        }
+
         // Toda nota cancelada no SAP (desta filial, num caminho que cancela) termina de um jeito só entre três: documento
         // cancelado agora, marcado com a nota morta (agora ou antes) ou "sem resposta". Viva sem a marca — trava do
         // documento ocupada, busca das outras notas do esboço falhou —, mesmo com outra pendência sem relação gravada, é
         // "sem resposta": a consulta nunca diz "válida". A exceção é a nota adotada com outra nota viva do esboço: ela
         // volta em HeldWithLiveSibling, e cada fluxo decide.
         var cancelledInSap = linked
-            .Where(x => read.Rows.TryGetValue(x.DocKey, out var row) && row.Canceled == "Y"
-                        && string.Equals(row.BranchId?.ToString(), x.BranchCode?.Trim(), StringComparison.Ordinal)
-                        && (x.DraftEntry is not null || x.Kind == SapMarketingDocument.Invoice)
-                        && !heldKeys.Contains(x.Key))
+            .Where(x => IsCancelledInSap(x, read.Rows) && !heldKeys.Contains(x.Key))
             .Select(x => x.Key).ToList();
         if (answered && cancelledInSap.Count > 0 && await context.SalesInvoices.AsNoTracking()
                 .AnyAsync(x => cancelledInSap.Contains(x.Key) && x.SapNoteCancelledAt == null
@@ -1153,6 +1169,26 @@ public class SapInvoiceSyncService(
         }
 
         return new RefreshManyResult(answered, heldKeys);
+    }
+
+    /// <summary>Nota cancelada no SAP (desta filial, num caminho que cancela o documento): a regra da guarda da consulta.</summary>
+    private static bool IsCancelledInSap(LinkedInvoice x, IReadOnlyDictionary<SapDocKey, SapInvoiceStatus> rows) =>
+        rows.TryGetValue(x.DocKey, out var row) && row.Canceled == "Y"
+        && string.Equals(row.BranchId?.ToString(), x.BranchCode?.Trim(), StringComparison.Ordinal)
+        && (x.DraftEntry is not null || x.Kind == SapMarketingDocument.Invoice);
+
+    /// <summary>Só as linhas do OINV/ORIN dos documentos, sem o add-on: a dos pedidos de cancelamento em aberto.</summary>
+    private async Task<Dictionary<SapDocKey, SapInvoiceStatus>> ReadSapRowsAsync(IReadOnlyCollection<LinkedInvoice> items,
+        CancellationToken ct)
+    {
+        var rows = new Dictionary<SapDocKey, SapInvoiceStatus>();
+        foreach (var group in items.GroupBy(x => x.Kind))
+            foreach (var chunk in group.Select(x => x.DocEntry).Distinct().Chunk(ChunkSize))
+                foreach (var row in group.Key == SapMarketingDocument.CreditMemo
+                             ? await ReadSapCreditMemoChunkAsync(chunk, ct)
+                             : await ReadSapChunkAsync(chunk, ct))
+                    rows[new SapDocKey(group.Key, row.DocEntry)] = row;
+        return rows;
     }
 
     /// <summary>Documento do "Atualizar situação", sem rastreio (relido depois de continuar o pedido do Siagro).</summary>

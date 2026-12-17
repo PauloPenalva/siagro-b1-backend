@@ -163,9 +163,11 @@ public class SapSalesInvoiceCancelService(
     {
         // GAC-1226 §8: a nota é conferida no SAP e no add-on ANTES da trava do documento — a nota já cancelada no SAP tem
         // o cancelamento aplicado pela sincronização, que toma essa mesma trava, e o usuário recebe o aviso dela. A nota
-        // segurada pela outra nota viva do esboço não recusa aqui (sem heldRefusal): o "Cancelar" segue como antes.
+        // segurada pela outra nota viva do esboço não recusa aqui (sem heldRefusal): o "Cancelar" segue como antes. O pedido
+        // do Siagro em aberto também não (skipOpenCancellations): o cancelamento interrompido depois de o SAP cancelar a
+        // nota é retomado e concluído por aqui.
         if (liveCheck is not null && await SapNoteCancellation.IsCoverageOnAsync(db.Context))
-            await liveCheck.EnsureAsync([key], recentOnly: false);
+            await liveCheck.EnsureAsync([key], recentOnly: false, skipOpenCancellations: true);
 
         return await Core.CancelAsync(key, justification, userName, EnsureCancellableAsync);
     }
