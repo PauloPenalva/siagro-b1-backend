@@ -89,6 +89,10 @@ public class SapInvoiceSyncService(
     /// <summary>Resposta do "Sincronizar agora" quando outra execução da mesma empresa está em andamento.</summary>
     public const string BusyMessage = "Já existe uma sincronização em andamento. Tente novamente em instantes.";
 
+    /// <summary>"Atualizar situação" quando outra edição gravou a carga (ou o documento) no meio: nada desta gravação ficou.</summary>
+    public const string ConcurrentChangeMessage =
+        "A carga ou o documento foi alterado por outra operação durante a atualização. Nada foi gravado: atualize de novo.";
+
     /// <summary>Resposta do "Sincronizar agora" quando a trava da empresa não pôde nem ser pedida (banco fora do ar).</summary>
     public const string LockUnavailableMessage = "Não foi possível iniciar a sincronização. Tente novamente em instantes.";
 
@@ -839,16 +843,21 @@ public class SapInvoiceSyncService(
             changed = true;
         }
 
-        // A nota não existe mais, mesmo que outra pendência tenha ficado no texto: a marca vale do mesmo jeito.
-        if (sapNoteCancelled && invoice.SapNoteCancelledAt is null && await SapNoteCancellation.IsCoverageOnAsync(db, ct))
+        // A nota não existe mais, mesmo que outra pendência tenha ficado no texto: a marca vale do mesmo jeito. O motivo
+        // do aviso é a pendência gravada — a mesma que a recusa de faturamento cita.
+        if (sapNoteCancelled && invoice.SapNoteCancelledAt is null
+                             && await SapNoteCancellation.CoverageStartAsync(db, ct) is { } coverageStart)
         {
             var now = clock.GetLocalNow().DateTime;
             invoice.SapNoteCancelledAt = now;
             await SapNoteCancellation.WriteAlertAsync(db, invoice,
-                SapNoteCancellation.PendingAlert(SapNoteCancellation.NoteNumber(invoice), invoice.InvoiceNumber, reason), now);
+                SapNoteCancellation.PendingAlert(SapNoteCancellation.NoteNumber(invoice), invoice.InvoiceNumber,
+                    invoice.SapCancelPendingReason, SapNoteCancellation.HadLinks(invoice, coverageStart)), now);
             changed = true;
         }
 
+        // Grava documento e carga juntos: se outra edição gravou a carga no meio (RowVersion), cai tudo, inclusive a
+        // marca desta rodada; a próxima rodada refaz (o "Atualizar situação" responde ConcurrentChangeMessage).
         if (changed)
             await db.SaveChangesAsync(ct);
     }
@@ -967,7 +976,16 @@ public class SapInvoiceSyncService(
                         throw new DefaultException(SapUnavailableMessage);
                     }
 
-                    await SyncOneAsync(item, read, ct);
+                    try
+                    {
+                        await SyncOneAsync(item, read, ct);
+                    }
+                    catch (DbUpdateConcurrencyException e)
+                    {
+                        logger.LogWarning(e, "Atualizar situação do documento {Key}: gravação concorrente.", invoiceKey);
+                        throw new DefaultException(ConcurrentChangeMessage);
+                    }
+
                     await ReconcileDuplicateInvoicesAsync(document.Key, draftEntry, kind, interactive: true, ct);
                 }
                 else if (document.InvoiceStatus == InvoiceStatus.Confirmed)

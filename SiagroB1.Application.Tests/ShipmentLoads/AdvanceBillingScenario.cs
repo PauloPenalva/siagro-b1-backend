@@ -106,7 +106,10 @@ public sealed class AdvanceBillingScenario
     /// <summary>Contexto sem rastreador e sem interceptor, para conferir o que foi gravado.</summary>
     public AppDbContext Read() => new(TestDb.Options(DatabaseName));
 
-    public ShipmentBillingCreateSalesInvoiceService Billing(UnitOfWork? db = null, ISalesInvoiceErpDraft? erpDraft = null)
+    /// <param name="billingDb">Só o do serviço de faturamento (ex.: um que grava Begin/Commit/Rollback); os de dentro
+    /// usam <paramref name="db"/>.</param>
+    public ShipmentBillingCreateSalesInvoiceService Billing(UnitOfWork? db = null, ISalesInvoiceErpDraft? erpDraft = null,
+        IUnitOfWork? billingDb = null)
     {
         db ??= Db;
         var usages = new UsageService(db, NullLogger<UsageService>.Instance);
@@ -116,7 +119,7 @@ public sealed class AdvanceBillingScenario
         var config = TestConfiguration.Erp(Erp);
 
         return new ShipmentBillingCreateSalesInvoiceService(
-            db,
+            billingDb ?? db,
             new SalesInvoicesCreateService(
                 db, partners,
                 new FakeItemService(new Dictionary<string, string> { ["SOJA"] = "SOJA EM GRAOS" }),

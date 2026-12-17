@@ -1,3 +1,8 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using SiagroB1.Application.Services.SalesInvoices;
+using SiagroB1.Infra;
+using SiagroB1.Infra.Context;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 
@@ -109,5 +114,60 @@ public class ShipmentLoadDeadNoteBillingTests
         await Assert.ThrowsAnyAsync<Exception>(() => s.BillAsync(50_000m));
 
         Assert.Equal("aviso", (await s.LoadAsync()).FiscalAlert);
+    }
+
+    /// <summary>
+    /// Falha DEPOIS da limpeza (o esboço no ERP recusa): o aviso só some se o faturamento gravar. O InMemory ignora
+    /// transação — o rollback não desfaz o SaveChanges já feito, e nem <c>Database.CurrentTransaction</c> aparece —, então o
+    /// teste prova pela unidade de trabalho a ordem que o SQL Server desfaz: Begin, a limpeza num SaveChanges, o esboço que
+    /// falha e o Rollback, sem Commit.
+    /// </summary>
+    [Fact]
+    public async Task Billing_failing_after_the_clear_rolls_it_back_inside_the_transaction()
+    {
+        var s = await AdvanceBillingScenario.CreateAsync();
+        await s.ChangeAsync((_, l) => { l.FiscalAlert = "aviso"; l.FiscalAlertAt = DateTime.Now; });
+        var log = new List<string>();
+        var db = s.NewDb(new AlertClearRecorder(log));
+
+        await Assert.ThrowsAsync<ApplicationException>(() =>
+            s.Billing(db, new ThrowingDraft(log), new RecordingUnitOfWork(db, log)).ExecuteAsync(s.Invoice(40_000m), "tester"));
+
+        Assert.Equal(["Begin", "Clear", "Draft", "Rollback"], log);
+    }
+
+    /// <summary>Anota a gravação que tira o aviso da carga.</summary>
+    private sealed class AlertClearRecorder(List<string> log) : SaveChangesInterceptor
+    {
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (eventData.Context!.ChangeTracker.Entries<ShipmentLoad>().Any(e =>
+                    e.State == EntityState.Modified && e.Property(l => l.FiscalAlert).IsModified && e.Entity.FiscalAlert is null))
+                log.Add("Clear");
+            return base.SavingChangesAsync(eventData, result, cancellationToken);
+        }
+    }
+
+    private sealed class RecordingUnitOfWork(UnitOfWork inner, List<string> log) : IUnitOfWork
+    {
+        public AppDbContext Context => inner.Context;
+        public Task BeginTransactionAsync() { log.Add("Begin"); return inner.BeginTransactionAsync(); }
+        public Task CommitAsync() { log.Add("Commit"); return inner.CommitAsync(); }
+        public Task RollbackAsync() { log.Add("Rollback"); return inner.RollbackAsync(); }
+        public Task SaveChangesAsync() => inner.SaveChangesAsync();
+    }
+
+    private sealed class ThrowingDraft(List<string> log) : ISalesInvoiceErpDraft
+    {
+        public Task CreateAsync(SalesInvoice invoice, string userName)
+        {
+            log.Add("Draft");
+            throw new InvalidOperationException("Service Layer fora do ar (simulado).");
+        }
+
+        public Task DeleteAsync(SalesInvoice invoice, string userName) => Task.CompletedTask;
+
+        public Task CompensateAsync(SalesInvoice invoice, string userName) => Task.CompletedTask;
     }
 }

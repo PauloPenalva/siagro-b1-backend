@@ -26,13 +26,19 @@ public static class SapNoteCancellation
         (string.IsNullOrWhiteSpace(taxDocumentNumber) ? invoiceNumber : taxDocumentNumber)?.Trim() ?? string.Empty;
 
     /// <summary>Aviso da carga quando o documento foi cancelado junto com a nota.</summary>
-    public static string ReopenedAlert(string noteNumber) =>
-        Cut($"A NF {noteNumber} foi cancelada no SAP. Os vínculos foram estornados e a carga foi reaberta.");
+    /// <param name="linksReversed">Falso para documento anterior ao início da cobertura: ele não tem vínculos.</param>
+    public static string ReopenedAlert(string noteNumber, bool linksReversed = true) =>
+        Cut(linksReversed
+            ? $"A NF {noteNumber} foi cancelada no SAP. Os vínculos foram estornados e a carga foi reaberta."
+            : $"A NF {noteNumber} foi cancelada no SAP e a carga foi reaberta.");
 
-    /// <summary>Aviso da carga quando o Siagro recusou cancelar o documento (a pendência de hoje).</summary>
-    public static string PendingAlert(string noteNumber, string? invoiceNumber, string reason) =>
-        Cut($"A NF {noteNumber} foi cancelada no SAP. Os vínculos foram estornados, mas o documento {invoiceNumber} ainda não " +
-            $"pôde ser cancelado: {Sentence(reason)}.");
+    /// <summary>Aviso da carga quando o Siagro recusou cancelar o documento (a pendência gravada nele).</summary>
+    /// <param name="linksReversed">Falso para documento anterior ao início da cobertura: ele não tem vínculos.</param>
+    public static string PendingAlert(string noteNumber, string? invoiceNumber, string? reason, bool linksReversed = true) =>
+        Cut((linksReversed
+                ? $"A NF {noteNumber} foi cancelada no SAP. Os vínculos foram estornados, mas o documento {invoiceNumber} "
+                : $"A NF {noteNumber} foi cancelada no SAP, mas o documento {invoiceNumber} ") +
+            $"ainda não pôde ser cancelado: {Sentence(reason)}.");
 
     /// <summary>Recusa de faturamento da carga enquanto o documento da nota morta estiver vivo.</summary>
     public static string BillingRefusal(string noteNumber, string? invoiceNumber, string? reason) =>
@@ -41,10 +47,21 @@ public static class SapNoteCancellation
 
     /// <summary>Cobertura ligada (com início) na configuração SAP. Só para quem já está no modo SAPB1 (a sincronização).</summary>
     public static async Task<bool> IsCoverageOnAsync(AppDbContext context, CancellationToken ct = default) =>
+        await CoverageStartAsync(context, ct) is not null;
+
+    /// <summary>Início da cobertura quando ela está ligada; nulo quando desligada. Só para quem já está no modo SAPB1.</summary>
+    public static async Task<DateTime?> CoverageStartAsync(AppDbContext context, CancellationToken ct = default) =>
         await context.SapIntegrationSettings.AsNoTracking()
-            .Where(s => s.Key == SettingsKey)
-            .Select(s => s.FiscalCoverageEnabled && s.FiscalCoverageStartDate != null)
+            .Where(s => s.Key == SettingsKey && s.FiscalCoverageEnabled)
+            .Select(s => s.FiscalCoverageStartDate)
             .FirstOrDefaultAsync(ct);
+
+    /// <summary>
+    /// O documento tinha vínculos para estornar: a data dele não é anterior ao início da cobertura (o mesmo corte de
+    /// <c>FiscalCoverageRules.StateOf</c>). Documento antigo recebe os textos sem "Os vínculos foram estornados".
+    /// </summary>
+    public static bool HadLinks(SalesInvoice invoice, DateTime coverageStart) =>
+        (invoice.InvoiceDate ?? DateTime.MinValue).Date >= coverageStart.Date;
 
     /// <summary>Cobertura ligada: SAPB1 e a chave na configuração. STANDALONE não consulta nada.</summary>
     public static async Task<bool> IsCoverageOnAsync(AppDbContext context, IConfiguration? configuration,

@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.OData.Edm;
@@ -18,6 +19,8 @@ using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra;
 using SiagroB1.Infra.Companies;
 using SiagroB1.Infra.Context;
+using SiagroB1.Infra.FiscalCoverage;
+using SiagroB1.Infra.Interceptors;
 using SiagroB1.Infra.Sap;
 
 namespace SiagroB1.Application.Tests.Sap;
@@ -74,13 +77,21 @@ public class SapInvoiceSyncCoverageTests
                 .ToDictionary(g => g.Key, g => (IReadOnlyList<SapFiscalDocumentInfo>)g.ToList()));
     }
 
-    private async Task StartAsync(bool coverageEnabled = true, Action<IServiceCollection>? extra = null)
+    /// <param name="scopeInterceptor">Interceptor a mais nos contextos dos escopos (antes do da cobertura).</param>
+    private async Task StartAsync(bool coverageEnabled = true, Action<IServiceCollection>? extra = null,
+        IInterceptor? scopeInterceptor = null)
     {
         _seed = await FiscalCoverageSeed.CreateAsync(coverageEnabled);
         var services = new ServiceCollection();
         services.AddLogging();
         // Cada escopo com o próprio contexto, com o interceptor da cobertura, como no container.
-        services.AddScoped(_ => _seed.NewDb().Context);
+        services.AddScoped(_ => scopeInterceptor is null
+            ? _seed.NewDb().Context
+            : new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+                .UseInMemoryDatabase(_seed.DatabaseName)
+                .ConfigureWarnings(w => w.Ignore(InMemoryEventId.TransactionIgnoredWarning))
+                .AddInterceptors(scopeInterceptor, new FiscalCoverageSyncInterceptor(false))
+                .Options));
         services.AddScoped<UnitOfWork>(sp => new UnitOfWork(sp.GetRequiredService<AppDbContext>()));
         services.AddScoped<IUnitOfWork>(sp => sp.GetRequiredService<UnitOfWork>());
         services.AddScoped<ShipmentLoadsMovementLogService>();
@@ -113,9 +124,10 @@ public class SapInvoiceSyncCoverageTests
     // ---------- semeadura ----------
 
     /// <summary>Documento emitido pelo Siagro (esboço efetivado na nota 310026), NF-e 198300 autorizada: vínculo Active.</summary>
-    private Task<SalesInvoice> IssuedAsync(bool legacy = false) =>
+    private Task<SalesInvoice> IssuedAsync(bool legacy = false, DateTime? invoiceDate = null) =>
         _seed.InvoiceAsync(1_000m, _seed.Contract45, legacy ? NfeStatus.None : NfeStatus.Authorized, (i, _) =>
         {
+            i.InvoiceDate = invoiceDate ?? i.InvoiceDate;
             i.BranchCode = "3";
             i.SapDraftEntry = legacy ? null : DraftEntry;
             i.SapDocEntry = InvoiceEntry;
@@ -186,6 +198,13 @@ public class SapInvoiceSyncCoverageTests
     {
         var db = _seed.NewDb();
         change(await db.Context.ShipmentLoads.SingleAsync(l => l.Key == _seed.Load.Key));
+        await db.SaveChangesAsync();
+    }
+
+    private async Task ChangeInvoiceAsync(Guid key, Action<SalesInvoice> change)
+    {
+        var db = _seed.NewDb();
+        change(await db.Context.SalesInvoices.SingleAsync(i => i.Key == key));
         await db.SaveChangesAsync();
     }
 
@@ -313,6 +332,192 @@ public class SapInvoiceSyncCoverageTests
         Assert.False(await BillAsync());
     }
 
+    // ---------- o usuário resolve a pendência da nota morta ----------
+
+    /// <remarks>Escolha: resolver a pendência sempre grava o aviso de carga reaberta, mesmo com o anterior dispensado —
+    /// o mesmo que a rodada faz quando o cancelamento passa (<see cref="Resolving_the_pendency_later_cancels_and_releases_the_load"/>).</remarks>
+    [Fact]
+    public async Task User_cancelling_a_legacy_dead_note_document_reopens_the_load()
+    {
+        await StartAsync();
+        var invoice = await IssuedAsync(legacy: true);
+        await SettleAsync(invoice.Key);
+        await SapInvoiceAsync("Y");
+        await RoundAsync();
+        await Dismiss(_seed.NewDb()).ExecuteAsync(_seed.Load.Key, "maria");
+        await SettleAsync(invoice.Key, settled: 0m);
+        _clock.Advance(TimeSpan.FromMinutes(10));
+
+        using (var scope = _provider.CreateScope())
+            await scope.ServiceProvider.GetRequiredService<SalesInvoicesCancelService>().ExecuteAsync(invoice.Key, "maria");
+
+        Assert.Equal(InvoiceStatus.Cancelled, (await InvoiceAsync(invoice.Key)).InvoiceStatus);
+        var load = await LoadAsync();
+        Assert.Equal(Reopened, load.FiscalAlert);
+        Assert.Equal(Now, load.FiscalAlertAt);
+        Assert.False(await BillAsync());
+    }
+
+    [Fact]
+    public async Task User_cancelling_a_siagro_issued_dead_note_document_reopens_the_load()
+    {
+        var api = TaxPlus();
+        var serviceLayer = new FakeSapServiceLayerClient();
+        await StartAsync(extra: SiagroCancellation(api, serviceLayer));
+        var invoice = await IssuedAsync();
+        await SettleAsync(invoice.Key);
+        await SapInvoiceAsync("Y");
+        await RoundAsync();
+        Assert.Equal(PendingAlert, (await LoadAsync()).FiscalAlert);
+        await SettleAsync(invoice.Key, settled: 0m);
+        _clock.Advance(TimeSpan.FromMinutes(10));
+
+        await CancelBySiagroAsync(api, invoice.Key);
+
+        Assert.Equal(InvoiceStatus.Cancelled, (await InvoiceAsync(invoice.Key)).InvoiceStatus);
+        var load = await LoadAsync();
+        Assert.Equal(Reopened, load.FiscalAlert);
+        Assert.Equal(Now, load.FiscalAlertAt);
+    }
+
+    [Fact]
+    public async Task Sync_cancellation_stamps_the_alert_with_the_sync_clock()
+    {
+        await StartAsync();
+        var invoice = await IssuedAsync();
+        await SapInvoiceAsync("Y");
+
+        await RoundAsync();
+
+        Assert.Equal(InvoiceStatus.Cancelled, (await InvoiceAsync(invoice.Key)).InvoiceStatus);
+        Assert.Equal(Now, (await LoadAsync()).FiscalAlertAt);
+    }
+
+    // ---------- revisão: exclusão recusada, motivo único, concorrência, data anterior à cobertura ----------
+
+    /// <summary>Documento Pendente do vínculo antigo: a rodada tenta excluir; a exclusão recusada consome a carga igual.</summary>
+    [Fact]
+    public async Task Legacy_linked_pending_document_whose_delete_is_refused_is_marked_and_alerted()
+    {
+        await StartAsync();
+        var invoice = await IssuedAsync(legacy: true);
+        await ChangeInvoiceAsync(invoice.Key, i => i.InvoiceStatus = InvoiceStatus.Pending);
+        await SapInvoiceAsync("Y");
+
+        await RoundAsync();
+
+        var saved = await InvoiceAsync(invoice.Key);
+        Assert.Equal(InvoiceStatus.Pending, saved.InvoiceStatus);
+        Assert.Equal(FiscalCoverageDeleteGuard.DocumentMessage, saved.SapCancelPendingReason);
+        Assert.NotNull(saved.SapNoteCancelledAt);
+        Assert.Equal(
+            "A NF 198300 foi cancelada no SAP. Os vínculos foram estornados, mas o documento 000000001 ainda não pôde ser " +
+            "cancelado: " + FiscalCoverageDeleteGuard.DocumentMessage, (await LoadAsync()).FiscalAlert);
+        var refusal = await Assert.ThrowsAsync<ApplicationException>(() => BillAsync());
+        Assert.Equal(
+            "A NF 198300 foi cancelada no SAP, mas o documento 000000001 ainda não pôde ser cancelado: " +
+            FiscalCoverageDeleteGuard.DocumentMessage.TrimEnd('.') + ". Resolva antes de emitir outra.", refusal.Message);
+    }
+
+    /// <summary>A pendência mais importante fica no documento: o aviso e a recusa de faturamento citam a mesma.</summary>
+    [Fact]
+    public async Task Alert_and_billing_refusal_quote_the_stored_pendency()
+    {
+        const string duplicate = SapInvoicePendencies.DuplicateInvoicesPrefix + " 131416: o Siagro ficou com a nota 310026; " +
+                                 "cancele no SAP a(s) outra(s): nota 310027.";
+        await StartAsync();
+        var invoice = await IssuedAsync(legacy: true);
+        await SettleAsync(invoice.Key);
+        await ChangeInvoiceAsync(invoice.Key, i =>
+        {
+            i.SapCancelPending = true;
+            i.SapCancelPendingReason = duplicate;
+            i.SapCancelDetectedAt = Now;
+        });
+        await SapInvoiceAsync("Y");
+
+        await RoundAsync();
+
+        Assert.Equal(duplicate, (await InvoiceAsync(invoice.Key)).SapCancelPendingReason);
+        Assert.Equal(
+            "A NF 198300 foi cancelada no SAP. Os vínculos foram estornados, mas o documento 000000001 ainda não pôde ser " +
+            "cancelado: " + duplicate, (await LoadAsync()).FiscalAlert);
+        var refusal = await Assert.ThrowsAsync<ApplicationException>(() => BillAsync());
+        Assert.Contains(duplicate.TrimEnd('.'), refusal.Message);
+    }
+
+    /// <summary>Concorrência na carga durante o "Atualizar situação": a gravação da pendência perde a marca desta vez
+    /// (a próxima rodada refaz) e o usuário recebe uma mensagem clara, não o erro do EF.</summary>
+    [Fact]
+    public async Task Refresh_with_a_concurrent_load_edit_answers_with_a_clear_message()
+    {
+        var conflict = new LoadAlertConflict();
+        await StartAsync(scopeInterceptor: conflict);
+        var invoice = await IssuedAsync();
+        await SettleAsync(invoice.Key);
+        await SapInvoiceAsync("Y");
+        conflict.Armed = true;
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            new SapInvoiceSyncService(_seed.NewDb().Context, _sap, new FakeFiscal(),
+                    _provider.GetRequiredService<IServiceScopeFactory>(), _clock,
+                    NullLogger<SapInvoiceSyncService>.Instance, new FakeCompanyContext(), new InMemorySapInvoiceSyncLock())
+                .RefreshOneAsync(invoice.Key));
+
+        Assert.Equal(SapInvoiceSyncService.ConcurrentChangeMessage, e.Message);
+        Assert.Null((await InvoiceAsync(invoice.Key)).SapNoteCancelledAt);
+
+        // A rodada seguinte refaz a marca.
+        conflict.Armed = false;
+        await RoundAsync();
+        Assert.NotNull((await InvoiceAsync(invoice.Key)).SapNoteCancelledAt);
+        Assert.Equal(PendingAlert, (await LoadAsync()).FiscalAlert);
+    }
+
+    /// <summary>Recusa a gravação que escreve o aviso na carga, como faria a RowVersion de outra edição.</summary>
+    private sealed class LoadAlertConflict : SaveChangesInterceptor
+    {
+        public bool Armed { get; set; }
+
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (Armed && eventData.Context!.ChangeTracker.Entries<ShipmentLoad>()
+                    .Any(e => e.State == EntityState.Modified && e.Property(l => l.FiscalAlert).IsModified))
+                throw new DbUpdateConcurrencyException("Carga alterada por outra edição (simulado).");
+            return base.SavingChangesAsync(eventData, result, cancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task Note_dated_before_the_coverage_start_reopens_without_mentioning_links()
+    {
+        await StartAsync();
+        var invoice = await IssuedAsync(invoiceDate: FiscalCoverageSeed.StartDate.AddDays(-5));
+        Assert.Empty(await LinksOfAsync(invoice.Key));
+        await SapInvoiceAsync("Y");
+
+        await RoundAsync();
+
+        Assert.Equal(InvoiceStatus.Cancelled, (await InvoiceAsync(invoice.Key)).InvoiceStatus);
+        Assert.Equal("A NF 198300 foi cancelada no SAP e a carga foi reaberta.", (await LoadAsync()).FiscalAlert);
+    }
+
+    [Fact]
+    public async Task Note_dated_before_the_coverage_start_pending_without_mentioning_links()
+    {
+        await StartAsync();
+        var invoice = await IssuedAsync(invoiceDate: FiscalCoverageSeed.StartDate.AddDays(-5));
+        await SettleAsync(invoice.Key);
+        await SapInvoiceAsync("Y");
+
+        await RoundAsync();
+
+        Assert.Equal(
+            "A NF 198300 foi cancelada no SAP, mas o documento 000000001 ainda não pôde ser cancelado: " + SettledRefusal,
+            (await LoadAsync()).FiscalAlert);
+    }
+
     [Fact]
     public async Task Credit_memo_cancelled_in_sap_marks_the_return_and_alerts_the_origin_load()
     {
@@ -414,10 +619,26 @@ public class SapInvoiceSyncCoverageTests
     [Fact]
     public async Task Cancelling_by_Siagro_reverses_links()
     {
-        var api = new FakeTaxPlusApiClient("93", TaxId, "9313" + InvoiceEntry, InvoiceEntry, AccessKey, Number,
-            FiscalCoverageSeed.Customer);
+        var api = TaxPlus();
         var serviceLayer = new FakeSapServiceLayerClient();
-        await StartAsync(extra: services =>
+        await StartAsync(extra: SiagroCancellation(api, serviceLayer));
+        var invoice = await IssuedAsync();
+        await SapInvoiceAsync("N");
+
+        await CancelBySiagroAsync(api, invoice.Key);
+
+        Assert.Equal([InvoiceEntry], serviceLayer.CancelledInvoices);
+        var saved = await InvoiceAsync(invoice.Key);
+        Assert.Equal(InvoiceStatus.Cancelled, saved.InvoiceStatus);
+        Assert.Null(saved.SapNoteCancelledAt);
+        var link = Assert.Single(await LinksOfAsync(invoice.Key));
+        Assert.Equal(FiscalCoverageStatus.Reversed, link.Status);
+        Assert.Equal("NF cancelada", link.ReversalReason);
+    }
+
+    /// <summary>O cancelamento pelo Siagro (TaxPlus → SAP → documento), com TaxPlus e Service Layer de mentira.</summary>
+    private Action<IServiceCollection> SiagroCancellation(FakeTaxPlusApiClient api, FakeSapServiceLayerClient serviceLayer) =>
+        services =>
         {
             services.AddSingleton(_sap);
             services.AddSingleton<ITaxPlusApiClient>(api);
@@ -431,24 +652,20 @@ public class SapInvoiceSyncCoverageTests
                 sp.GetRequiredService<IServiceScopeFactory>(), sp.GetRequiredService<ICompanyContext>()));
             services.AddScoped(sp => ActivatorUtilities.CreateInstance<SapSalesInvoiceCancelService>(sp,
                 new Func<TimeSpan, CancellationToken, Task>((_, _) => Task.CompletedTask)));
-        });
-        var invoice = await IssuedAsync();
-        await SapInvoiceAsync("N");
+        };
+
+    private static FakeTaxPlusApiClient TaxPlus() =>
+        new("93", TaxId, "9313" + InvoiceEntry, InvoiceEntry, AccessKey, Number, FiscalCoverageSeed.Customer);
+
+    private async Task CancelBySiagroAsync(FakeTaxPlusApiClient api, Guid key)
+    {
         api.Answer(() => api.Document(TaxPlusStatus.CancellationRequested),
             () => api.Document(10, new TaxPlusHistoryEntry(10, "2", Now, Now, "135260000999999",
                 "Cód. 135 - Evento registrado e vinculado a NF-e")));
 
-        using (var scope = _provider.CreateScope())
-            await scope.ServiceProvider.GetRequiredService<SapSalesInvoiceCancelService>()
-                .CancelAsync(invoice.Key, "Pedido cancelado pelo cliente antes da saída", "tester");
-
-        Assert.Equal([InvoiceEntry], serviceLayer.CancelledInvoices);
-        var saved = await InvoiceAsync(invoice.Key);
-        Assert.Equal(InvoiceStatus.Cancelled, saved.InvoiceStatus);
-        Assert.Null(saved.SapNoteCancelledAt);
-        var link = Assert.Single(await LinksOfAsync(invoice.Key));
-        Assert.Equal(FiscalCoverageStatus.Reversed, link.Status);
-        Assert.Equal("NF cancelada", link.ReversalReason);
+        using var scope = _provider.CreateScope();
+        await scope.ServiceProvider.GetRequiredService<SapSalesInvoiceCancelService>()
+            .CancelAsync(key, "Pedido cancelado pelo cliente antes da saída", "tester");
     }
 
     // ---------- Dispensar ----------

@@ -31,7 +31,8 @@ public class SalesInvoicesCancelService(
     FiscalStockPeriodGuard? periodGuard = null,
     SiagroB1.Application.Services.Accounting.Postings.IAccountingPostingService? accounting = null,
     ShipmentLoadRefusalReopenService? refusalReopen = null,
-    ISalesInvoiceErpDraft? erpDraft = null)
+    ISalesInvoiceErpDraft? erpDraft = null,
+    TimeProvider? clock = null)
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
@@ -170,6 +171,8 @@ public class SalesInvoicesCancelService(
 
         // Antes de qualquer mudança: a nota do cliente informada sai junto com a nota de crédito cancelada.
         var noteNumber = SapNoteCancellation.NoteNumber(existingInvoice);
+        // Nota morta no SAP já marcada (pendência da rodada): cancelar aqui, por qualquer entrada, resolve o aviso da carga.
+        var hadDeadNote = existingInvoice.SapNoteCancelledAt is not null;
 
         var salesTransactionsKeys = existingInvoice.SalesTransactions?.Select(x => x.Key)
             .ToList() ?? [];
@@ -323,10 +326,14 @@ public class SalesInvoicesCancelService(
 
             // GAC-1226 §8: nota cancelada no SAP com a cobertura ligada — o aviso entra na carga na mesma transação do
             // cancelamento, depois do gancho de saldo (a carga já rastreada é a mesma instância, com a RowVersion lida).
-            if (sapNoteCancelled && await SapNoteCancellation.IsCoverageOnAsync(db.Context))
+            // Vale também para o usuário que resolve a pendência da nota morta (Cancelar, cancelamento pelo Siagro): o
+            // "ainda não pôde ser cancelado" vira "carga reaberta", mesmo que o aviso anterior tenha sido dispensado.
+            if ((sapNoteCancelled || hadDeadNote)
+                && await SapNoteCancellation.CoverageStartAsync(db.Context) is { } coverageStart)
             {
                 await SapNoteCancellation.WriteAlertAsync(db.Context, existingInvoice,
-                    SapNoteCancellation.ReopenedAlert(noteNumber), DateTime.Now);
+                    SapNoteCancellation.ReopenedAlert(noteNumber, SapNoteCancellation.HadLinks(existingInvoice, coverageStart)),
+                    (clock ?? TimeProvider.System).GetLocalNow().DateTime);
                 await db.SaveChangesAsync();
             }
 
