@@ -6,6 +6,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using SiagroB1.Application.Services.FiscalCoverage;
+using SiagroB1.Application.Services.SalesInvoices;
 using SiagroB1.Application.Tests.Support;
 using SiagroB1.Application.Interfaces;
 using SiagroB1.Domain.Entities;
@@ -25,6 +26,7 @@ namespace SiagroB1.Application.Tests.FiscalCoverage;
 public class FiscalKeyVerificationServiceTests
 {
     private const string User = "maria";
+    private const string UnavailableText = "O TaxPlus não está disponível agora.";
 
     private static string Key(int n) => n.ToString("D44");
 
@@ -39,10 +41,11 @@ public class FiscalKeyVerificationServiceTests
     }
 
     private static FiscalKeyVerificationService Service(FiscalCoverageSeed seed, ITaxPlusApiClient? api, int minute = 0,
-        string erp = "SAPB1") =>
+        string erp = "SAPB1", FakeNfeNumberReservationService? reservation = null, TimeProvider? clock = null) =>
         new(seed.NewDb().Context, TestConfiguration.Erp(erp),
-            new ManualTimeProvider(new DateTimeOffset(2026, 12, 17, 10, minute, 0, TimeSpan.Zero)),
-            NullLogger<FiscalKeyVerificationService>.Instance, api);
+            clock ?? new ManualTimeProvider(new DateTimeOffset(2026, 12, 17, 10, minute, 0, TimeSpan.Zero)),
+            NullLogger<FiscalKeyVerificationService>.Instance,
+            reservation ?? new FakeNfeNumberReservationService { NonReentrant = true }, api);
 
     /// <summary>NF de venda normal confirmada, com a nota informada à mão (chave de 44 dígitos): vínculo Pending.</summary>
     private static Task<SalesInvoice> HandNoteAsync(FiscalCoverageSeed seed, string? key, int minutesOld = 0, int? draftEntry = null) =>
@@ -129,7 +132,7 @@ public class FiscalKeyVerificationServiceTests
         var note = await HandNoteAsync(seed, Key(1));
         var other = await HandNoteAsync(seed, Key(2), minutesOld: 5);
         var api = AuthorizedApi();
-        api.FailKeyQueryWith = new TaxPlusApiException(TaxPlusApiOptions_Unavailable, transient: true);
+        api.FailKeyQueryWith = new TaxPlusApiException(UnavailableText, transient: true);
 
         // Rodada: log e próxima rodada; para na primeira falha transitória (a API está fora para todos).
         await Service(seed, api).VerifyPendingAsync(CancellationToken.None);
@@ -150,8 +153,6 @@ public class FiscalKeyVerificationServiceTests
         Assert.NotNull((await ReadAsync(seed, other.Key)).FiscalKeyVerifiedAt);
         Assert.Null((await ReadAsync(seed, note.Key)).FiscalKeyVerifiedAt);
     }
-
-    private const string TaxPlusApiOptions_Unavailable = "O TaxPlus não está disponível agora.";
 
     [Fact]
     public async Task Without_the_TaxPlus_addon_the_action_refuses()
@@ -213,24 +214,50 @@ public class FiscalKeyVerificationServiceTests
     }
 
     [Fact]
-    public async Task Round_asks_for_at_most_20_newest_first_and_rotates_the_rest()
+    public async Task Round_asks_for_at_most_20_newest_first()
     {
         var seed = await FiscalCoverageSeed.CreateAsync();
         // 30 notas sem resposta: a chave i é a i-ésima mais nova (0 = a mais nova).
         for (var i = 0; i < 30; i++) await HandNoteAsync(seed, Key(100 + i), minutesOld: i);
 
-        var first = Api();
-        await Service(seed, first, minute: 0).VerifyPendingAsync(CancellationToken.None);
-        var second = Api();
-        await Service(seed, second, minute: 1).VerifyPendingAsync(CancellationToken.None);
+        var api = Api();
+        await Service(seed, api).VerifyPendingAsync(CancellationToken.None);
 
-        Assert.Equal(20, first.KeyQueries.Count);
-        Assert.Equal(20, second.KeyQueries.Count);
-        Assert.Equal(Enumerable.Range(100, 10).Select(Key), first.KeyQueries.Take(10));
-        Assert.Equal(Enumerable.Range(100, 10).Select(Key), second.KeyQueries.Take(10));
-        // Nenhuma nota "não encontrada" fica de fora para sempre: o resto gira de um minuto para o outro.
-        Assert.NotEqual(first.KeyQueries.Skip(10), second.KeyQueries.Skip(10));
-        Assert.Equal(20, first.KeyQueries.Distinct().Count());
+        Assert.Equal(20, api.KeyQueries.Count);
+        Assert.Equal(20, api.KeyQueries.Distinct().Count());
+        Assert.Equal(Enumerable.Range(100, 10).Select(Key), api.KeyQueries.Take(10));
+    }
+
+    /// <summary>
+    /// Nota "não encontrada" não fica de fora para sempre: com rodadas a um intervalo de distância (15 min, 1 h, 1 dia),
+    /// as 35 notas são todas consultadas em ceil(25/10) = 3 rodadas (uma a mais, pela volta ao começo).
+    /// </summary>
+    [Theory]
+    [InlineData(15)]
+    [InlineData(60)]
+    [InlineData(1440)]
+    public async Task Rounds_one_interval_apart_cover_every_candidate(int intervalMinutes)
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        {
+            var db = seed.NewDb();
+            (await db.Context.SapIntegrationSettings.SingleAsync()).InvoiceSyncIntervalMinutes = intervalMinutes;
+            await db.SaveChangesAsync();
+        }
+        for (var i = 0; i < 35; i++) await HandNoteAsync(seed, Key(100 + i), minutesOld: i);
+        var clock = new ManualTimeProvider(new DateTimeOffset(2026, 12, 17, 10, 7, 0, TimeSpan.Zero));
+        var asked = new HashSet<string>();
+
+        for (var round = 0; round < 4; round++)
+        {
+            var api = Api();
+            await Service(seed, api, clock: clock).VerifyPendingAsync(CancellationToken.None);
+            Assert.Equal(20, api.KeyQueries.Count);
+            asked.UnionWith(api.KeyQueries);
+            clock.Advance(TimeSpan.FromMinutes(intervalMinutes));
+        }
+
+        Assert.Equal(35, asked.Count);
     }
 
     [Fact]
@@ -282,6 +309,171 @@ public class FiscalKeyVerificationServiceTests
         return new Services.SalesInvoices.SalesInvoicesSetDocumentNumberService(db,
                 new Services.SalesInvoices.SalesInvoicesChangeLogService(db.Context))
             .ExecuteAsync(invoiceKey, "123", "1", key, User);
+    }
+
+    // ---------------------------------------------------------------- trava e documento que mudou durante a chamada
+
+    [Fact]
+    public async Task A_busy_document_lock_answers_busy_in_the_action_and_skips_in_the_round()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var note = await HandNoteAsync(seed, Key(1));
+        var busy = new FakeNfeNumberReservationService { EmissionBusy = true };
+
+        var error = await Assert.ThrowsAsync<DefaultException>(() =>
+            Service(seed, AuthorizedApi(), reservation: busy).VerifyAsync(note.Key, CancellationToken.None));
+        Assert.Equal(FiscalCoverageManualGuard.BusyMessage, error.Message);
+
+        await Service(seed, AuthorizedApi(), reservation: busy).VerifyPendingAsync(CancellationToken.None);
+
+        Assert.Null((await ReadAsync(seed, note.Key)).FiscalKeyVerifiedAt);
+    }
+
+    [Fact]
+    public async Task The_lock_is_taken_after_the_api_call_and_released()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var note = await HandNoteAsync(seed, Key(1));
+        var reservation = new FakeNfeNumberReservationService { NonReentrant = true };
+        var api = AuthorizedApi();
+        var locksDuringCall = -1;
+        var inner = api.ByKey!;
+        api.ByKey = key => { locksDuringCall = reservation.LocksHeld; return inner(key); };
+
+        await Service(seed, api, reservation: reservation).VerifyAsync(note.Key, CancellationToken.None);
+
+        Assert.Equal(0, locksDuringCall);
+        Assert.Equal(1, reservation.LockAttempts);
+        Assert.Equal(0, reservation.LocksHeld);
+    }
+
+    [Fact]
+    public async Task Document_deleted_during_the_call_answers_NotFound()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var note = await HandNoteAsync(seed, Key(1));
+        var api = AuthorizedApi();
+        var inner = api.ByKey!;
+        api.ByKey = key =>
+        {
+            var db = seed.NewDb();
+            db.Context.SalesInvoices.Remove(db.Context.SalesInvoices.Single(i => i.Key == note.Key));
+            db.Context.SaveChanges();
+            return inner(key);
+        };
+
+        var result = await Service(seed, api).VerifyAsync(note.Key, CancellationToken.None);
+
+        Assert.Equal(FiscalKeyVerification.NotFound, result);
+    }
+
+    [Fact]
+    public async Task Document_no_longer_live_during_the_call_is_not_written()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var note = await HandNoteAsync(seed, Key(1));
+        var api = AuthorizedApi();
+        var inner = api.ByKey!;
+        api.ByKey = key =>
+        {
+            var db = seed.NewDb();
+            db.Context.SalesInvoices.Single(i => i.Key == note.Key).InvoiceStatus = InvoiceStatus.Cancelled;
+            db.Context.SaveChanges();
+            return inner(key);
+        };
+
+        var result = await Service(seed, api).VerifyAsync(note.Key, CancellationToken.None);
+
+        Assert.Equal(FiscalKeyVerification.NotFound, result);
+        Assert.Null((await ReadAsync(seed, note.Key)).FiscalKeyVerifiedAt);
+        Assert.All(await seed.LinksAsync(), l => Assert.NotEqual(FiscalCoverageStatus.Active, l.Status));
+    }
+
+    // ---------------------------------------------------------------- PUT/PATCH/POST genéricos
+
+    private static SalesInvoicesUpdateService Update(UnitOfWork db) =>
+        new(db, new FakeBusinessPartnerService(names: new() { [FiscalCoverageSeed.Customer] = "CLIENTE" }),
+            TaxTestServices.InactiveApply(db), TaxTestServices.InactiveFiscalComplement(db),
+            NullLogger<SalesInvoicesUpdateService>.Instance);
+
+    [Fact]
+    public async Task Patch_changing_the_key_of_a_verified_note_clears_the_verification_and_reopens_the_link()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var note = await HandNoteAsync(seed, Key(1));
+        await Service(seed, AuthorizedApi()).VerifyAsync(note.Key, CancellationToken.None);
+        var active = Assert.Single(await seed.LinksAsync());
+
+        // O PATCH entrega a entidade já rastreada e mutada: o "antes" vem do OriginalValues.
+        var db = seed.NewDb();
+        var tracked = await db.Context.SalesInvoices.SingleAsync(i => i.Key == note.Key);
+        tracked.ChaveNFe = Key(2);
+        await Update(db).ExecuteAsync(note.Key, tracked, User);
+
+        Assert.Null((await ReadAsync(seed, note.Key)).FiscalKeyVerifiedAt);
+        var links = await seed.LinksAsync();
+        Assert.Equal((FiscalCoverageStatus.Reversed, "Chave da NF alterada"),
+            (links.Single(l => l.Key == active.Key).Status, links.Single(l => l.Key == active.Key).ReversalReason));
+        Assert.Equal(FiscalCoverageStatus.Pending, links.Single(l => l.Key != active.Key).Status);
+    }
+
+    [Fact]
+    public async Task Patch_cannot_write_the_server_owned_coverage_fields()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var note = await HandNoteAsync(seed, Key(1));
+        var db = seed.NewDb();
+        var tracked = await db.Context.SalesInvoices.SingleAsync(i => i.Key == note.Key);
+        tracked.FiscalKeyVerifiedAt = DateTime.Now;
+        tracked.SapNoteCancelledAt = DateTime.Now;
+        tracked.IsAdvanceBilling = true;
+
+        await Update(db).ExecuteAsync(note.Key, tracked, User);
+
+        var saved = await ReadAsync(seed, note.Key);
+        Assert.Null(saved.FiscalKeyVerifiedAt);
+        Assert.Null(saved.SapNoteCancelledAt);
+        Assert.False(saved.IsAdvanceBilling);
+        Assert.Equal(FiscalCoverageStatus.Pending, Assert.Single(await seed.LinksAsync()).Status);
+    }
+
+    [Fact]
+    public async Task Put_with_a_separate_body_cannot_write_the_server_owned_coverage_fields()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var note = await HandNoteAsync(seed, Key(1));
+        await Service(seed, AuthorizedApi()).VerifyAsync(note.Key, CancellationToken.None);
+        var verifiedAt = (await ReadAsync(seed, note.Key)).FiscalKeyVerifiedAt;
+        var body = new SalesInvoice
+        {
+            Key = note.Key, CardCode = FiscalCoverageSeed.Customer, BranchCode = "01", InvoiceStatus = InvoiceStatus.Confirmed,
+            InvoiceType = SalesInvoiceType.Normal, InvoiceDate = note.InvoiceDate, TaxDocumentKind = TaxDocumentKind.Nfe,
+            ChaveNFe = Key(1), TaxDocumentNumber = "123", TaxDocumentSeries = "1",
+            FiscalKeyVerifiedAt = null, SapNoteCancelledAt = DateTime.Now, IsAdvanceBilling = true,
+        };
+
+        await Update(seed.NewDb()).ExecuteAsync(note.Key, body, User);
+
+        var saved = await ReadAsync(seed, note.Key);
+        Assert.Equal(verifiedAt, saved.FiscalKeyVerifiedAt);
+        Assert.Null(saved.SapNoteCancelledAt);
+        Assert.False(saved.IsAdvanceBilling);
+        Assert.Equal(FiscalCoverageStatus.Active, Assert.Single(await seed.LinksAsync()).Status);
+    }
+
+    [Fact]
+    public void Create_resets_the_server_owned_coverage_fields_of_the_body()
+    {
+        var body = new SalesInvoice
+        {
+            CardCode = "C", FiscalKeyVerifiedAt = DateTime.Now, SapNoteCancelledAt = DateTime.Now, IsAdvanceBilling = true,
+        };
+
+        SalesInvoiceNfeLock.ResetIssuanceFields(body);
+
+        Assert.Null(body.FiscalKeyVerifiedAt);
+        Assert.Null(body.SapNoteCancelledAt);
+        Assert.False(body.IsAdvanceBilling);
     }
 
     // ---------------------------------------------------------------- ação

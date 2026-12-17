@@ -1,10 +1,12 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Interfaces;
+using SiagroB1.Infra.FiscalCoverage;
 using SiagroB1.Infra.Context;
 
 namespace SiagroB1.Application.Services.FiscalCoverage;
@@ -12,16 +14,18 @@ namespace SiagroB1.Application.Services.FiscalCoverage;
 public enum FiscalKeyVerification { Verified, NotFound, NotAuthorized, NoKey }
 
 /// <summary>
-/// Confere no TaxPlus a chave da nota de venda informada à mão (GAC-1226 §5.3): o vínculo dela fica <c>Pending</c> até a
-/// chave ser confirmada como autorizada. Grava só <see cref="SalesInvoice.FiscalKeyVerifiedAt"/>; quem ativa o vínculo é o
-/// interceptor da cobertura. Só em SAPB1 com a cobertura ligada e com o add-on TaxPlus (<c>taxPlus</c> nulo sem ele).
-/// Nunca consulta por período: uma chamada por chave.
+/// Confere no TaxPlus a chave da nota de venda informada à mão (GAC-1226 §5.3): o vínculo dela fica <c>Pending</c> até
+/// a chave ser confirmada como autorizada. Grava só <see cref="SalesInvoice.FiscalKeyVerifiedAt"/>; quem ativa o
+/// vínculo é o interceptor da cobertura. Só em SAPB1 com a cobertura ligada e com o add-on TaxPlus (<c>taxPlus</c>
+/// nulo sem ele). Nunca consulta por período: uma chamada por chave. A gravação é feita com a trava do documento,
+/// depois da chamada à API, relendo o documento (chave, existência e situação) para não gravar sobre o que mudou.
 /// </summary>
 public class FiscalKeyVerificationService(
     AppDbContext context,
     IConfiguration configuration,
     TimeProvider clock,
     ILogger<FiscalKeyVerificationService> logger,
+    NfeNumberReservationService reservation,
     ITaxPlusApiClient? taxPlus = null)
 {
     public const string AddonRequiredMessage = "A conferência da chave exige o add-on TaxPlus.";
@@ -41,7 +45,7 @@ public class FiscalKeyVerificationService(
     /// </summary>
     public async Task<FiscalKeyVerification> VerifyAsync(Guid invoiceKey, CancellationToken ct)
     {
-        await FiscalCoverageManualGuard.SettingsAsync(context, configuration);
+        var settings = await FiscalCoverageManualGuard.SettingsAsync(context, configuration);
         if (taxPlus is null)
             throw new DefaultException(AddonRequiredMessage);
 
@@ -52,7 +56,7 @@ public class FiscalKeyVerificationService(
 
         try
         {
-            return await VerifyAsync(taxPlus, invoice, ct);
+            return await VerifyAsync(taxPlus, invoice, settings.StartDate, ct);
         }
         catch (TaxPlusApiException e)
         {
@@ -68,7 +72,7 @@ public class FiscalKeyVerificationService(
     /// </summary>
     public async Task VerifyPendingAsync(CancellationToken ct)
     {
-        if (taxPlus is null || await FiscalCoverageManualGuard.TrySettingsAsync(context, configuration) is null)
+        if (taxPlus is null || await FiscalCoverageManualGuard.TrySettingsAsync(context, configuration) is not { } settings)
             return;
 
         foreach (var key in await RoundKeysAsync(ct))
@@ -78,7 +82,12 @@ public class FiscalKeyVerificationService(
             {
                 var invoice = await context.SalesInvoices.FirstOrDefaultAsync(i => i.Key == key, ct);
                 if (invoice is not null)
-                    await VerifyAsync(taxPlus, invoice, ct);
+                    await VerifyAsync(taxPlus, invoice, settings.StartDate, ct);
+            }
+            catch (DefaultException e) when (e.Message == FiscalCoverageManualGuard.BusyMessage)
+            {
+                // Documento em outra operação: fica para a próxima rodada.
+                logger.LogInformation("Conferência da chave do documento {Key} adiada: documento ocupado.", key);
             }
             catch (TaxPlusApiException e) when (e.Transient)
             {
@@ -94,7 +103,8 @@ public class FiscalKeyVerificationService(
         }
     }
 
-    private async Task<FiscalKeyVerification> VerifyAsync(ITaxPlusApiClient api, SalesInvoice invoice, CancellationToken ct)
+    private async Task<FiscalKeyVerification> VerifyAsync(ITaxPlusApiClient api, SalesInvoice invoice, DateTime startDate,
+        CancellationToken ct)
     {
         var accessKey = invoice.ChaveNFe;
         if (accessKey is not { Length: AccessKeyLength } || !accessKey.All(char.IsAsciiDigit))
@@ -108,9 +118,15 @@ public class FiscalKeyVerificationService(
         if (document.StatusId != TaxPlusStatus.Authorized)
             return FiscalKeyVerification.NotAuthorized;
 
-        // A chave pode ter sido trocada enquanto a API respondia: só vale a que foi conferida.
-        await context.Entry(invoice).ReloadAsync(ct);
-        if (!string.Equals(invoice.ChaveNFe, accessKey, StringComparison.Ordinal))
+        // A trava vem DEPOIS da API (que demora): ocupada, a ação responde ocupado e a rodada deixa para a próxima.
+        await using var documentLock = await FiscalCoverageManualGuard.LockAsync(reservation, invoice.Key);
+
+        // O documento pode ter mudado enquanto a API respondia: só grava sobre o que ainda é o conferido.
+        var entry = context.Entry(invoice);
+        await entry.ReloadAsync(ct);
+        if (entry.State == EntityState.Detached
+            || !string.Equals(invoice.ChaveNFe, accessKey, StringComparison.Ordinal)
+            || FiscalCoverageRules.StateOf(invoice, startDate).State is not (CoverageDocumentState.Pending or CoverageDocumentState.Active))
             return FiscalKeyVerification.NotFound;
 
         invoice.FiscalKeyVerifiedAt = clock.GetLocalNow().DateTime;
@@ -121,8 +137,8 @@ public class FiscalKeyVerificationService(
     /// <summary>
     /// Até <see cref="RoundLimit"/> documentos com vínculo <c>Pending</c>, sem esboço do Siagro e com chave de 44 dígitos,
     /// os mais recentes primeiro. Sem coluna de tentativa, a nota que o TaxPlus não acha não pode tomar a vaga das outras
-    /// para sempre: acima do limite, as <see cref="NewestPerRound"/> mais novas sempre entram e as demais giram pelo minuto
-    /// da rodada.
+    /// para sempre: acima do limite, as <see cref="NewestPerRound"/> mais novas sempre entram e as demais giram pelo número da rodada
+    /// (tempo absoluto / intervalo configurado).
     /// </summary>
     private async Task<List<Guid>> RoundKeysAsync(CancellationToken ct)
     {
@@ -142,9 +158,20 @@ public class FiscalKeyVerificationService(
         if (candidates.Count <= RoundLimit)
             return candidates;
 
+        // Nº da rodada pelo tempo absoluto e pelo intervalo configurado (não pelo minuto: com 15, 60 ou 1440 minutos o minuto
+        // cairia sempre nas mesmas posições). Cada rodada avança uma janela e, no fim da lista, volta ao começo.
+        var interval = TimeSpan.FromMinutes(Math.Max(1, await IntervalMinutesAsync(ct)));
+        var round = clock.GetUtcNow().UtcTicks / interval.Ticks;
         var rest = candidates.Count - NewestPerRound;
         var take = RoundLimit - NewestPerRound;
-        var skip = NewestPerRound + clock.GetUtcNow().Minute * take % rest;
-        return candidates.Take(NewestPerRound).Concat(candidates.Skip(skip).Take(take)).ToList();
+        var offset = (int)(round * take % rest);
+        return candidates.Take(NewestPerRound)
+            .Concat(Enumerable.Range(0, take).Select(i => candidates[NewestPerRound + (offset + i) % rest]))
+            .ToList();
     }
+
+    private async Task<int> IntervalMinutesAsync(CancellationToken ct) =>
+        await context.SapIntegrationSettings.AsNoTracking()
+            .Select(s => s.InvoiceSyncIntervalMinutes)
+            .FirstOrDefaultAsync(ct);
 }
