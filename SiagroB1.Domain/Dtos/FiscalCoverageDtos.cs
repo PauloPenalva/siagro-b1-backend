@@ -46,6 +46,12 @@ public class FiscalCoverageSummaryDto
     /// <summary>"Sem preço em R$": contrato sem preço confirmado ou em moeda estrangeira.</summary>
     public bool MissingPrice { get; set; }
 
+    /// <summary>
+    /// Produto sem conversão da unidade para kg: o Real, o descarregado e o conferido ficam desconhecidos (nulos) e o Saldo
+    /// não é dado como dentro da tolerância. Mesmo texto da recusa na confirmação.
+    /// </summary>
+    public string? UnitWarning { get; set; }
+
     /// <summary>O Saldo está dentro da tolerância da configuração (sem apuração, também).</summary>
     public bool WithinTolerance { get; set; }
 

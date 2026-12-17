@@ -533,4 +533,76 @@ public class FiscalCoverageSummaryServiceTests
         Assert.True((await Service(seed, permissions: new FakeUserPermissions(PermissionCodes.FiscalCoverageManage)).OptionsAsync(User)).CanManage);
         Assert.True((await Service(seed, permissions: new AdminRole()).OptionsAsync(User)).CanManage);
     }
+
+    [Fact]
+    public async Task Unassessed_delivery_counts_its_pending_note()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        await seed.InvoiceAsync(40_000m, seed.Contract45);
+
+        var s = await Service(seed).ForLoadAsync(seed.Load.Key);
+
+        Assert.Equal((1, 40_000m, 80_000.00m), (s.UnassessedCount, s.UnassessedQuantity, s.UnassessedAmount));
+        Assert.Equal((0m, 0m), (s.FiscalQuantity, s.FiscalAmount));
+        // A linha continua mostrando só o Fiscal (ativo).
+        Assert.Equal(0m, Assert.Single(s.Deliveries).FiscalQuantity);
+    }
+
+    [Fact]
+    public async Task Missing_kg_factor_warns_and_leaves_the_balance_unknown()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        // "Sem NF": a confirmação não passa pela conversão, mas a entrega entra no Real.
+        var invoice = await seed.InvoiceAsync(100m, seed.Contract45, configure: (inv, item) =>
+        {
+            inv.WithoutTaxDocument = true;
+            item.UnitOfMeasureCode = FiscalCoverageSeed.BagUnit;
+        });
+        await ItemAsync(seed, invoice, i =>
+        {
+            i.TicketDeliveredQuantity = 99m;
+            i.DeliveredQuantity = 99m;
+            i.DeliveryStatus = SalesInvoiceDeliveryStatus.Closed;
+        });
+
+        var s = await Service(seed).ForLoadAsync(seed.Load.Key);
+
+        Assert.Equal("O produto 100001 não tem conversão de SC60 para kg. Cadastre o fator no complemento do produto.", s.UnitWarning);
+        Assert.Equal(CoverageAssessment.Final, s.Assessment);
+        Assert.Null(s.RealQuantity);
+        Assert.Null(s.RealAmount);
+        Assert.Null(s.BalanceQuantity);
+        Assert.Null(s.DischargedQuantity);
+        Assert.Null(s.CheckedQuantity);
+        Assert.False(s.WithinTolerance);
+        Assert.Null(Assert.Single(s.Deliveries).RealQuantity);
+
+        await seed.AddBagFactorAsync();
+        var withFactor = await Service(seed).ForLoadAsync(seed.Load.Key);
+        Assert.Null(withFactor.UnitWarning);
+        Assert.Equal(((decimal?)5_940m, (decimal?)5_940m, (decimal?)5_940m), (withFactor.RealQuantity, withFactor.DischargedQuantity, withFactor.CheckedQuantity));
+    }
+
+    [Fact]
+    public async Task Split_delivery_provisional_shortage_falls_only_on_the_owner_contract()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var invoice = await seed.InvoiceAsync(30_000m, seed.Contract45, NfeStatus.Authorized);
+        await MoveAsync(seed, invoice, seed.Contract45, seed.Contract46, 10_000m);
+        await TicketAsync(seed, invoice, 29_000m);
+        var itemKey = invoice.Items.Single().Key!.Value;
+        var owner = await seed.NewDb().Context.SalesContractsAllocations.AsNoTracking()
+            .Where(a => a.SalesInvoiceItemKey == itemKey && a.OwnsDeliveryDifference)
+            .Select(a => a.SalesContractKey)
+            .SingleAsync();
+        var nominal = new Dictionary<Guid, decimal> { [seed.Contract45.Key] = 20_000m, [seed.Contract46.Key] = 10_000m };
+
+        var s = await Service(seed).ForLoadAsync(seed.Load.Key);
+
+        Assert.Equal(CoverageAssessment.Provisional, s.Assessment);
+        Assert.Equal(2, s.Deliveries.Count);
+        foreach (var row in s.Deliveries)
+            Assert.Equal(row.SalesContractKey == owner ? nominal[owner] - 1_000m : nominal[row.SalesContractKey], row.RealQuantity);
+        Assert.Equal((decimal?)29_000m, s.RealQuantity);
+    }
 }

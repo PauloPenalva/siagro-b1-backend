@@ -189,6 +189,10 @@ public static class FiscalCoverageLinkSync
 
         foreach (var deliveryKey in deliveryKeys.Distinct())
         {
+            // Nota avulsa de ajuste não é entrega: não tem vínculo do sistema para mover.
+            if (after.Any(a => a.SalesInvoiceItemKey == deliveryKey && IsFiscalAdjustment(a)))
+                continue;
+
             var was = before.Where(b => b.SalesInvoiceItemKey == deliveryKey)
                 .ToDictionary(b => b.SalesContractKey, b => b.Volume);
             var current = after.Where(a => a.SalesInvoiceItemKey == deliveryKey)
@@ -279,6 +283,10 @@ public static class FiscalCoverageLinkSync
         var planned = new List<(SalesInvoice Invoice, SalesInvoiceItem Item, CoverageDocumentState State, List<(Guid Contract, decimal Weight)> Weights)>();
         foreach (var (invoice, item, state) in creating)
         {
+            // Nota avulsa com efeito no contrato (natureza de operação) não é entrega: o que ela cobre é do projeto 2.
+            if (allocations.Any(a => a.SalesInvoiceItemKey == item.Key && IsFiscalAdjustment(a)))
+                continue;
+
             var isReturn = invoice.InvoiceType == SalesInvoiceType.Return;
             // Volume líquido por contrato: a NF normal cobre o que consome (+); a devolução, o que restaura (−).
             var weights = allocations
@@ -313,8 +321,7 @@ public static class FiscalCoverageLinkSync
         foreach (var (invoice, item, state, weights) in planned)
         {
             var factor = PurchaseFiscalReconciliationRules.KgFactor(item.UnitOfMeasureCode, complements.GetValueOrDefault(item.ItemCode))
-                         ?? throw new DefaultException(
-                             $"O produto {item.ItemCode} não tem conversão de {item.UnitOfMeasureCode} para kg. Cadastre o fator no complemento do produto.");
+                         ?? throw new DefaultException(FiscalCoverageRules.MissingKgFactorMessage(item.ItemCode, item.UnitOfMeasureCode));
 
             var isReturn = invoice.InvoiceType == SalesInvoiceType.Return;
             var sign = isReturn ? -1m : 1m;
@@ -423,6 +430,10 @@ public static class FiscalCoverageLinkSync
             .Select(c => new { c.Key, c.Code })
             .ToList()
             .ToDictionary(c => c.Key, c => c.Code ?? c.Key.ToString());
+
+    /// <summary>Linha do ledger gravada pela natureza de operação de uma nota avulsa (não é entrega).</summary>
+    public static bool IsFiscalAdjustment(SalesContractAllocation allocation) =>
+        allocation.Origin == SalesContractAllocationOrigin.FiscalAdjustment;
 
     /// <summary>Alocações dos itens: banco + rastreadas (correntes), sem as apagadas.</summary>
     private static List<SalesContractAllocation> LoadAllocations(DbContext context, List<Guid> itemKeys)

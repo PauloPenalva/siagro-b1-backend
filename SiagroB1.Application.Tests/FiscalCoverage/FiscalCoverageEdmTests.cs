@@ -49,7 +49,8 @@ public class FiscalCoverageEdmTests
                 "Assessment", "AuthorizedCount", "BalanceAmount", "BalanceQuantity", "CheckedQuantity", "Deliveries",
                 "DischargedQuantity", "Enabled", "FiscalAmount", "FiscalQuantity", "HasOlderDeliveries", "InvoiceExcessQuantity",
                 "InvoicedAmount", "InvoicedQuantity", "Links", "MissingPrice", "PendingCount", "RealAmount", "RealQuantity",
-                "ShippedQuantity", "StartDate", "UnassessedAmount", "UnassessedCount", "UnassessedQuantity", "WithinTolerance",
+                "ShippedQuantity", "StartDate", "UnassessedAmount", "UnassessedCount", "UnassessedQuantity", "UnitWarning",
+                "WithinTolerance",
             },
             names.OrderBy(n => n, StringComparer.Ordinal));
 

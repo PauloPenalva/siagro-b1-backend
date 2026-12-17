@@ -22,6 +22,10 @@ public static class FiscalCoverageRules
     public static bool ReversesLinks((CoverageDocumentState State, string? Reason) state) =>
         state.State == CoverageDocumentState.Dead || (state.State == CoverageDocumentState.None && state.Reason != null);
 
+    /// <summary>Produto sem conversão para kg: recusa na confirmação e aviso na leitura (Real, Fiscal e Saldo).</summary>
+    public static string MissingKgFactorMessage(string itemCode, string unit) =>
+        $"O produto {itemCode} não tem conversão de {unit} para kg. Cadastre o fator no complemento do produto.";
+
     public static string MovedReason(string fromCode, string toCode) =>
         $"Entrega movida do contrato {fromCode} para o {toCode}";
 

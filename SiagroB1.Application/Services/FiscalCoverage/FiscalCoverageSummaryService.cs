@@ -260,6 +260,7 @@ public class FiscalCoverageSummaryService(
             .ToList();
 
         var rows = new List<(FiscalCoverageDeliveryDto Dto, DeliveryRow Delivery, bool MissingKg)>();
+        var missingUnits = new List<(string ItemCode, string Unit)>();
         foreach (var (deliveryKey, rowContractKey) in pairs)
         {
             var delivery = deliveries[deliveryKey];
@@ -292,7 +293,10 @@ public class FiscalCoverageSummaryService(
                     if (factors.GetValueOrDefault((group.ItemCode, group.UnitOfMeasureCode)) is { } factor)
                         kg += consumed * factor;
                     else
+                    {
                         missingKg = true;
+                        missingUnits.Add((group.ItemCode, group.UnitOfMeasureCode));
+                    }
                 }
 
                 if (!missingKg)
@@ -320,13 +324,21 @@ public class FiscalCoverageSummaryService(
         summary.PendingCount = vigent.Where(l => l.Link is { Kind: FiscalCoverageKind.Invoice, Status: FiscalCoverageStatus.Pending })
             .Select(l => l.InvoiceKey).Distinct().Count();
 
+        // Descarregado e conferido em kg: sem fator para algum item, o total é desconhecido (nulo), não parcial.
         var items = rows.Select(r => r.Delivery).DistinctBy(d => d.Key).ToList();
-        var discharged = items.Sum(d => d.TicketDeliveredQuantity * (factors.GetValueOrDefault((d.ItemCode, d.UnitOfMeasureCode)) ?? 0m));
-        summary.DischargedQuantity = items.Any(d => d.TicketDeliveredQuantity > 0m) ? Kg(discharged) : null;
+        decimal? FactorOf(DeliveryRow d) => factors.GetValueOrDefault((d.ItemCode, d.UnitOfMeasureCode));
+        var ticketed = items.Where(d => d.TicketDeliveredQuantity > 0m).ToList();
         var closed = items.Where(d => d.DeliveryStatus == SalesInvoiceDeliveryStatus.Closed).ToList();
-        summary.CheckedQuantity = closed.Count > 0
-            ? Kg(closed.Sum(d => (d.DeliveredQuantity - d.QuantityLoss) * (factors.GetValueOrDefault((d.ItemCode, d.UnitOfMeasureCode)) ?? 0m)))
+        missingUnits.AddRange(ticketed.Concat(closed).Where(d => FactorOf(d) is null).Select(d => (d.ItemCode, d.UnitOfMeasureCode)));
+        summary.DischargedQuantity = ticketed.Count > 0 && ticketed.All(d => FactorOf(d) is not null)
+            ? Kg(ticketed.Sum(d => d.TicketDeliveredQuantity * FactorOf(d)!.Value))
             : null;
+        summary.CheckedQuantity = closed.Count > 0 && closed.All(d => FactorOf(d) is not null)
+            ? Kg(closed.Sum(d => (d.DeliveredQuantity - d.QuantityLoss) * FactorOf(d)!.Value))
+            : null;
+        if (missingUnits.Count > 0)
+            summary.UnitWarning = string.Join(" ", missingUnits.Distinct()
+                .Select(u => FiscalCoverageRules.MissingKgFactorMessage(u.ItemCode, u.Unit)));
 
         if (assessed.Count > 0)
         {
@@ -345,15 +357,20 @@ public class FiscalCoverageSummaryService(
                 }
             }
 
-            summary.WithinTolerance = summary.BalanceQuantity is not { } balanceKg
+            // Saldo desconhecido por falta de fator não passa por "dentro da tolerância".
+            summary.WithinTolerance = assessed.All(r => !r.MissingKg)
+                                      && (summary.BalanceQuantity is not { } balanceKg
                                       || (Math.Abs(balanceKg) <= coverage.ToleranceQuantity + FiscalCoverageRules.QuantityTolerance
                                           && (summary.BalanceAmount is not { } balanceAmount
-                                              || Math.Abs(balanceAmount) <= coverage.ToleranceAmount));
+                                              || Math.Abs(balanceAmount) <= coverage.ToleranceAmount)));
         }
 
         summary.UnassessedCount = unassessed.Select(r => r.Dto.SalesInvoiceKey).Distinct().Count();
-        summary.UnassessedQuantity = unassessed.Sum(r => r.Dto.FiscalQuantity);
-        summary.UnassessedAmount = unassessed.Sum(r => r.Dto.FiscalAmount);
+        // Sem apuração: o faturado vigente (ativo e pendente, NF viva) dessas entregas; a linha mostra só o ativo.
+        var unassessedPairs = unassessed.Select(r => (r.Dto.DeliveryItemKey, r.Dto.SalesContractKey)).ToHashSet();
+        var unassessedLinks = vigent.Where(l => unassessedPairs.Contains((l.Link.DeliveryItemKey, l.Link.SalesContractKey))).ToList();
+        summary.UnassessedQuantity = unassessedLinks.Sum(l => l.Link.Quantity);
+        summary.UnassessedAmount = unassessedLinks.Sum(l => l.Link.Amount);
 
         summary.Deliveries = rows.Select(r => r.Dto)
             .OrderBy(d => d.InvoiceNumber, StringComparer.Ordinal)
@@ -396,7 +413,11 @@ public class FiscalCoverageSummaryService(
 
     private async Task<Dictionary<Guid, DeliveryRow>> DeliveriesAsync(List<Guid> deliveryKeys) =>
         await context.SalesInvoicesItems.AsNoTracking()
-            .Where(i => deliveryKeys.Contains(i.Key!.Value))
+            .Where(i => deliveryKeys.Contains(i.Key!.Value)
+                        // Nota avulsa com efeito no contrato não é entrega (fica para o projeto 2): sai das linhas, do Real
+                        // e da contagem; as alocações e vínculos dela caem junto, por não terem entrega.
+                        && !context.SalesContractsAllocations.Any(a => a.SalesInvoiceItemKey == i.Key!.Value
+                                                                       && a.Origin == SalesContractAllocationOrigin.FiscalAdjustment))
             .Select(i => new DeliveryRow
             {
                 Key = i.Key!.Value,
