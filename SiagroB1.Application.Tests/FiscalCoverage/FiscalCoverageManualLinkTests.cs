@@ -12,6 +12,7 @@ using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
+using SiagroB1.Infra.FiscalCoverage;
 using SiagroB1.Web.Actions.FiscalCoverage;
 using System.Security.Claims;
 
@@ -382,6 +383,109 @@ public class FiscalCoverageManualLinkTests
         var e = await Assert.ThrowsAsync<DefaultException>(() => Create(seed.NewDb(), reservation: reservation).ExecuteAsync(
             ItemOf(note), ItemOf(delivery), seed.Contract45.Key, 1_000m, 2_000m, User));
         Assert.Equal("Outra operação está em andamento neste documento. Tente novamente em instantes.", e.Message);
+    }
+
+    // ---------------------------------------------------------------- entrega que deixa de estar confirmada
+
+    /// <summary>NF livre vinculada à mão a 30.000 kg de uma entrega com NF própria pendente (que tem o vínculo do sistema).</summary>
+    private static async Task<(SalesInvoice Note, SalesInvoice Delivery, Guid Manual)> LinkedDeliveryAsync(FiscalCoverageSeed seed)
+    {
+        var note = await FreeNoteAsync(seed, NfeStatus.Authorized);
+        var delivery = await seed.InvoiceAsync(50_000m, seed.Contract45);
+        var manual = await Create(seed.NewDb()).ExecuteAsync(ItemOf(note), ItemOf(delivery), seed.Contract45.Key, 30_000m, 60_000m, User);
+        return (note, delivery, manual);
+    }
+
+    private static async Task<(FiscalCoverageLink Manual, FiscalCoverageLink Own)> AfterAsync(FiscalCoverageSeed seed,
+        SalesInvoice delivery, Guid manual)
+    {
+        var links = await seed.LinksAsync();
+        return (links.Single(l => l.Key == manual),
+            links.Single(l => l.SalesInvoiceItemKey == ItemOf(delivery) && l.Origin == FiscalCoverageOrigin.System));
+    }
+
+    private static async Task ChangeDeliveryAsync(FiscalCoverageSeed seed, SalesInvoice delivery, Action<SalesInvoice> change)
+    {
+        var db = seed.NewDb();
+        change(await db.Context.SalesInvoices.SingleAsync(i => i.Key == delivery.Key));
+        await db.SaveChangesAsync();
+    }
+
+    [Fact]
+    public async Task Cancelling_the_delivery_reverses_the_links_of_other_notes()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var (note, delivery, manual) = await LinkedDeliveryAsync(seed);
+
+        await seed.CancelAsync(delivery.Key, User);
+
+        var (link, own) = await AfterAsync(seed, delivery, manual);
+        Assert.Equal((FiscalCoverageStatus.Reversed, FiscalCoverageRules.DeliveryCancelledReason, false, User),
+            (link.Status, link.ReversalReason, link.ReversedManually, link.ReversedBy));
+        Assert.Equal((FiscalCoverageStatus.Reversed, FiscalCoverageRules.CancelledReason), (own.Status, own.ReversalReason));
+        var line = Assert.Single((await Summary(seed.NewDb()).ForInvoiceAsync(note.Key)).LineBalances);
+        Assert.Equal((0m, 0m), (line.LinkedQuantity, line.LinkedAmount));
+    }
+
+    [Fact]
+    public async Task Reversing_the_delivery_confirmation_reverses_the_links_of_other_notes()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var (_, delivery, manual) = await LinkedDeliveryAsync(seed);
+
+        await seed.ReverseConfirmationAsync(delivery.Key, User);
+
+        var (link, own) = await AfterAsync(seed, delivery, manual);
+        Assert.Equal((FiscalCoverageStatus.Reversed, FiscalCoverageRules.DeliveryCancelledReason, false),
+            (link.Status, link.ReversalReason, link.ReversedManually));
+        Assert.Equal(FiscalCoverageRules.ConfirmationReversedReason, own.ReversalReason);
+    }
+
+    [Fact]
+    public async Task Delivery_note_cancelled_in_SAP_keeps_the_link_of_the_other_note()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var (_, delivery, manual) = await LinkedDeliveryAsync(seed);
+
+        await ChangeDeliveryAsync(seed, delivery, i => i.SapNoteCancelledAt = DateTime.Now);
+
+        var (link, own) = await AfterAsync(seed, delivery, manual);
+        Assert.Equal(FiscalCoverageStatus.Active, link.Status);
+        Assert.Equal((FiscalCoverageStatus.Reversed, FiscalCoverageRules.CancelledReason), (own.Status, own.ReversalReason));
+    }
+
+    [Fact]
+    public async Task Delivery_switched_to_without_tax_document_or_returned_keeps_the_link_of_the_other_note()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var (_, delivery, manual) = await LinkedDeliveryAsync(seed);
+
+        await ChangeDeliveryAsync(seed, delivery, i => i.InvoiceStatus = InvoiceStatus.Returned);
+        await ChangeDeliveryAsync(seed, delivery, i => i.WithoutTaxDocument = true);
+
+        var (link, own) = await AfterAsync(seed, delivery, manual);
+        Assert.Equal(FiscalCoverageStatus.Active, link.Status);
+        Assert.Equal(FiscalCoverageRules.WithoutTaxDocumentReason, own.ReversalReason);
+    }
+
+    [Fact]
+    public async Task Sweep_reverses_the_links_of_a_delivery_cancelled_out_of_the_sync()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var (_, delivery, manual) = await LinkedDeliveryAsync(seed);
+        // Cancelamento que não passou pela sincronização (concorrência com o vínculo, escrita direta).
+        var raw = TestDb.CreateUnitOfWork(seed.DatabaseName);
+        (await raw.Context.SalesInvoices.SingleAsync(i => i.Key == delivery.Key)).InvoiceStatus = InvoiceStatus.Cancelled;
+        await raw.Context.SaveChangesAsync();
+        Assert.Equal(FiscalCoverageStatus.Active, (await seed.LinksAsync()).Single(l => l.Key == manual).Status);
+
+        var reversed = await new FiscalCoverageSweepService(seed.NewDb().Context).ExecuteAsync(CancellationToken.None);
+
+        var (link, own) = await AfterAsync(seed, delivery, manual);
+        Assert.Equal(2, reversed);
+        Assert.Equal((FiscalCoverageStatus.Reversed, FiscalCoverageRules.DeliveryCancelledReason), (link.Status, link.ReversalReason));
+        Assert.Equal(FiscalCoverageRules.CancelledReason, own.ReversalReason);
+        Assert.Equal(0, await new FiscalCoverageSweepService(seed.NewDb().Context).ExecuteAsync(CancellationToken.None));
     }
 
     // ---------------------------------------------------------------- entregas oferecidas

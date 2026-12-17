@@ -9,7 +9,9 @@ namespace SiagroB1.Application.Services.FiscalCoverage;
 /// Varredura de segurança da cobertura fiscal (GAC-1226, Review Focus 1): roda no fim de cada rodada da sincronização
 /// com o SAP e estorna o vínculo vigente que sobrou em documento morto ou "Sem NF" — gravado por um caminho que não
 /// passou pela sincronização (vínculo manual concorrente com o cancelamento, escrita direta no banco). Só lê os documentos
-/// que têm vínculo vigente e que podem estar mortos; quem decide é <see cref="FiscalCoverageRules.StateOf"/>. Estorna pela
+/// que têm vínculo vigente e que podem estar mortos; quem decide é <see cref="FiscalCoverageRules.StateOf"/>. Também o
+/// vínculo de outra NF que cobre entrega de documento que deixou de estar confirmado
+/// (<see cref="FiscalCoverageLinkSync.IsUndelivered"/>, motivo "Entrega cancelada"). Estorna pela
 /// gravação normal, com o motivo de sempre. Com a cobertura desligada, nada.
 /// </summary>
 public class FiscalCoverageSweepService(AppDbContext context)
@@ -40,6 +42,16 @@ public class FiscalCoverageSweepService(AppDbContext context)
             .Select(i => i.Key)
             .Distinct()
             .ToListAsync(ct);
+        // Entregas de documento que deixou de estar confirmado com vínculo vigente de outra NF (FiscalCoverageLinkSync.IsUndelivered).
+        keys.AddRange(await context.FiscalCoverageLinks.AsNoTracking()
+            .Where(l => l.Status != FiscalCoverageStatus.Reversed && l.Kind == FiscalCoverageKind.Invoice)
+            .Select(l => l.DeliveryItem!.SalesInvoice!)
+            .Where(i => i.InvoiceType == SalesInvoiceType.Normal
+                        && (i.InvoiceStatus == null || i.InvoiceStatus == InvoiceStatus.Pending || i.InvoiceStatus == InvoiceStatus.Cancelled))
+            .Select(i => i.Key)
+            .Distinct()
+            .ToListAsync(ct));
+        keys = keys.Distinct().ToList();
         if (keys.Count == 0)
             return 0;
 
@@ -48,7 +60,8 @@ public class FiscalCoverageSweepService(AppDbContext context)
             .ToListAsync(ct);
 
         var dead = candidates
-            .Where(i => FiscalCoverageRules.ReversesLinks(FiscalCoverageRules.StateOf(i, startDate.Date)))
+            .Where(i => FiscalCoverageRules.ReversesLinks(FiscalCoverageRules.StateOf(i, startDate.Date))
+                        || FiscalCoverageLinkSync.IsUndelivered(i))
             .Select(i => i.Key)
             .ToList();
         if (dead.Count == 0)

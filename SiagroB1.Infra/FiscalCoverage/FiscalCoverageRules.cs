@@ -15,6 +15,7 @@ public static class FiscalCoverageRules
     public const string CancelledReason = "NF cancelada";
     public const string ConfirmationReversedReason = "Confirmação estornada";
     public const string WithoutTaxDocumentReason = "Documento sem NF";
+    public const string DeliveryCancelledReason = "Entrega cancelada";
 
     private static readonly CultureInfo PtBr = CultureInfo.GetCultureInfo("pt-BR");
 

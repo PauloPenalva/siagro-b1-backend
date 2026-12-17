@@ -79,6 +79,10 @@ public static class FiscalCoverageLinkSync
             ? SyncDocuments(context, relevant, states, now, userName)
             : [];
 
+        var undelivered = invoices.Where(IsUndelivered).Select(i => i.Key).ToList();
+        if (undelivered.Count > 0)
+            ReverseOtherNotesOfDeliveries(context, undelivered, now, userName);
+
         // A movimentação vem antes da criação: o item sem vínculo vigente não tem o que mover e é criado pela regra normal,
         // já nas proporções novas; o item com vínculo vigente não entra na criação.
         if (moving.Count > 0)
@@ -107,6 +111,44 @@ public static class FiscalCoverageLinkSync
             return [];
 
         return LoadItems(context, normal).Select(i => i.Key!.Value).Where(movedItemKeys.Contains).ToList();
+    }
+
+    /// <summary>
+    /// Documento Normal que deixou de estar confirmado (cancelado, confirmação estornada): as entregas dele não existem mais.
+    /// Os vínculos de OUTRAS NFs que as cobrem ficam sem o que cobrir. Não vale para a nota da entrega cancelada no SAP com o
+    /// documento confirmado nem para o "Sem NF": a mercadoria foi entregue. O documento recém-criado não tem vínculo.
+    /// </summary>
+    public static bool IsUndelivered(SalesInvoice invoice) =>
+        invoice.InvoiceType == SalesInvoiceType.Normal
+        && invoice.InvoiceStatus is (null or InvoiceStatus.Pending or InvoiceStatus.Cancelled);
+
+    /// <summary>
+    /// Estorna, com <see cref="FiscalCoverageRules.DeliveryCancelledReason"/>, os vínculos <c>Invoice</c> vigentes cujas
+    /// entregas são linhas destes documentos e cuja linha que cobre é de outro documento (os do próprio documento seguem
+    /// <see cref="SyncDocuments"/>, com os motivos de sempre). A NF que cobre recupera o saldo. Não é estorno à mão.
+    /// </summary>
+    private static void ReverseOtherNotesOfDeliveries(DbContext context, List<Guid> invoiceKeys, DateTime now, string userName)
+    {
+        var added = context.ChangeTracker.Entries<SalesInvoice>()
+            .Where(e => e.State == EntityState.Added)
+            .Select(e => e.Entity.Key)
+            .ToHashSet();
+        var keys = invoiceKeys.Where(k => !added.Contains(k)).ToList();
+        if (keys.Count == 0)
+            return;
+
+        // Linhas de banco (as apagadas nesta gravação também foram entregas).
+        var nullableKeys = keys.Select(k => (Guid?)k).ToList();
+        var items = context.Set<SalesInvoiceItem>().AsNoTracking()
+            .Where(i => nullableKeys.Contains(i.SalesInvoiceKey))
+            .Select(i => i.Key!.Value)
+            .ToList();
+        if (items.Count == 0)
+            return;
+
+        var own = items.ToHashSet();
+        foreach (var link in LoadDeliveryLinks(context, items).Where(l => !own.Contains(l.SalesInvoiceItemKey)))
+            Reverse(context, link, now, userName, FiscalCoverageRules.DeliveryCancelledReason);
     }
 
     /// <summary>Estorna os vínculos do documento morto ou "Sem NF", ativa os pendentes e devolve os itens a criar.</summary>
