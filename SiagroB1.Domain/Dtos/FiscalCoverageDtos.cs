@@ -65,6 +65,24 @@ public class FiscalCoverageSummaryDto
 
     public List<FiscalCoverageLinkDto> Links { get; set; } = [];
     public List<FiscalCoverageDeliveryDto> Deliveries { get; set; } = [];
+
+    /// <summary>Só no escopo do documento: saldo de cada linha para o "Vincular saldo" (§5.4). Vazio nos outros.</summary>
+    public List<FiscalCoverageLineBalanceDto> LineBalances { get; set; } = [];
+}
+
+/// <summary>
+/// Linha do documento de saída e quanto dela já está vinculado (vínculos não estornados), em kg e R$ — o mesmo saldo que
+/// o "Vincular saldo" confere. Kg pelo fator da conciliação de compras; R$ pelo <c>Total</c> da linha. Devolução, negativa.
+/// </summary>
+public class FiscalCoverageLineBalanceDto
+{
+    public Guid SalesInvoiceItemKey { get; set; }
+    public string ItemCode { get; set; } = string.Empty;
+    public string ItemName { get; set; } = string.Empty;
+    public decimal LineQuantity { get; set; }
+    public decimal LineAmount { get; set; }
+    public decimal LinkedQuantity { get; set; }
+    public decimal LinkedAmount { get; set; }
 }
 
 /// <summary>Vínculo de cobertura como a tela mostra. Situações em texto (nome do enum).</summary>

@@ -25,6 +25,19 @@ public class FiscalCoverageSummariesController(FiscalCoverageSummaryService serv
     public Task<ActionResult<FiscalCoverageSummaryDto>> ForInvoiceAsync([FromRoute] Guid key) =>
         RunAsync(() => service.ForInvoiceAsync(key));
 
+    [HttpGet("odata/FiscalCoverageLinkableDeliveries(Key={key})")]
+    public async Task<ActionResult<List<FiscalCoverageDeliveryDto>>> LinkableDeliveriesAsync([FromRoute] Guid key)
+    {
+        try
+        {
+            return Ok(await service.LinkableDeliveriesAsync(key));
+        }
+        catch (NotFoundException e)
+        {
+            return NotFound(e.Message);
+        }
+    }
+
     [HttpGet("odata/FiscalCoverageOptions")]
     [HttpGet("odata/FiscalCoverageOptions()")]
     public async Task<ActionResult<FiscalCoverageOptionsDto>> OptionsAsync() =>

@@ -678,6 +678,8 @@ public static class ServiceCollectionExtensions
         // GAC-1226 cobertura fiscal: varredura chamada no fim de cada rodada da sincronização com o SAP.
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageSweepService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageSummaryService>();
+        services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageReverseLinkService>();
+        services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageCreateLinkService>();
         services.AddScoped<SalesInvoicesChangeLogsGetService>();
         services.AddScoped<SalesInvoicesCommentCreateService>();
         services.AddScoped<SalesInvoicesCommentUpdateService>();

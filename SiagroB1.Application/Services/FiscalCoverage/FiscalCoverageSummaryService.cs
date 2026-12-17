@@ -36,7 +36,8 @@ public class FiscalCoverageSummaryService(
 {
     private const int SettingsKey = 1;
 
-    private sealed record Coverage(DateTime StartDate, bool AdvanceBillingEnabled, decimal ToleranceQuantity, decimal ToleranceAmount);
+    private sealed record Coverage(DateTime StartDate, bool AdvanceBillingEnabled, decimal ToleranceQuantity, decimal ToleranceAmount,
+        bool RequireSameItem);
 
     private sealed record LoadInfo(Guid Key, string? Code, decimal TotalQuantity, decimal InvoiceExcessQuantity);
 
@@ -105,9 +106,7 @@ public class FiscalCoverageSummaryService(
         if (coverage is null)
             return new FiscalCoverageOptionsDto();
 
-        // Papel ADMIN via perfil (HasRoleAsync), não a flag IsAdmin.
-        var canManage = await permissions.HasAsync(userName, PermissionCodes.FiscalCoverageManage)
-                        || await permissions.HasRoleAsync(userName, Domain.Constants.Roles.Admin);
+        var canManage = await CanManageAsync(userName);
 
         return new FiscalCoverageOptionsDto
         {
@@ -116,6 +115,55 @@ public class FiscalCoverageSummaryService(
             StartDate = coverage.StartDate,
             CanManage = canManage,
         };
+    }
+
+    /// <summary>Pode estornar e vincular à mão: FISCAL_COVERAGE_MANAGE ou o papel ADMIN (via perfil, não a flag IsAdmin).</summary>
+    public async Task<bool> CanManageAsync(string userName) =>
+        await permissions.HasAsync(userName, PermissionCodes.FiscalCoverageManage)
+        || await permissions.HasRoleAsync(userName, Domain.Constants.Roles.Admin);
+
+    /// <summary>
+    /// Entregas que a linha da NF pode cobrir no "Vincular saldo" (§5.4), por contrato, com Real, Fiscal e Saldo: linhas de
+    /// documento Normal confirmado do mesmo cliente, a partir do início, com volume no contrato, que não sejam nota avulsa
+    /// de ajuste; com <c>RequireSameItem</c>, do mesmo produto. Vazia em STANDALONE ou com a cobertura desligada. A
+    /// criação confere tudo de novo, com a trava.
+    /// </summary>
+    public async Task<List<FiscalCoverageDeliveryDto>> LinkableDeliveriesAsync(Guid salesInvoiceItemKey)
+    {
+        if (await CoverageAsync() is not { } coverage)
+            return [];
+
+        var line = await context.SalesInvoicesItems.AsNoTracking()
+                       .Where(i => i.Key == salesInvoiceItemKey)
+                       .Select(i => new { i.ItemCode, i.SalesInvoice!.CardCode })
+                       .FirstOrDefaultAsync()
+                   ?? throw new NotFoundException("Linha da NF não encontrada.");
+
+        var candidates = context.SalesInvoicesItems.AsNoTracking()
+            .Where(i => i.SalesInvoice!.CardCode == line.CardCode
+                        && i.SalesInvoice.InvoiceType == SalesInvoiceType.Normal
+                        && (i.SalesInvoice.InvoiceStatus == InvoiceStatus.Confirmed || i.SalesInvoice.InvoiceStatus == InvoiceStatus.Returned)
+                        && i.SalesInvoice.InvoiceDate >= coverage.StartDate
+                        && !context.SalesContractsAllocations.Any(a => a.SalesInvoiceItemKey == i.Key!.Value
+                                                                       && a.Origin == SalesContractAllocationOrigin.FiscalAdjustment));
+        if (coverage.RequireSameItem)
+            candidates = candidates.Where(i => i.ItemCode == line.ItemCode);
+        var deliveryKeys = await candidates.Select(i => i.Key!.Value).ToListAsync();
+        if (deliveryKeys.Count == 0)
+            return [];
+
+        // Só o par entrega × contrato com volume no ledger da própria entrega: é o que a criação aceita.
+        var withVolume = (await context.SalesContractsAllocations.AsNoTracking()
+                .Where(a => deliveryKeys.Contains(a.SalesInvoiceItemKey))
+                .GroupBy(a => new { a.SalesInvoiceItemKey, a.SalesContractKey })
+                .Where(g => g.Sum(a => a.Volume) > 0m)
+                .Select(g => new { g.Key.SalesInvoiceItemKey, g.Key.SalesContractKey })
+                .ToListAsync())
+            .Select(p => (p.SalesInvoiceItemKey, p.SalesContractKey))
+            .ToHashSet();
+
+        var summary = await SummarizeAsync(coverage, deliveryKeys, contractKey: null, coveringInvoiceKey: null, load: null);
+        return summary.Deliveries.Where(d => withVolume.Contains((d.DeliveryItemKey, d.SalesContractKey))).ToList();
     }
 
     public async Task<FiscalCoverageSummaryDto> ForLoadAsync(Guid loadKey)
@@ -179,7 +227,55 @@ public class FiscalCoverageSummaryService(
             .ToListAsync();
 
         var load = invoice.ShipmentLoadKey is { } loadKey ? await LoadAsync(loadKey) : null;
-        return await SummarizeAsync(coverage, deliveryKeys, contractKey: null, invoiceKey, load);
+        var summary = await SummarizeAsync(coverage, deliveryKeys, contractKey: null, invoiceKey, load);
+        summary.LineBalances = await LineBalancesAsync(invoiceKey);
+        return summary;
+    }
+
+    /// <summary>
+    /// Saldo de cada linha do documento para o "Vincular saldo": kg e R$ da linha e o vinculado (vínculos não estornados),
+    /// a mesma conta que <see cref="FiscalCoverageRules.EnsureWithinLine"/> faz na criação. Devolução, negativa. Linha sem
+    /// fator de kg (a confirmação já recusa): kg da linha 0, sem saldo a vincular.
+    /// </summary>
+    private async Task<List<FiscalCoverageLineBalanceDto>> LineBalancesAsync(Guid invoiceKey)
+    {
+        var lines = await context.SalesInvoicesItems.AsNoTracking()
+            .Where(i => i.SalesInvoiceKey == invoiceKey)
+            .OrderBy(i => i.ItemCode)
+            .Select(i => new
+            {
+                Key = i.Key!.Value, i.ItemCode, i.ItemName, i.UnitOfMeasureCode, i.Quantity, i.UnitPrice,
+                Return = i.SalesInvoice!.InvoiceType == SalesInvoiceType.Return,
+            })
+            .ToListAsync();
+        if (lines.Count == 0)
+            return [];
+
+        var keys = lines.Select(l => l.Key).ToList();
+        var linked = (await context.FiscalCoverageLinks.AsNoTracking()
+                .Where(l => keys.Contains(l.SalesInvoiceItemKey) && l.Status != FiscalCoverageStatus.Reversed)
+                .Select(l => new { l.SalesInvoiceItemKey, l.Quantity, l.Amount })
+                .ToListAsync())
+            .GroupBy(l => l.SalesInvoiceItemKey)
+            .ToDictionary(g => g.Key, g => (Quantity: g.Sum(l => l.Quantity), Amount: g.Sum(l => l.Amount)));
+        var factors = await KgFactorsAsync(lines.Select(l => (l.ItemCode, l.UnitOfMeasureCode)));
+
+        return lines.Select(l =>
+        {
+            var sign = l.Return ? -1m : 1m;
+            var factor = factors.GetValueOrDefault((l.ItemCode, l.UnitOfMeasureCode));
+            var (quantity, amount) = linked.GetValueOrDefault(l.Key);
+            return new FiscalCoverageLineBalanceDto
+            {
+                SalesInvoiceItemKey = l.Key,
+                ItemCode = l.ItemCode,
+                ItemName = l.ItemName ?? string.Empty,
+                LineQuantity = factor is { } f ? sign * Kg(l.Quantity * f) : 0m,
+                LineAmount = sign * Money(l.Quantity * l.UnitPrice),
+                LinkedQuantity = quantity,
+                LinkedAmount = amount,
+            };
+        }).ToList();
     }
 
     /// <summary>Nulo em STANDALONE (sem consulta) ou com a cobertura desligada ou sem data de início.</summary>
@@ -193,12 +289,13 @@ public class FiscalCoverageSummaryService(
             .Select(s => new
             {
                 s.FiscalCoverageEnabled, s.FiscalCoverageStartDate, s.AdvanceBillingEnabled,
-                s.CoverageToleranceQuantity, s.CoverageToleranceAmount,
+                s.CoverageToleranceQuantity, s.CoverageToleranceAmount, s.CoverageRequireSameItem,
             })
             .FirstOrDefaultAsync();
 
         return settings is { FiscalCoverageEnabled: true, FiscalCoverageStartDate: { } start }
-            ? new Coverage(start.Date, settings.AdvanceBillingEnabled, settings.CoverageToleranceQuantity, settings.CoverageToleranceAmount)
+            ? new Coverage(start.Date, settings.AdvanceBillingEnabled, settings.CoverageToleranceQuantity, settings.CoverageToleranceAmount,
+                settings.CoverageRequireSameItem)
             : null;
     }
 

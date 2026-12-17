@@ -48,7 +48,7 @@ public class FiscalCoverageEdmTests
             {
                 "Assessment", "AuthorizedCount", "BalanceAmount", "BalanceQuantity", "CheckedQuantity", "Deliveries",
                 "DischargedQuantity", "Enabled", "FiscalAmount", "FiscalQuantity", "HasOlderDeliveries", "InvoiceExcessQuantity",
-                "InvoicedAmount", "InvoicedQuantity", "Links", "MissingPrice", "PendingCount", "RealAmount", "RealQuantity",
+                "InvoicedAmount", "InvoicedQuantity", "LineBalances", "Links", "MissingPrice", "PendingCount", "RealAmount", "RealQuantity",
                 "ShippedQuantity", "StartDate", "UnassessedAmount", "UnassessedCount", "UnassessedQuantity", "UnitWarning",
                 "WithinTolerance",
             },
@@ -79,5 +79,30 @@ public class FiscalCoverageEdmTests
         var type = Assert.IsAssignableFrom<IEdmComplexType>(function.ReturnType.Definition);
         Assert.Equal(["AdvanceBillingEnabled", "CanManage", "Enabled", "StartDate"],
             type.StructuralProperties().Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal));
+    }
+    [Fact]
+    public void Manual_link_actions_and_linkable_deliveries_are_in_the_model()
+    {
+        var reverse = Model.SchemaElements.OfType<IEdmAction>().Single(a => a.Name == "FiscalCoverageReverseLink");
+        Assert.Equal([("Key", "Edm.Guid"), ("Reason", "Edm.String")],
+            reverse.Parameters.Select(p => (p.Name, p.Type.FullName())));
+        Assert.True(reverse.Parameters.Single(p => p.Name == "Reason").Type.IsNullable);
+
+        var create = Model.SchemaElements.OfType<IEdmAction>().Single(a => a.Name == "FiscalCoverageCreateLink");
+        Assert.Equal(
+            [("SalesInvoiceItemKey", "Edm.Guid"), ("DeliveryItemKey", "Edm.Guid"), ("SalesContractKey", "Edm.Guid"),
+             ("Quantity", "Edm.Double"), ("Amount", "Edm.Double")],
+            create.Parameters.Select(p => (p.Name, p.Type.FullName())));
+        Assert.Equal("Edm.Guid", create.ReturnType.FullName());
+
+        var linkable = Function("FiscalCoverageLinkableDeliveries");
+        Assert.Equal(("Key", "Edm.Guid"), (linkable.Parameters.Single().Name, linkable.Parameters.Single().Type.FullName()));
+        Assert.True(linkable.ReturnType.IsCollection());
+        Assert.Equal("FiscalCoverageDeliveryDto", ((IEdmComplexType)linkable.ReturnType.AsCollection().ElementType().Definition).Name);
+
+        var summary = (IEdmComplexType)Function("FiscalCoverageForInvoice").ReturnType.Definition;
+        var line = (IEdmComplexType)summary.FindProperty("LineBalances").Type.AsCollection().ElementType().Definition;
+        Assert.Equal(["ItemCode", "ItemName", "LineAmount", "LineQuantity", "LinkedAmount", "LinkedQuantity", "SalesInvoiceItemKey"],
+            line.StructuralProperties().Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal));
     }
 }

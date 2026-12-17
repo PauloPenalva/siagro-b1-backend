@@ -692,6 +692,26 @@ public static class ODataConfigurations
             fiscalCoverageSummary.Returns<FiscalCoverageSummaryDto>();
         }
         modelBuilder.Function("FiscalCoverageOptions").Returns<FiscalCoverageOptionsDto>();
+        modelBuilder.ComplexType<FiscalCoverageLineBalanceDto>();
+
+        // Estornar e vincular à mão (§5.4): FISCAL_COVERAGE_MANAGE ou ADMIN, conferido no controller. Motivo pode vir nulo
+        // (o serviço recusa com a mensagem dele); kg e R$ como double (o OData recusa decimal como string).
+        var fiscalCoverageReverseLink = modelBuilder.Action("FiscalCoverageReverseLink");
+        fiscalCoverageReverseLink.Parameter<Guid>("Key");
+        fiscalCoverageReverseLink.Parameter<string>("Reason").Optional();
+
+        var fiscalCoverageCreateLink = modelBuilder.Action("FiscalCoverageCreateLink");
+        fiscalCoverageCreateLink.Parameter<Guid>("SalesInvoiceItemKey");
+        fiscalCoverageCreateLink.Parameter<Guid>("DeliveryItemKey");
+        fiscalCoverageCreateLink.Parameter<Guid>("SalesContractKey");
+        fiscalCoverageCreateLink.Parameter<double>("Quantity");
+        fiscalCoverageCreateLink.Parameter<double>("Amount");
+        fiscalCoverageCreateLink.Returns<Guid>();
+
+        // Entregas que a linha da NF (Key) pode cobrir, com Real, Fiscal e Saldo.
+        var fiscalCoverageLinkable = modelBuilder.Function("FiscalCoverageLinkableDeliveries");
+        fiscalCoverageLinkable.Parameter<Guid>("Key");
+        fiscalCoverageLinkable.ReturnsCollection<FiscalCoverageDeliveryDto>();
 
         // Integração SAP (SAPB1, ADMIN): sincronização do cancelamento das invoices vinculadas (GAC-1226).
         // InvoiceSyncLastRunAt é só leitura: o servidor ignora o que vier do cliente.
