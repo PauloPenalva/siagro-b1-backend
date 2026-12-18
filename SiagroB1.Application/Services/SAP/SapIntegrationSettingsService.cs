@@ -1,5 +1,7 @@
 using System.Globalization;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Models;
@@ -11,9 +13,13 @@ namespace SiagroB1.Application.Services.SAP;
 /// Configuração da integração SAP da empresa (linha única). Sem linha, vale o padrão: a tela abre
 /// e o job roda sem exigir semeadura.
 /// </summary>
-public class SapIntegrationSettingsService(IUnitOfWork db)
+public class SapIntegrationSettingsService(
+    IUnitOfWork db,
+    ILogger<SapIntegrationSettingsService>? logger = null,
+    ILogger<FiscalCoverageBackfillService>? backfillLogger = null)
 {
     private const int SingleKey = 1;
+    public const int MaxWarningTextLength = 1000;
 
     public async Task<SapIntegrationSettingsModel> GetAsync()
     {
@@ -38,6 +44,9 @@ public class SapIntegrationSettingsService(IUnitOfWork db)
             db.Context.SapIntegrationSettings.Add(row);
         }
 
+        var wasEnabled = row.FiscalCoverageEnabled;
+        var oldStartDate = row.FiscalCoverageStartDate;
+
         await ApplyCoverageAsync(row, model);
 
         row.InvoiceSyncEnabled = model.InvoiceSyncEnabled;
@@ -47,7 +56,30 @@ public class SapIntegrationSettingsService(IUnitOfWork db)
 
         await db.SaveChangesAsync();
 
+        // GAC-1226 B1: ligada agora (ou com outra data de início), a cobertura alcança os documentos que já existiam.
+        if (row.FiscalCoverageEnabled && (!wasEnabled || row.FiscalCoverageStartDate != oldStartDate))
+            await BackfillCoverageAsync();
+
         return ToModel(row);
+    }
+
+    /// <summary>
+    /// Depois da configuração gravada: falha aqui nunca desfaz a gravação nem chega ao usuário — a varredura de cada
+    /// rodada da sincronização tenta de novo.
+    /// </summary>
+    private async Task BackfillCoverageAsync()
+    {
+        try
+        {
+            var count = await new FiscalCoverageBackfillService(db.Context, backfillLogger).ExecuteAsync();
+            if (count > 0)
+                logger?.LogInformation("Cobertura fiscal ligada: {Count} vínculo(s) de documentos já existentes criado(s) ou ativado(s).",
+                    count);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            logger?.LogError(e, "Cobertura fiscal ligada, mas a recuperação dos documentos já existentes falhou; a sincronização tenta de novo.");
+        }
     }
 
     /// <summary>
@@ -73,7 +105,10 @@ public class SapIntegrationSettingsService(IUnitOfWork db)
             throw new DefaultException("A tolerância não pode ser negativa.");
 
         if (deadline < 1)
-            throw new DefaultException("O prazo de cancelamento deve ser de pelo menos 1 hora.");
+            throw new DefaultException(DeadlineBelowOneMessage);
+
+        if (model.NfeCancellationWarningText?.Trim().Length > MaxWarningTextLength)
+            throw new DefaultException($"O aviso de cancelamento deve ter no máximo {MaxWarningTextLength} caracteres.");
 
         // A data decide quais NFs entram na cobertura: com vínculo gravado, mudá-la reescreveria o histórico.
         if (model.FiscalCoverageStartDate is { } newDate && row.FiscalCoverageStartDate is { } oldDate
@@ -94,6 +129,8 @@ public class SapIntegrationSettingsService(IUnitOfWork db)
                 ? null
                 : model.NfeCancellationWarningText.Trim();
     }
+
+    public const string DeadlineBelowOneMessage = "O prazo de cancelamento deve ser de pelo menos 1 hora.";
 
     /// <summary>Códigos numéricos válidos da lista separada por vírgula; o resto é ignorado.</summary>
     public static IReadOnlySet<short> ParseGroupCodes(string? csv) =>

@@ -14,6 +14,7 @@ using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra.Companies;
 using SiagroB1.Infra.Context;
+using SiagroB1.Infra.FiscalCoverage;
 using SiagroB1.Infra.Sap;
 
 namespace SiagroB1.Application.Services.SAP;
@@ -762,16 +763,40 @@ public class SapInvoiceSyncService(
         try
         {
             // O cancelamento limpa a pendência por conta própria; a exclusão leva o documento junto.
-            await RunInCompanyScopeAsync(sp =>
+            var deleteRefused = false;
+            await RunInCompanyScopeAsync(async sp =>
             {
                 if (item.Status != InvoiceStatus.Confirmed)
-                    return sp.GetRequiredService<SalesInvoicesDeleteService>().ExecuteAsync(item.Key, SyncUser);
+                {
+                    try
+                    {
+                        await sp.GetRequiredService<SalesInvoicesDeleteService>().ExecuteAsync(item.Key, SyncUser);
+                        return;
+                    }
+                    catch (DefaultException e) when (e.Message == FiscalCoverageDeleteGuard.DocumentMessage)
+                    {
+                        // GAC-1226: o documento que já teve vínculo de cobertura não se exclui (o vínculo nunca é apagado):
+                        // sai pelo cancelamento, senão a pendência se repetiria a cada rodada. O contexto da exclusão
+                        // não chegou a marcar nada (a guarda vem antes), mas o cancelamento vai em escopo novo.
+                        deleteRefused = true;
+                        return;
+                    }
+                }
 
                 var cancel = sp.GetRequiredService<SalesInvoicesCancelService>();
-                return sapNoteCancelled
+                await (sapNoteCancelled
                     ? cancel.CancelForSapCancelledNoteAsync(item.Key, SyncUser)
-                    : cancel.ExecuteAsync(item.Key, SyncUser);
+                    : cancel.ExecuteAsync(item.Key, SyncUser));
             });
+
+            if (deleteRefused)
+                await RunInCompanyScopeAsync(sp =>
+                {
+                    var cancel = sp.GetRequiredService<SalesInvoicesCancelService>();
+                    return sapNoteCancelled
+                        ? cancel.CancelForSapCancelledNoteAsync(item.Key, SyncUser)
+                        : cancel.ExecuteAsync(item.Key, SyncUser);
+                });
         }
         catch (Exception e) when (e is DefaultException or BusinessException or ApplicationException)
         {
@@ -781,11 +806,12 @@ public class SapInvoiceSyncService(
         }
     }
 
-    /// <summary>Passos da cobertura fiscal no fim da rodada: conferência das chaves informadas à mão e varredura.</summary>
+    /// <summary>Passos da cobertura fiscal no fim da rodada: conferência das chaves informadas à mão, varredura e recuperação.</summary>
     private async Task RunFiscalCoverageAsync(SapIntegrationSettings? settings, CancellationToken ct)
     {
         await VerifyHandKeysAsync(settings, ct);
         await SweepFiscalCoverageAsync(settings, ct);
+        await BackfillFiscalCoverageAsync(settings, ct);
     }
 
     /// <summary>
@@ -834,6 +860,33 @@ public class SapInvoiceSyncService(
         catch (Exception e) when (e is not OperationCanceledException)
         {
             logger.LogError(e, "Falha na varredura da cobertura fiscal; a rodada segue.");
+        }
+    }
+
+    /// <summary>
+    /// GAC-1226 B1: no fim da rodada, o documento que ficou sem o vínculo que o interceptor teria gravado (confirmado antes
+    /// de a cobertura ser ligada, NF autorizada com ela desligada) o recebe. Escopo próprio; falha só vai para o log.
+    /// Em regime, a consulta dos candidatos volta vazia: o tempo a mais com a trava da rodada é o de uma leitura.
+    /// </summary>
+    private async Task BackfillFiscalCoverageAsync(SapIntegrationSettings? settings, CancellationToken ct)
+    {
+        if (settings is not { FiscalCoverageEnabled: true })
+            return;
+
+        try
+        {
+            await RunInCompanyScopeAsync(async sp =>
+            {
+                var created = await ActivatorUtilities.GetServiceOrCreateInstance<FiscalCoverageBackfillService>(sp)
+                    .ExecuteAsync(ct);
+                if (created > 0)
+                    logger.LogWarning("Cobertura fiscal: {Count} vínculo(s) que faltavam criado(s) ou ativado(s) pela varredura.",
+                        created);
+            });
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            logger.LogError(e, "Falha na recuperação dos vínculos da cobertura fiscal; a rodada segue.");
         }
     }
 

@@ -152,7 +152,8 @@ public class ShipmentLoadsBillingGuardService(AppDbContext context, IConfigurati
         if (quantity > available + Tolerance)
             throw new ApplicationException(
                 $"Quantidade a faturar ({quantity:N3}) maior que o saldo da carga {load.Code} " +
-                $"({available:N3}). Total da carga: {load.TotalQuantity:N3}, já faturado: {invoiced:N3}" +
+                // NF acima do expedido (§7.3) deixa o saldo negativo: na tela ele aparece zerado, aqui também.
+                $"({Math.Max(available, decimal.Zero):N3}). Total da carga: {load.TotalQuantity:N3}, já faturado: {invoiced:N3}" +
                 (returned > decimal.Zero ? $", devolvido ao armazém: {returned:N3}" : string.Empty) +
                 (transitLoss > decimal.Zero ? $", quebra de trajeto: {transitLoss:N3}" : string.Empty) + ".");
 

@@ -43,6 +43,21 @@ public class ShipmentLoadAdvanceShippingTests
         Assert.Equal(StorageTransactionsStatus.Invoiced, (await ShipmentAsync(s, shipment)).TransactionStatus);
     }
 
+    /// <summary>Revisão final B2: com NF acima do expedido, a recusa de faturar mostra o saldo zerado, nunca negativo (§7.3).</summary>
+    [Fact]
+    public async Task Billing_refusal_never_shows_a_negative_balance()
+    {
+        var s = await AdvanceBillingScenario.CreateAsync();
+        await s.BillAsync(40_000m);
+        var shipment = await NewShipmentAsync(s, 38_000m);
+        await Attach(s.NewDb()).ExecuteAsync(s.Load.Key, [shipment], null, "tester");
+
+        var e = await Assert.ThrowsAnyAsync<Exception>(() => s.BillAsync(1_000m));
+
+        Assert.StartsWith("Quantidade a faturar (1.000,000) maior que o saldo da carga CG000001 (0,000).", e.Message);
+        Assert.DoesNotContain("-", e.Message);
+    }
+
     [Fact]
     public async Task Shipping_more_leaves_balance()
     {

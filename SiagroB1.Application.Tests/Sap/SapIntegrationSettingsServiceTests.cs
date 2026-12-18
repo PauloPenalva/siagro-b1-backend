@@ -164,6 +164,21 @@ public class SapIntegrationSettingsServiceTests
         await Assert.ThrowsAsync<DefaultException>(() => new SapIntegrationSettingsService(TestDb.CreateUnitOfWork()).SaveAsync(model));
     }
 
+    /// <summary>Revisão final B4: o aviso cabe na coluna (NVARCHAR(1000)); acima disso, recusa de negócio, não erro 500.</summary>
+    [Fact]
+    public async Task Save_refuses_a_warning_text_above_1000_characters()
+    {
+        var model = Base();
+        model.NfeCancellationWarningText = new string('a', 1001);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => new SapIntegrationSettingsService(TestDb.CreateUnitOfWork()).SaveAsync(model));
+        Assert.Equal("O aviso de cancelamento deve ter no máximo 1000 caracteres.", e.Message);
+
+        model.NfeCancellationWarningText = "  " + new string('a', 1000) + "  ";
+        var saved = await new SapIntegrationSettingsService(TestDb.CreateUnitOfWork()).SaveAsync(model);
+        Assert.Equal(1000, saved.NfeCancellationWarningText!.Length);
+    }
+
     [Fact]
     public void ParseGroupCodes_ignores_what_is_not_a_number() =>
         Assert.Equal(new HashSet<short> { 112, 113 }, SapIntegrationSettingsService.ParseGroupCodes("112,113,x"));

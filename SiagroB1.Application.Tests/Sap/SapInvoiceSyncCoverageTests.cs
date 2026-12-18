@@ -395,9 +395,12 @@ public class SapInvoiceSyncCoverageTests
 
     // ---------- revisão: exclusão recusada, motivo único, concorrência, data anterior à cobertura ----------
 
-    /// <summary>Documento Pendente do vínculo antigo: a rodada tenta excluir; a exclusão recusada consome a carga igual.</summary>
+    /// <summary>
+    /// Documento Pendente do vínculo antigo que já teve vínculo: a exclusão é recusada pela guarda da cobertura (o vínculo
+    /// nunca é apagado) e a rodada cancela o documento no lugar dela, em vez de repetir a pendência a cada rodada.
+    /// </summary>
     [Fact]
-    public async Task Legacy_linked_pending_document_whose_delete_is_refused_is_marked_and_alerted()
+    public async Task Legacy_linked_pending_document_whose_delete_is_refused_is_cancelled_instead()
     {
         await StartAsync();
         var invoice = await IssuedAsync(legacy: true);
@@ -407,16 +410,49 @@ public class SapInvoiceSyncCoverageTests
         await RoundAsync();
 
         var saved = await InvoiceAsync(invoice.Key);
-        Assert.Equal(InvoiceStatus.Pending, saved.InvoiceStatus);
-        Assert.Equal(FiscalCoverageDeleteGuard.DocumentMessage, saved.SapCancelPendingReason);
-        Assert.NotNull(saved.SapNoteCancelledAt);
-        Assert.Equal(
-            "A NF 198300 foi cancelada no SAP. Os vínculos foram estornados, mas o documento 000000001 ainda não pôde ser " +
-            "cancelado: " + FiscalCoverageDeleteGuard.DocumentMessage, (await LoadAsync()).FiscalAlert);
-        var refusal = await Assert.ThrowsAsync<ApplicationException>(() => BillAsync());
-        Assert.Equal(
-            "A NF 198300 foi cancelada no SAP, mas o documento 000000001 ainda não pôde ser cancelado: " +
-            FiscalCoverageDeleteGuard.DocumentMessage.TrimEnd('.') + ". Resolva antes de emitir outra.", refusal.Message);
+        Assert.Equal(InvoiceStatus.Cancelled, saved.InvoiceStatus);
+        Assert.False(saved.SapCancelPending);
+        Assert.Null(saved.SapCancelPendingReason);
+        Assert.Equal(FiscalCoverageStatus.Reversed, Assert.Single(await LinksOfAsync(invoice.Key)).Status);
+        Assert.False(await BillAsync());
+
+        // A rodada seguinte não tem mais o que fazer com ele.
+        await RoundAsync();
+        Assert.Equal(InvoiceStatus.Cancelled, (await InvoiceAsync(invoice.Key)).InvoiceStatus);
+    }
+
+    /// <summary>Documento Pendente sem vínculo nenhum: continua saindo pela exclusão, como antes.</summary>
+    [Fact]
+    public async Task Legacy_linked_pending_document_without_links_is_still_deleted()
+    {
+        await StartAsync(coverageEnabled: false);
+        var invoice = await IssuedAsync(legacy: true);
+        await ChangeInvoiceAsync(invoice.Key, i => i.InvoiceStatus = InvoiceStatus.Pending);
+        await SapInvoiceAsync("Y");
+
+        await RoundAsync();
+
+        await using var c = new AppDbContext(TestDb.Options(_seed.DatabaseName));
+        Assert.False(await c.SalesInvoices.AnyAsync(i => i.Key == invoice.Key));
+    }
+
+    /// <summary>B1: a varredura de cada rodada cria o vínculo que faltou ao documento confirmado antes da cobertura.</summary>
+    [Fact]
+    public async Task Round_creates_the_missing_links_of_documents_older_than_the_switch()
+    {
+        await StartAsync(coverageEnabled: false);
+        var invoice = await _seed.InvoiceAsync(1_000m, _seed.Contract45, NfeStatus.Authorized);
+        Assert.Empty(await LinksOfAsync(invoice.Key));
+        {
+            var db = _seed.NewDb();
+            (await db.Context.SapIntegrationSettings.SingleAsync()).FiscalCoverageEnabled = true;
+            await db.SaveChangesAsync();
+        }
+
+        await RoundAsync();
+
+        var link = Assert.Single(await LinksOfAsync(invoice.Key));
+        Assert.Equal((FiscalCoverageStatus.Active, 1_000m), (link.Status, link.Quantity));
     }
 
     /// <summary>A pendência mais importante fica no documento: o aviso e a recusa de faturamento citam a mesma.</summary>

@@ -31,8 +31,13 @@ public static class FiscalCoverageLinkSync
     /// Varredura: o documento vem do banco já cancelado (sem situação original para comparar), e os vínculos de outras NFs
     /// das entregas dele são estornados mesmo assim. Na gravação, só quando a situação muda nela.
     /// </param>
+    /// <param name="onMissingKgFactor">
+    /// Recuperação dos documentos antigos (<c>FiscalCoverageBackfillService</c>): o documento com alguma linha sem fator de kg
+    /// não ganha vínculo novo e é avisado aqui (chave do documento, mensagem), em vez de derrubar a gravação. Nulo = recusa,
+    /// como na confirmação.
+    /// </param>
     public static void Apply(DbContext context, IReadOnlyCollection<Guid> invoiceKeys, DateTime startDate, string userName,
-        bool sweep = false)
+        bool sweep = false, Action<Guid, string>? onMissingKgFactor = null)
     {
         if (invoiceKeys.Count == 0)
             return;
@@ -46,7 +51,7 @@ public static class FiscalCoverageLinkSync
         try
         {
             Run(context, invoiceKeys.Distinct().ToList(), startDate, string.IsNullOrWhiteSpace(userName) ? SystemUserName : userName,
-                sweep);
+                sweep, onMissingKgFactor);
         }
         finally
         {
@@ -62,7 +67,7 @@ public static class FiscalCoverageLinkSync
         tracker.AutoDetectChangesEnabled = false;
         try
         {
-            Run(context, invoiceKeys.Distinct().ToList(), startDate, userName, sweep: false);
+            Run(context, invoiceKeys.Distinct().ToList(), startDate, userName, sweep: false, onMissingKgFactor: null);
         }
         finally
         {
@@ -70,7 +75,8 @@ public static class FiscalCoverageLinkSync
         }
     }
 
-    private static void Run(DbContext context, List<Guid> invoiceKeys, DateTime startDate, string userName, bool sweep)
+    private static void Run(DbContext context, List<Guid> invoiceKeys, DateTime startDate, string userName, bool sweep,
+        Action<Guid, string>? onMissingKgFactor)
     {
         var invoices = LoadInvoices(context, invoiceKeys);
         if (invoices.Count == 0)
@@ -98,7 +104,7 @@ public static class FiscalCoverageLinkSync
             Move(context, moving, now, userName);
 
         if (creating.Count > 0)
-            Create(context, creating, now, userName);
+            Create(context, creating, now, userName, onMissingKgFactor);
     }
 
     /// <summary>
@@ -356,7 +362,8 @@ public static class FiscalCoverageLinkSync
     }
 
     private static void Create(DbContext context,
-        List<(SalesInvoice Invoice, SalesInvoiceItem Item, CoverageDocumentState State)> creating, DateTime now, string userName)
+        List<(SalesInvoice Invoice, SalesInvoiceItem Item, CoverageDocumentState State)> creating, DateTime now, string userName,
+        Action<Guid, string>? onMissingKgFactor)
     {
         var allocations = LoadAllocations(context, creating.Select(c => c.Item.Key!.Value).ToList());
 
@@ -398,9 +405,22 @@ public static class FiscalCoverageLinkSync
             .Distinct()
             .ToList());
 
+        decimal? FactorOf(SalesInvoiceItem item) =>
+            PurchaseFiscalReconciliationRules.KgFactor(item.UnitOfMeasureCode, complements.GetValueOrDefault(item.ItemCode));
+
+        if (onMissingKgFactor is not null)
+        {
+            // O documento inteiro fica de fora: vínculo de metade das linhas mostraria uma cobertura parcial como se fosse a toda.
+            var skipped = new HashSet<Guid>();
+            foreach (var (invoice, item, _, _) in planned.Where(p => FactorOf(p.Item) is null))
+                if (skipped.Add(invoice.Key))
+                    onMissingKgFactor(invoice.Key, FiscalCoverageRules.MissingKgFactorMessage(item.ItemCode, item.UnitOfMeasureCode));
+            planned = planned.Where(p => !skipped.Contains(p.Invoice.Key)).ToList();
+        }
+
         foreach (var (invoice, item, state, weights) in planned)
         {
-            var factor = PurchaseFiscalReconciliationRules.KgFactor(item.UnitOfMeasureCode, complements.GetValueOrDefault(item.ItemCode))
+            var factor = FactorOf(item)
                          ?? throw new DefaultException(FiscalCoverageRules.MissingKgFactorMessage(item.ItemCode, item.UnitOfMeasureCode));
 
             var isReturn = invoice.InvoiceType == SalesInvoiceType.Return;

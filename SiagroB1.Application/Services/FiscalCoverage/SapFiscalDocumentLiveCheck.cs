@@ -63,7 +63,9 @@ public sealed class SapFiscalDocumentLiveCheck(
         var keys = invoiceKeys.Distinct().ToList();
         var before = keys.Count == 0 ? [] : await ReadAsync(keys, ct);
 
-        // Só as notas vivas no SAP são perguntadas; sem nenhuma, nada é chamado.
+        // Só as notas vivas no SAP são perguntadas; sem nenhuma, nada é chamado. Escopo de propósito igual ao da
+        // sincronização (IsLive): o Devolvido que LiveLoadNoteKeysAsync/LiveContractNoteKeysAsync trazem fica de fora,
+        // como fica da rodada — a consulta na hora não decide nada que a rodada não decidiria.
         var asked = before.Where(d => d.SapDocEntry is not null && IsLive(d.InvoiceStatus)).ToList();
         if (asked.Count == 0)
             return (new LiveCheckResult(true, []), []);
@@ -126,7 +128,10 @@ public sealed class SapFiscalDocumentLiveCheck(
         return (new LiveCheckResult(available, cancelled, held), alerts);
     }
 
-    /// <summary>Pendente e Confirmado: os documentos que a sincronização acompanha.</summary>
+    /// <summary>
+    /// Pendente e Confirmado: os documentos que a sincronização acompanha (<c>LoadLinkedInvoicesAsync</c>). O escopo segue o
+    /// da sincronização, não o de <c>LiveInvoiceStatuses</c> (que inclui o Devolvido): mudar um exige mudar o outro.
+    /// </summary>
     private static bool IsLive(InvoiceStatus? status) => status is InvoiceStatus.Pending or InvoiceStatus.Confirmed;
 
     private sealed record DocumentState(Guid Key, int? SapDocEntry, InvoiceStatus? InvoiceStatus, DateTime? SapNoteCancelledAt,
