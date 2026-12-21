@@ -1,7 +1,9 @@
 using System.Globalization;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using SiagroB1.Application.Interfaces;
 using SiagroB1.Application.Services.Financials;
+using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.PurchaseContracts;
 using SiagroB1.Application.Services.Notifications;
 using Microsoft.EntityFrameworkCore;
@@ -17,16 +19,37 @@ public class SalesContractsCloseService(
     SalesContractsFixedVolumeService fixedVolumeService,
     ContractNotificationOutboxService notificationOutbox,
     IConfiguration configuration,
-    ILogger<SalesContractsCloseService> logger)
+    ILogger<SalesContractsCloseService> logger,
+    IFiscalDocumentLiveCheck? liveCheck = null)
 {
     /// <summary>Spec 2026-10-15 (regra 16): data de corte PRÓPRIA da venda (yyyy-MM-dd) — o deploy da venda tem outra data.</summary>
     public const string CutoverDateKey = "Financial:SalesFirmReceivablesCutoverDate";
 
+    private const string NotFoundMessage = "Contrato não encontrado ou não está aprovado.";
+
     public async Task ExecuteAsync(Guid key, string userName)
     {
+        // GAC-1226 §8: as notas vivas com alocação no contrato são conferidas ANTES de ler o contrato rastreado — o
+        // cancelamento achado grava em escopo próprio e muda o saldo. Todas no SAP, no add-on só as recentes (uma chamada
+        // por nota). A consulta só é registrada no SAPB1. Contrato inexistente ou não aprovado recusa antes, sem rastreio
+        // e sem perguntar nada ao SAP.
+        if (liveCheck is not null && await SapNoteCancellation.IsCoverageOnAsync(context))
+        {
+            if (!await context.SalesContracts.AsNoTracking().AnyAsync(x => x.Key == key && x.Status == ContractStatus.Approved))
+                throw new NotFoundException(NotFoundMessage);
+
+            await liveCheck.EnsureAsync(await SapNoteCancellation.LiveContractNoteKeysAsync(context, key), recentOnly: true,
+                SapNoteCancellation.ContractClosingRefusal);
+
+            // A nota morta já conhecida (documento vivo, pendência gravada antes) não é "achada" de novo pela consulta:
+            // o encerramento é recusado como o faturamento, com o texto da pendência.
+            if (await SapNoteCancellation.FindLiveDeadContractNoteAsync(context, key) is { } dead)
+                throw new DefaultException(SapNoteCancellation.ContractClosingRefusal(dead));
+        }
+
         var contract = await context.SalesContracts
                            .FirstOrDefaultAsync(x => x.Key == key && x.Status == ContractStatus.Approved)
-                       ?? throw new NotFoundException("Contrato não encontrado ou não está aprovado.");
+                       ?? throw new NotFoundException(NotFoundMessage);
 
         // ANTES da guarda de fixação: ela desconta o washout lavado ASSUMINDO que só sobrou Approved (espelho da compra).
         await GuardPendingWashoutsAsync(contract);

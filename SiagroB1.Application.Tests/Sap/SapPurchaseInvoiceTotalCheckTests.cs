@@ -104,4 +104,31 @@ public class SapPurchaseInvoiceTotalCheckTests
     {
         Assert.Null(Evaluate(Draft(10_000m, 10_000m), Line("P000803", 8_000m, 1.25m, null)));
     }
+
+    // --- Rodada 3 (P1): mesma causa na entrada, o preço vai ao SAP com 8 casas e ele grava 6 ---
+
+    [Fact]
+    public void Large_purchase_rounded_by_sap_to_six_price_decimals_passes()
+    {
+        // 80.000 × 1,98333333 = 158.666,67 no Siagro; o SAP calcula 158.666,64. Tolerância: 0,01 + 0,000001 × 80.000 = 0,09.
+        Assert.Null(Evaluate(Draft(158_666.64m, 158_666.64m), Line("P000803", 80_000m, 1.98333333m, Purchase)));
+    }
+
+    [Fact]
+    public void Forty_tonnes_one_real_off_is_refused()
+    {
+        var message = Evaluate(Draft(80_001m, 80_001m), Line("P000803", 40_000m, 2m, Purchase));
+
+        Assert.Equal(Mismatch(80_001m, 80_000m), message);
+    }
+
+    [Fact]
+    public void Line_match_of_the_read_back_uses_the_line_quantity_tolerance()
+    {
+        var line = Line("P000803", 80_000m, 1.98333333m, Purchase);
+
+        Assert.True(SapPurchaseInvoiceReadBack.SameLines([line], [new SapPurchaseLineAmount(0, "P000803", 80_000m, 158_666.64m)]));
+        Assert.True(SapPurchaseInvoiceReadBack.SameLineSums([line], [new SapPurchaseLineAmount(0, "P000803", 80_000m, 158_666.64m)]));
+        Assert.False(SapPurchaseInvoiceReadBack.SameLines([line], [new SapPurchaseLineAmount(0, "P000803", 80_000m, 158_665.67m)]));
+    }
 }

@@ -63,6 +63,10 @@ public static class ShipmentLoadTransshipmentRules
 
         ShipmentLoadRefusalRules.EnsureNoPendingRefusal(load);
 
+        // GAC-1226 §7.2: com a NF antecipada e nada expedido, não há mercadoria a transbordar.
+        if (load.Status == ShipmentLoadStatus.AdvanceInvoiced)
+            throw new ApplicationException(ShipmentLoadAdvanceBilling.NotShippedMessage(load.Code));
+
         // Completed e Discharged: a carga Normal chega a eles pelo GAC-1171. A mercadoria já foi
         // entregue no destino, e não há o que transbordar. A Descarregada tem frase própria porque
         // tem caminho de volta próprio: excluir o ticket de descarga.

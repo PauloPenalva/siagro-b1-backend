@@ -41,6 +41,8 @@ public class SapSalesInvoiceFiscalFilesServiceTests
             return Task.FromResult(doc);
         }
 
+        public Task<TaxPlusDocument?> GetDocumentByKeyAsync(string accessKey, CancellationToken ct = default) => throw new NotSupportedException();
+
         public Task<byte[]> GetXmlAsync(string batchId, CancellationToken ct = default)
         {
             FileCalls++; FileBatches.Add(batchId);

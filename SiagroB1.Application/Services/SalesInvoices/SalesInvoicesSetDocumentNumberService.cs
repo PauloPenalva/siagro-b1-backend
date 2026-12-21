@@ -58,7 +58,7 @@ public class SalesInvoicesSetDocumentNumberService(
             invoice.WithoutTaxDocument = withoutTaxDocument;
             invoice.TaxDocumentNumber = number;
             invoice.TaxDocumentSeries = series;
-            invoice.ChaveNFe = chave;
+            invoice.ChangeAccessKey(chave);
             invoice.UpdatedBy = username;
             invoice.UpdatedAt = DateTime.Now;
 

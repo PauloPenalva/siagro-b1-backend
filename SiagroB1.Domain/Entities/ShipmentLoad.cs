@@ -177,6 +177,20 @@ public class ShipmentLoad : DocumentEntity
     [Column(TypeName = "DECIMAL(18,3) DEFAULT 0")]
     public decimal InvoiceDivergenceQuantity { get; set; }
 
+    /// <summary>
+    /// Persistido-derivado (GAC-1226 cobertura fiscal): kg faturado acima do expedido, com NF antecipada viva e volume
+    /// expedido. Escritor único: <c>ShipmentLoadsRecalculateInvoicedService</c>. Do servidor: a criação zera e a edição
+    /// da carga não o recebe.
+    /// </summary>
+    [Column(TypeName = "DECIMAL(18,3) DEFAULT 0")]
+    public decimal InvoiceExcessQuantity { get; set; }
+
+    /// <summary>Alerta fiscal da carga, exibido na tela.</summary>
+    [Column(TypeName = "NVARCHAR(500)")]
+    public string? FiscalAlert { get; set; }
+
+    public DateTime? FiscalAlertAt { get; set; }
+
     /// <summary>Registros de divergência entre o efetivo da carga e as NFs do SAP vinculadas.</summary>
     public virtual ICollection<SalesInvoiceDivergence> InvoiceDivergences { get; } = [];
 
@@ -251,8 +265,13 @@ public class ShipmentLoad : DocumentEntity
     /// <summary>
     /// Saldo a faturar, derivado dos seis persistidos. Carga cancelada não tem saldo.
     /// </summary>
+    /// <remarks>
+    /// GAC-1226 §7.3: com NF antecipada o faturado pode passar do expedido (sobra em <see cref="InvoiceExcessQuantity"/>,
+    /// ou nada expedido ainda, em <see cref="ShipmentLoadStatus.AdvanceInvoiced"/>). O saldo nunca aparece negativo.
+    /// </remarks>
     [NotMapped]
-    public decimal AvailableQuantity => Status == ShipmentLoadStatus.Cancelled
+    public decimal AvailableQuantity => Status is ShipmentLoadStatus.Cancelled or ShipmentLoadStatus.AdvanceInvoiced
+                                        || InvoiceExcessQuantity > decimal.Zero
         ? decimal.Zero
         : CalculateAvailableQuantity(
             TotalQuantity, InvoicedQuantity, ReturnedToWarehouseQuantity, TransshippedQuantity,

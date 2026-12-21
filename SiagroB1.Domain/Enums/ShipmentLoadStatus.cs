@@ -41,5 +41,11 @@ public enum ShipmentLoadStatus
     /// <summary>
     /// Todo o saldo restante da carga foi perdido no trajeto (GAC-1213) — encerrada, sem saldo.
     /// </summary>
-    TransitLoss = 10
+    TransitLoss = 10,
+
+    /// <summary>
+    /// GAC-1226: NF emitida antes da expedição (<c>SalesInvoice.IsAdvanceBilling</c>) e nenhum volume expedido ainda.
+    /// "Expedir" e "Vincular romaneio" seguem; recusa, transbordo, ticket e conferência esperam o romaneio.
+    /// </summary>
+    AdvanceInvoiced = 11
 }

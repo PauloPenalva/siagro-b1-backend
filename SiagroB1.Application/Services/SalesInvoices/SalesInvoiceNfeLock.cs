@@ -200,7 +200,22 @@ public static class SalesInvoiceNfeLock
         // O vínculo com a invoice do SAP (GAC-1226) só muda pela ação de vincular/desvincular.
         foreach (var field in SapLinkFields)
             entry.Property(field).CurrentValue = entry.OriginalValues[field];
+
+        // Cobertura fiscal (GAC-1226): conferência da chave, cancelamento da nota no SAP e faturamento antecipado são do
+        // servidor — nunca do corpo. O "antes" é o OriginalValues (no PATCH a entidade já chega mutada).
+        foreach (var field in CoverageFields)
+            entry.Property(field).CurrentValue = entry.OriginalValues[field];
+
+        // Chave informada à mão trocada pelo corpo: a conferência no TaxPlus não vale mais (mesma regra de ChangeAccessKey).
+        if (!Equals(entry.OriginalValues[nameof(SalesInvoice.ChaveNFe)], entry.Property(nameof(SalesInvoice.ChaveNFe)).CurrentValue))
+            entry.Property(nameof(SalesInvoice.FiscalKeyVerifiedAt)).CurrentValue = null;
     }
+
+    /// <summary>Campos da cobertura fiscal que só o servidor escreve.</summary>
+    private static readonly string[] CoverageFields =
+    [
+        nameof(SalesInvoice.FiscalKeyVerifiedAt), nameof(SalesInvoice.SapNoteCancelledAt), nameof(SalesInvoice.IsAdvanceBilling),
+    ];
 
     /// <summary>A criação nunca nasce emitida, venha o que vier no corpo.</summary>
     public static void ResetIssuanceFields(SalesInvoice invoice)
@@ -228,6 +243,9 @@ public static class SalesInvoiceNfeLock
         invoice.SapCancelPending = false;
         invoice.SapCancelPendingReason = null;
         invoice.SapCancelDetectedAt = null;
+        invoice.FiscalKeyVerifiedAt = null;
+        invoice.SapNoteCancelledAt = null;
+        invoice.IsAdvanceBilling = false;
     }
 
     /// <summary>Chamado DEPOIS do SetValues da linha. A Conferência de entregas mexe em campos fora do XML e passa.</summary>

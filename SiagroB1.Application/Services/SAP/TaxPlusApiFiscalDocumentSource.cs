@@ -20,6 +20,11 @@ public class TaxPlusApiFiscalDocumentSource(ITaxPlusApiClient api, TaxPlusBatchR
 
     public bool QueriesPerDocument => true;
 
+    private readonly List<int> _failed = [];
+
+    /// <inheritdoc />
+    public IReadOnlyCollection<int> LastFailedDocEntries => _failed;
+
     public async Task<IReadOnlyDictionary<int, SapFiscalDocumentInfo>> GetForInvoicesAsync(
         IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default)
     {
@@ -137,6 +142,8 @@ public class TaxPlusApiFiscalDocumentSource(ITaxPlusApiClient api, TaxPlusBatchR
         IReadOnlyCollection<SapInvoiceRef> invoices, [EnumeratorCancellation] CancellationToken ct,
         SapMarketingDocument document = SapMarketingDocument.Invoice)
     {
+        // Falhas desta consulta (só a consulta na hora as lê): o resultado da rodada não muda.
+        _failed.Clear();
         var built = (await probes.BuildAsync(invoices, document, ct)).Values.ToList();
         var transientInARow = 0;
         for (var i = 0; i < built.Count; i++)
@@ -152,8 +159,11 @@ public class TaxPlusApiFiscalDocumentSource(ITaxPlusApiClient api, TaxPlusBatchR
             {
                 logger.LogWarning(ex, "TaxPlus: consulta da nota {DocEntry} falhou (transitória: {Transient}).",
                     probe.DocEntry, ex.Transient);
+                _failed.Add(probe.DocEntry);
                 if (ex.Transient && ++transientInARow >= ConsecutiveTransientFailureLimit)
                 {
+                    // Disjuntor aberto: as que nem foram perguntadas também ficaram sem resposta por falha.
+                    _failed.AddRange(built.Skip(i + 1).Select(p => p.DocEntry));
                     logger.LogWarning(
                         "TaxPlus: {Failures} falhas transitórias seguidas; as {Remaining} nota(s) restante(s) ficam sem informação nesta consulta.",
                         transientInARow, built.Count - i - 1);

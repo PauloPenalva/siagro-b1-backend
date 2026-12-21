@@ -76,6 +76,8 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ILedgerAccountService, Application.Services.SAP.LedgerAccountService>();
         services.AddScoped<IUsage, Application.Services.SAP.UsageService>();
         services.AddScoped<IPaymentConditionLookup, Application.Services.SAP.SapPaymentConditionLookup>();
+        // GAC-1226 cobertura fiscal: valor da nota do SAP nos vínculos (lê INV1/RIN1 pelo SapErpDbContext, só em SAPB1).
+        services.AddScoped<Application.Services.FiscalCoverage.FiscalCoverageSapAmountService>();
 
         return services;
     }
@@ -675,6 +677,15 @@ public static class ServiceCollectionExtensions
         services.AddScoped<SalesInvoicesSetDocumentNumberService>();
         services.AddScoped<SalesInvoicesReverseConfirmService>();
         services.AddScoped<SalesInvoicesChangeLogService>();
+        // GAC-1226 cobertura fiscal: varredura chamada no fim de cada rodada da sincronização com o SAP.
+        services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageSweepService>();
+        services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageBackfillService>();
+        services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalKeyVerificationService>();
+        services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageSummaryService>();
+        services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageReverseLinkService>();
+        services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageCreateLinkService>();
+        services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageDocumentLockService>();
+        services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.NfeCancellationWarningService>();
         services.AddScoped<SalesInvoicesChangeLogsGetService>();
         services.AddScoped<SalesInvoicesCommentCreateService>();
         services.AddScoped<SalesInvoicesCommentUpdateService>();
@@ -771,6 +782,11 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ShipmentLoadsCancelRefusalService>();
         services.AddScoped<ShipmentLoadsRefusableDocumentsService>();
         services.AddScoped<ShipmentLoadsPendingRefusalService>();
+        services.AddScoped<ShipmentLoadsGetAdvanceReleasesService>();
+        services.AddScoped<ShipmentLoadsDismissFiscalAlertService>();
+        // Encerrar a conferência que conclui a carga consulta antes SAP e add-on (GAC-1226 §8); a consulta é opcional e só
+        // existe no SAPB1 (Program.cs).
+        services.AddScoped<ShipmentLoadsDeliveryClosingCheckService>();
         services.AddScoped<ShipmentLoadsPurchaseLegsService>();
         services.AddScoped<ShipmentLoadsCompositionGuardService>();
         services.AddScoped<ShipmentLoadsChangeLogService>();

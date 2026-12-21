@@ -79,11 +79,47 @@ public class SalesContractsFixedVolumeService(AppDbContext context)
             .Select(f => new { f.FixationPrice, f.FixationVolume })
             .ToListAsync();
 
-        var volume = rows.Sum(r => r.FixationVolume);
-        if (volume == 0m)
-            return fallbackPrice;
-
-        var weighted = rows.Sum(r => r.FixationPrice * r.FixationVolume);
-        return decimal.Round(weighted / volume, 8, MidpointRounding.ToEven);
+        return WeightedPrice(rows.Sum(r => r.FixationVolume), rows.Sum(r => r.FixationPrice * r.FixationVolume), fallbackPrice);
     }
+
+    /// <summary>
+    /// Preço em R$ de vários contratos de uma vez (cobertura fiscal, GAC-1226 §6): a mesma média de
+    /// <see cref="ConfirmedUnitPriceAsync"/>, com o preço do contrato como reserva, agregada no servidor em duas
+    /// consultas. Nulo = sem preço confirmado (≤ 0) ou contrato fora do real (<see cref="BrlPrice"/>). Contrato
+    /// inexistente fica fora do dicionário.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<Guid, decimal?>> ConfirmedUnitPricesAsync(IReadOnlyCollection<Guid> contractKeys)
+    {
+        var keys = contractKeys.Distinct().ToList();
+        if (keys.Count == 0)
+            return new Dictionary<Guid, decimal?>();
+
+        var contracts = await context.SalesContracts.AsNoTracking()
+            .Where(c => keys.Contains(c.Key))
+            .Select(c => new { c.Key, c.Price, c.StandardCurrency })
+            .ToListAsync();
+
+        var fixations = await context.SalesContractsPriceFixations.AsNoTracking()
+            .Where(f => f.SalesContractKey != null
+                        && keys.Contains(f.SalesContractKey.Value)
+                        && f.Status == PriceFixationStatus.Confirmed)
+            .GroupBy(f => f.SalesContractKey!.Value)
+            .Select(g => new
+            {
+                g.Key,
+                Volume = g.Sum(f => f.FixationVolume),
+                Weighted = g.Sum(f => f.FixationPrice * f.FixationVolume),
+            })
+            .ToDictionaryAsync(f => f.Key);
+
+        return contracts.ToDictionary(c => c.Key, c => BrlPrice(c.StandardCurrency,
+            fixations.TryGetValue(c.Key, out var f) ? WeightedPrice(f.Volume, f.Weighted, c.Price) : c.Price));
+    }
+
+    /// <summary>Preço que vale em R$: nulo quando o contrato não é em real ou o preço não é positivo.</summary>
+    private static decimal? BrlPrice(CurrencyType? currency, decimal price) =>
+        (currency ?? CurrencyType.Brl) == CurrencyType.Brl && price > 0m ? price : null;
+
+    private static decimal WeightedPrice(decimal volume, decimal weighted, decimal fallbackPrice) =>
+        volume == 0m ? fallbackPrice : decimal.Round(weighted / volume, 8, MidpointRounding.ToEven);
 }

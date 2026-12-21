@@ -51,6 +51,9 @@ public static class ShipmentLoadChangeLogFields
     /// <summary>Contrato de venda PLANEJADO da carga (GAC-1185); mesmo formato de <see cref="PlannedPurchaseContract"/>.</summary>
     public const string PlannedSalesContract = "PlannedSalesContract";
 
+    /// <summary>Aviso fiscal da carga dispensado pelo usuário (GAC-1226 §8): <c>OldValue</c> é o texto do aviso.</summary>
+    public const string FiscalAlert = "FiscalAlert";
+
     private static readonly CultureInfo PtBr = CultureInfo.GetCultureInfo("pt-BR");
 
     /// <summary>
@@ -82,6 +85,7 @@ public static class ShipmentLoadChangeLogFields
         ShipmentLoadStatus.Discharged => "Descarregada",
         ShipmentLoadStatus.RefusalPending => "Recusa aguardando NF-e",
         ShipmentLoadStatus.TransitLoss => "Quebra de trajeto",
+        ShipmentLoadStatus.AdvanceInvoiced => "Faturada antecipada",
         _ => status.ToString(),
     };
 

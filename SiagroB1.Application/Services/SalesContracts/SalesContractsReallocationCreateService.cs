@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using SiagroB1.Application.Services.Financials;
+using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.SalesShipmentReleases;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
@@ -38,12 +39,19 @@ namespace SiagroB1.Application.Services.SalesContracts;
 public class SalesContractsReallocationCreateService(
     IUnitOfWork db,
     SalesShipmentReleaseMovementGuardService movementGuard,
-    FinancialDocumentsSalesFirmSyncService? salesFirmSync = null)
+    FinancialDocumentsSalesFirmSyncService? salesFirmSync = null,
+    FiscalCoverageDocumentLockService? coverageLock = null)
 {
     public async Task ExecuteWithTransactionAsync(Guid salesInvoiceItemKey, Guid sourceSalesContractKey,
         Guid targetSalesContractKey, Guid? targetSalesShipmentReleaseKey, decimal volume, string userName,
         string? reconciliationReason = null, bool allowNegativeBalance = false)
     {
+        // Cobertura fiscal (GAC-1226): mover a entrega move os vínculos dela; a trava do documento da entrega, a mesma do
+        // "Vincular saldo" e do "Estornar vínculo", vem antes da transação e de qualquer leitura e sai depois do commit.
+        await using var coverageDocumentLock = coverageLock is null
+            ? null
+            : await coverageLock.LockIfCoverageOnAsync(await DeliveryDocumentsAsync(db, salesInvoiceItemKey));
+
         try
         {
             await db.BeginTransactionAsync();
@@ -57,6 +65,14 @@ public class SalesContractsReallocationCreateService(
             throw new DefaultException(e.Message);
         }
     }
+
+    /// <summary>Documento do item (nenhum quando o item não existe: a validação de sempre recusa).</summary>
+    internal static async Task<Guid[]> DeliveryDocumentsAsync(IUnitOfWork db, Guid salesInvoiceItemKey) =>
+        (await db.Context.SalesInvoicesItems.AsNoTracking()
+            .Where(i => i.Key == salesInvoiceItemKey && i.SalesInvoiceKey != null)
+            .Select(i => i.SalesInvoiceKey!.Value)
+            .ToListAsync())
+        .ToArray();
 
     public async Task ExecuteAsync(Guid salesInvoiceItemKey, Guid sourceSalesContractKey,
         Guid targetSalesContractKey, Guid? targetSalesShipmentReleaseKey, decimal volume, string userName,

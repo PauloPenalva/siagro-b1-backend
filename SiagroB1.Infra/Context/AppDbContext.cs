@@ -184,6 +184,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<WarehouseReconciliationAttachment> WarehouseReconciliationAttachments { get; set; }
     public DbSet<WarehouseReconciliationRelease> WarehouseReconciliationReleases { get; set; }
     public DbSet<ShipmentLoad> ShipmentLoads { get; set; }
+    public DbSet<FiscalCoverageLink> FiscalCoverageLinks { get; set; }
     public DbSet<ShipmentLoadMovement> ShipmentLoadMovements { get; set; }
     public DbSet<ShipmentLoadComment> ShipmentLoadsComments { get; set; }
     public DbSet<ShipmentLoadChangeLog> ShipmentLoadsChangeLogs { get; set; }
@@ -631,6 +632,32 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             .HasIndex(x => x.SalesInvoiceKey)
             .IsUnique()
             .HasFilter($"[Status] = {(int)SalesInvoiceDivergenceStatus.Open}");
+
+        // GAC-1226 cobertura fiscal: padrões das linhas antigas (true e 24). ValueGeneratedNever porque, com padrão
+        // diferente do default do CLR, o EF trataria false/0 como "não informado" e gravaria o padrão do banco.
+        modelBuilder.Entity<SapIntegrationSettings>(b =>
+        {
+            b.Property(x => x.CoverageRequireSameItem).HasDefaultValue(true).ValueGeneratedNever();
+            b.Property(x => x.NfeCancellationDeadlineHours).HasDefaultValue(Domain.Entities.SapIntegrationSettings.DefaultNfeCancellationDeadlineHours).ValueGeneratedNever();
+        });
+
+        // GAC-1226 cobertura fiscal: vínculo NF × entrega × contrato. Nunca apagado (Restrict em tudo). Um vínculo
+        // ativo/pendente do sistema por combinação; os manuais e os estornados ficam fora do índice.
+        modelBuilder.Entity<FiscalCoverageLink>(b =>
+        {
+            b.HasOne(x => x.SalesInvoiceItem).WithMany().HasForeignKey(x => x.SalesInvoiceItemKey).OnDelete(DeleteBehavior.Restrict);
+            b.HasOne(x => x.DeliveryItem).WithMany().HasForeignKey(x => x.DeliveryItemKey).OnDelete(DeleteBehavior.Restrict);
+            b.HasOne(x => x.SalesContract).WithMany().HasForeignKey(x => x.SalesContractKey).OnDelete(DeleteBehavior.Restrict);
+            b.HasOne(x => x.ShipmentLoad).WithMany().HasForeignKey(x => x.ShipmentLoadKey).OnDelete(DeleteBehavior.Restrict);
+            b.HasIndex(x => new { x.SalesInvoiceItemKey, x.DeliveryItemKey, x.SalesContractKey, x.ShipmentLoadKey })
+                .IsUnique()
+                .HasFilter($"[Status] <> {(int)FiscalCoverageStatus.Reversed} AND [Origin] = {(int)FiscalCoverageOrigin.System}");
+            // Leitura por linha de NF (sincronização, saldo da linha): o índice único acima é filtrado e não a atende.
+            b.HasIndex(x => x.SalesInvoiceItemKey);
+            b.HasIndex(x => x.DeliveryItemKey);
+            b.HasIndex(x => x.SalesContractKey);
+            b.HasIndex(x => x.ShipmentLoadKey);
+        });
 
         // GAC-1226 parte B: registro de cada escrita no SAP. Sem FK (o documento pode sumir; o log fica). Índices de consulta.
         modelBuilder.Entity<SapDocumentRequest>()

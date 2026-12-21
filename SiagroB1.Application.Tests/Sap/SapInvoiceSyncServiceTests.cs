@@ -191,7 +191,9 @@ public class SapInvoiceSyncServiceTests
         return ret;
     }
 
-    private const string ReturnRefusal = "Documento de saída possui retorno.";
+    /// <summary>A recusa dos dependentes (GAC-1226 §8): o documento sem número de NF é nomeado pelo número dele.</summary>
+    private const string ReturnRefusal =
+        "A NF DS000001 tem documentos dependentes. Cancele antes: devolução RET000001 (Pendente).";
 
     // ---------- configurações ----------
 
@@ -775,5 +777,100 @@ public class SapInvoiceSyncServiceTests
 
         Assert.Equal(InvoiceStatus.Confirmed, (await ReloadAsync(invoice.Key)).InvoiceStatus);
         Assert.False((await ReloadAsync(invoice.Key)).SapCancelPending);
+    }
+
+    // ---------- cobertura fiscal: varredura no fim da rodada (GAC-1226, Review Focus 1) ----------
+
+    /// <summary>Cobertura ligada e um documento já cancelado com vínculo ainda vigente (gravado sem a sincronização).</summary>
+    private async Task<Guid> SeedDeadDocumentWithLiveLinkAsync()
+    {
+        _context.SapIntegrationSettings.Add(new SapIntegrationSettings
+        {
+            InvoiceSyncEnabled = true, InvoiceSyncIntervalMinutes = 15,
+            FiscalCoverageEnabled = true, FiscalCoverageStartDate = new DateTime(2026, 11, 1),
+        });
+        var itemKey = Guid.NewGuid();
+        var invoice = new SalesInvoice
+        {
+            Key = Guid.NewGuid(), CardCode = "C0001", BranchCode = "3", InvoiceNumber = "DS900001",
+            InvoiceStatus = InvoiceStatus.Cancelled, InvoiceDate = new DateTime(2026, 11, 10), TaxDocumentKind = TaxDocumentKind.Nfe,
+        };
+        invoice.AddItem(new SalesInvoiceItem { Key = itemKey, ItemCode = "100001", UnitOfMeasureCode = "KG", Quantity = 1_000m, UnitPrice = 2m });
+        _context.SalesInvoices.Add(invoice);
+        var linkKey = Guid.NewGuid();
+        _context.FiscalCoverageLinks.Add(new FiscalCoverageLink
+        {
+            Key = linkKey, SalesInvoiceItemKey = itemKey, DeliveryItemKey = itemKey, SalesContractKey = Guid.NewGuid(),
+            Quantity = 1_000m, Amount = 2_000m, Kind = FiscalCoverageKind.Invoice, Origin = FiscalCoverageOrigin.System,
+            Status = FiscalCoverageStatus.Active, CreatedAt = DateTime.Now, CreatedBy = "Sistema",
+        });
+        await _context.SaveChangesAsync();
+        return linkKey;
+    }
+
+    private async Task<FiscalCoverageLink> LinkAsync(Guid key)
+    {
+        await using var fresh = new AppDbContext(TestDb.Options(_dbName));
+        return await fresh.FiscalCoverageLinks.AsNoTracking().SingleAsync(l => l.Key == key);
+    }
+
+    [Fact]
+    public async Task Round_sweeps_fiscal_coverage_even_after_a_document_failure()
+    {
+        var linkKey = await SeedDeadDocumentWithLiveLinkAsync();
+        await SeedInvoiceAsync(1);
+        var second = await SeedInvoiceAsync(2);
+        await AddSapInvoiceAsync(1, canceled: "Y");
+        await AddSapInvoiceAsync(2, canceled: "Y");
+        var scopes = new FlakyScopeFactory(_provider.GetRequiredService<IServiceScopeFactory>());
+
+        await Service(scopes: scopes).ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal(InvoiceStatus.Cancelled, (await ReloadAsync(second.Key)).InvoiceStatus);
+        var link = await LinkAsync(linkKey);
+        Assert.Equal((FiscalCoverageStatus.Reversed, "NF cancelada"), (link.Status, link.ReversalReason));
+        Assert.NotNull((await SettingsRowAsync())!.InvoiceSyncLastRunAt);
+    }
+
+    [Fact]
+    public async Task Sweep_failure_does_not_break_the_round()
+    {
+        var linkKey = await SeedDeadDocumentWithLiveLinkAsync();
+        var scopes = new BrokenScopeFactory();
+        // Rodada de referência com a cobertura desligada: quantos escopos ela pede sem a varredura.
+        await SetCoverageAsync(enabled: false);
+        await Service(scopes: scopes).ExecuteAsync(CancellationToken.None, force: true);
+        var withoutSweep = scopes.Calls;
+        var firstStamp = (await SettingsRowAsync())!.InvoiceSyncLastRunAt;
+        await SetCoverageAsync(enabled: true);
+        _clock.Now = _clock.Now.AddMinutes(30);
+
+        await Service(scopes: scopes).ExecuteAsync(CancellationToken.None, force: true);
+
+        // Os escopos a mais são os do valor da nota do SAP (conferência real de 21/12/2026), da varredura e da
+        // recuperação dos vínculos (GAC-1226 B1), que falharam; a rodada terminou e carimbou a hora nova.
+        Assert.Equal(withoutSweep + 3, scopes.Calls - withoutSweep);
+        Assert.Equal(FiscalCoverageStatus.Active, (await LinkAsync(linkKey)).Status);
+        Assert.NotEqual(firstStamp, (await SettingsRowAsync())!.InvoiceSyncLastRunAt);
+        Assert.NotNull((await SettingsRowAsync())!.InvoiceSyncLastRunAt);
+    }
+
+    private async Task SetCoverageAsync(bool enabled)
+    {
+        await using var fresh = new AppDbContext(TestDb.Options(_dbName));
+        (await fresh.SapIntegrationSettings.SingleAsync()).FiscalCoverageEnabled = enabled;
+        await fresh.SaveChangesAsync();
+    }
+
+    /// <summary>Todo escopo falha: sem documento na rodada, o único pedido é o da varredura.</summary>
+    private sealed class BrokenScopeFactory : IServiceScopeFactory
+    {
+        public int Calls { get; private set; }
+
+        public IServiceScope CreateScope()
+        {
+            Calls++;
+            throw new InvalidOperationException("falha inesperada");
+        }
     }
 }

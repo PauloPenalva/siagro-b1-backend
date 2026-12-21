@@ -1,5 +1,6 @@
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Tests.Support;
+using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Models;
 
@@ -47,6 +48,135 @@ public class SapIntegrationSettingsServiceTests
         var service = new SapIntegrationSettingsService(TestDb.CreateUnitOfWork());
 
         Assert.Null((await service.GetAsync()).RuralProducerGroupCodes);
+    }
+
+    private static SapIntegrationSettingsModel Base() =>
+        new() { InvoiceSyncEnabled = true, InvoiceSyncIntervalMinutes = 15 };
+
+    [Fact]
+    public async Task Get_defaults_for_the_coverage_fields()
+    {
+        var got = await new SapIntegrationSettingsService(TestDb.CreateUnitOfWork()).GetAsync();
+
+        Assert.False(got.FiscalCoverageEnabled);
+        Assert.Null(got.FiscalCoverageStartDate);
+        Assert.False(got.AdvanceBillingEnabled);
+        Assert.True(got.CoverageRequireSameItem);
+        Assert.Equal(0m, got.CoverageToleranceQuantity);
+        Assert.Equal(0m, got.CoverageToleranceAmount);
+        Assert.Equal(24, got.NfeCancellationDeadlineHours);
+        Assert.Equal(SapIntegrationSettings.DefaultCancellationWarningText, got.NfeCancellationWarningText);
+    }
+
+    [Fact]
+    public async Task Save_refuses_enabling_coverage_without_a_start_date()
+    {
+        var model = Base();
+        model.FiscalCoverageEnabled = true;
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => new SapIntegrationSettingsService(TestDb.CreateUnitOfWork()).SaveAsync(model));
+        Assert.Equal("Informe a data de início da cobertura fiscal.", e.Message);
+    }
+
+    [Fact]
+    public async Task Save_refuses_advance_billing_without_coverage()
+    {
+        var model = Base();
+        model.AdvanceBillingEnabled = true;
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => new SapIntegrationSettingsService(TestDb.CreateUnitOfWork()).SaveAsync(model));
+        Assert.Equal("A emissão de NF antes da expedição exige a cobertura fiscal ligada.", e.Message);
+    }
+
+    [Fact]
+    public async Task Save_refuses_changing_the_start_date_once_a_link_exists()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var service = new SapIntegrationSettingsService(db);
+        var model = Base();
+        model.FiscalCoverageEnabled = true;
+        model.FiscalCoverageStartDate = new DateTime(2026, 12, 1);
+        await service.SaveAsync(model);
+
+        // Com a data igual, regravar passa; com vínculo, trocar a data não.
+        db.Context.FiscalCoverageLinks.Add(new FiscalCoverageLink { CreatedBy = "t" });
+        await db.SaveChangesAsync();
+        await service.SaveAsync(model);
+
+        model.FiscalCoverageStartDate = new DateTime(2026, 12, 2);
+        var e = await Assert.ThrowsAsync<DefaultException>(() => service.SaveAsync(model));
+        Assert.Equal("A data de início não pode mudar: já existem vínculos de cobertura fiscal.", e.Message);
+    }
+
+    [Fact]
+    public async Task Save_allows_changing_the_start_date_while_there_is_no_link()
+    {
+        var service = new SapIntegrationSettingsService(TestDb.CreateUnitOfWork());
+        var model = Base();
+        model.FiscalCoverageEnabled = true;
+        model.FiscalCoverageStartDate = new DateTime(2026, 12, 1);
+        await service.SaveAsync(model);
+
+        model.FiscalCoverageStartDate = new DateTime(2026, 12, 5);
+        var saved = await service.SaveAsync(model);
+
+        Assert.Equal(new DateTime(2026, 12, 5), saved.FiscalCoverageStartDate);
+    }
+
+    [Fact]
+    public async Task Save_keeps_stored_coverage_fields_when_they_come_null()
+    {
+        var service = new SapIntegrationSettingsService(TestDb.CreateUnitOfWork());
+        var model = Base();
+        model.FiscalCoverageEnabled = true;
+        model.FiscalCoverageStartDate = new DateTime(2026, 12, 1);
+        model.AdvanceBillingEnabled = true;
+        model.CoverageRequireSameItem = false;
+        model.CoverageToleranceQuantity = 1.5m;
+        model.CoverageToleranceAmount = 0.05m;
+        model.NfeCancellationDeadlineHours = 48;
+        model.NfeCancellationWarningText = "Aviso próprio";
+        await service.SaveAsync(model);
+
+        var saved = await service.SaveAsync(Base());
+
+        Assert.True(saved.FiscalCoverageEnabled);
+        Assert.Equal(new DateTime(2026, 12, 1), saved.FiscalCoverageStartDate);
+        Assert.True(saved.AdvanceBillingEnabled);
+        Assert.False(saved.CoverageRequireSameItem);
+        Assert.Equal(1.5m, saved.CoverageToleranceQuantity);
+        Assert.Equal(0.05m, saved.CoverageToleranceAmount);
+        Assert.Equal(48, saved.NfeCancellationDeadlineHours);
+        Assert.Equal("Aviso próprio", saved.NfeCancellationWarningText);
+    }
+
+    [Theory]
+    [InlineData(-0.001, 0, 24)]
+    [InlineData(0, -0.01, 24)]
+    [InlineData(0, 0, 0)]
+    public async Task Save_refuses_negative_tolerance_or_deadline_below_one(double quantity, double amount, int hours)
+    {
+        var model = Base();
+        model.CoverageToleranceQuantity = (decimal)quantity;
+        model.CoverageToleranceAmount = (decimal)amount;
+        model.NfeCancellationDeadlineHours = hours;
+
+        await Assert.ThrowsAsync<DefaultException>(() => new SapIntegrationSettingsService(TestDb.CreateUnitOfWork()).SaveAsync(model));
+    }
+
+    /// <summary>Revisão final B4: o aviso cabe na coluna (NVARCHAR(1000)); acima disso, recusa de negócio, não erro 500.</summary>
+    [Fact]
+    public async Task Save_refuses_a_warning_text_above_1000_characters()
+    {
+        var model = Base();
+        model.NfeCancellationWarningText = new string('a', 1001);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => new SapIntegrationSettingsService(TestDb.CreateUnitOfWork()).SaveAsync(model));
+        Assert.Equal("O aviso de cancelamento deve ter no máximo 1000 caracteres.", e.Message);
+
+        model.NfeCancellationWarningText = "  " + new string('a', 1000) + "  ";
+        var saved = await new SapIntegrationSettingsService(TestDb.CreateUnitOfWork()).SaveAsync(model);
+        Assert.Equal(1000, saved.NfeCancellationWarningText!.Length);
     }
 
     [Fact]

@@ -21,6 +21,7 @@ public class LogisticsReportTextTests
     [InlineData(ShipmentLoadStatus.Completed, "Concluída")]
     [InlineData(ShipmentLoadStatus.InTransshipment, "Em Transbordo")]
     [InlineData(ShipmentLoadStatus.Discharged, "Descarregada")]
+    [InlineData(ShipmentLoadStatus.AdvanceInvoiced, "Faturada antecipada")]
     public void LoadStatusText_MatchesTheScreen(ShipmentLoadStatus status, string expected) =>
         Assert.Equal(expected, LogisticsReportText.LoadStatusText(status));
 
@@ -110,7 +111,7 @@ public class LogisticsReportTextTests
     public void EffectiveStatuses_EmptyMeansEverythingButCancelled()
     {
         var loads = LogisticsReportText.EffectiveLoadStatuses(null);
-        Assert.Equal(10, loads.Length);
+        Assert.Equal(11, loads.Length);
         Assert.DoesNotContain(ShipmentLoadStatus.Cancelled, loads);
 
         Assert.Equal(

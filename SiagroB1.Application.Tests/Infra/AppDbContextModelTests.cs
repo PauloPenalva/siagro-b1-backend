@@ -1,4 +1,4 @@
-﻿using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Infra.Context;
 
@@ -34,6 +34,37 @@ public class AppDbContextModelTests
             "ELSE [DeliveredQuantity] - ([Quantity] - [ReturnedQuantityAtDelivery]) END",
             property.GetComputedColumnSql());
         Assert.True(property.GetIsStored());
+    }
+
+    [Fact]
+    public void FiscalCoverageLinks_has_the_table_the_filtered_unique_index_and_restrict_foreign_keys()
+    {
+        using var context = ModelOnlyContext();
+        var entity = context.Model.FindEntityType(typeof(FiscalCoverageLink))!;
+
+        Assert.Equal("FISCAL_COVERAGE_LINKS", entity.GetTableName());
+
+        var unique = entity.GetIndexes().Single(i => i.IsUnique);
+        Assert.Equal(
+            ["SalesInvoiceItemKey", "DeliveryItemKey", "SalesContractKey", "ShipmentLoadKey"],
+            unique.Properties.Select(p => p.Name));
+        Assert.Equal("[Status] <> 2 AND [Origin] = 0", unique.GetFilter());
+
+        var simple = entity.GetIndexes().Where(i => !i.IsUnique).Select(i => i.Properties.Single().Name);
+        Assert.Equivalent(new[] { "DeliveryItemKey", "SalesContractKey", "ShipmentLoadKey" }, simple);
+
+        Assert.All(entity.GetForeignKeys(), fk => Assert.Equal(DeleteBehavior.Restrict, fk.DeleteBehavior));
+        Assert.Equal(4, entity.GetForeignKeys().Count());
+    }
+
+    [Fact]
+    public void SapIntegrationSettings_coverage_defaults_cover_old_rows()
+    {
+        using var context = ModelOnlyContext();
+        var entity = context.Model.FindEntityType(typeof(SapIntegrationSettings))!;
+
+        Assert.Equal(true, entity.FindProperty(nameof(SapIntegrationSettings.CoverageRequireSameItem))!.GetDefaultValue());
+        Assert.Equal(24, entity.FindProperty(nameof(SapIntegrationSettings.NfeCancellationDeadlineHours))!.GetDefaultValue());
     }
 
     [Fact]

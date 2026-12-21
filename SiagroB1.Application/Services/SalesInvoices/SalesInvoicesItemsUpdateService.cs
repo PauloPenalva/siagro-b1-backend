@@ -91,12 +91,21 @@ public class SalesInvoicesItemsUpdateService(
                     "Não é possível encerrar a entrega com peso líquido zerado ou negativo. " +
                     "Informe a quantidade entregue e o desconto antes de encerrar.");
 
+            // GAC-1226 §7.2: a NF antecipada da carga ainda não expedida não tem o que conferir.
+            if (deliveryChanged)
+                await EnsureLoadShippedAsync(storedInvoiceKey);
+
             // Troca nota: as travas do contrato de compra (encerrado, sobra acima do saldo) rodam
             // AQUI, antes de qualquer gravação — recusar depois deixaria a conferência encerrada
             // sem o acerto do fornecedor.
+            // GAC-1226 §7.5: na carga com NF antecipada a base da quebra é o expedido que cabe à linha, não a NF.
+            var dischargeBase = entity.Quantity - returnedAtDelivery;
+            if (deliveryChanged && entity.DeliveryStatus == SalesInvoiceDeliveryStatus.Closed && storedInvoiceKey is { } invoiceKey)
+                dischargeBase = await ShipmentLoadShippedShare.PurchaseLossBaseAsync(db.Context, invoiceKey, key, dischargeBase);
+
             var dischargePlan = deliveryChanged
                 ? await dischargeSync.PrepareAsync(
-                    key, entity.DeliveryStatus, entity.Quantity - returnedAtDelivery, entity.DeliveredQuantity, entity.QuantityLoss)
+                    key, entity.DeliveryStatus, dischargeBase, entity.DeliveredQuantity, entity.QuantityLoss)
                 : null;
 
             // Quantidade ou "movimenta estoque" de linha que conta no estoque fiscal, em documento confirmado/retornado:
@@ -221,6 +230,18 @@ public class SalesInvoicesItemsUpdateService(
         }
 
         return entity;
+    }
+
+    /// <summary>Conferência de entrega em documento de carga "Faturada antecipada": recusada até haver romaneio.</summary>
+    private async Task EnsureLoadShippedAsync(Guid? invoiceKey)
+    {
+        var load = await db.Context.SalesInvoices.AsNoTracking()
+            .Where(i => i.Key == invoiceKey && i.ShipmentLoad != null)
+            .Select(i => new { i.ShipmentLoad!.Code, i.ShipmentLoad.Status })
+            .FirstOrDefaultAsync();
+
+        if (load?.Status == ShipmentLoadStatus.AdvanceInvoiced)
+            throw new DefaultException(ShipmentLoadAdvanceBilling.NotShippedMessage(load.Code));
     }
 
     /// <summary>

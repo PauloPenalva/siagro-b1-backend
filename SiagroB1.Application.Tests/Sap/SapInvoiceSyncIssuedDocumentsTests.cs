@@ -206,6 +206,10 @@ public class SapInvoiceSyncIssuedDocumentsTests
         return await fresh.SapDocumentRequests.AsNoTracking().OrderBy(r => r.CreatedAt).ToListAsync();
     }
 
+    /// <summary>A recusa dos dependentes (GAC-1226 §8) da NF 000198233 com a devolução de <see cref="AddBlockingReturnAsync"/>.</summary>
+    private const string ReturnRefusal =
+        "A NF 000198233 tem documentos dependentes. Cancele antes: devolução RET000001 (Pendente).";
+
     private async Task AddBlockingReturnAsync(Guid originKey)
     {
         _context.SalesInvoices.Add(new SalesInvoice
@@ -487,7 +491,7 @@ public class SapInvoiceSyncIssuedDocumentsTests
         Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
         Assert.Equal(NfeStatus.Authorized, saved.NfeStatus);
         Assert.True(saved.SapCancelPending);
-        Assert.Equal("Documento de saída possui retorno.", saved.SapCancelPendingReason);
+        Assert.Equal(ReturnRefusal, saved.SapCancelPendingReason);
         Assert.Equal(_clock.GetLocalNow().DateTime, saved.SapCancelDetectedAt);
     }
 
@@ -1432,10 +1436,10 @@ public class SapInvoiceSyncIssuedDocumentsTests
         var saved = await ReloadAsync(invoice.Key);
         Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
         Assert.True(saved.SapCancelPending);
-        Assert.Equal("Documento de saída possui retorno.", saved.SapCancelPendingReason);
+        Assert.Equal(ReturnRefusal, saved.SapCancelPendingReason);
 
         await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None, force: true);
-        Assert.Equal("Documento de saída possui retorno.", (await ReloadAsync(invoice.Key)).SapCancelPendingReason);
+        Assert.Equal(ReturnRefusal, (await ReloadAsync(invoice.Key)).SapCancelPendingReason);
     }
 
     [Fact]
@@ -1450,7 +1454,7 @@ public class SapInvoiceSyncIssuedDocumentsTests
 
         await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None, force: true);
 
-        Assert.Equal("Documento de saída possui retorno.", (await ReloadAsync(invoice.Key)).SapCancelPendingReason);
+        Assert.Equal(ReturnRefusal, (await ReloadAsync(invoice.Key)).SapCancelPendingReason);
     }
 
     [Fact]
@@ -1493,6 +1497,26 @@ public class SapInvoiceSyncIssuedDocumentsTests
         Assert.True(saved.SapCancelPending);
         Assert.Equal($"O total da nota no SAP ({112m:C2}) difere do total do documento ({100m:C2}): confira a nota no SAP.",
             saved.SapCancelPendingReason);
+    }
+
+    /// <summary>Rodada 3 (P1): a conferência do total pulada na duplicidade usa a tolerância da quantidade (80.000 kg = R$ 0,09).</summary>
+    [Fact]
+    public async Task Periodic_round_accepts_the_sap_price_rounding_of_a_large_note_after_the_duplicate()
+    {
+        var invoice = await SeedIssuedWithItemAsync();
+        var item = await _context.SalesInvoicesItems.SingleAsync(i => i.SalesInvoiceKey == invoice.Key);
+        item.Quantity = 80_000m;
+        item.UnitPrice = 1.98333333m;
+        await _context.SaveChangesAsync();
+        _context.ChangeTracker.Clear();
+        await AddInvoiceByDraftKeyAsync(total: 158_666.64m);
+        await AddSecondInvoiceOfTheDraftAsync();
+        await SetPendencyAsync(invoice.Key, DuplicateReason);
+        await CancelSecondInvoiceOfTheDraftAsync();
+
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None);
+
+        Assert.False((await ReloadAsync(invoice.Key)).SapCancelPending);
     }
 
     [Fact]

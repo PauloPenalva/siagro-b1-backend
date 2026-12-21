@@ -47,6 +47,10 @@ public class ShipmentLoadsCreateService(
         load.Status = ShipmentLoadStatus.Planned;
         load.TotalQuantity = decimal.Zero;
         load.InvoicedQuantity = decimal.Zero;
+        // Cobertura fiscal (GAC-1226): sobra e alerta são do servidor, nunca do corpo.
+        load.InvoiceExcessQuantity = decimal.Zero;
+        load.FiscalAlert = null;
+        load.FiscalAlertAt = null;
         load.CancellationReason = null;
         load.CreatedAt = DateTime.Now;
         load.CreatedBy = userName;

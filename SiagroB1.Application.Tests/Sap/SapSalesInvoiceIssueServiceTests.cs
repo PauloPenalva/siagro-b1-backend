@@ -475,6 +475,20 @@ public class SapSalesInvoiceIssueServiceTests : IDisposable
         Assert.NotNull(saved.SapCancelDetectedAt);
     }
 
+    /// <summary>Rodada 3 (P1): 40.000 kg tolera R$ 0,05 de arredondamento do preço no SAP; 0,04 não vira pendência.</summary>
+    [Fact]
+    public async Task Invoice_total_within_the_rounding_tolerance_of_the_quantity_sets_no_pendency()
+    {
+        var invoice = await ConfirmedAsync();
+        _s.Sap.InvoiceAfterConvert = SapInvoice() with { DocTotal = SapDraftBillingScenario.Total + 0.04m };
+
+        await Service().IssueAsync(invoice.Key, "tester", null);
+
+        var saved = await ReloadAsync(invoice.Key);
+        Assert.Equal(InvoiceEntry, saved.SapDocEntry);
+        Assert.False(saved.SapCancelPending);
+    }
+
     [Fact]
     public async Task Invoice_total_within_one_cent_sets_no_pendency()
     {

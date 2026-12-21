@@ -679,6 +679,51 @@ public static class ODataConfigurations
         emailSettingsSendTest.Parameter<string>("To");
         emailSettingsSendTest.Returns<EmailSendResult>();
 
+        // Cobertura fiscal (GAC-1226 §6 e §9): Real, Fiscal e Saldo por carga, contrato e documento, e as chaves que as
+        // telas precisam (a configuração SAP é só do ADMIN). Leitura liberada a qualquer usuário autenticado.
+        modelBuilder.ComplexType<FiscalCoverageLinkDto>();
+        modelBuilder.ComplexType<FiscalCoverageDeliveryDto>();
+        modelBuilder.ComplexType<FiscalCoverageSummaryDto>();
+        modelBuilder.ComplexType<FiscalCoverageOptionsDto>();
+        foreach (var name in new[] { "FiscalCoverageForLoad", "FiscalCoverageForContract", "FiscalCoverageForInvoice" })
+        {
+            var fiscalCoverageSummary = modelBuilder.Function(name);
+            fiscalCoverageSummary.Parameter<Guid>("Key");
+            fiscalCoverageSummary.Returns<FiscalCoverageSummaryDto>();
+        }
+        modelBuilder.Function("FiscalCoverageOptions").Returns<FiscalCoverageOptionsDto>();
+
+        // Aviso antes de confirmar o cancelamento da NF (§8, RG10): leitura de quem lê o documento; vazio fora da cobertura.
+        modelBuilder.ComplexType<NfeCancellationWarningDto>();
+        var salesInvoicesGetCancellationWarning = modelBuilder.Function("SalesInvoicesGetCancellationWarning");
+        salesInvoicesGetCancellationWarning.Parameter<Guid>("Key");
+        salesInvoicesGetCancellationWarning.Returns<NfeCancellationWarningDto>();
+        modelBuilder.ComplexType<FiscalCoverageLineBalanceDto>();
+
+        // Estornar e vincular à mão (§5.4): FISCAL_COVERAGE_MANAGE ou ADMIN, conferido no controller. Motivo pode vir nulo
+        // (o serviço recusa com a mensagem dele); kg e R$ como double (o OData recusa decimal como string).
+        var fiscalCoverageReverseLink = modelBuilder.Action("FiscalCoverageReverseLink");
+        fiscalCoverageReverseLink.Parameter<Guid>("Key");
+        fiscalCoverageReverseLink.Parameter<string>("Reason").Optional();
+
+        var fiscalCoverageCreateLink = modelBuilder.Action("FiscalCoverageCreateLink");
+        fiscalCoverageCreateLink.Parameter<Guid>("SalesInvoiceItemKey");
+        fiscalCoverageCreateLink.Parameter<Guid>("DeliveryItemKey");
+        fiscalCoverageCreateLink.Parameter<Guid>("SalesContractKey");
+        fiscalCoverageCreateLink.Parameter<double>("Quantity");
+        fiscalCoverageCreateLink.Parameter<double>("Amount");
+        fiscalCoverageCreateLink.Returns<Guid>();
+
+        // Conferir a chave da nota informada à mão no TaxPlus (§5.3): devolve o nome de FiscalKeyVerification.
+        var fiscalCoverageVerifyKey = modelBuilder.Action("FiscalCoverageVerifyKey");
+        fiscalCoverageVerifyKey.Parameter<Guid>("Key");
+        fiscalCoverageVerifyKey.Returns<string>();
+
+        // Entregas que a linha da NF (Key) pode cobrir, com Real, Fiscal e Saldo.
+        var fiscalCoverageLinkable = modelBuilder.Function("FiscalCoverageLinkableDeliveries");
+        fiscalCoverageLinkable.Parameter<Guid>("Key");
+        fiscalCoverageLinkable.ReturnsCollection<FiscalCoverageDeliveryDto>();
+
         // Integração SAP (SAPB1, ADMIN): sincronização do cancelamento das invoices vinculadas (GAC-1226).
         // InvoiceSyncLastRunAt é só leitura: o servidor ignora o que vier do cliente.
         var sapIntegrationSettingsGet = modelBuilder.Function("SapIntegrationSettingsGet");
@@ -688,6 +733,15 @@ public static class ODataConfigurations
         sapIntegrationSettingsSave.Parameter<bool>("InvoiceSyncEnabled");
         sapIntegrationSettingsSave.Parameter<int>("InvoiceSyncIntervalMinutes");
         sapIntegrationSettingsSave.Parameter<string>("RuralProducerGroupCodes").Optional();
+        // Cobertura fiscal (GAC-1226): opcionais; nulo mantém o gravado. Decimais como double (o OData recusa string).
+        sapIntegrationSettingsSave.Parameter<bool?>("FiscalCoverageEnabled").Optional();
+        sapIntegrationSettingsSave.Parameter<DateTimeOffset?>("FiscalCoverageStartDate").Optional();
+        sapIntegrationSettingsSave.Parameter<bool?>("AdvanceBillingEnabled").Optional();
+        sapIntegrationSettingsSave.Parameter<bool?>("CoverageRequireSameItem").Optional();
+        sapIntegrationSettingsSave.Parameter<double?>("CoverageToleranceQuantity").Optional();
+        sapIntegrationSettingsSave.Parameter<double?>("CoverageToleranceAmount").Optional();
+        sapIntegrationSettingsSave.Parameter<int?>("NfeCancellationDeadlineHours").Optional();
+        sapIntegrationSettingsSave.Parameter<string>("NfeCancellationWarningText").Optional();
         sapIntegrationSettingsSave.Returns<SapIntegrationSettingsModel>();
 
         // "Sincronizar agora": roda a sincronização da empresa corrente sem esperar o intervalo e devolve a
@@ -1734,6 +1788,11 @@ public static class ODataConfigurations
         shipmentLoadsReopen.Parameter<Guid>("Key");
         shipmentLoadsReopen.Returns<IActionResult>();
 
+        // Dispensar o aviso fiscal da carga (GAC-1226 §8), com log.
+        var shipmentLoadsDismissFiscalAlert = modelBuilder.Action("ShipmentLoadsDismissFiscalAlert");
+        shipmentLoadsDismissFiscalAlert.Parameter<Guid>("Key");
+        shipmentLoadsDismissFiscalAlert.Returns<IActionResult>();
+
         var shipmentLoadsDelete = modelBuilder.Action("ShipmentLoadsDelete");
         shipmentLoadsDelete.Parameter<Guid>("Key");
         shipmentLoadsDelete.Returns<IActionResult>();
@@ -1948,6 +2007,11 @@ public static class ODataConfigurations
         var shipmentLoadsGetPendingRefusal = modelBuilder.Function("ShipmentLoadsGetPendingRefusal");
         shipmentLoadsGetPendingRefusal.Parameter<Guid>("Key");
         shipmentLoadsGetPendingRefusal.ReturnsCollection<ShipmentLoadPendingRefusalReturnDto>();
+
+        // GAC-1226 §7.1: liberações planejadas da carga para a NF antecipada; vazia com a emissão antecipada desligada.
+        var shipmentLoadsGetAdvanceReleases = modelBuilder.Function("ShipmentLoadsGetAdvanceReleases");
+        shipmentLoadsGetAdvanceReleases.Parameter<Guid>("Key");
+        shipmentLoadsGetAdvanceReleases.ReturnsCollection<SalesShipmentReleaseAvailableDto>();
 
         var shipmentLoadsGetPurchaseLegs = modelBuilder.Function("ShipmentLoadsGetPurchaseLegs");
         shipmentLoadsGetPurchaseLegs.Parameter<Guid>("Key");

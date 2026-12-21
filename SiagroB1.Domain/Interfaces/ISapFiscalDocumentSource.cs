@@ -82,4 +82,12 @@ public interface ISapFiscalDocumentSource
     Task<IReadOnlyDictionary<int, string>> GetInvoicePurposesAsync(
         IReadOnlyCollection<SapInvoiceRef> invoices, CancellationToken ct = default) =>
         Task.FromResult<IReadOnlyDictionary<int, string>>(new Dictionary<int, string>());
+
+    /// <summary>
+    /// Notas da ÚLTIMA consulta desta instância que ficaram sem resposta porque a fonte FALHOU nelas (timeout, erro HTTP,
+    /// resposta inválida, disjuntor aberto). Nota fora do resultado e fora daqui foi respondida ("não encontrada", sem
+    /// dados para perguntar, entidade que não confirma). Só a fonte de uma chamada por nota (TaxPlus) preenche: a de banco
+    /// falha a consulta inteira (exceção). Usado só pela consulta na hora (GAC-1226 §8); a rodada não olha.
+    /// </summary>
+    IReadOnlyCollection<int> LastFailedDocEntries => [];
 }

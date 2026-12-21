@@ -45,8 +45,14 @@ public class ShipmentLoadsAttachTransactionsService(
                        .FirstOrDefaultAsync(x => x.Key == shipmentLoadKey) ??
                    throw new NotFoundException($"Shipment load not found key {shipmentLoadKey}");
 
-        EnsureLoadAcceptsShipments(
-            load, await ShipmentLoadCompletionRules.IsCompletedByTransferAsync(db.Context, load));
+        // GAC-1226 §7.3: carga já faturada com NF antecipada viva e expedido abaixo do faturado.
+        var advance = load.Status is not (ShipmentLoadStatus.Planned or ShipmentLoadStatus.Open
+                          or ShipmentLoadStatus.InTransshipment)
+                      && await ShipmentLoadAdvanceBilling.AcceptsShipmentsAsync(db.Context, load);
+
+        if (!advance)
+            EnsureLoadAcceptsShipments(
+                load, await ShipmentLoadCompletionRules.IsCompletedByTransferAsync(db.Context, load));
 
         var distinctKeys = storageTransactionKeys.Distinct().ToList();
 
@@ -80,6 +86,15 @@ public class ShipmentLoadsAttachTransactionsService(
         try
         {
             if (ownsTransaction) await db.BeginTransactionAsync();
+
+            // Pela NF antecipada, a linha da carga é a PRIMEIRA gravação, sozinha: o UPDATE confere a RowVersion lida
+            // antes da guarda (sobra de agora) e prende a linha até o commit. Dois vínculos simultâneos sobre a mesma
+            // sobra: o segundo cai aqui, antes de mexer em romaneio — mesmo mecanismo do faturamento antecipado.
+            if (advance)
+            {
+                load.UpdatedAt = DateTime.Now;
+                await db.SaveChangesAsync();
+            }
 
             var previousTruckCode = load.TruckCode;
             var truckChanged = newTruckCode != null && newTruckCode != previousTruckCode;
@@ -124,6 +139,13 @@ public class ShipmentLoadsAttachTransactionsService(
 
             if (ownsTransaction) await db.CommitAsync();
         }
+        catch (DbUpdateConcurrencyException e) when (advance)
+        {
+            if (ownsTransaction) await db.RollbackAsync();
+            throw new ApplicationException(
+                $"A carga {load.Code} foi alterada por outra operação enquanto os romaneios eram vinculados. " +
+                "Nada foi gravado: confira a carga e vincule de novo.", e);
+        }
         catch
         {
             if (ownsTransaction) await db.RollbackAsync();
@@ -149,6 +171,11 @@ public class ShipmentLoadsAttachTransactionsService(
     /// essa saída "fechar" o transbordo (<see cref="ShipmentLoadsRecalculateTransshippedService.HasOpenTransshipmentAsync"/>).
     /// Quem impede o abuso desta abertura é <see cref="ValidateTransshipmentRoleAsync"/> e
     /// <see cref="EnsureNoneIsATransshipmentWarehouseAsync"/>, não este guard.
+    /// </para>
+    /// <para>
+    /// GAC-1226 §7.3: a exceção à carga faturada é a NF antecipada (<see cref="ShipmentLoadAdvanceBilling.AcceptsShipments"/>),
+    /// decidida antes de chegar aqui. Ali o faturado veio antes do expedido: o romaneio entra para cobrir a nota, e o
+    /// recálculo o carimba como o de qualquer carga faturada.
     /// </para>
     /// </remarks>
     private static void EnsureLoadAcceptsShipments(ShipmentLoad load, bool completedByTransfer)

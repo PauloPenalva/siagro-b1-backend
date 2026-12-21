@@ -1,5 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using SiagroB1.Application.Interfaces;
+using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.SalesInvoices;
 using SiagroB1.Domain.Dtos.Nfe;
@@ -68,7 +70,8 @@ public class SapSalesInvoiceCancelService(
     NfeNumberReservationService emissionLock,
     TimeProvider clock,
     ILogger<SapSalesInvoiceCancelService> logger,
-    Func<TimeSpan, CancellationToken, Task>? delay = null) : ISalesInvoiceNfeCanceller
+    Func<TimeSpan, CancellationToken, Task>? delay = null,
+    IFiscalDocumentLiveCheck? liveCheck = null) : ISalesInvoiceNfeCanceller
 {
     public const string RequestedReason = SalesInvoiceNfeLock.SiagroCancellationRequestedReason;
     public const string SapPendingReason = SalesInvoiceNfeLock.SiagroCancellationSapPendingReason;
@@ -156,8 +159,18 @@ public class SapSalesInvoiceCancelService(
         || (lastCancelNfeStatus == SapRequestStatus.Succeeded
             && invoiceStatus is InvoiceStatus.Pending or InvoiceStatus.Confirmed);
 
-    public Task<NfeIssueOutcomeDto> CancelAsync(Guid key, string? justification, string userName) =>
-        Core.CancelAsync(key, justification, userName, EnsureCancellableAsync);
+    public async Task<NfeIssueOutcomeDto> CancelAsync(Guid key, string? justification, string userName)
+    {
+        // GAC-1226 §8: a nota é conferida no SAP e no add-on ANTES da trava do documento — a nota já cancelada no SAP tem
+        // o cancelamento aplicado pela sincronização, que toma essa mesma trava, e o usuário recebe o aviso dela. A nota
+        // segurada pela outra nota viva do esboço não recusa aqui (sem heldRefusal): o "Cancelar" segue como antes. O pedido
+        // do Siagro em aberto também não (skipOpenCancellations): o cancelamento interrompido depois de o SAP cancelar a
+        // nota é retomado e concluído por aqui.
+        if (liveCheck is not null && await SapNoteCancellation.IsCoverageOnAsync(db.Context))
+            await liveCheck.EnsureAsync([key], recentOnly: false, skipOpenCancellations: true);
+
+        return await Core.CancelAsync(key, justification, userName, EnsureCancellableAsync);
+    }
 
     /// <summary>
     /// Continua o cancelamento pedido pelo Siagro ("Atualizar situação"). true = havia pedido em aberto.

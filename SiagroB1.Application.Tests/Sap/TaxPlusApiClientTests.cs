@@ -94,6 +94,68 @@ public class TaxPlusApiClientTests
     }
 
     [Fact]
+    public async Task GetDocumentByKey_calls_consultar_with_the_key()
+    {
+        var (client, handler) = CreateJson(Fixture("consultar-authorized.json"));
+        const string key = "35261111735975000265550010001982361835483678";
+
+        var doc = await client.GetDocumentByKeyAsync(key);
+
+        Assert.NotNull(doc);
+        Assert.Equal(4, doc.StatusId);
+        Assert.Equal(key, doc.AccessKey);
+        Assert.Equal(HttpMethod.Get, handler.Request!.Method);
+        Assert.Equal(
+            $"http://taxplus.local:5000/api/v3/SBO_X/invent/docs/consultar?chave={key}&modelo=55",
+            handler.Request.RequestUri!.ToString());
+        Assert.Equal(Token, handler.Request.Headers.GetValues("Authorization").Single());
+    }
+
+    [Fact]
+    public async Task GetDocumentByKey_maps_the_note_value_and_the_issuer_tax_id()
+    {
+        // Resposta real (homologação, 27/11/2026): "valorDocumento":"250,000000", "cNPJ":"11.735.975/0002-65".
+        var (client, _) = CreateJson(Fixture("consultar-authorized.json"));
+
+        var doc = await client.GetDocumentByKeyAsync("35261111735975000265550010001982361835483678");
+
+        Assert.NotNull(doc);
+        Assert.Equal(250m, doc.DocumentTotal);
+        Assert.Equal("11735975000265", doc.IssuerTaxId);
+    }
+
+    /// <summary>
+    /// Rodada 2 (M6): a resposta real traz "250,000000" (vírgula). Um único separador seguido de 1 a 6 dígitos no fim é o
+    /// decimal, seja vírgula ou ponto; com os dois, o último é o decimal e o outro é milhar.
+    /// </summary>
+    [Theory]
+    [InlineData("250,000000", "250")]
+    [InlineData("250.000000", "250")]
+    [InlineData("80725,40", "80725.40")]
+    [InlineData("80.725,400000", "80725.4")]
+    [InlineData("80,725.40", "80725.40")]
+    [InlineData("1.234.567", "1234567")]
+    [InlineData("250", "250")]
+    public async Task GetDocumentByKey_reads_the_note_value_with_comma_or_dot(string raw, string expected)
+    {
+        var json = Fixture("consultar-authorized.json")
+            .Replace("\"valorDocumento\":\"250,000000\"", $"\"valorDocumento\":\"{raw}\"");
+        var (client, _) = CreateJson(json);
+
+        var doc = await client.GetDocumentByKeyAsync("35261111735975000265550010001982361835483678");
+
+        Assert.Equal(decimal.Parse(expected, System.Globalization.CultureInfo.InvariantCulture), doc!.DocumentTotal);
+    }
+
+    [Fact]
+    public async Task GetDocumentByKey_returns_null_for_an_empty_list()
+    {
+        var (client, _) = CreateJson(Fixture("consultar-empty.json"));
+
+        Assert.Null(await client.GetDocumentByKeyAsync("35261111735975000265550010001982361835483678"));
+    }
+
+    [Fact]
     public async Task GetIssuers_maps_digits_only_tax_id()
     {
         var (client, handler) = CreateJson(Fixture("entidadesemissoras.json"));

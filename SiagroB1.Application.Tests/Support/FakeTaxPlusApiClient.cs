@@ -39,6 +39,18 @@ internal sealed class FakeTaxPlusApiClient(string issuerId, string issuerTaxId, 
         return Task.FromResult<TaxPlusDocument?>((_last ?? (() => Document(TaxPlusStatus.Authorized)))());
     }
 
+    /// <summary>Resposta por chave: sem programar, nenhum documento com essa chave.</summary>
+    public Func<string, TaxPlusDocument?>? ByKey { get; set; }
+    public Exception? FailKeyQueryWith { get; set; }
+    public List<string> KeyQueries { get; } = [];
+
+    public Task<TaxPlusDocument?> GetDocumentByKeyAsync(string accessKey, CancellationToken ct = default)
+    {
+        KeyQueries.Add(accessKey);
+        if (FailKeyQueryWith is not null) throw FailKeyQueryWith;
+        return Task.FromResult(ByKey?.Invoke(accessKey));
+    }
+
     public Task<byte[]> GetXmlAsync(string batch, CancellationToken ct = default) => throw new NotSupportedException();
 
     public Task<byte[]> GetPdfAsync(string batch, CancellationToken ct = default) => throw new NotSupportedException();

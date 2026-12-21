@@ -8,8 +8,11 @@ public record TaxPlusHistoryEntry(int StatusId, string? Environment, DateTime? A
     string? Protocol, string? Text);
 
 /// <summary>Documento fiscal do TaxPlus. A situação é <c>StatusId</c>, nunca o histórico mais recente.</summary>
+/// <param name="DocumentTotal">Valor da nota (<c>valorDocumento</c>; sem ele, <c>totalDocumento</c>); nulo quando não vem.</param>
+/// <param name="IssuerTaxId">CNPJ do emitente (<c>cNPJ</c>), só com dígitos; nulo quando não vem.</param>
 public record TaxPlusDocument(string BatchId, int StatusId, int DocEntry, string? AccessKey, string? Number,
-    string? Series, string? CardCode, IReadOnlyList<TaxPlusHistoryEntry> History);
+    string? Series, string? CardCode, IReadOnlyList<TaxPlusHistoryEntry> History,
+    decimal? DocumentTotal = null, string? IssuerTaxId = null);
 
 /// <summary>
 /// Situações do TaxPlus, num lugar só: <c>statusId</c> do documento (4 autorizada; 5, 12 e 25 rejeitada; 8 cancelamento
@@ -47,6 +50,9 @@ public interface ITaxPlusApiClient
 
     /// <summary><c>null</c> = não encontrado.</summary>
     Task<TaxPlusDocument?> GetDocumentAsync(string batchId, CancellationToken ct = default);
+
+    /// <summary>Consulta pela chave de acesso (44 dígitos), sem lote. <c>null</c> = nenhum documento com essa chave.</summary>
+    Task<TaxPlusDocument?> GetDocumentByKeyAsync(string accessKey, CancellationToken ct = default);
 
     /// <summary>nfeProc em UTF-8.</summary>
     Task<byte[]> GetXmlAsync(string batchId, CancellationToken ct = default);

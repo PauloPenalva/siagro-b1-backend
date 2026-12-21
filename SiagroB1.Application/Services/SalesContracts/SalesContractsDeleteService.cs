@@ -1,3 +1,4 @@
+using SiagroB1.Infra.FiscalCoverage;
 using SiagroB1.Application.Services.Financials;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -53,6 +54,9 @@ public class SalesContractsDeleteService(
                 await context.SalesContractFiscalComplements.Where(x => x.SalesContractKey == entity.Key).ToListAsync());
 
             // GAC-1185: contrato planejado em carga e vinculo informativo (FK NoAction): sai junto.
+            // GAC-1226 §7.1: salvo se uma carga já emitiu NF antecipada por ele.
+            await ShipmentLoads.ShipmentLoadAdvanceBilling.EnsureCanRemovePlannedAsync(context,
+                context.ShipmentLoadsPlannedSalesContracts.Where(x => x.ContractKey == entity.Key));
             context.ShipmentLoadsPlannedSalesContracts.RemoveRange(
                 await context.ShipmentLoadsPlannedSalesContracts
                     .Where(x => x.ContractKey == entity.Key).ToListAsync());
@@ -82,6 +86,12 @@ public class SalesContractsDeleteService(
             {
                 throw new ApplicationException("Sales contract must be in draft status.");
             }
+
+            // GAC-1226: contrato que volta a rascunho depois de faturado. O vínculo de cobertura nunca é apagado e a
+            // FK para o contrato é Restrict.
+            if (await FiscalCoverageDeleteGuard.AnyForContractAsync(context, entity.Key))
+                throw new ApplicationException(
+                    $"O contrato {entity.Code} já teve cobertura fiscal registrada e não pode ser excluído.");
             
             if (preDeleteAction != null)
                 await preDeleteAction(entity);

@@ -54,6 +54,8 @@ public class TaxPlusApiFiscalDocumentSourceTests
             return Task.FromResult(Documents.GetValueOrDefault(batchId));
         }
 
+        public Task<TaxPlusDocument?> GetDocumentByKeyAsync(string accessKey, CancellationToken ct = default) => throw new NotSupportedException();
+
         public Task<byte[]> GetXmlAsync(string batchId, CancellationToken ct = default) => Task.FromResult(Xml[batchId]);
         public Task<byte[]> GetPdfAsync(string batchId, CancellationToken ct = default) => throw new NotSupportedException();
         public Task RequestCancellationAsync(string batchId, string reason, CancellationToken ct = default) => throw new NotSupportedException();
@@ -249,6 +251,68 @@ public class TaxPlusApiFiscalDocumentSourceTests
 
         Assert.Equal(5, api.Queried.Count);
         Assert.Equal([310033], all.Keys);
+    }
+
+    // ---------- tarefa 12, revisão 1: falha x resposta ("não encontrada" é resposta) ----------
+
+    /// <summary>
+    /// Só a falha da API (timeout, erro HTTP, resposta inválida) vai para <c>LastFailedDocEntries</c>. "Não encontrada",
+    /// nota sem probe e entidade que não confirma são respostas: ficam fora do resultado e fora das falhas.
+    /// </summary>
+    [Fact]
+    public async Task Only_api_failures_are_reported_as_failed()
+    {
+        var api = new FakeApi();
+        var authorized = await RealDocument("consultar-authorized.json");
+        api.Documents["9313310031"] = authorized with { BatchId = "9313310031", DocEntry = 310031, Number = "198241" };
+        // 310032: a API respondeu que o lote não existe. 310035: o lote existe mas é de outra nota (não confirma).
+        api.Documents["9313310035"] = authorized with { BatchId = "9313310035", DocEntry = 310035, Number = "999999" };
+        api.Failures["9313310033"] = new TaxPlusApiException("O TaxPlus devolveu uma resposta inválida.", transient: false);
+        api.Failures["9313310034"] = new TaxPlusApiException("TaxPlus indisponível, tente novamente.", transient: true);
+        var source = await CreateSource(api, FiveInvoices());
+
+        var all = await source.GetAllForInvoicesAsync([.. FiveRefs(), new SapInvoiceRef(399999, 7)]);
+
+        Assert.Equal([310031], all.Keys);
+        Assert.Equal([310033, 310034], source.LastFailedDocEntries.Order());
+    }
+
+    /// <summary>Disjuntor aberto: as notas que nem foram perguntadas também ficaram sem resposta por falha.</summary>
+    [Fact]
+    public async Task Open_circuit_reports_the_notes_not_asked_as_failed()
+    {
+        var api = new FakeApi();
+        foreach (var (docEntry, _) in FiveInvoices())
+            api.Failures[$"9313{docEntry}"] = new TaxPlusApiException("TaxPlus indisponível, tente novamente.", transient: true);
+        var source = await CreateSource(api, FiveInvoices());
+
+        await source.GetForInvoicesAsync(FiveRefs());
+
+        Assert.Equal(3, api.Queried.Count);
+        Assert.Equal(FiveInvoices().Select(i => i.DocEntry), source.LastFailedDocEntries.Order());
+    }
+
+    /// <summary>Cada consulta começa sem falhas: a anterior não contamina a seguinte.</summary>
+    [Fact]
+    public async Task Each_query_starts_with_no_failures()
+    {
+        var api = new FakeApi();
+        api.Failures["9313310031"] = new TaxPlusApiException("O TaxPlus recusou a requisição (HTTP 500).", transient: true);
+        var source = await CreateSource(api, FiveInvoices());
+
+        await source.GetForInvoicesAsync([new SapInvoiceRef(310031, 7)]);
+        Assert.Equal([310031], source.LastFailedDocEntries);
+
+        await source.GetForCreditMemosAsync([new SapInvoiceRef(310032, 7)]);
+        Assert.Empty(source.LastFailedDocEntries);
+    }
+
+    /// <summary>As fontes de banco e a nula nunca têm falha por nota: falha delas derruba a consulta inteira.</summary>
+    [Fact]
+    public void Batch_sources_report_no_failed_notes()
+    {
+        Assert.Empty(((ISapFiscalDocumentSource)new NullSapFiscalDocumentSource()).LastFailedDocEntries);
+        Assert.Empty(((ISapFiscalDocumentSource)new InvOneFiscalDocumentSource(null!)).LastFailedDocEntries);
     }
 
     // ---------- GAC-1226 fatia 2: nota de crédito da devolução (lote tipo 14) ----------

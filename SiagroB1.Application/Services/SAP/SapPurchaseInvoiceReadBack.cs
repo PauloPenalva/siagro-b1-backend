@@ -1,5 +1,6 @@
 using SiagroB1.Domain.Dtos.Sap;
 using SiagroB1.Domain.Entities;
+using SiagroB1.Infra.Sap;
 
 namespace SiagroB1.Application.Services.SAP;
 
@@ -81,7 +82,7 @@ internal static class SapPurchaseInvoiceReadBack
     /// <summary>
     /// Linha a linha como multiconjunto (H1), sem depender da ordem: cada linha do documento casa com uma linha do SAP
     /// ainda não usada de mesmo item (aparado, sem caixa), quantidade na <see cref="QuantityTolerance"/> e total da linha na
-    /// tolerância de R$ 0,01. Mesma quantidade de linhas dos dois lados.
+    /// tolerância do preço em 6 casas do SAP pela quantidade da linha (<see cref="SapAmountTolerance"/>). Mesma quantidade de linhas dos dois lados.
     /// </summary>
     internal static bool SameLines(IReadOnlyList<PurchaseInvoiceItem> ordered, IReadOnlyList<SapPurchaseLineAmount> sapLines)
     {
@@ -95,7 +96,7 @@ internal static class SapPurchaseInvoiceReadBack
                 string.Equals(sapLine.ItemCode?.Trim(), line.ItemCode?.Trim(), StringComparison.OrdinalIgnoreCase)
                 && sapLine.Quantity is { } quantity && Math.Abs(quantity - line.Quantity) <= QuantityTolerance
                 && sapLine.LineTotal is { } lineTotal
-                && Math.Abs(lineTotal - line.Total) <= SapSalesInvoiceDraftService.TotalTolerance);
+                && Math.Abs(lineTotal - line.Total) <= SapAmountTolerance.Of(line.Quantity));
             if (match < 0)
                 return false;
             unused.RemoveAt(match);
@@ -104,9 +105,9 @@ internal static class SapPurchaseInvoiceReadBack
         return true;
     }
 
-    /// <summary>Σ <c>LineTotal</c> do SAP × Σ das linhas do documento (todas, com e sem cobrança), na tolerância de R$ 0,01.</summary>
+    /// <summary>Σ <c>LineTotal</c> do SAP × Σ das linhas do documento (todas, com e sem cobrança), na tolerância da soma das quantidades (<see cref="SapAmountTolerance"/>).</summary>
     internal static bool SameLineSums(IReadOnlyList<PurchaseInvoiceItem> ordered, IReadOnlyList<SapPurchaseLineAmount> sapLines) =>
-        Math.Abs(sapLines.Sum(l => l.LineTotal ?? 0m) - ordered.Sum(l => l.Total)) <= SapSalesInvoiceDraftService.TotalTolerance;
+        Math.Abs(sapLines.Sum(l => l.LineTotal ?? 0m) - ordered.Sum(l => l.Total)) <= SapAmountTolerance.Of(ordered.Select(l => l.Quantity));
 
     private static bool SameItem(string? a, string? b) =>
         string.Equals(a?.Trim(), b?.Trim(), StringComparison.OrdinalIgnoreCase);
@@ -129,7 +130,7 @@ internal static class SapPurchaseInvoiceReadBack
 
     /// <summary>
     /// Como a adoção (<see cref="SameLines"/>): cada linha do documento com uma linha do SAP ainda não usada de mesmo item,
-    /// quantidade na <see cref="QuantityTolerance"/> e total na tolerância de R$ 0,01; nulo se alguma não casa.
+    /// quantidade na <see cref="QuantityTolerance"/> e total na tolerância da quantidade da linha (<see cref="SapAmountTolerance"/>); nulo se alguma não casa.
     /// </summary>
     private static List<(PurchaseInvoiceItem Line, SapPurchaseLineTaxes Sap)>? MatchByContent(
         IReadOnlyList<PurchaseInvoiceItem> ordered, IReadOnlyList<SapPurchaseLineTaxes> taxes)
@@ -141,7 +142,7 @@ internal static class SapPurchaseInvoiceReadBack
             var index = unused.FindIndex(t => SameItem(t.ItemCode, line.ItemCode)
                                               && t.Quantity is { } quantity && Math.Abs(quantity - line.Quantity) <= QuantityTolerance
                                               && t.LineTotal is { } total
-                                              && Math.Abs(total - line.Total) <= SapSalesInvoiceDraftService.TotalTolerance);
+                                              && Math.Abs(total - line.Total) <= SapAmountTolerance.Of(line.Quantity));
             if (index < 0)
                 return null;
             matched.Add((line, unused[index]));

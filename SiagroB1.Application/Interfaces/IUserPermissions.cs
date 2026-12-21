@@ -11,6 +11,9 @@ public static class PermissionCodes
     /// <summary>Editar o complemento fiscal do contrato de venda.</summary>
     public const string SalesContractFiscalEdit = "SALES_CONTRACT_FISCAL_EDIT";
 
+    /// <summary>Estornar e refazer vínculos da cobertura fiscal (GAC-1226).</summary>
+    public const string FiscalCoverageManage = "FISCAL_COVERAGE_MANAGE";
+
     /// <summary>Liberar o pagamento do contrato de compra por departamento (GAC-1188).</summary>
     public const string PaymentReleaseStock = "PAYMENT_RELEASE_STOCK";
     public const string PaymentReleaseLegal = "PAYMENT_RELEASE_LEGAL";

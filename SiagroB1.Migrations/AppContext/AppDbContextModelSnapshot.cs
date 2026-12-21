@@ -222,6 +222,9 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<string>("MunicipalityCode")
                         .HasColumnType("VARCHAR(7)");
 
+                    b.Property<int?>("NfeCancellationDeadlineHours")
+                        .HasColumnType("int");
+
                     b.Property<string>("Phone")
                         .HasColumnType("VARCHAR(14)");
 
@@ -2017,6 +2020,78 @@ namespace SiagroB1.Migrations.AppContext
                     b.HasIndex("SettlementDate");
 
                     b.ToTable("FINANCIAL_SETTLEMENTS");
+                });
+
+            modelBuilder.Entity("SiagroB1.Domain.Entities.FiscalCoverageLink", b =>
+                {
+                    b.Property<Guid>("Key")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<decimal>("Amount")
+                        .HasColumnType("DECIMAL(18,2)");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("CreatedBy")
+                        .IsRequired()
+                        .HasColumnType("VARCHAR(100)");
+
+                    b.Property<Guid>("DeliveryItemKey")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("Kind")
+                        .HasColumnType("int");
+
+                    b.Property<int>("Origin")
+                        .HasColumnType("int");
+
+                    b.Property<decimal>("Quantity")
+                        .HasColumnType("DECIMAL(18,3)");
+
+                    b.Property<Guid?>("ReplacesLinkKey")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("ReversalReason")
+                        .HasColumnType("NVARCHAR(500)");
+
+                    b.Property<DateTime?>("ReversedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("ReversedBy")
+                        .HasColumnType("VARCHAR(100)");
+
+                    b.Property<bool>("ReversedManually")
+                        .HasColumnType("bit");
+
+                    b.Property<Guid>("SalesContractKey")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("SalesInvoiceItemKey")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid?>("ShipmentLoadKey")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("Status")
+                        .HasColumnType("int");
+
+                    b.HasKey("Key");
+
+                    b.HasIndex("DeliveryItemKey");
+
+                    b.HasIndex("SalesContractKey");
+
+                    b.HasIndex("SalesInvoiceItemKey");
+
+                    b.HasIndex("ShipmentLoadKey");
+
+                    b.HasIndex("SalesInvoiceItemKey", "DeliveryItemKey", "SalesContractKey", "ShipmentLoadKey")
+                        .IsUnique()
+                        .HasFilter("[Status] <> 2 AND [Origin] = 0");
+
+                    b.ToTable("FISCAL_COVERAGE_LINKS");
                 });
 
             modelBuilder.Entity("SiagroB1.Domain.Entities.FiscalInventoryOpeningBalance", b =>
@@ -7881,6 +7956,9 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<Guid?>("DocNumberKey")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<DateTime?>("FiscalKeyVerifiedAt")
+                        .HasColumnType("datetime2");
+
                     b.Property<decimal>("FreightCostStandard")
                         .HasColumnType("DECIMAL(18,8) DEFAULT 0");
 
@@ -7901,6 +7979,9 @@ namespace SiagroB1.Migrations.AppContext
 
                     b.Property<int>("InvoiceType")
                         .HasColumnType("int");
+
+                    b.Property<bool>("IsAdvanceBilling")
+                        .HasColumnType("bit");
 
                     b.Property<bool>("IsNfeReturn")
                         .HasColumnType("bit");
@@ -7985,6 +8066,9 @@ namespace SiagroB1.Migrations.AppContext
 
                     b.Property<int?>("SapLinkType")
                         .HasColumnType("int");
+
+                    b.Property<DateTime?>("SapNoteCancelledAt")
+                        .HasColumnType("datetime2");
 
                     b.Property<Guid?>("ShipmentLoadKey")
                         .HasColumnType("uniqueidentifier");
@@ -8386,6 +8470,9 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<Guid?>("SalesShipmentReleaseKey")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<decimal?>("SapLineTotal")
+                        .HasColumnType("DECIMAL(18,2)");
+
                     b.Property<decimal>("TicketDeliveredQuantity")
                         .HasColumnType("DECIMAL(18,3) DEFAULT 0");
 
@@ -8690,6 +8777,25 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<int>("Key")
                         .HasColumnType("int");
 
+                    b.Property<bool>("AdvanceBillingEnabled")
+                        .HasColumnType("bit");
+
+                    b.Property<bool>("CoverageRequireSameItem")
+                        .HasColumnType("bit")
+                        .HasDefaultValue(true);
+
+                    b.Property<decimal>("CoverageToleranceAmount")
+                        .HasColumnType("DECIMAL(18,2)");
+
+                    b.Property<decimal>("CoverageToleranceQuantity")
+                        .HasColumnType("DECIMAL(18,3)");
+
+                    b.Property<bool>("FiscalCoverageEnabled")
+                        .HasColumnType("bit");
+
+                    b.Property<DateTime?>("FiscalCoverageStartDate")
+                        .HasColumnType("datetime2");
+
                     b.Property<bool>("InvoiceSyncEnabled")
                         .HasColumnType("bit");
 
@@ -8698,6 +8804,13 @@ namespace SiagroB1.Migrations.AppContext
 
                     b.Property<DateTime?>("InvoiceSyncLastRunAt")
                         .HasColumnType("datetime2");
+
+                    b.Property<int>("NfeCancellationDeadlineHours")
+                        .HasColumnType("int")
+                        .HasDefaultValue(24);
+
+                    b.Property<string>("NfeCancellationWarningText")
+                        .HasColumnType("NVARCHAR(1000)");
 
                     b.Property<string>("RuralProducerGroupCodes")
                         .HasColumnType("VARCHAR(200)");
@@ -8761,6 +8874,12 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<Guid?>("DocNumberKey")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<string>("FiscalAlert")
+                        .HasColumnType("NVARCHAR(500)");
+
+                    b.Property<DateTime?>("FiscalAlertAt")
+                        .HasColumnType("datetime2");
+
                     b.Property<decimal?>("FreightPrice")
                         .HasColumnType("DECIMAL(18,2)");
 
@@ -8768,6 +8887,9 @@ namespace SiagroB1.Migrations.AppContext
                         .HasColumnType("bit");
 
                     b.Property<decimal>("InvoiceDivergenceQuantity")
+                        .HasColumnType("DECIMAL(18,3) DEFAULT 0");
+
+                    b.Property<decimal>("InvoiceExcessQuantity")
                         .HasColumnType("DECIMAL(18,3) DEFAULT 0");
 
                     b.Property<decimal>("InvoicedQuantity")
@@ -12946,6 +13068,40 @@ namespace SiagroB1.Migrations.AppContext
                     b.Navigation("FinancialDocument");
 
                     b.Navigation("Reconciliation");
+                });
+
+            modelBuilder.Entity("SiagroB1.Domain.Entities.FiscalCoverageLink", b =>
+                {
+                    b.HasOne("SiagroB1.Domain.Entities.SalesInvoiceItem", "DeliveryItem")
+                        .WithMany()
+                        .HasForeignKey("DeliveryItemKey")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("SiagroB1.Domain.Entities.SalesContract", "SalesContract")
+                        .WithMany()
+                        .HasForeignKey("SalesContractKey")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("SiagroB1.Domain.Entities.SalesInvoiceItem", "SalesInvoiceItem")
+                        .WithMany()
+                        .HasForeignKey("SalesInvoiceItemKey")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("SiagroB1.Domain.Entities.ShipmentLoad", "ShipmentLoad")
+                        .WithMany()
+                        .HasForeignKey("ShipmentLoadKey")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.Navigation("DeliveryItem");
+
+                    b.Navigation("SalesContract");
+
+                    b.Navigation("SalesInvoiceItem");
+
+                    b.Navigation("ShipmentLoad");
                 });
 
             modelBuilder.Entity("SiagroB1.Domain.Entities.FiscalStockPeriodEvent", b =>

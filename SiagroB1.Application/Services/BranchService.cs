@@ -28,6 +28,7 @@ public class BranchService(
         }
 
         ValidatePisCofinsRegime(entity);
+        ValidateNfeCancellationDeadline(entity);
         ValidateNfeIssuance(entity);
         await ValidateSapIssuanceAsync(entity);
         await ValidateThirdPartyReturnUsageAsync(entity);
@@ -69,6 +70,7 @@ public class BranchService(
     public async Task<Branch?> UpdateAsync(string key, Branch entity)
     {
         ValidatePisCofinsRegime(entity);
+        ValidateNfeCancellationDeadline(entity);
         ValidateNfeIssuance(entity);
         await ValidateSapIssuanceAsync(entity, isUpdate: true);
         await ValidateThirdPartyReturnUsageAsync(entity);
@@ -155,6 +157,13 @@ public class BranchService(
         var warehouseCode = entity.SapWarehouseCode.Trim();
         if (!(await lookups.WarehousesAsync(entity.Code)).Any(w => string.Equals(w.Code, warehouseCode, StringComparison.OrdinalIgnoreCase)))
             throw new DefaultException($"O depósito {warehouseCode} não existe no SAP, está inativo ou não pertence à filial {entity.Code}.");
+    }
+
+    /// <summary>Prazo de cancelamento da NF-e da filial (GAC-1226): nulo usa o da empresa; informado, a mesma regra dele.</summary>
+    private static void ValidateNfeCancellationDeadline(Branch entity)
+    {
+        if (entity.NfeCancellationDeadlineHours < 1)
+            throw new DefaultException(SapIntegrationSettingsService.DeadlineBelowOneMessage);
     }
 
     /// <summary>Regime de PIS/COFINS da filial precisa ser um valor conhecido do enum.</summary>

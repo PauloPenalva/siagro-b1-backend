@@ -218,6 +218,26 @@ public class SalesInvoice : DocumentEntity, INfeDocument, IAccountingAssignment
     /// </summary>
     public DateTime? SapCancelDetectedAt { get; set; }
 
+    /// <summary>NF emitida antes da expedição (GAC-1226 cobertura fiscal).</summary>
+    public bool IsAdvanceBilling { get; set; }
+
+    /// <summary>Quando o cancelamento da nota no SAP foi confirmado.</summary>
+    public DateTime? SapNoteCancelledAt { get; set; }
+
+    /// <summary>Quando o TaxPlus confirmou a chave informada à mão como autorizada (GAC-1226 §5.3).</summary>
+    public DateTime? FiscalKeyVerifiedAt { get; set; }
+
+    /// <summary>
+    /// Grava a chave de acesso informada ou alterada à mão. Chave diferente invalida a conferência no TaxPlus; a mesma
+    /// chave salva de novo não mexe nela.
+    /// </summary>
+    public void ChangeAccessKey(string? accessKey)
+    {
+        if (!string.Equals(ChaveNFe, accessKey, StringComparison.Ordinal))
+            FiscalKeyVerifiedAt = null;
+        ChaveNFe = accessKey;
+    }
+
     /// <summary>Documento vinculado a uma invoice de venda do SAP. Derivado; não entra no banco nem no EDM.</summary>
     [NotMapped]
     public bool IsSapLinked => SapDocEntry != null;

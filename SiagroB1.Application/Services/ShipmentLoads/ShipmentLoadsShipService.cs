@@ -48,8 +48,11 @@ public class ShipmentLoadsShipService(
                        .FirstOrDefaultAsync(x => x.Key == request.ShipmentLoadKey)
                    ?? throw new NotFoundException($"Shipment load not found key {request.ShipmentLoadKey}");
 
+        // GAC-1226 §7.3: a carga com NF antecipada viva e expedido abaixo do faturado também expede. A vinculação, logo
+        // abaixo, decide de novo sobre a carga rastreada — esta é só a recusa antes de criar o romaneio.
         if (load.LoadType != ShipmentLoadType.Normal ||
-            load.Status is not (ShipmentLoadStatus.Planned or ShipmentLoadStatus.Open or ShipmentLoadStatus.InTransshipment))
+            (load.Status is not (ShipmentLoadStatus.Planned or ShipmentLoadStatus.Open or ShipmentLoadStatus.InTransshipment)
+             && !await ShipmentLoadAdvanceBilling.AcceptsShipmentsAsync(db.Context, load)))
             throw new ApplicationException($"A carga {load.Code} não aceita expedição nesta situação.");
 
         if (string.IsNullOrWhiteSpace(load.TruckCode))

@@ -1,4 +1,6 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Infra.Context;
@@ -26,7 +28,7 @@ namespace SiagroB1.Application.Services.ShipmentLoads;
 /// <c>ShipmentBillingCreateSalesInvoiceService</c>.
 /// </para>
 /// </remarks>
-public class ShipmentLoadsBillingGuardService(AppDbContext context)
+public class ShipmentLoadsBillingGuardService(AppDbContext context, IConfiguration? configuration = null)
 {
     /// <summary>
     /// Tolerância de um milésimo: quantidade é <c>DECIMAL(18,3)</c> e um arredondamento no
@@ -35,7 +37,8 @@ public class ShipmentLoadsBillingGuardService(AppDbContext context)
     private const decimal Tolerance = 0.001m;
 
     /// <summary>
-    /// Recusa o faturamento da carga por saldo físico, por situação e pela transportadora.
+    /// Recusa o faturamento da carga por saldo físico, por situação e pela transportadora. Devolve se a emissão é
+    /// ANTECIPADA (GAC-1226 §7.1): carga sem romaneio faturada pelo planejado da liberação.
     /// </summary>
     /// <param name="truckingCompanyCode">
     /// Transportadora informada no documento de saída. Tem de ser a mesma da carga
@@ -47,8 +50,13 @@ public class ShipmentLoadsBillingGuardService(AppDbContext context)
     /// vira o termo de divergência da carga). Pula SÓ o teste de quantidade; as travas de situação e de
     /// transportadora continuam valendo.
     /// </param>
-    public async Task EnsureCanBillAsync(
-        Guid shipmentLoadKey, decimal quantity, string? truckingCompanyCode, bool allowExcess = false)
+    /// <param name="salesShipmentReleaseKey">
+    /// Liberação do documento. Só o faturamento manual a passa — é o que abre a emissão antecipada; sem ela a carga
+    /// planejada segue recusada como antes.
+    /// </param>
+    public async Task<bool> EnsureCanBillAsync(
+        Guid shipmentLoadKey, decimal quantity, string? truckingCompanyCode, bool allowExcess = false,
+        Guid? salesShipmentReleaseKey = null)
     {
         if (quantity <= decimal.Zero)
             throw new ApplicationException("Informe uma quantidade a faturar maior que zero.");
@@ -65,6 +73,14 @@ public class ShipmentLoadsBillingGuardService(AppDbContext context)
 
         ShipmentLoadRefusalRules.EnsureNoPendingRefusal(load);
 
+        // GAC-1226 §5.3: nota cancelada no SAP cujo documento o Siagro ainda não conseguiu cancelar — o documento segue
+        // vivo no saldo da carga, sem nota. Nenhum faturamento passa (antecipado ou pelo saldo físico) até resolver.
+        // Só com a cobertura ligada: desligada, a marca nem é gravada.
+        if (await SapNoteCancellation.IsCoverageOnAsync(context, configuration)
+            && await SapNoteCancellation.FindLiveDeadNoteAsync(context, shipmentLoadKey) is { } dead)
+            throw new ApplicationException(SapNoteCancellation.BillingRefusal(
+                SapNoteCancellation.NoteNumber(dead.TaxDocumentNumber, dead.InvoiceNumber), dead.InvoiceNumber, dead.Reason));
+
         // GAC-1175: a carga de REMOÇÃO existe para dar documento ao frete de retirada e não tem
         // documento de saída nenhum. Recusada por TIPO e logo no começo: ela não tem
         // transportadora obrigatória, e o ramo abaixo daria a mensagem errada.
@@ -72,10 +88,28 @@ public class ShipmentLoadsBillingGuardService(AppDbContext context)
             throw new ApplicationException(
                 $"A carga {load.Code} é do tipo Remoção e não é faturada.");
 
+        // GAC-1226 §7.1: a carga sem romaneio (planejada, ou já com NF antecipada) fatura pelo PLANEJADO da liberação,
+        // com a emissão antecipada ligada. Só o faturamento manual passa a liberação: o vínculo de NF do SAP não.
+        if ((load.Status is ShipmentLoadStatus.Planned or ShipmentLoadStatus.AdvanceInvoiced)
+            && salesShipmentReleaseKey is { } releaseKey
+            && load.LoadType == ShipmentLoadType.Normal
+            && await ShipmentLoadAdvanceBilling.IsEnabledAsync(context, configuration))
+        {
+            ShipmentLoadAdvanceBilling.EnsureVehicle(load);
+            EnsureCarrier(load, truckingCompanyCode);
+            await ShipmentLoadAdvanceBilling.EnsureReleaseAsync(context, load, releaseKey, quantity);
+            return true;
+        }
+
         // Recusa por STATUS, não pela comparação de saldo abaixo. A carga planejada tem volume
         // zero e cairia lá de qualquer jeito, mas com a mensagem errada ("quantidade maior que
         // o saldo... Total da carga: 0,000"), que manda o usuário procurar um problema de
-        // quantidade quando o que falta é vincular romaneio.
+        // quantidade quando o que falta é vincular romaneio. A Faturada antecipada fora do ramo acima
+        // (emissão antecipada desligada depois, ou vínculo de NF do SAP) também espera o romaneio.
+        if (load.Status == ShipmentLoadStatus.AdvanceInvoiced)
+            throw new ApplicationException(
+                $"A carga {load.Code} já tem NF antecipada e ainda não foi expedida. Vincule os romaneios antes de faturar.");
+
         if (load.Status == ShipmentLoadStatus.Planned)
             throw new ApplicationException(
                 $"A carga {load.Code} ainda está apenas planejada. Vincule os romaneios de " +
@@ -104,8 +138,34 @@ public class ShipmentLoadsBillingGuardService(AppDbContext context)
                 $"A carga {load.Code} está em transbordo. Registre a entrada e vincule a Expedição " +
                 "de saída do armazém de transbordo antes de faturá-la.");
 
-        // Transportadora: a da carga manda. A tela de faturamento já nasce com ela e travada,
-        // mas a regra vive aqui porque o endpoint aceita chamada de fora da tela.
+        EnsureCarrier(load, truckingCompanyCode);
+
+        if (allowExcess)
+            return false;
+
+        var balance = await CalculateBalanceAsync(shipmentLoadKey, load.TotalQuantity);
+        var available = balance.Available;
+        var invoiced = balance.Invoiced;
+        var returned = balance.Returned;
+        var transitLoss = balance.TransitLoss;
+
+        if (quantity > available + Tolerance)
+            throw new ApplicationException(
+                $"Quantidade a faturar ({quantity:N3}) maior que o saldo da carga {load.Code} " +
+                // NF acima do expedido (§7.3) deixa o saldo negativo: na tela ele aparece zerado, aqui também.
+                $"({Math.Max(available, decimal.Zero):N3}). Total da carga: {load.TotalQuantity:N3}, já faturado: {invoiced:N3}" +
+                (returned > decimal.Zero ? $", devolvido ao armazém: {returned:N3}" : string.Empty) +
+                (transitLoss > decimal.Zero ? $", quebra de trajeto: {transitLoss:N3}" : string.Empty) + ".");
+
+        return false;
+    }
+
+    /// <summary>
+    /// Transportadora: a da carga manda. A tela de faturamento já nasce com ela e travada,
+    /// mas a regra vive aqui porque o endpoint aceita chamada de fora da tela.
+    /// </summary>
+    private static void EnsureCarrier(ShipmentLoad load, string? truckingCompanyCode)
+    {
         if (string.IsNullOrWhiteSpace(load.CarrierCardCode))
             throw new ApplicationException(
                 $"A carga {load.Code} está sem transportadora informada. Informe a " +
@@ -119,22 +179,6 @@ public class ShipmentLoadsBillingGuardService(AppDbContext context)
                 $"A transportadora do documento de saída ({truckingCompanyCode}) é diferente da " +
                 $"transportadora da carga {load.Code} (({load.CarrierCardCode}) {load.CarrierName}). " +
                 "Ajuste antes de faturar.");
-
-        if (allowExcess)
-            return;
-
-        var balance = await CalculateBalanceAsync(shipmentLoadKey, load.TotalQuantity);
-        var available = balance.Available;
-        var invoiced = balance.Invoiced;
-        var returned = balance.Returned;
-        var transitLoss = balance.TransitLoss;
-
-        if (quantity > available + Tolerance)
-            throw new ApplicationException(
-                $"Quantidade a faturar ({quantity:N3}) maior que o saldo da carga {load.Code} " +
-                $"({available:N3}). Total da carga: {load.TotalQuantity:N3}, já faturado: {invoiced:N3}" +
-                (returned > decimal.Zero ? $", devolvido ao armazém: {returned:N3}" : string.Empty) +
-                (transitLoss > decimal.Zero ? $", quebra de trajeto: {transitLoss:N3}" : string.Empty) + ".");
     }
 
     /// <summary>

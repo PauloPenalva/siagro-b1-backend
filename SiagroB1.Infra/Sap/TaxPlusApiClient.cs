@@ -44,7 +44,13 @@ public sealed class TaxPlusApiClient : ITaxPlusApiClient
     public async Task<TaxPlusDocument?> GetDocumentAsync(string batchId, CancellationToken ct = default)
     {
         using var root = await SendJsonAsync(HttpMethod.Get, $"consultar?batchId={Uri.EscapeDataString(batchId)}&modelo={Model}", null, ct);
-        if (!root.RootElement.TryGetProperty("documentosFiscais", out var docs)
+        return ReadDocument(root.RootElement, batchId);
+    }
+
+    /// <summary>Primeiro documento de <c>documentosFiscais</c>; lista vazia = <c>null</c>.</summary>
+    private static TaxPlusDocument? ReadDocument(JsonElement root, string batchId)
+    {
+        if (!root.TryGetProperty("documentosFiscais", out var docs)
             || docs.ValueKind != JsonValueKind.Array
             || docs.GetArrayLength() == 0)
         {
@@ -75,7 +81,15 @@ public sealed class TaxPlusApiClient : ITaxPlusApiClient
             NullIfEmpty(Str(doc, "numeroNfe")),
             NullIfEmpty(Str(doc, "serie")),
             NullIfEmpty(Str(doc, "cardCode")),
-            history);
+            history,
+            ToDecimal(Str(doc, "valorDocumento")) ?? ToDecimal(Str(doc, "totalDocumento")),
+            Digits(Str(doc, "cNPJ")));
+    }
+
+    public async Task<TaxPlusDocument?> GetDocumentByKeyAsync(string accessKey, CancellationToken ct = default)
+    {
+        using var root = await SendJsonAsync(HttpMethod.Get, $"consultar?chave={Uri.EscapeDataString(accessKey)}&modelo={Model}", null, ct);
+        return ReadDocument(root.RootElement, "");
     }
 
     public async Task<byte[]> GetXmlAsync(string batchId, CancellationToken ct = default)
@@ -315,6 +329,42 @@ public sealed class TaxPlusApiClient : ITaxPlusApiClient
     }
 
     private static string? NullIfEmpty(string? value) => string.IsNullOrWhiteSpace(value) ? null : value;
+
+    /// <summary>
+    /// Valor do add-on. A resposta real traz "250,000000" (vírgula decimal), mas o separador não é garantido. Regra: com
+    /// vírgula e ponto, o que vem por último é o decimal e o outro é milhar ("80.725,40", "80,725.40"); com um só tipo, ele
+    /// aparecendo UMA vez e seguido de 1 a 6 dígitos no fim é o decimal ("250,000000", "250.000000", "250.000" = 250);
+    /// aparecendo mais de uma vez, é milhar ("1.234.567"). Nulo quando vazio ou ilegível.
+    /// </summary>
+    internal static decimal? ToDecimal(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+        var text = value.Trim();
+        var lastComma = text.LastIndexOf(',');
+        var lastDot = text.LastIndexOf('.');
+        char? decimalSeparator = null;
+        if (lastComma >= 0 && lastDot >= 0)
+            decimalSeparator = lastComma > lastDot ? ',' : '.';
+        else if (lastComma >= 0 || lastDot >= 0)
+        {
+            var separator = lastComma >= 0 ? ',' : '.';
+            var index = Math.Max(lastComma, lastDot);
+            var decimals = text.Length - index - 1;
+            if (text.Count(c => c == separator) == 1 && decimals is >= 1 and <= 6)
+                decimalSeparator = separator;
+        }
+
+        var normalized = new string(text.Where(c => c != ',' && c != '.' || c == decimalSeparator).ToArray());
+        if (decimalSeparator is { } dec)
+            normalized = normalized.Replace(dec, '.');
+        return decimal.TryParse(normalized, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
+            CultureInfo.InvariantCulture, out var d) ? d : null;
+    }
+
+    /// <summary>Só os dígitos ("11.735.975/0002-65" → "11735975000265"); nulo quando não sobra nenhum.</summary>
+    private static string? Digits(string? value) =>
+        value is null ? null : NullIfEmpty(new string(value.Where(char.IsAsciiDigit).ToArray()));
 
     private static int ToInt(string? value) =>
         int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : 0;

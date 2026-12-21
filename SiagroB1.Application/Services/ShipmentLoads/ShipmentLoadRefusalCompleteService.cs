@@ -24,6 +24,8 @@ public class ShipmentLoadRefusalCompleteService(
     ShipmentLoadRefusalEffectsService effects,
     ShipmentLoadsMovementLogService movementLog)
 {
+    private const decimal Tolerance = 0.001m;
+
     public Task ApplyAsync(SalesInvoice confirmedReturn, string userName) =>
         confirmedReturn.ShipmentLoadRefusalKey is { } refusalKey
             ? TryCompleteAsync(refusalKey, userName)
@@ -82,18 +84,31 @@ public class ShipmentLoadRefusalCompleteService(
         {
             // GAC-1226: o ajuste do efetivo é calculado AQUI, quando os efeitos são aplicados, pelos registros Open
             // deste momento — o físico do documento divergente devolvido por inteiro é o efetivo, não a NF.
-            var refusedDocuments = new List<(Guid SalesInvoiceKey, decimal RemainingAfterRefusal)>();
+            var refusedDocuments = new List<RefusedDocument>();
             foreach (var origin in origins)
-                refusedDocuments.Add((origin.Key, await RemainingAfterReturnsAsync(origin.Key)));
+                refusedDocuments.Add(new RefusedDocument(
+                    origin.Key,
+                    returns.Where(r => r.SalesInvoiceOriginKey == origin.Key).SelectMany(r => r.Items).Sum(i => i.Quantity),
+                    await RemainingAfterReturnsAsync(origin.Key)));
+
+            // GAC-1226 §7.4: as devoluções desta recusa já estão confirmadas e tirariam a NF da base da repartição.
+            // Ignorá-las dá o expedido de antes delas — o mesmo que a recusa na hora lê antes de gravar.
+            var shippedShare = ShipmentLoadRefusalRules.MovesGoods(refusal.Destination)
+                ? await ShipmentLoadRefusalRules.AdvanceShippedShareAsync(
+                    db.Context, load.Key, returns.Select(r => r.Key).ToList())
+                : null;
 
             var physicalQuantity = await ShipmentLoadRefusalRules.PhysicalQuantityAsync(
-                db.Context, refusal.Destination, totalQuantity, refusedDocuments);
+                db.Context, refusal.Destination, totalQuantity, refusedDocuments, shippedShare);
 
-            await effects.ApplyAsync(
-                new RefusalEffectsInput(
-                    load, refusal.Destination, refusal.DestinationWarehouseCode, refusal.DestinationWarehouseName,
-                    origins, physicalQuantity, refusal.Reason, refusal.TransitLossReason, returns),
-                userName);
+            var effectsInput = new RefusalEffectsInput(
+                load, refusal.Destination, refusal.DestinationWarehouseCode, refusal.DestinationWarehouseName,
+                origins, physicalQuantity, refusal.Reason, refusal.TransitLossReason, returns);
+
+            if (shippedShare is null || physicalQuantity > Tolerance)
+                await effects.ApplyAsync(effectsInput, userName);
+            else
+                await effects.RegisterNothingMovedAsync(effectsInput, userName);
         }
 
         await ShipmentLoadsRecalculateInvoicedService.RecalculateAsync(db.Context, load.Key, excludedInvoiceKeys: null);

@@ -129,7 +129,7 @@ public class DashboardService(IUnitOfWork db, ContractMonthlyPositionReportServi
 
     /// <summary>
     /// Planejada, em carregamento (Open + PartiallyInvoiced), em transbordo, em trânsito (Invoiced:
-    /// faturada e ainda não descarregada) e recusa pendente. Descarregada, concluída, devolvida e
+    /// faturada e ainda não descarregada), recusa pendente e faturada antecipada (GAC-1226: NF emitida, nada expedido). Descarregada, concluída, devolvida e
     /// cancelada já chegaram ou morreram — não são "em andamento".
     /// </summary>
     private static async Task<DashboardLoadsInProgressDto> LoadsInProgressAsync(AppDbContext context)
@@ -141,7 +141,8 @@ public class DashboardService(IUnitOfWork db, ContractMonthlyPositionReportServi
                         || l.Status == ShipmentLoadStatus.PartiallyInvoiced
                         || l.Status == ShipmentLoadStatus.InTransshipment
                         || l.Status == ShipmentLoadStatus.Invoiced
-                        || l.Status == ShipmentLoadStatus.RefusalPending)
+                        || l.Status == ShipmentLoadStatus.RefusalPending
+                        || l.Status == ShipmentLoadStatus.AdvanceInvoiced)
             .GroupBy(l => l.Status)
             .Select(g => new { Status = g.Key, Count = g.Count() })
             .ToListAsync();
@@ -156,11 +157,12 @@ public class DashboardService(IUnitOfWork db, ContractMonthlyPositionReportServi
             InTransshipment = Of(ShipmentLoadStatus.InTransshipment),
             InTransit = Of(ShipmentLoadStatus.Invoiced),
             RefusalPending = Of(ShipmentLoadStatus.RefusalPending),
+            AdvanceInvoiced = Of(ShipmentLoadStatus.AdvanceInvoiced),
         };
     }
 
     /// <summary>
-    /// Últimos 7 dias pela data da carga, hoje primeiro, dia vazio com zero. Planejada fica de
+    /// Últimos 7 dias pela data da carga, hoje primeiro, dia vazio com zero. Planejada e Faturada antecipada ficam de
     /// fora: sem romaneio nada foi carregado — o usuário pediu "carregamentos", não cargas abertas.
     /// </summary>
     private static async Task<List<DashboardDayLoadsDto>> RecentLoadsAsync(AppDbContext context, DateTime today)
@@ -172,6 +174,7 @@ public class DashboardService(IUnitOfWork db, ContractMonthlyPositionReportServi
             .AsNoTracking()
             .Where(l => l.LoadDate >= from && l.LoadDate < to
                         && l.Status != ShipmentLoadStatus.Planned
+                        && l.Status != ShipmentLoadStatus.AdvanceInvoiced
                         && l.Status != ShipmentLoadStatus.Cancelled)
             .GroupBy(l => new { Date = l.LoadDate.Date, Uom = l.UnitOfMeasureCode })
             .Select(g => new { g.Key.Date, g.Key.Uom, Count = g.Count(), Quantity = g.Sum(l => l.TotalQuantity) })

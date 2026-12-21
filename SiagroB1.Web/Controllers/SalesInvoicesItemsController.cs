@@ -4,7 +4,9 @@ using Microsoft.AspNetCore.OData.Query;
 using Microsoft.AspNetCore.OData.Results;
 using Microsoft.AspNetCore.OData.Routing.Controllers;
 using SiagroB1.Application.Services.SalesInvoices;
+using SiagroB1.Application.Services.ShipmentLoads;
 using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 
 namespace SiagroB1.Web.Controllers;
@@ -13,10 +15,14 @@ public class SalesInvoicesItemsController(
     SalesInvoicesItemsCreateService createService,
     SalesInvoicesItemsGetService getService,
     SalesInvoicesItemsUpdateService updateService,
-    SalesInvoicesItemsDeleteService deleteService
+    SalesInvoicesItemsDeleteService deleteService,
+    ShipmentLoadsDeliveryClosingCheckService closingCheck
     )
     :ODataController
 {
+    /// <summary>Cancelamento da requisição (sem HttpContext, nos testes, nenhum).</summary>
+    private CancellationToken RequestAborted => HttpContext?.RequestAborted ?? CancellationToken.None;
+
     [EnableQuery]
     public ActionResult<IEnumerable<SalesInvoiceItem>> Get()
     {
@@ -104,8 +110,16 @@ public class SalesInvoicesItemsController(
 
         try
         {
+            // GAC-1226 §8: encerrar a entrega que conclui a carga confere antes as notas dela no SAP e no add-on.
+            var uncheckedLoad = entity.DeliveryStatus == SalesInvoiceDeliveryStatus.Closed
+                ? await closingCheck.BeforeClosingAsync(key, RequestAborted)
+                : null;
+
             var userName = User.Identity?.Name ?? "Unknown";
             await updateService.ExecuteAsync(key, entity, userName);
+
+            if (uncheckedLoad is { } loadKey)
+                await closingCheck.AfterClosingAsync(loadKey, RequestAborted);
         }
         catch (KeyNotFoundException)
         {
@@ -162,6 +176,22 @@ public class SalesInvoicesItemsController(
             return BadRequest(ModelState);
         }
 
+        // GAC-1226 §8: encerrar a entrega que conclui a carga confere antes as notas dela no SAP e no add-on, ANTES de
+        // carregar a linha: o cancelamento achado grava em escopo próprio, e a linha é lida depois dele. Nota achada
+        // cancelada para aqui com o aviso; sem resposta, a conferência segue e a carga Concluída é anotada.
+        Guid? uncheckedLoad;
+        try
+        {
+            uncheckedLoad = patch.TryGetPropertyValue(nameof(SalesInvoiceItem.DeliveryStatus), out var status)
+                            && status is SalesInvoiceDeliveryStatus.Closed
+                ? await closingCheck.BeforeClosingAsync(key, RequestAborted)
+                : null;
+        }
+        catch (DefaultException ex)
+        {
+            return BadRequest(ex.Message);
+        }
+
         SalesInvoiceItem? t = await getService.GetByIdAsync(key);
 
         if (t == null)
@@ -174,6 +204,9 @@ public class SalesInvoicesItemsController(
             patch.Patch(t);
             var userName = User.Identity?.Name ?? "Unknown";
             await updateService.ExecuteAsync(key, t, userName);
+
+            if (uncheckedLoad is { } loadKey)
+                await closingCheck.AfterClosingAsync(loadKey, RequestAborted);
         }
         catch (KeyNotFoundException)
         {

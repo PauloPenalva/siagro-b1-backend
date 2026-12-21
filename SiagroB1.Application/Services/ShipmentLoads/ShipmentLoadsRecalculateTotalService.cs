@@ -50,14 +50,23 @@ public static class ShipmentLoadsRecalculateTotalService
     /// vinculação já recusa qualquer outro tipo, mas o filtro é a garantia de que uma transação
     /// que venha a apontar a carga por outro caminho (uma devolução, por exemplo) não infle o
     /// total em silêncio.
+    /// <para>
+    /// <paramref name="excludedTransactionKeys"/>: o total que FICARIA sem esses romaneios — a desvinculação decide sobre
+    /// ele antes de gravar (GAC-1226 §7.3).
+    /// </para>
     /// </remarks>
-    private static async Task<decimal> SumAsync(AppDbContext context, ShipmentLoad load)
+    public static async Task<decimal> SumAsync(
+        AppDbContext context, ShipmentLoad load, ICollection<Guid>? excludedTransactionKeys = null)
     {
         var expectedType = ShipmentLoadsAttachTransactionsService.ExpectedTransactionType(load.LoadType);
 
-        var shipments = await context.StorageTransactions
-            .Where(x => x.ShipmentLoadKey == load.Key && x.TransactionType == expectedType)
-            .ToListAsync();
+        var query = context.StorageTransactions
+            .Where(x => x.ShipmentLoadKey == load.Key && x.TransactionType == expectedType);
+
+        if (excludedTransactionKeys is { Count: > 0 })
+            query = query.Where(x => !excludedTransactionKeys.Contains(x.Key));
+
+        var shipments = await query.ToListAsync();
 
         return decimal.Round(shipments.Sum(x => x.GrossWeight), 3, MidpointRounding.ToEven);
     }

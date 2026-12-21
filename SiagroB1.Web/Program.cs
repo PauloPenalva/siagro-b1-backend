@@ -72,6 +72,7 @@ builder.Services.AddCompanyContext();
 builder.Services.AddSingleton<FinishedContractMutationGuardInterceptor>();
 builder.Services.AddSingleton<InactiveBranchGuardInterceptor>();
 builder.Services.AddSingleton(new PurchaseFiscalReconciliationCleanupInterceptor(ErpMode.IsStandalone(builder.Configuration)));
+builder.Services.AddSingleton(new FiscalCoverageSyncInterceptor(ErpMode.IsStandalone(builder.Configuration)));
 
 // A connection string vem da EMPRESA do escopo (sessão ou job); sem empresa resolvida cai em
 // ConnectionStrings:SiagroDB — é o que o `dotnet ef` e o guard de migrations usam.
@@ -87,7 +88,8 @@ builder.Services.AddDbContext<AppDbContext>((sp, options) =>
         options.AddInterceptors(
             sp.GetRequiredService<FinishedContractMutationGuardInterceptor>(),
             sp.GetRequiredService<InactiveBranchGuardInterceptor>(),
-            sp.GetRequiredService<PurchaseFiscalReconciliationCleanupInterceptor>());
+            sp.GetRequiredService<PurchaseFiscalReconciliationCleanupInterceptor>(),
+            sp.GetRequiredService<FiscalCoverageSyncInterceptor>());
         options.EnableSensitiveDataLogging();
     }
 );
@@ -143,6 +145,10 @@ switch (erp.ToUpper().Trim())
         builder.Services.AddScoped<SiagroB1.Application.Services.SAP.SapInvoiceDraftKeyLookup>();
         builder.Services.AddScoped<SiagroB1.Application.Services.SAP.ISapInvoiceSyncLock, SiagroB1.Application.Services.SAP.SqlServerSapInvoiceSyncLock>();
         builder.Services.AddScoped<SiagroB1.Application.Jobs.SapInvoiceSyncJob>();
+        // Consulta na hora ao SAP e ao add-on antes de faturar a carga, cancelar, encerrar contrato e concluir a conferência
+        // (GAC-1226 §8). Os serviços a recebem como opcional: fora deste modo, nada consulta.
+        builder.Services.AddScoped<SiagroB1.Application.Interfaces.IFiscalDocumentLiveCheck,
+            SiagroB1.Application.Services.FiscalCoverage.SapFiscalDocumentLiveCheck>();
 
         // Gravação no SAP pela Service Layer (GAC-1226 parte B). Singleton: o B1SLayer exige uma
         // única conexão por empresa/usuário. A guarda de ambiente (CompanyDB = banco do SapDB) é
