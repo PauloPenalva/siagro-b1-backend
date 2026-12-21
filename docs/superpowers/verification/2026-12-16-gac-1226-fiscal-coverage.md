@@ -197,3 +197,18 @@ Conferência contra o SAP de teste. Três defeitos achados; o dono do produto de
    - O que aconteceu: a NF antecipada era de 40.000 kg, a carga expediu 38.000 e o ticket deu 37.920. A tela limitava o vínculo a 37.920, a falta da entrega.
    - Regra: quando o vínculo à mão recompõe um vínculo estornado da mesma linha da NF na mesma entrega e contrato, o teto é o saldo da linha da NF; nos demais casos não muda.
    - O servidor avisa a tela por `RestoresReversedLink` em `FiscalCoverageLinkableDeliveries`; a criação já limitava só pelo saldo da linha.
+
+### Segunda conferência real de 21/12/2026
+
+Mais dois defeitos, com a regra decidida pelo dono do produto.
+
+4. **"Faturar" em SAPB1 recusava nota grande por arredondamento.**
+   - O que aconteceu: 80.000 kg × 1,98333333 deu "O total calculado pelo SAP (R$ 158.666,64) difere do total do documento (R$ 158.666,67)". O Siagro manda o preço com 8 casas e o SAP grava 6, então a diferença cresce com a quantidade; a tolerância era de R$ 0,01 fixo.
+   - Regra: tolerância = R$ 0,01 + 0,000001 × quantidade (soma das quantidades do documento; quantidade da linha no casamento de linha), num lugar só: `SiagroB1.Infra/Sap/SapAmountTolerance`. Em 40.000 kg o teto é R$ 0,05, e diferença de R$ 1,00 continua recusada.
+   - Vale para toda comparação "valor do SAP × valor do Siagro" com a mesma causa: esboço da venda e da devolução, adoção da nota, conferência pulada na duplicidade, entrada própria, contra-nota, devolução de compra (total e linha a linha da releitura), casamento de linha da cobertura e o valor do "Conferir chave".
+   - A unidade é a da linha, a mesma do preço; em sacas a quantidade é menor e o erro também, na mesma proporção.
+5. **"Vincular saldo": mudar o kg não refazia o R$, e o servidor aceitava kg parcial com R$ cheio.**
+   - O que aconteceu: digitado 20.000 kg numa linha com saldo de 30.000 kg / R$ 59.499,99, o R$ ficou cheio e o vínculo foi gravado com 20.000 kg / R$ 59.499,99.
+   - Regra: o R$ segue o kg na proporção do saldo da linha (saldo R$ × kg ÷ saldo kg, 2 casas); o saldo inteiro em kg leva o saldo inteiro em R$, com o centavo que os parciais deixaram.
+   - A tela recalcula o R$ quando o kg muda; o R$ continua editável, e fora da proporção a validação mostra o valor esperado.
+   - O servidor recusa fora da proporção, com 1 centavo de folga: "O valor informado (R$ 59.499,99) não corresponde a 20.000 kg desta linha. Esperado: R$ 39.666,66."
