@@ -175,3 +175,25 @@ Plano do filtro `InvoiceExcessQuantity > 0`:
   - contrato de compra 00003408 com −200.000 em `ShippedQuantity` da liberação e em `AllocatedVolume`.
 - Cobertura ligada nas configurações (estado final: ligada).
 - Usuário/perfil/papel de teste sem permissão: criados e removidos.
+
+## Conferência real de 21/12/2026
+
+Conferência contra o SAP de teste. Três defeitos achados; o dono do produto decidiu a regra de cada um.
+
+1. **Valor do vínculo 1 centavo acima da nota do SAP.**
+   - O que aconteceu: 40.000 kg × 1,98333333 deu R$ 79.333,33 no vínculo (Total do Siagro). A nota OINV 310038 vale R$ 79.333,32, porque o SAP grava o preço da linha com 6 casas.
+   - Regra: com a nota do SAP existindo, o vínculo usa o valor dela; sem ela continua o valor do Siagro. Fica sem nota do SAP a nota informada à mão, a nota do cliente na devolução e o esboço ainda não efetivado.
+   - Como ficou:
+     - a sincronização grava em `SalesInvoiceItem.SapLineTotal` o `LineTotal` da linha (INV1, ou RIN1 da nota de crédito). É a mesma base do Total do Siagro: quantidade × preço, sem imposto nem frete;
+     - os vínculos do sistema que ainda estão no valor do Siagro são estornados ("Valor ajustado ao da nota do SAP") e refeitos com o mesmo kg;
+     - o vínculo que já está no valor da nota não muda;
+     - migration `AddSalesInvoiceItemSapLineTotal`.
+2. **"Conferir chave" aceitava a chave de outra nota.**
+   - O que aconteceu: um documento de R$ 1.983,33 da Cargill ficou conferido com a chave de uma NF de outro cliente, de R$ 80.725,40.
+   - Regra: além da situação autorizada, a nota precisa bater com o documento. Primeiro se confere a chave sem chamar o TaxPlus: CNPJ do emitente igual ao da filial, modelo 55, número e série. Depois a resposta do TaxPlus: CNPJ do emitente e `valorDocumento` a até R$ 0,01 do total do documento.
+   - Se divergir: recusa em pt-BR que diz o que divergiu, nada é gravado e o vínculo continua pendente.
+   - O destinatário não é conferido: a resposta traz só o `cardCode`, sem CNPJ/CPF.
+3. **Vínculo estornado à mão não podia ser refeito por inteiro.**
+   - O que aconteceu: a NF antecipada era de 40.000 kg, a carga expediu 38.000 e o ticket deu 37.920. A tela limitava o vínculo a 37.920, a falta da entrega.
+   - Regra: quando o vínculo à mão recompõe um vínculo estornado da mesma linha da NF na mesma entrega e contrato, o teto é o saldo da linha da NF; nos demais casos não muda.
+   - O servidor avisa a tela por `RestoresReversedLink` em `FiscalCoverageLinkableDeliveries`; a criação já limitava só pelo saldo da linha.
