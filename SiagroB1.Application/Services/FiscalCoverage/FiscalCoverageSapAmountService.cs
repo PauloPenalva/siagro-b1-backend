@@ -1,10 +1,13 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Domain.Dtos.Sap;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
+using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra.Context;
+using SiagroB1.Infra.FiscalCoverage;
 
 namespace SiagroB1.Application.Services.FiscalCoverage;
 
@@ -15,15 +18,17 @@ namespace SiagroB1.Application.Services.FiscalCoverage;
 /// mesma base de <see cref="SalesInvoiceItem.Total"/> (quantidade × preço, sem imposto, frete nem retenção: o esboço manda
 /// só quantidade e preço), e se grava em <see cref="SalesInvoiceItem.SapLineTotal"/>. A gravação passa pelo interceptor da
 /// cobertura, que refaz os vínculos do sistema no valor do SAP (<c>FiscalCoverageLinkSync</c>) só quando o valor muda.
-/// <para>Só documento emitido pelo Siagro no SAP (<c>SapDraftEntry</c> e <c>SapDocEntry</c>), vivo, com vínculo vigente.
+/// <para>Só documento emitido pelo Siagro no SAP (<c>SapDraftEntry</c> e <c>SapDocEntry</c>), vivo, com algum vínculo (também o estornado à mão,
+/// que o "Vincular saldo" recompõe no valor da nota).
 /// Fica com o valor do Siagro: nota informada à mão, devolução com nota do cliente, esboço ainda não efetivado e o vínculo
 /// manual antigo com a nota do SAP (1 carga : N notas, sem correspondência de linha). A linha do SAP só serve se casar com a
 /// do Siagro (mesmo número de linhas, produto, quantidade e total a no máximo alguns centavos); senão, nada.</para>
 /// Roda no fim de cada rodada da sincronização com o SAP, com a cobertura ligada. Lê no máximo <see cref="MaxItems"/>
-/// linhas por rodada; cada documento grava sozinho, e o que falha vai para o log e volta na próxima rodada.
+/// linhas por rodada, do documento mais novo para o mais antigo; cada documento grava sozinho, sob a trava dele (ocupado =
+/// próxima rodada), e o que falha vai para o log como aviso e volta na próxima rodada.
 /// </summary>
 public class FiscalCoverageSapAmountService(AppDbContext context, SapErpDbContext sap,
-    ILogger<FiscalCoverageSapAmountService>? logger = null)
+    NfeNumberReservationService reservation, ILogger<FiscalCoverageSapAmountService>? logger = null, int maxItems = FiscalCoverageSapAmountService.MaxItems)
 {
     private const int SettingsKey = 1;
     public const int MaxItems = 200;
@@ -46,7 +51,7 @@ public class FiscalCoverageSapAmountService(AppDbContext context, SapErpDbContex
         if (settings is not { FiscalCoverageEnabled: true, FiscalCoverageStartDate: { } start })
             return 0;
 
-        var candidates = (await Candidates(start.Date).Take(MaxItems).ToListAsync(ct))
+        var candidates = (await Candidates(start.Date).Take(maxItems).ToListAsync(ct))
             .Select(c => new Candidate(c.Key, c.InvoiceKey, c.DocEntry, SapDocumentRequestLog.DocumentKindOf(c.InvoiceType, c.IsNfeReturn)))
             .ToList();
         if (candidates.Count == 0)
@@ -74,17 +79,19 @@ public class FiscalCoverageSapAmountService(AppDbContext context, SapErpDbContex
 
             try
             {
-                var keys = matched.Select(m => (Guid?)m.Key).ToList();
-                var items = await context.Set<SalesInvoiceItem>().Where(i => keys.Contains(i.Key)).ToListAsync(ct);
-                foreach (var item in items)
-                    item.SapLineTotal = matched.Single(m => m.Key == item.Key).Total;
-                await context.SaveChangesAsync(ct);
-                filled += items.Count;
+                filled += await SaveUnderLockAsync(invoiceKey, docEntry, matched, ct);
+            }
+            catch (DefaultException e) when (e.Message == FiscalCoverageManualGuard.BusyMessage)
+            {
+                // Documento em outra operação (estorno à mão, faturamento...): fica para a próxima rodada.
+                logger?.LogInformation("Cobertura fiscal: documento de saída {Key} ocupado; o valor da nota do SAP fica para a próxima rodada.",
+                    invoiceKey);
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
-                logger?.LogError(e, "Cobertura fiscal: falha ao gravar o valor da nota do SAP no documento de saída {Key}; a próxima rodada tenta de novo.",
-                    invoiceKey);
+                // Warning, não Error: o documento que falha volta em toda rodada e não pode encher o log de erros.
+                logger?.LogWarning("Cobertura fiscal: valor da nota do SAP não gravado no documento de saída {Key} ({Reason}); a próxima rodada tenta de novo.",
+                    invoiceKey, e.GetBaseException().Message);
             }
             finally
             {
@@ -95,7 +102,44 @@ public class FiscalCoverageSapAmountService(AppDbContext context, SapErpDbContex
         return filled;
     }
 
-    /// <summary>Linhas com vínculo vigente de documento emitido pelo Siagro no SAP, ainda sem o total da nota. Traduz no SQL Server.</summary>
+    /// <summary>
+    /// Grava sob a trava do documento (a mesma do estorno e da criação à mão e dos passos da sincronização), relendo o
+    /// documento e as linhas DEPOIS dela: o que mudou entre a seleção e a trava vale. O interceptor relê os vínculos do
+    /// banco na gravação, então o estornado à mão nesse meio-tempo não é recriado.
+    /// </summary>
+    private async Task<int> SaveUnderLockAsync(Guid invoiceKey, int docEntry, List<(Guid Key, decimal Total)> matched,
+        CancellationToken ct)
+    {
+        await using var documentLock = await FiscalCoverageManualGuard.LockAsync(reservation, invoiceKey);
+        context.ChangeTracker.Clear();
+
+        var stillIssued = await context.SalesInvoices.AsNoTracking()
+            .AnyAsync(i => i.Key == invoiceKey
+                           && i.SapDocEntry == docEntry
+                           && (i.InvoiceStatus == InvoiceStatus.Confirmed || i.InvoiceStatus == InvoiceStatus.Returned)
+                           && i.NfeStatus != NfeStatus.Cancelled
+                           && i.SapNoteCancelledAt == null, ct);
+        if (!stillIssued)
+            return 0;
+
+        var keys = matched.Select(m => (Guid?)m.Key).ToList();
+        var items = await context.Set<SalesInvoiceItem>()
+            .Where(i => keys.Contains(i.Key) && i.SalesInvoiceKey == invoiceKey && i.SapLineTotal == null)
+            .ToListAsync(ct);
+        if (items.Count == 0)
+            return 0;
+
+        foreach (var item in items)
+            item.SapLineTotal = matched.Single(m => m.Key == item.Key).Total;
+        await context.SaveChangesAsync(ct);
+        return items.Count;
+    }
+
+    /// <summary>
+    /// Linhas com algum vínculo (vigente OU estornado: o estornado à mão será recomposto pelo "Vincular saldo", que precisa
+    /// do valor da nota) de documento emitido pelo Siagro no SAP, ainda sem o total da nota. Documento mais novo primeiro:
+    /// a linha antiga que nunca casa desce na fila em vez de prendê-la. Traduz no SQL Server.
+    /// </summary>
     private IQueryable<CandidateRow> Candidates(DateTime startDate)
     {
         var links = context.FiscalCoverageLinks.AsNoTracking();
@@ -109,8 +153,9 @@ public class FiscalCoverageSapAmountService(AppDbContext context, SapErpDbContex
                         && (i.SalesInvoice.InvoiceStatus == InvoiceStatus.Confirmed || i.SalesInvoice.InvoiceStatus == InvoiceStatus.Returned)
                         && i.SalesInvoice.NfeStatus != NfeStatus.Cancelled
                         && i.SalesInvoice.SapNoteCancelledAt == null
-                        && links.Any(l => l.SalesInvoiceItemKey == i.Key && l.Status != FiscalCoverageStatus.Reversed))
-            .OrderBy(i => i.SalesInvoiceKey)
+                        && links.Any(l => l.SalesInvoiceItemKey == i.Key))
+            .OrderByDescending(i => i.SalesInvoice!.InvoiceDate)
+            .ThenBy(i => i.SalesInvoiceKey)
             .Select(i => new CandidateRow(i.Key!.Value, i.SalesInvoiceKey!.Value, i.SalesInvoice!.SapDocEntry!.Value,
                 i.SalesInvoice.InvoiceType, i.SalesInvoice.IsNfeReturn));
     }
@@ -153,7 +198,7 @@ public class FiscalCoverageSapAmountService(AppDbContext context, SapErpDbContex
         var result = new List<(Guid Key, decimal Total)>();
         foreach (var line in lines)
         {
-            var tolerance = SapSalesInvoiceDraftService.TotalTolerance + Math.Abs(line.Quantity) * 0.000001m;
+            var tolerance = FiscalCoverageRules.SapAmountTolerance(line.Quantity);
             var match = sapLines
                 .Where(s => !used.Contains(s.LineNum)
                             && string.Equals(s.ItemCode?.Trim(), line.ItemCode.Trim(), StringComparison.OrdinalIgnoreCase)

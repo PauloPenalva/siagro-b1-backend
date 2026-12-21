@@ -124,6 +124,29 @@ public class TaxPlusApiClientTests
         Assert.Equal("11735975000265", doc.IssuerTaxId);
     }
 
+    /// <summary>
+    /// Rodada 2 (M6): a resposta real traz "250,000000" (vírgula). Um único separador seguido de 1 a 6 dígitos no fim é o
+    /// decimal, seja vírgula ou ponto; com os dois, o último é o decimal e o outro é milhar.
+    /// </summary>
+    [Theory]
+    [InlineData("250,000000", "250")]
+    [InlineData("250.000000", "250")]
+    [InlineData("80725,40", "80725.40")]
+    [InlineData("80.725,400000", "80725.4")]
+    [InlineData("80,725.40", "80725.40")]
+    [InlineData("1.234.567", "1234567")]
+    [InlineData("250", "250")]
+    public async Task GetDocumentByKey_reads_the_note_value_with_comma_or_dot(string raw, string expected)
+    {
+        var json = Fixture("consultar-authorized.json")
+            .Replace("\"valorDocumento\":\"250,000000\"", $"\"valorDocumento\":\"{raw}\"");
+        var (client, _) = CreateJson(json);
+
+        var doc = await client.GetDocumentByKeyAsync("35261111735975000265550010001982361835483678");
+
+        Assert.Equal(decimal.Parse(expected, System.Globalization.CultureInfo.InvariantCulture), doc!.DocumentTotal);
+    }
+
     [Fact]
     public async Task GetDocumentByKey_returns_null_for_an_empty_list()
     {

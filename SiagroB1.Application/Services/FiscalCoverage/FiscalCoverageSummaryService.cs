@@ -168,19 +168,40 @@ public class FiscalCoverageSummaryService(
             .Select(p => (p.SalesInvoiceItemKey, p.SalesContractKey))
             .ToHashSet();
 
-        // Entrega × contrato em que esta linha da NF teve vínculo estornado à mão: refazer ali é recompor o estornado, e a
-        // tela usa o saldo da linha como teto (conferência real de 21/12/2026). A criação já limita só pela linha.
-        var restores = (await context.FiscalCoverageLinks.AsNoTracking()
-                .Where(l => l.SalesInvoiceItemKey == salesInvoiceItemKey && l.ReversedManually)
-                .Select(l => new { l.DeliveryItemKey, l.SalesContractKey })
-                .ToListAsync())
-            .Select(l => (l.DeliveryItemKey, l.SalesContractKey))
-            .ToHashSet();
+        // Quanto ainda há a recompor em cada entrega × contrato desta linha da NF (conferência real de 21/12/2026, revisão I2):
+        // kg e R$ dos vínculos DO SISTEMA estornados à mão, menos os vínculos manuais vigentes criados depois do primeiro
+        // desses estornos; nunca negativo. Só o do sistema conta como "estornado": o manual que recompôs e foi estornado de
+        // novo não soma duas vezes. Enquanto sobra algo, a tela usa como teto o maior entre a falta da entrega e isso.
+        var pairLinks = await context.FiscalCoverageLinks.AsNoTracking()
+            .Where(l => l.SalesInvoiceItemKey == salesInvoiceItemKey
+                        && ((l.Origin == FiscalCoverageOrigin.System && l.ReversedManually)
+                            || (l.Origin == FiscalCoverageOrigin.Manual && l.Status != FiscalCoverageStatus.Reversed)))
+            .Select(l => new { l.DeliveryItemKey, l.SalesContractKey, l.Origin, l.Quantity, l.Amount, l.CreatedAt, l.ReversedAt })
+            .ToListAsync();
+        var restorable = pairLinks
+            .GroupBy(l => (l.DeliveryItemKey, l.SalesContractKey))
+            .Select(g =>
+            {
+                var reversed = g.Where(l => l.Origin == FiscalCoverageOrigin.System).ToList();
+                if (reversed.Count == 0)
+                    return (g.Key, Quantity: 0m, Amount: 0m);
+                var since = reversed.Min(l => l.ReversedAt ?? DateTime.MinValue);
+                var restored = g.Where(l => l.Origin == FiscalCoverageOrigin.Manual && l.CreatedAt >= since).ToList();
+                return (g.Key,
+                    Quantity: Math.Max(0m, reversed.Sum(l => Math.Abs(l.Quantity)) - restored.Sum(l => Math.Abs(l.Quantity))),
+                    Amount: Math.Max(0m, reversed.Sum(l => Math.Abs(l.Amount)) - restored.Sum(l => Math.Abs(l.Amount))));
+            })
+            .ToDictionary(r => r.Key, r => (r.Quantity, r.Amount));
 
         var summary = await SummarizeAsync(coverage, deliveryKeys, contractKey: null, coveringInvoiceKey: null, load: null);
         var offered = summary.Deliveries.Where(d => withVolume.Contains((d.DeliveryItemKey, d.SalesContractKey))).ToList();
         foreach (var delivery in offered)
-            delivery.RestoresReversedLink = restores.Contains((delivery.DeliveryItemKey, delivery.SalesContractKey));
+        {
+            var (quantity, amount) = restorable.GetValueOrDefault((delivery.DeliveryItemKey, delivery.SalesContractKey));
+            delivery.RestorableQuantity = quantity;
+            delivery.RestorableAmount = amount;
+            delivery.RestoresReversedLink = quantity > FiscalCoverageRules.QuantityTolerance;
+        }
         return offered;
     }
 

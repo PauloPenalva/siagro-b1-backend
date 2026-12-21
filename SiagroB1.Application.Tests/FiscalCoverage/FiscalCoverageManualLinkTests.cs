@@ -665,6 +665,75 @@ public class FiscalCoverageManualLinkTests
         Assert.Equal((40_000m, 80_000m, FiscalCoverageOrigin.Manual), (live.Quantity, live.Amount, live.Origin));
     }
 
+    /// <summary>
+    /// Rodada 2 (I2): a linha de 40.000 kg cobre 20.000 no CV000045 e 20.000 no CV000046. Estornado à mão o do 45 e
+    /// recomposto, a marca do 45 apaga (nada mais a recompor); estornar depois o do 46 não a religa.
+    /// </summary>
+    [Fact]
+    public async Task Restorable_quantity_drops_to_zero_once_restored_and_is_per_delivery_and_contract()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var note = seed.NewInvoice(SalesInvoiceType.Normal, 40_000m, NfeStatus.Authorized);
+        note.ShipmentLoadKey = seed.Load.Key;
+        var line = FiscalCoverageSeed.NewLine(40_000m, 2.00m, seed.Contract45);
+        note.AddItem(line);
+        seed.Db.Context.SalesInvoices.Add(note);
+        seed.Db.Context.SalesContractsAllocations.AddRange(
+            FiscalCoverageSeed.NewAllocation(line, seed.Contract45, 20_000m, SalesContractAllocationOrigin.Billing),
+            FiscalCoverageSeed.NewAllocation(line, seed.Contract46, 20_000m, SalesContractAllocationOrigin.Billing));
+        await seed.Db.SaveChangesAsync();
+        var item = line.Key!.Value;
+        var links = await seed.LinksAsync();
+        var of45 = links.Single(l => l.SalesContractKey == seed.Contract45.Key);
+        var of46 = links.Single(l => l.SalesContractKey == seed.Contract46.Key);
+
+        async Task<SiagroB1.Domain.Dtos.FiscalCoverageDeliveryDto> OfferedAsync(SalesContract contract) =>
+            Assert.Single(await Summary(seed.NewDb()).LinkableDeliveriesAsync(item),
+                d => d.DeliveryItemKey == item && d.SalesContractKey == contract.Key);
+
+        await Reverse(seed.NewDb()).ExecuteAsync(of45.Key, "Refazer", User);
+        var before = await OfferedAsync(seed.Contract45);
+        Assert.Equal((true, 20_000m, 40_000m), (before.RestoresReversedLink, before.RestorableQuantity, before.RestorableAmount));
+        Assert.Equal((false, 0m), ((await OfferedAsync(seed.Contract46)).RestoresReversedLink, (await OfferedAsync(seed.Contract46)).RestorableQuantity));
+
+        await Create(seed.NewDb()).ExecuteAsync(item, item, seed.Contract45.Key, 20_000m, 40_000m, User);
+        var restored = await OfferedAsync(seed.Contract45);
+        Assert.Equal((false, 0m, 0m), (restored.RestoresReversedLink, restored.RestorableQuantity, restored.RestorableAmount));
+
+        await Reverse(seed.NewDb()).ExecuteAsync(of46.Key, "Refazer", User);
+        Assert.Equal((false, 0m), ((await OfferedAsync(seed.Contract45)).RestoresReversedLink, (await OfferedAsync(seed.Contract45)).RestorableQuantity));
+        Assert.Equal((true, 20_000m), ((await OfferedAsync(seed.Contract46)).RestoresReversedLink, (await OfferedAsync(seed.Contract46)).RestorableQuantity));
+
+        // O manual da recomposição, estornado à mão, volta a deixar os 20.000 a recompor (não 40.000).
+        var manual = (await seed.LinksAsync()).Single(l => l.Origin == FiscalCoverageOrigin.Manual);
+        await Reverse(seed.NewDb()).ExecuteAsync(manual.Key, "De novo", User);
+        Assert.Equal(20_000m, (await OfferedAsync(seed.Contract45)).RestorableQuantity);
+    }
+
+    /// <summary>Rodada 2 (I2): dois vínculos do sistema estornados à mão no mesmo par linha × entrega × contrato somam.</summary>
+    [Fact]
+    public async Task Two_reversed_system_links_of_the_same_pair_add_up()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var note = await seed.InvoiceAsync(40_000m, seed.Contract45, NfeStatus.Authorized);
+        var item = ItemOf(note);
+        var first = Assert.Single(await seed.LinksAsync());
+        var db = seed.NewDb();
+        db.Context.FiscalCoverageLinks.Add(new FiscalCoverageLink
+        {
+            Key = Guid.NewGuid(), SalesInvoiceItemKey = item, SalesContractKey = seed.Contract45.Key, DeliveryItemKey = item,
+            ShipmentLoadKey = first.ShipmentLoadKey, Quantity = 5_000m, Amount = 10_000m, Kind = FiscalCoverageKind.Invoice,
+            Origin = FiscalCoverageOrigin.System, Status = FiscalCoverageStatus.Reversed, ReversedManually = true,
+            ReversedAt = DateTime.Now.AddDays(-1), ReversedBy = User, ReversalReason = "Antigo", CreatedAt = DateTime.Now.AddDays(-2),
+            CreatedBy = User,
+        });
+        await db.SaveChangesAsync();
+        await Reverse(seed.NewDb()).ExecuteAsync(first.Key, "Refazer", User);
+
+        var offered = Assert.Single(await Summary(seed.NewDb()).LinkableDeliveriesAsync(item), d => d.DeliveryItemKey == item);
+        Assert.Equal((true, 45_000m, 90_000m), (offered.RestoresReversedLink, offered.RestorableQuantity, offered.RestorableAmount));
+    }
+
     [Fact]
     public async Task Every_offered_delivery_is_accepted_by_the_link()
     {

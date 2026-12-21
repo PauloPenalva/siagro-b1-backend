@@ -88,6 +88,13 @@ public static class FiscalCoverageRules
     }
 
     /// <summary>
+    /// Diferença aceita entre o R$ do Siagro e o da nota do SAP/TaxPlus: 1 centavo + 1 milionésimo por unidade, o erro máximo
+    /// do preço gravado com 6 casas (40.000 kg × 1,98333333 = 79.333,33 no Siagro e 79.333,32 no SAP). Usada no casamento da
+    /// linha do SAP e na conferência do valor da nota no "Conferir chave" (soma das quantidades do documento).
+    /// </summary>
+    public static decimal SapAmountTolerance(decimal quantity) => 0.01m + Math.Abs(quantity) * 0.000001m;
+
+    /// <summary>
     /// R$ da linha da NF para a cobertura (GAC-1226, conferência real de 21/12/2026: "Fiscal = valor das NFs"): o total da
     /// linha da nota do SAP quando ela existe (<see cref="SalesInvoiceItem.SapLineTotal"/>), senão o do Siagro. Positivo.
     /// </summary>

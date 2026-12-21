@@ -1,5 +1,9 @@
 using Microsoft.EntityFrameworkCore;
 using SiagroB1.Application.Services.FiscalCoverage;
+using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Tests.Support;
+using SiagroB1.Domain.Exceptions;
+using SiagroB1.Infra;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Entities.SAP;
 using SiagroB1.Domain.Enums;
@@ -20,8 +24,38 @@ public class FiscalCoverageSapAmountTests
     private readonly SapErpDbContext _sap = new(
         new DbContextOptionsBuilder<SapErpDbContext>().UseInMemoryDatabase($"sap-{Guid.NewGuid()}").Options);
 
-    private Task<int> AlignAsync(FiscalCoverageSeed seed) =>
-        new FiscalCoverageSapAmountService(seed.NewDb().Context, _sap).ExecuteAsync(CancellationToken.None);
+    private Task<int> AlignAsync(FiscalCoverageSeed seed, NfeNumberReservationService? reservation = null, int maxItems = 200) =>
+        new FiscalCoverageSapAmountService(seed.NewDb().Context, _sap,
+                reservation ?? new FakeNfeNumberReservationService { NonReentrant = true }, maxItems: maxItems)
+            .ExecuteAsync(CancellationToken.None);
+
+    private static FiscalCoverageReverseLinkService ReverseService(UnitOfWork db) =>
+        new(db.Context, TestConfiguration.Erp("SAPB1"), new FakeNfeNumberReservationService { NonReentrant = true });
+
+    private static FiscalCoverageCreateLinkService CreateService(UnitOfWork db) =>
+        new(db.Context, TestConfiguration.Erp("SAPB1"), new FakeNfeNumberReservationService { NonReentrant = true });
+
+    /// <summary>Trava do documento que roda <paramref name="onAcquire"/> antes de entregar a trava (outra operação que
+    /// gravou entre a seleção da rodada e a gravação), ou que está ocupada.</summary>
+    private sealed class ScriptedLock(Func<Guid, Task>? onAcquire = null, bool busy = false) : NfeNumberReservationService(null!, null!)
+    {
+        public int Attempts { get; private set; }
+
+        public override async Task<IAsyncDisposable> AcquireEmissionLockAsync(Guid invoiceKey)
+        {
+            Attempts++;
+            if (busy)
+                throw new DefaultException("A emissão deste documento já está em andamento. Aguarde e consulte a situação.");
+            if (onAcquire is not null)
+                await onAcquire(invoiceKey);
+            return new Nothing();
+        }
+
+        private sealed class Nothing : IAsyncDisposable
+        {
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
+    }
 
     private void SapInvoice(int docEntry, params (string ItemCode, decimal Quantity, decimal LineTotal)[] lines)
     {
@@ -197,5 +231,112 @@ public class FiscalCoverageSapAmountTests
         });
 
         Assert.Equal(79_333.32m, Assert.Single(await seed.LinksAsync()).Amount);
+    }
+
+    // ------------------------------------------------------------ rodada 2 da revisão
+
+    /// <summary>I1: o vínculo foi estornado à mão antes de o SAP adotar a nota. A linha continua candidata, o valor do SAP é
+    /// gravado e a recomposição pelo "Vincular saldo" fica no valor da nota (79.333,32).</summary>
+    [Fact]
+    public async Task Line_whose_link_was_reversed_by_hand_still_gets_the_sap_amount_and_the_restore_uses_it()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var invoice = await seed.InvoiceAsync(40_000m, seed.Contract45, configure: (_, item) => item.UnitPrice = Price);
+        var item = invoice.Items.Single().Key!.Value;
+        var link = Assert.Single(await seed.LinksAsync());
+        await ReverseService(seed.NewDb()).ExecuteAsync(link.Key, "Refazer", "maria");
+
+        SapInvoice(310038, (FiscalCoverageSeed.Product, 40_000m, 79_333.32m));
+        await AdoptAsync(seed, invoice.Key, 310038);
+        Assert.Equal(1, await AlignAsync(seed));
+
+        // O saldo da linha é o da nota do SAP: um centavo a mais passa do saldo.
+        await Assert.ThrowsAsync<DefaultException>(() => CreateService(seed.NewDb())
+            .ExecuteAsync(item, item, seed.Contract45.Key, 40_000m, 79_333.33m, "maria"));
+        await CreateService(seed.NewDb()).ExecuteAsync(item, item, seed.Contract45.Key, 40_000m, 79_333.32m, "maria");
+
+        var live = Assert.Single(await seed.LinksAsync(), l => l.Status != FiscalCoverageStatus.Reversed);
+        Assert.Equal((FiscalCoverageOrigin.Manual, 79_333.32m), (live.Origin, live.Amount));
+    }
+
+    /// <summary>M8: vínculo manual da linha não é realinhado (o valor foi digitado pelo usuário).</summary>
+    [Fact]
+    public async Task Manual_link_of_the_line_is_not_realigned()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var invoice = await seed.InvoiceAsync(40_000m, seed.Contract45, NfeStatus.Authorized, IssuedInSap(310050));
+        var item = invoice.Items.Single().Key!.Value;
+        await ReverseService(seed.NewDb()).ExecuteAsync(Assert.Single(await seed.LinksAsync()).Key, "Refazer", "maria");
+        await CreateService(seed.NewDb()).ExecuteAsync(item, item, seed.Contract45.Key, 40_000m, 79_333.33m, "maria");
+        SapInvoice(310050, (FiscalCoverageSeed.Product, 40_000m, 79_333.32m));
+
+        Assert.Equal(1, await AlignAsync(seed));
+
+        var live = Assert.Single(await seed.LinksAsync(), l => l.Status != FiscalCoverageStatus.Reversed);
+        Assert.Equal((FiscalCoverageOrigin.Manual, 79_333.33m), (live.Origin, live.Amount));
+        Assert.Equal(2, (await seed.LinksAsync()).Count);
+    }
+
+    /// <summary>I3: documento ocupado por outra operação: nada é gravado, nada é lançado, fica para a próxima rodada.</summary>
+    [Fact]
+    public async Task Busy_document_is_left_for_the_next_round()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var invoice = await seed.InvoiceAsync(40_000m, seed.Contract45, NfeStatus.Authorized, IssuedInSap(310051));
+        SapInvoice(310051, (FiscalCoverageSeed.Product, 40_000m, 79_333.32m));
+        var busy = new ScriptedLock(busy: true);
+
+        Assert.Equal(0, await AlignAsync(seed, busy));
+
+        Assert.Equal(1, busy.Attempts);
+        Assert.Equal(79_333.33m, Assert.Single(await seed.LinksAsync()).Amount);
+        var line = await seed.NewDb().Context.Set<SalesInvoiceItem>().AsNoTracking().SingleAsync(i => i.Key == invoice.Items.Single().Key);
+        Assert.Null(line.SapLineTotal);
+
+        Assert.Equal(1, await AlignAsync(seed));
+    }
+
+    /// <summary>I3: o usuário estorna o vínculo à mão entre a seleção da rodada e a gravação. Sob a trava, a rodada relê e não
+    /// recria o vínculo estornado; o estorno do usuário fica.</summary>
+    [Fact]
+    public async Task Link_reversed_by_hand_between_selection_and_save_is_not_recreated()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        await seed.InvoiceAsync(40_000m, seed.Contract45, NfeStatus.Authorized, IssuedInSap(310052));
+        SapInvoice(310052, (FiscalCoverageSeed.Product, 40_000m, 79_333.32m));
+        var linkKey = Assert.Single(await seed.LinksAsync()).Key;
+        var racing = new ScriptedLock(onAcquire: _ => ReverseService(seed.NewDb()).ExecuteAsync(linkKey, "Estorno do usuário", "maria"));
+
+        await AlignAsync(seed, racing);
+
+        var link = Assert.Single(await seed.LinksAsync());
+        Assert.Equal((FiscalCoverageStatus.Reversed, "Estorno do usuário", true),
+            (link.Status, link.ReversalReason, link.ReversedManually));
+    }
+
+    /// <summary>M5: o documento mais novo vem primeiro; a linha antiga que nunca casa não prende a fila.</summary>
+    [Fact]
+    public async Task Newest_document_comes_first_so_old_lines_that_never_match_do_not_block_the_queue()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        await seed.InvoiceAsync(40_000m, seed.Contract45, NfeStatus.Authorized, (invoice, item) =>
+        {
+            IssuedInSap(310053)(invoice, item);
+            invoice.Key = new Guid("00000000-0000-0000-0000-000000000001");
+            invoice.InvoiceDate = FiscalCoverageSeed.InvoiceDate.AddDays(-1);
+        });
+        var newest = await seed.InvoiceAsync(40_000m, seed.Contract45, NfeStatus.Authorized, (invoice, item) =>
+        {
+            IssuedInSap(310054)(invoice, item);
+            invoice.Key = new Guid("ffffffff-0000-0000-0000-000000000001");
+        });
+        SapInvoice(310053, (FiscalCoverageSeed.Product, 1m, 1m)); // nunca casa
+        SapInvoice(310054, (FiscalCoverageSeed.Product, 40_000m, 79_333.32m));
+
+        Assert.Equal(1, await AlignAsync(seed, maxItems: 1));
+
+        var live = Assert.Single(await seed.LinksAsync(),
+            l => l.SalesInvoiceItemKey == newest.Items.Single().Key && l.Status != FiscalCoverageStatus.Reversed);
+        Assert.Equal(79_333.32m, live.Amount);
     }
 }

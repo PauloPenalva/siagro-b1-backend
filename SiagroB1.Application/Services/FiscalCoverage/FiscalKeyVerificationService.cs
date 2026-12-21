@@ -133,7 +133,7 @@ public class FiscalKeyVerificationService(
             .Where(b => b.Code == invoice.BranchCode)
             .Select(b => b.TaxId)
             .FirstOrDefaultAsync(ct));
-        if (KeyMismatch(accessKey, invoice, branchTaxId) is { } keyMismatch)
+        if (KeyMismatch(accessKey, invoice, invoice.BranchCode, branchTaxId) is { } keyMismatch)
             return (FiscalKeyVerification.NotFound, keyMismatch);
 
         var document = await api.GetDocumentByKeyAsync(accessKey, ct);
@@ -164,18 +164,22 @@ public class FiscalKeyVerificationService(
 
     /// <summary>
     /// A chave de 44 dígitos carrega cUF(2) AAMM(4) CNPJ(14) modelo(2) série(3) número(9) tpEmis(1) cNF(8) DV(1). Confere o
-    /// que o documento tem: CNPJ da filial (sem CNPJ no cadastro, não confere), modelo 55, número e série digitados.
+    /// que o documento tem: emitente da filial, modelo 55, número e série digitados. Emitente com CPF (produtor) vem na chave
+    /// como o CPF com três zeros à esquerda. Filial sem CNPJ/CPF no cadastro recusa: sem ele não se sabe se a nota é dela.
     /// </summary>
-    internal static string? KeyMismatch(string accessKey, SalesInvoice invoice, string? branchTaxId)
+    internal static string? KeyMismatch(string accessKey, SalesInvoice invoice, string? branchCode, string? branchTaxId)
     {
         var model = accessKey.Substring(20, 2);
         if (model != "55")
             return $"A chave informada não é de NF-e: modelo {model}.";
 
+        if (IssuerId(branchTaxId) is not { } branchIssuer)
+            return $"A filial {branchCode} do documento não tem CNPJ/CPF cadastrado: não é possível conferir o emitente da chave.";
+
         var parts = new List<string>();
         var keyIssuer = accessKey.Substring(6, 14);
-        if (branchTaxId is { Length: 14 } && keyIssuer != branchTaxId)
-            parts.Add($"emitente CNPJ {Cnpj(keyIssuer)}, e a filial do documento é CNPJ {Cnpj(branchTaxId)}");
+        if (keyIssuer != branchIssuer)
+            parts.Add(IssuerDivergence(keyIssuer, branchTaxId!));
 
         var keySeries = int.Parse(accessKey.Substring(22, 3), CultureInfo.InvariantCulture);
         var keyNumber = int.Parse(accessKey.Substring(25, 9), CultureInfo.InvariantCulture);
@@ -196,17 +200,18 @@ public class FiscalKeyVerificationService(
         CancellationToken ct)
     {
         var parts = new List<string>();
-        if (document.IssuerTaxId is { Length: 14 } issuer && branchTaxId is { Length: 14 } && issuer != branchTaxId)
-            parts.Add($"emitente CNPJ {Cnpj(issuer)}, e a filial do documento é CNPJ {Cnpj(branchTaxId)}");
+        if (IssuerId(document.IssuerTaxId) is { } issuer && IssuerId(branchTaxId) is { } branchIssuer && issuer != branchIssuer)
+            parts.Add(IssuerDivergence(issuer, branchTaxId!));
 
         if (document.DocumentTotal is { } noteTotal)
         {
-            // Total geral do documento (o vNF): soma das linhas, como SalesInvoice.GrandTotal.
-            var total = (await context.SalesInvoicesItems.AsNoTracking()
-                    .Where(i => i.SalesInvoiceKey == invoice.Key)
-                    .ToListAsync(ct))
-                .Sum(i => i.GrandTotal);
-            if (Math.Abs(noteTotal - total) > SapSalesInvoiceDraftService.TotalTolerance)
+            // Total geral do documento (o vNF): soma das linhas, como SalesInvoice.GrandTotal. Tolerância do preço em 6 casas
+            // do SAP, a mesma do casamento da linha (FiscalCoverageRules.SapAmountTolerance), pela soma das quantidades.
+            var lines = await context.SalesInvoicesItems.AsNoTracking()
+                .Where(i => i.SalesInvoiceKey == invoice.Key)
+                .ToListAsync(ct);
+            var total = lines.Sum(i => i.GrandTotal);
+            if (Math.Abs(noteTotal - total) > FiscalCoverageRules.SapAmountTolerance(lines.Sum(i => i.Quantity)))
                 parts.Add($"valor R$ {noteTotal.ToString("N2", PtBr)}, e o documento vale R$ {total.ToString("N2", PtBr)}");
         }
 
@@ -224,8 +229,24 @@ public class FiscalKeyVerificationService(
             ? int.Parse(digits, CultureInfo.InvariantCulture)
             : null;
 
+    /// <summary>Emitente como a chave o guarda (14 dígitos): CNPJ, ou CPF com três zeros à esquerda; nulo se não for nenhum.</summary>
+    private static string? IssuerId(string? digits) => digits switch
+    {
+        { Length: 14 } => digits,
+        { Length: 11 } => "000" + digits,
+        _ => null,
+    };
+
+    /// <summary>"emitente CNPJ x, e a filial do documento é CNPJ y" (CPF quando a filial tem CPF).</summary>
+    private static string IssuerDivergence(string issuer14, string branchDigits) =>
+        branchDigits.Length == 11
+            ? $"emitente CPF {Cpf(issuer14[3..])}, e a filial do documento é CPF {Cpf(branchDigits)}"
+            : $"emitente CNPJ {Cnpj(issuer14)}, e a filial do documento é CNPJ {Cnpj(branchDigits)}";
+
     private static string Cnpj(string digits) =>
         $"{digits[..2]}.{digits[2..5]}.{digits[5..8]}/{digits[8..12]}-{digits[12..]}";
+
+    private static string Cpf(string digits) => $"{digits[..3]}.{digits[3..6]}.{digits[6..9]}-{digits[9..]}";
 
     /// <summary>
     /// Até <see cref="RoundLimit"/> documentos com vínculo <c>Pending</c>, sem esboço do Siagro e com chave de 44 dígitos,

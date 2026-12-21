@@ -137,11 +137,18 @@ public class FiscalCoverageDeliveryDto
     public decimal? BalanceAmount { get; set; }
 
     /// <summary>
-    /// Só no "Vincular saldo" (<c>FiscalCoverageLinkableDeliveries</c>): a linha da NF já teve, nesta entrega e contrato,
-    /// vínculo estornado à mão. Refazer aqui é recompor o estornado, e o teto da tela é o saldo da linha da NF, não o que
-    /// falta de NF na entrega (conferência real de 21/12/2026). Somente leitura.
+    /// Só no "Vincular saldo" (<c>FiscalCoverageLinkableDeliveries</c>): ainda há, nesta entrega e contrato, vínculo do
+    /// sistema da linha da NF estornado à mão a recompor (<see cref="RestorableQuantity"/> &gt; 0). Aí o teto da tela é o
+    /// maior entre a falta de NF da entrega e o que há a recompor, dentro do saldo da linha (conferência real de 21/12/2026).
+    /// Somente leitura.
     /// </summary>
     public bool RestoresReversedLink { get; set; }
+
+    /// <summary>kg (positivo) dos vínculos do sistema estornados à mão menos os manuais vigentes criados depois; nunca negativo.</summary>
+    public decimal RestorableQuantity { get; set; }
+
+    /// <summary>R$ (positivo) na mesma conta de <see cref="RestorableQuantity"/>.</summary>
+    public decimal RestorableAmount { get; set; }
 }
 
 /// <summary>

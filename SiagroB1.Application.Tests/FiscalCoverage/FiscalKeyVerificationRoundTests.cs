@@ -53,6 +53,7 @@ public class FiscalKeyVerificationRoundTests
     private static async Task<Scenario> ScenarioAsync(bool coverageEnabled = true, bool authorized = true)
     {
         var seed = await FiscalCoverageSeed.CreateAsync(coverageEnabled);
+        await FiscalKeyVerificationServiceTests.EnsureBranchAsync(seed);
         var note = await seed.InvoiceAsync(1_000m, seed.Contract45, configure: (invoice, _) =>
         {
             invoice.ChaveNFe = AccessKey;
