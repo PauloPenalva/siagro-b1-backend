@@ -28,7 +28,14 @@ public class FiscalKeyVerificationServiceTests
     private const string User = "maria";
     private const string UnavailableText = "O TaxPlus não está disponível agora.";
 
-    private static string Key(int n) => n.ToString("D44");
+    private const string BranchCnpj = "11735975000265";
+
+    /// <summary>
+    /// Chave de NF-e de 44 dígitos (cUF, AAMM, CNPJ do emitente, modelo, série, número, tpEmis, cNF, DV) da nota 123 série 1
+    /// da filial do cenário; <paramref name="n"/> vai no cNF, para chaves diferentes da mesma nota.
+    /// </summary>
+    internal static string Key(int n, string cnpj = BranchCnpj, string model = "55", int series = 1, int number = 123) =>
+        "35" + "2612" + cnpj + model + series.ToString("D3") + number.ToString("D9") + "1" + n.ToString("D8") + "0";
 
     private static FakeTaxPlusApiClient Api() => new("1", "11735975000265", "B1", 1, Key(0), "1", FiscalCoverageSeed.Customer);
 
@@ -123,6 +130,130 @@ public class FiscalKeyVerificationServiceTests
 
         Assert.Equal(FiscalKeyVerification.NoKey, await Service(seed, api).VerifyAsync(note.Key, CancellationToken.None));
         Assert.Empty(api.KeyQueries);
+    }
+
+    // --- Conferência real de 21/12/2026 (correção 2): a chave precisa ser DESTA nota, não só autorizada. ---
+
+    /// <summary>Filial "01" do cenário com o CNPJ formatado, como vem do cadastro.</summary>
+    private static async Task BranchAsync(FiscalCoverageSeed seed, string? taxId = "11.735.975/0002-65")
+    {
+        seed.Db.Context.Branchs.Add(new Branch { Code = "01", BranchName = "FILIAL PILAR", TaxId = taxId });
+        await seed.Db.SaveChangesAsync();
+    }
+
+    private static async Task AssertStillPendingAsync(FiscalCoverageSeed seed, Guid noteKey)
+    {
+        Assert.Null((await ReadAsync(seed, noteKey)).FiscalKeyVerifiedAt);
+        Assert.Equal(FiscalCoverageStatus.Pending, Assert.Single(await seed.LinksAsync()).Status);
+    }
+
+    [Fact]
+    public async Task Key_of_another_issuer_is_refused_without_calling_the_api()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        await BranchAsync(seed);
+        var note = await HandNoteAsync(seed, Key(1, cnpj: "33333333000191"));
+        var api = AuthorizedApi();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service(seed, api).VerifyAsync(note.Key, CancellationToken.None));
+
+        Assert.Equal("A chave informada é de outra nota: emitente CNPJ 33.333.333/0001-91, e a filial do documento é " +
+                     "CNPJ 11.735.975/0002-65.", e.Message);
+        Assert.Empty(api.KeyQueries);
+        await AssertStillPendingAsync(seed, note.Key);
+    }
+
+    [Fact]
+    public async Task Key_of_another_number_or_series_is_refused_without_calling_the_api()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var note = await HandNoteAsync(seed, Key(1, series: 2, number: 198236));
+        var api = AuthorizedApi();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service(seed, api).VerifyAsync(note.Key, CancellationToken.None));
+
+        Assert.Equal("A chave informada é de outra nota: número 198236 série 2, e o documento é a NF 123 série 1.", e.Message);
+        Assert.Empty(api.KeyQueries);
+        await AssertStillPendingAsync(seed, note.Key);
+    }
+
+    [Fact]
+    public async Task Key_of_another_model_is_refused()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var note = await HandNoteAsync(seed, Key(1, model: "57"));
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service(seed, AuthorizedApi()).VerifyAsync(note.Key, CancellationToken.None));
+
+        Assert.Equal("A chave informada não é de NF-e: modelo 57.", e.Message);
+        await AssertStillPendingAsync(seed, note.Key);
+    }
+
+    [Fact]
+    public async Task Note_of_another_value_in_TaxPlus_is_refused()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var note = await HandNoteAsync(seed, Key(1)); // 1.000 kg × R$ 2,00
+        var api = Api();
+        api.ByKey = key => api.Document(TaxPlusStatus.Authorized) with { AccessKey = key, DocumentTotal = 80_725.40m };
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service(seed, api).VerifyAsync(note.Key, CancellationToken.None));
+
+        Assert.Equal("A chave informada é de outra nota: valor R$ 80.725,40, e o documento vale R$ 2.000,00.", e.Message);
+        await AssertStillPendingAsync(seed, note.Key);
+    }
+
+    [Fact]
+    public async Task Note_of_another_issuer_in_TaxPlus_is_refused()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        await BranchAsync(seed);
+        var note = await HandNoteAsync(seed, Key(1));
+        var api = Api();
+        api.ByKey = key => api.Document(TaxPlusStatus.Authorized) with { AccessKey = key, IssuerTaxId = "33333333000191" };
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service(seed, api).VerifyAsync(note.Key, CancellationToken.None));
+
+        Assert.Equal("A chave informada é de outra nota: emitente CNPJ 33.333.333/0001-91, e a filial do documento é " +
+                     "CNPJ 11.735.975/0002-65.", e.Message);
+        await AssertStillPendingAsync(seed, note.Key);
+    }
+
+    [Theory]
+    [InlineData(2_000.00)]
+    [InlineData(2_000.01)]
+    [InlineData(1_999.99)]
+    public async Task Note_of_the_same_issuer_number_and_value_is_verified(double total)
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        await BranchAsync(seed);
+        var note = await HandNoteAsync(seed, Key(1));
+        var api = Api();
+        api.ByKey = key => api.Document(TaxPlusStatus.Authorized) with
+        {
+            AccessKey = key, DocumentTotal = (decimal)total, IssuerTaxId = BranchCnpj,
+        };
+
+        Assert.Equal(FiscalKeyVerification.Verified, await Service(seed, api).VerifyAsync(note.Key, CancellationToken.None));
+        Assert.Equal(FiscalCoverageStatus.Active, Assert.Single(await seed.LinksAsync()).Status);
+    }
+
+    [Fact]
+    public async Task Round_keeps_a_mismatching_note_pending_and_does_not_ask_TaxPlus_for_a_key_of_another_note()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        await BranchAsync(seed);
+        var otherIssuer = await HandNoteAsync(seed, Key(1, cnpj: "33333333000191"));
+        var otherValue = await HandNoteAsync(seed, Key(2), minutesOld: 1);
+        var api = Api();
+        api.ByKey = key => api.Document(TaxPlusStatus.Authorized) with { AccessKey = key, DocumentTotal = 80_725.40m };
+
+        await Service(seed, api).VerifyPendingAsync(CancellationToken.None);
+
+        Assert.Equal([Key(2)], api.KeyQueries);
+        Assert.Null((await ReadAsync(seed, otherIssuer.Key)).FiscalKeyVerifiedAt);
+        Assert.Null((await ReadAsync(seed, otherValue.Key)).FiscalKeyVerifiedAt);
+        Assert.All(await seed.LinksAsync(), l => Assert.Equal(FiscalCoverageStatus.Pending, l.Status));
     }
 
     [Fact]
@@ -225,7 +356,7 @@ public class FiscalKeyVerificationServiceTests
 
         Assert.Equal(20, api.KeyQueries.Count);
         Assert.Equal(20, api.KeyQueries.Distinct().Count());
-        Assert.Equal(Enumerable.Range(100, 10).Select(Key), api.KeyQueries.Take(10));
+        Assert.Equal(Enumerable.Range(100, 10).Select(n => Key(n)), api.KeyQueries.Take(10));
     }
 
     /// <summary>

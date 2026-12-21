@@ -112,6 +112,19 @@ public class TaxPlusApiClientTests
     }
 
     [Fact]
+    public async Task GetDocumentByKey_maps_the_note_value_and_the_issuer_tax_id()
+    {
+        // Resposta real (homologação, 27/11/2026): "valorDocumento":"250,000000", "cNPJ":"11.735.975/0002-65".
+        var (client, _) = CreateJson(Fixture("consultar-authorized.json"));
+
+        var doc = await client.GetDocumentByKeyAsync("35261111735975000265550010001982361835483678");
+
+        Assert.NotNull(doc);
+        Assert.Equal(250m, doc.DocumentTotal);
+        Assert.Equal("11735975000265", doc.IssuerTaxId);
+    }
+
+    [Fact]
     public async Task GetDocumentByKey_returns_null_for_an_empty_list()
     {
         var (client, _) = CreateJson(Fixture("consultar-empty.json"));

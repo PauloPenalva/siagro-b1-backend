@@ -81,7 +81,9 @@ public sealed class TaxPlusApiClient : ITaxPlusApiClient
             NullIfEmpty(Str(doc, "numeroNfe")),
             NullIfEmpty(Str(doc, "serie")),
             NullIfEmpty(Str(doc, "cardCode")),
-            history);
+            history,
+            ToDecimal(Str(doc, "valorDocumento")) ?? ToDecimal(Str(doc, "totalDocumento")),
+            Digits(Str(doc, "cNPJ")));
     }
 
     public async Task<TaxPlusDocument?> GetDocumentByKeyAsync(string accessKey, CancellationToken ct = default)
@@ -327,6 +329,14 @@ public sealed class TaxPlusApiClient : ITaxPlusApiClient
     }
 
     private static string? NullIfEmpty(string? value) => string.IsNullOrWhiteSpace(value) ? null : value;
+
+    /// <summary>Valor no formato do add-on ("250,000000", vírgula decimal); nulo quando vazio ou ilegível.</summary>
+    private static decimal? ToDecimal(string? value) =>
+        decimal.TryParse(value, NumberStyles.Number, CultureInfo.GetCultureInfo("pt-BR"), out var d) ? d : null;
+
+    /// <summary>Só os dígitos ("11.735.975/0002-65" → "11735975000265"); nulo quando não sobra nenhum.</summary>
+    private static string? Digits(string? value) =>
+        value is null ? null : NullIfEmpty(new string(value.Where(char.IsAsciiDigit).ToArray()));
 
     private static int ToInt(string? value) =>
         int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : 0;

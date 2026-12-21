@@ -21,7 +21,7 @@ namespace SiagroB1.Application.Tests.FiscalCoverage;
 /// </summary>
 public class FiscalKeyVerificationRoundTests
 {
-    private const string AccessKey = "00000000000000000000000000000000000000000001";
+    private static readonly string AccessKey = FiscalKeyVerificationServiceTests.Key(1);
 
     private sealed class RoundService(
         AppDbContext context, SapErpDbContext sap, IServiceScopeFactory scopes, TimeProvider clock,
