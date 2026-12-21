@@ -97,6 +97,37 @@ public static class FiscalCoverageRules
     public static decimal LineAmount(decimal? sapLineTotal, decimal quantity, decimal unitPrice) =>
         sapLineTotal ?? decimal.Round(quantity * unitPrice, 2, MidpointRounding.ToEven);
 
+    /// <summary>
+    /// R$ do vínculo à mão na proporção do SALDO da linha (conferência real de 21/12/2026, P2): saldo R$ × kg ÷ saldo kg, em 2
+    /// casas. Vinculando o saldo inteiro (kg a até 0,001 dele), o R$ é o saldo inteiro: o último vínculo leva o centavo que os
+    /// parciais deixaram. Em módulo.
+    /// </summary>
+    public static decimal ProportionalAmount(decimal lineKg, decimal lineAmount, decimal linkedKg, decimal linkedAmount, decimal newKg)
+    {
+        var availableKg = Math.Abs(lineKg) - Math.Abs(linkedKg);
+        var availableAmount = Math.Abs(lineAmount) - Math.Abs(linkedAmount);
+        if (availableKg <= QuantityTolerance || Math.Abs(Math.Abs(newKg) - availableKg) <= QuantityTolerance)
+            return availableAmount;
+        return decimal.Round(availableAmount * Math.Abs(newKg) / availableKg, 2, MidpointRounding.AwayFromZero);
+    }
+
+    /// <summary>
+    /// Diferença aceita no R$ do vínculo à mão: 1 centavo. Os dois lados partem do mesmo saldo da linha (já no valor da nota do
+    /// SAP, quando lido), então o único erro é o arredondamento para 2 casas; a tolerância do preço do SAP não se aplica aqui.
+    /// </summary>
+    public const decimal ProportionTolerance = 0.01m;
+
+    /// <summary>Recusa o R$ fora da proporção do saldo da linha, dizendo o valor esperado. Chamar depois de <see cref="EnsureWithinLine"/>.</summary>
+    public static void EnsureProportional(decimal lineKg, decimal lineAmount, decimal linkedKg, decimal linkedAmount,
+        decimal newKg, decimal newAmount)
+    {
+        var expected = ProportionalAmount(lineKg, lineAmount, linkedKg, linkedAmount, newKg);
+        if (Math.Abs(Math.Abs(newAmount) - expected) > ProportionTolerance)
+            throw new DefaultException(
+                $"O valor informado (R$ {Math.Abs(newAmount).ToString("N2", PtBr)}) não corresponde a " +
+                $"{Math.Abs(newKg).ToString("#,##0.###", PtBr)} kg desta linha. Esperado: R$ {expected.ToString("N2", PtBr)}.");
+    }
+
     /// <summary>Exige os dois saldos: kg acima de 0,001 ou qualquer centavo a mais recusa. Devolução (negativa) compara em módulo.</summary>
     public static void EnsureWithinLine(decimal lineKg, decimal lineAmount, decimal linkedKg, decimal linkedAmount,
         decimal newKg, decimal newAmount)

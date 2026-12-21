@@ -68,6 +68,8 @@ public class FiscalCoverageCreateLinkService(AppDbContext context, IConfiguratio
             .Select(l => new { l.Quantity, l.Amount })
             .ToListAsync();
         FiscalCoverageRules.EnsureWithinLine(lineKg, lineAmount, linked.Sum(l => l.Quantity), linked.Sum(l => l.Amount), quantity, amount);
+        // O R$ segue o kg na proporção do saldo da linha (conferência real de 21/12/2026: 20.000 kg com o R$ cheio de 30.000).
+        FiscalCoverageRules.EnsureProportional(lineKg, lineAmount, linked.Sum(l => l.Quantity), linked.Sum(l => l.Amount), quantity, amount);
 
         var link = new FiscalCoverageLink
         {

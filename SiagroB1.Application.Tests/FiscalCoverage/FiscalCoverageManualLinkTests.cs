@@ -734,6 +734,82 @@ public class FiscalCoverageManualLinkTests
         Assert.Equal((true, 45_000m, 90_000m), (offered.RestoresReversedLink, offered.RestorableQuantity, offered.RestorableAmount));
     }
 
+    // --- Rodada 3 (conferência real de 21/12/2026, P2): R$ na proporção do saldo da linha ---
+
+    /// <summary>Linha livre de 30.000 kg / R$ 59.499,99 (preço 1,983333) e entrega "Sem NF" de 30.000 kg no CV000045.</summary>
+    private static async Task<(Guid Note, Guid Delivery, Guid NoteInvoice)> ProportionScenarioAsync(FiscalCoverageSeed seed, decimal unitPrice = 1.983333m)
+    {
+        var note = await seed.InvoiceAsync(30_000m, seed.Contract45, configure: (_, item) => item.UnitPrice = unitPrice);
+        var link = (await seed.LinksAsync()).Single(l => l.SalesInvoiceItemKey == ItemOf(note));
+        await Reverse(seed.NewDb()).ExecuteAsync(link.Key, "Vínculo refeito à mão", User);
+        var delivery = await DeliveryAsync(seed, 30_000m);
+        return (ItemOf(note), ItemOf(delivery), note.Key);
+    }
+
+    [Fact]
+    public async Task Partial_kg_with_the_whole_line_amount_is_refused_with_the_expected_value()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var (note, delivery, _) = await ProportionScenarioAsync(seed);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Create(seed.NewDb())
+            .ExecuteAsync(note, delivery, seed.Contract45.Key, 20_000m, 59_499.99m, User));
+
+        Assert.Equal("O valor informado (R$ 59.499,99) não corresponde a 20.000 kg desta linha. Esperado: R$ 39.666,66.", e.Message);
+        Assert.DoesNotContain(await seed.LinksAsync(), l => l.Origin == FiscalCoverageOrigin.Manual);
+    }
+
+    [Theory]
+    [InlineData(39_666.66, true)]
+    [InlineData(39_666.67, true)]
+    [InlineData(39_666.65, true)]
+    [InlineData(39_666.68, false)]
+    [InlineData(39_666.64, false)]
+    public async Task Proportional_amount_is_accepted_within_one_cent(double amount, bool accepted)
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var (note, delivery, _) = await ProportionScenarioAsync(seed);
+
+        var create = () => Create(seed.NewDb()).ExecuteAsync(note, delivery, seed.Contract45.Key, 20_000m, (decimal)amount, User);
+
+        if (accepted)
+            await create();
+        else
+            Assert.StartsWith("O valor informado (R$ ", (await Assert.ThrowsAsync<DefaultException>(create)).Message);
+    }
+
+    [Fact]
+    public async Task Whole_line_balance_takes_exactly_the_remaining_amount()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var (note, delivery, _) = await ProportionScenarioAsync(seed);
+
+        await Create(seed.NewDb()).ExecuteAsync(note, delivery, seed.Contract45.Key, 30_000m, 59_499.99m, User);
+
+        var manual = Assert.Single(await seed.LinksAsync(), l => l.Origin == FiscalCoverageOrigin.Manual);
+        Assert.Equal((30_000m, 59_499.99m), (manual.Quantity, manual.Amount));
+    }
+
+    /// <summary>
+    /// 30.000 kg × 1,98333333 = R$ 59.500,00. Três vínculos de 10.000 kg: 19.833,33, depois 19.833,34 (proporção do saldo
+    /// de 20.000 kg / 39.666,67) e o último leva o resto, 19.833,33. Fecham exatamente a linha.
+    /// </summary>
+    [Fact]
+    public async Task Consecutive_partials_close_exactly_the_line_and_the_last_takes_the_remaining_cent()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var (note, delivery, noteInvoice) = await ProportionScenarioAsync(seed, 1.98333333m);
+
+        await Create(seed.NewDb()).ExecuteAsync(note, delivery, seed.Contract45.Key, 10_000m, 19_833.33m, User);
+        await Create(seed.NewDb()).ExecuteAsync(note, delivery, seed.Contract45.Key, 10_000m, 19_833.34m, User);
+        await Create(seed.NewDb()).ExecuteAsync(note, delivery, seed.Contract45.Key, 10_000m, 19_833.33m, User);
+
+        var manual = (await seed.LinksAsync()).Where(l => l.Origin == FiscalCoverageOrigin.Manual).ToList();
+        Assert.Equal((30_000m, 59_500.00m), (manual.Sum(l => l.Quantity), manual.Sum(l => l.Amount)));
+        var line = Assert.Single((await Summary(seed.NewDb()).ForInvoiceAsync(noteInvoice)).LineBalances);
+        Assert.Equal((0m, 0m), (line.LineQuantity - line.LinkedQuantity, line.LineAmount - line.LinkedAmount));
+    }
+
     [Fact]
     public async Task Every_offered_delivery_is_accepted_by_the_link()
     {
@@ -749,7 +825,7 @@ public class FiscalCoverageManualLinkTests
 
         Assert.Equal(5, offered.Count);
         foreach (var delivery in offered)
-            await Create(seed.NewDb()).ExecuteAsync(ItemOf(note), delivery.DeliveryItemKey, delivery.SalesContractKey, 1m, 1m, User);
+            await Create(seed.NewDb()).ExecuteAsync(ItemOf(note), delivery.DeliveryItemKey, delivery.SalesContractKey, 1m, 2m, User);
     }
 
     [Fact]
