@@ -642,6 +642,29 @@ public class FiscalCoverageManualLinkTests
         await Reverse(seed.NewDb()).ExecuteAsync(link.Key, new string('x', 500), User);
     }
 
+    /// <summary>
+    /// Conferência real de 21/12/2026 (correção 3): NF antecipada de 40.000 kg numa carga que expediu 38.000 (ticket 37.920),
+    /// vínculo estornado à mão. Refazer o vínculo na MESMA entrega é recompor o estornado: o teto é o saldo da linha da NF,
+    /// não o que falta de NF na entrega. A tela sabe disso pelo <c>RestoresReversedLink</c> da entrega oferecida.
+    /// </summary>
+    [Fact]
+    public async Task Delivery_of_a_link_reversed_by_hand_is_offered_as_a_restore_and_takes_the_whole_line_balance()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var note = await FreeNoteAsync(seed, NfeStatus.Authorized);
+        var other = await DeliveryAsync(seed);
+
+        var offered = await Summary(seed.NewDb()).LinkableDeliveriesAsync(ItemOf(note));
+
+        Assert.True(Assert.Single(offered, d => d.DeliveryItemKey == ItemOf(note)).RestoresReversedLink);
+        Assert.False(Assert.Single(offered, d => d.DeliveryItemKey == ItemOf(other)).RestoresReversedLink);
+
+        // O servidor limita só pelo saldo da linha da NF: os 40.000 kg inteiros voltam a ser vinculados.
+        await Create(seed.NewDb()).ExecuteAsync(ItemOf(note), ItemOf(note), seed.Contract45.Key, 40_000m, 80_000m, User);
+        var live = Assert.Single(await seed.LinksAsync(), l => l.Status != FiscalCoverageStatus.Reversed);
+        Assert.Equal((40_000m, 80_000m, FiscalCoverageOrigin.Manual), (live.Quantity, live.Amount, live.Origin));
+    }
+
     [Fact]
     public async Task Every_offered_delivery_is_accepted_by_the_link()
     {

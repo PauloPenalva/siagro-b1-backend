@@ -135,6 +135,13 @@ public class FiscalCoverageDeliveryDto
 
     public decimal? BalanceQuantity { get; set; }
     public decimal? BalanceAmount { get; set; }
+
+    /// <summary>
+    /// Só no "Vincular saldo" (<c>FiscalCoverageLinkableDeliveries</c>): a linha da NF já teve, nesta entrega e contrato,
+    /// vínculo estornado à mão. Refazer aqui é recompor o estornado, e o teto da tela é o saldo da linha da NF, não o que
+    /// falta de NF na entrega (conferência real de 21/12/2026). Somente leitura.
+    /// </summary>
+    public bool RestoresReversedLink { get; set; }
 }
 
 /// <summary>

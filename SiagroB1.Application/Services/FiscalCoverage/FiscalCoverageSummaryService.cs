@@ -168,8 +168,20 @@ public class FiscalCoverageSummaryService(
             .Select(p => (p.SalesInvoiceItemKey, p.SalesContractKey))
             .ToHashSet();
 
+        // Entrega × contrato em que esta linha da NF teve vínculo estornado à mão: refazer ali é recompor o estornado, e a
+        // tela usa o saldo da linha como teto (conferência real de 21/12/2026). A criação já limita só pela linha.
+        var restores = (await context.FiscalCoverageLinks.AsNoTracking()
+                .Where(l => l.SalesInvoiceItemKey == salesInvoiceItemKey && l.ReversedManually)
+                .Select(l => new { l.DeliveryItemKey, l.SalesContractKey })
+                .ToListAsync())
+            .Select(l => (l.DeliveryItemKey, l.SalesContractKey))
+            .ToHashSet();
+
         var summary = await SummarizeAsync(coverage, deliveryKeys, contractKey: null, coveringInvoiceKey: null, load: null);
-        return summary.Deliveries.Where(d => withVolume.Contains((d.DeliveryItemKey, d.SalesContractKey))).ToList();
+        var offered = summary.Deliveries.Where(d => withVolume.Contains((d.DeliveryItemKey, d.SalesContractKey))).ToList();
+        foreach (var delivery in offered)
+            delivery.RestoresReversedLink = restores.Contains((delivery.DeliveryItemKey, delivery.SalesContractKey));
+        return offered;
     }
 
     public async Task<FiscalCoverageSummaryDto> ForLoadAsync(Guid loadKey)
