@@ -810,6 +810,7 @@ public class SapInvoiceSyncService(
     private async Task RunFiscalCoverageAsync(SapIntegrationSettings? settings, CancellationToken ct)
     {
         await VerifyHandKeysAsync(settings, ct);
+        await AlignFiscalCoverageToSapAsync(settings, ct);
         await SweepFiscalCoverageAsync(settings, ct);
         await BackfillFiscalCoverageAsync(settings, ct);
     }
@@ -834,6 +835,31 @@ public class SapInvoiceSyncService(
         catch (Exception e) when (e is not OperationCanceledException)
         {
             logger.LogError(e, "Falha na conferência das chaves da cobertura fiscal; a rodada segue.");
+        }
+    }
+
+    /// <summary>
+    /// GAC-1226, conferência real de 21/12/2026: grava nas linhas o total da linha da nota do SAP (OINV/ORIN já adotada), e
+    /// o interceptor refaz o vínculo no valor da nota ("Fiscal = valor das NFs"). Escopo próprio; falha só vai para o log.
+    /// </summary>
+    private async Task AlignFiscalCoverageToSapAsync(SapIntegrationSettings? settings, CancellationToken ct)
+    {
+        if (settings is not { FiscalCoverageEnabled: true })
+            return;
+
+        try
+        {
+            await RunInCompanyScopeAsync(async sp =>
+            {
+                var filled = await ActivatorUtilities.GetServiceOrCreateInstance<FiscalCoverageSapAmountService>(sp)
+                    .ExecuteAsync(ct);
+                if (filled > 0)
+                    logger.LogInformation("Cobertura fiscal: valor da nota do SAP gravado em {Count} linha(s).", filled);
+            });
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            logger.LogError(e, "Falha ao ler o valor das notas do SAP para a cobertura fiscal; a rodada segue.");
         }
     }
 

@@ -226,16 +226,70 @@ public static class FiscalCoverageLinkSync
 
             foreach (var item in invoiceItems.Where(i => !reopened.Contains(i.Key!.Value)))
             {
-                var itemLinks = invoiceLinks.Where(l => l.SalesInvoiceItemKey == item.Key);
+                var itemLinks = invoiceLinks.Where(l => l.SalesInvoiceItemKey == item.Key).ToList();
                 // Vínculo estornado à mão continua fora enquanto a NF viver, mesmo depois de estornar e refazer a
                 // confirmação: quem refaz é o usuário, pelo "Vincular saldo".
                 if (itemLinks.Any(l => l.Status != FiscalCoverageStatus.Reversed || l.ReversedManually))
+                {
+                    AlignToSapAmount(context, invoice, item, itemLinks, now, userName);
                     continue;
+                }
                 creating.Add((invoice, item, state));
             }
         }
 
         return creating;
+    }
+
+    /// <summary>
+    /// "Fiscal = valor das NFs" (GAC-1226, conferência real de 21/12/2026): a nota do SAP apareceu (ou foi lida) depois do
+    /// vínculo, e o total da linha dela (<see cref="SalesInvoiceItem.SapLineTotal"/>) difere do R$ do Siagro em centavos (o
+    /// SAP grava o preço com 6 casas). Só os vínculos do sistema que cobrem a linha INTEIRA pelo valor do Siagro são
+    /// refeitos: estornados com <see cref="FiscalCoverageRules.SapAmountReason"/> e recriados com o mesmo kg, contrato,
+    /// entrega, carga e situação, o R$ da nota do SAP repartido pelo kg. Já no valor do SAP, nada (sem estorno à toa). Com
+    /// vínculo manual vigente na linha, ou com parte da linha estornada à mão, fica como está: quem decide é o usuário.
+    /// </summary>
+    private static void AlignToSapAmount(DbContext context, SalesInvoice invoice, SalesInvoiceItem item,
+        List<FiscalCoverageLink> itemLinks, DateTime now, string userName)
+    {
+        if (item.SapLineTotal is not { } sapTotal)
+            return;
+        var live = itemLinks.Where(l => l.Status != FiscalCoverageStatus.Reversed).ToList();
+        if (live.Count == 0 || live.Any(l => l.Origin != FiscalCoverageOrigin.System))
+            return;
+
+        var sign = invoice.InvoiceType == SalesInvoiceType.Return ? -1m : 1m;
+        var current = live.Sum(l => l.Amount);
+        if (current == sign * sapTotal || current != sign * item.Total)
+            return;
+
+        var weights = live.Select((l, i) => (Key: i, Weight: Math.Abs(l.Quantity))).ToList();
+        if (weights.Sum(w => w.Weight) == 0)
+            return;
+
+        var parts = FiscalCoverageRules.Split(weights.Sum(w => w.Weight), sapTotal, weights);
+        for (var i = 0; i < live.Count; i++)
+        {
+            var link = live[i];
+            var status = link.Status; // lida antes do estorno
+            Reverse(context, link, now, userName, FiscalCoverageRules.SapAmountReason);
+            context.Set<FiscalCoverageLink>().Add(new FiscalCoverageLink
+            {
+                Key = Guid.NewGuid(),
+                SalesInvoiceItemKey = link.SalesInvoiceItemKey,
+                SalesContractKey = link.SalesContractKey,
+                DeliveryItemKey = link.DeliveryItemKey,
+                ShipmentLoadKey = link.ShipmentLoadKey,
+                Quantity = link.Quantity,
+                Amount = sign * parts[i].Amount,
+                Kind = link.Kind,
+                Origin = link.Origin,
+                Status = status,
+                CreatedAt = now,
+                CreatedBy = userName,
+                ReplacesLinkKey = link.Key,
+            });
+        }
     }
 
     /// <summary>A conferência da chave foi limpa NESTA gravação (a chave informada à mão mudou), não a nota que nunca foi conferida.</summary>
@@ -429,7 +483,8 @@ public static class FiscalCoverageLinkSync
             var deliveryKey = isReturn ? item.SalesInvoiceItemOriginKey!.Value : item.Key!.Value;
             var loadKey = isReturn ? originLoads.GetValueOrDefault(deliveryKey) : invoice.ShipmentLoadKey;
 
-            foreach (var (contractKey, quantity, amount) in FiscalCoverageRules.Split(lineKg, item.Total, weights))
+            // R$ da nota do SAP quando ela já foi lida; senão o do Siagro (FiscalCoverageRules.LineAmount).
+            foreach (var (contractKey, quantity, amount) in FiscalCoverageRules.Split(lineKg, FiscalCoverageRules.LineAmount(item), weights))
             {
                 context.Set<FiscalCoverageLink>().Add(new FiscalCoverageLink
                 {

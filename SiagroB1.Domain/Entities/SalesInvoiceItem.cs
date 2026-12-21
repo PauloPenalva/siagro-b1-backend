@@ -42,6 +42,15 @@ public class SalesInvoiceItem : INfeTaxedLine, IAccountingAssignment
     [NotMapped]
     public decimal Total => decimal.Round(Quantity * UnitPrice, 2, MidpointRounding.ToEven);
 
+    /// <summary>
+    /// Total da linha da nota do SAP (<c>INV1.LineTotal</c>, ou <c>RIN1.LineTotal</c> da nota de crédito da devolução), em
+    /// duas casas (GAC-1226, conferência real de 21/12/2026). Mesma base de <see cref="Total"/> (quantidade × preço, sem
+    /// imposto nem frete), mas com o preço que o SAP gravou (6 casas). Nulo = sem nota do SAP ou ainda não lida. Gravado
+    /// uma vez pela sincronização (<c>FiscalCoverageSapAmountService</c>); a nota do SAP não muda depois de lançada.
+    /// </summary>
+    [Column(TypeName = "DECIMAL(18,2)")]
+    public decimal? SapLineTotal { get; set; }
+
     // --- Frete, seguro, desconto e outras despesas da linha (spec 2026-10-05, D1). Padrão 0 em toda filial (R1). ---
 
     /// <summary>Frete cobrado na linha (<c>det/prod/vFrete</c>).</summary>

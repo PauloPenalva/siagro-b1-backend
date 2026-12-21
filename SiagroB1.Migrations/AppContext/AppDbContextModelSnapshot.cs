@@ -8470,6 +8470,9 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<Guid?>("SalesShipmentReleaseKey")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<decimal?>("SapLineTotal")
+                        .HasColumnType("DECIMAL(18,2)");
+
                     b.Property<decimal>("TicketDeliveredQuantity")
                         .HasColumnType("DECIMAL(18,3) DEFAULT 0");
 

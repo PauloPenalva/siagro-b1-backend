@@ -76,6 +76,8 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ILedgerAccountService, Application.Services.SAP.LedgerAccountService>();
         services.AddScoped<IUsage, Application.Services.SAP.UsageService>();
         services.AddScoped<IPaymentConditionLookup, Application.Services.SAP.SapPaymentConditionLookup>();
+        // GAC-1226 cobertura fiscal: valor da nota do SAP nos vínculos (lê INV1/RIN1 pelo SapErpDbContext, só em SAPB1).
+        services.AddScoped<Application.Services.FiscalCoverage.FiscalCoverageSapAmountService>();
 
         return services;
     }

@@ -847,9 +847,9 @@ public class SapInvoiceSyncServiceTests
 
         await Service(scopes: scopes).ExecuteAsync(CancellationToken.None, force: true);
 
-        // Os escopos a mais são os da varredura e da recuperação dos vínculos (GAC-1226 B1), que falharam; a rodada
-        // terminou e carimbou a hora nova.
-        Assert.Equal(withoutSweep + 2, scopes.Calls - withoutSweep);
+        // Os escopos a mais são os do valor da nota do SAP (conferência real de 21/12/2026), da varredura e da
+        // recuperação dos vínculos (GAC-1226 B1), que falharam; a rodada terminou e carimbou a hora nova.
+        Assert.Equal(withoutSweep + 3, scopes.Calls - withoutSweep);
         Assert.Equal(FiscalCoverageStatus.Active, (await LinkAsync(linkKey)).Status);
         Assert.NotEqual(firstStamp, (await SettingsRowAsync())!.InvoiceSyncLastRunAt);
         Assert.NotNull((await SettingsRowAsync())!.InvoiceSyncLastRunAt);

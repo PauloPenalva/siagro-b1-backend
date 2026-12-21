@@ -27,7 +27,8 @@ namespace SiagroB1.Application.Services.FiscalCoverage;
 /// </summary>
 public class FiscalCoverageCreateLinkService(AppDbContext context, IConfiguration configuration, NfeNumberReservationService reservation)
 {
-    private sealed record Line(Guid Key, Guid InvoiceKey, string ItemCode, string UnitOfMeasureCode, decimal Quantity, decimal UnitPrice);
+    private sealed record Line(Guid Key, Guid InvoiceKey, string ItemCode, string UnitOfMeasureCode, decimal Quantity, decimal UnitPrice,
+        decimal? SapLineTotal);
 
     public async Task<Guid> ExecuteAsync(Guid salesInvoiceItemKey, Guid deliveryItemKey, Guid salesContractKey,
         decimal quantity, decimal amount, string userName)
@@ -59,7 +60,8 @@ public class FiscalCoverageCreateLinkService(AppDbContext context, IConfiguratio
         var factor = PurchaseFiscalReconciliationRules.KgFactor(noteLine.UnitOfMeasureCode, complement)
                      ?? throw new DefaultException(FiscalCoverageRules.MissingKgFactorMessage(noteLine.ItemCode, noteLine.UnitOfMeasureCode));
         var lineKg = decimal.Round(noteLine.Quantity * factor, 3, MidpointRounding.ToEven);
-        var lineAmount = decimal.Round(noteLine.Quantity * noteLine.UnitPrice, 2, MidpointRounding.ToEven);
+        // R$ da nota do SAP quando ela já foi lida (conferência real de 21/12/2026), senão o do Siagro.
+        var lineAmount = FiscalCoverageRules.LineAmount(noteLine.SapLineTotal, noteLine.Quantity, noteLine.UnitPrice);
 
         var linked = await context.FiscalCoverageLinks.AsNoTracking()
             .Where(l => l.SalesInvoiceItemKey == salesInvoiceItemKey && l.Status != FiscalCoverageStatus.Reversed)
@@ -117,7 +119,8 @@ public class FiscalCoverageCreateLinkService(AppDbContext context, IConfiguratio
     private Task<Line?> LineAsync(Guid itemKey) =>
         context.SalesInvoicesItems.AsNoTracking()
             .Where(i => i.Key == itemKey && i.SalesInvoiceKey != null)
-            .Select(i => new Line(i.Key!.Value, i.SalesInvoiceKey!.Value, i.ItemCode, i.UnitOfMeasureCode, i.Quantity, i.UnitPrice))
+            .Select(i => new Line(i.Key!.Value, i.SalesInvoiceKey!.Value, i.ItemCode, i.UnitOfMeasureCode, i.Quantity, i.UnitPrice,
+                i.SapLineTotal))
             .FirstOrDefaultAsync();
 
     private async Task<SalesInvoice> InvoiceAsync(Guid key) =>

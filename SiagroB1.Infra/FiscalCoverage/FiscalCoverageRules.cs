@@ -17,6 +17,7 @@ public static class FiscalCoverageRules
     public const string WithoutTaxDocumentReason = "Documento sem NF";
     public const string KeyChangedReason = "Chave da NF alterada";
     public const string DeliveryCancelledReason = "Entrega cancelada";
+    public const string SapAmountReason = "Valor ajustado ao da nota do SAP";
 
     private static readonly CultureInfo PtBr = CultureInfo.GetCultureInfo("pt-BR");
 
@@ -85,6 +86,16 @@ public static class FiscalCoverageRules
 
         return weights.Select((w, i) => (w.Key, qty[i], amt[i])).ToList();
     }
+
+    /// <summary>
+    /// R$ da linha da NF para a cobertura (GAC-1226, conferência real de 21/12/2026: "Fiscal = valor das NFs"): o total da
+    /// linha da nota do SAP quando ela existe (<see cref="SalesInvoiceItem.SapLineTotal"/>), senão o do Siagro. Positivo.
+    /// </summary>
+    public static decimal LineAmount(SalesInvoiceItem item) => LineAmount(item.SapLineTotal, item.Quantity, item.UnitPrice);
+
+    /// <inheritdoc cref="LineAmount(SalesInvoiceItem)"/>
+    public static decimal LineAmount(decimal? sapLineTotal, decimal quantity, decimal unitPrice) =>
+        sapLineTotal ?? decimal.Round(quantity * unitPrice, 2, MidpointRounding.ToEven);
 
     /// <summary>Exige os dois saldos: kg acima de 0,001 ou qualquer centavo a mais recusa. Devolução (negativa) compara em módulo.</summary>
     public static void EnsureWithinLine(decimal lineKg, decimal lineAmount, decimal linkedKg, decimal linkedAmount,

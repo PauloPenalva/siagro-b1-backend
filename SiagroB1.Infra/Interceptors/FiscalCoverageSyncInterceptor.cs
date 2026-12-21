@@ -75,6 +75,10 @@ public class FiscalCoverageSyncInterceptor(bool isStandalone) : SaveChangesInter
                     break;
                 case SalesInvoiceItem { Key: { } key } item when entry.State != EntityState.Deleted:
                     trackedItems[key] = item.SalesInvoiceKey;
+                    // Total da linha da nota do SAP lido agora: o vínculo passa a valer o da nota (FiscalCoverageSapAmountService).
+                    if (entry.State == EntityState.Modified && item.SalesInvoiceKey is { } owner
+                        && AnyChanged(entry, [nameof(SalesInvoiceItem.SapLineTotal)]))
+                        invoiceKeys.Add(owner);
                     break;
                 case SalesContractAllocation allocation:
                     // Quem moveu a entrega de contrato: a realocação carimba a linha nova, não o documento.

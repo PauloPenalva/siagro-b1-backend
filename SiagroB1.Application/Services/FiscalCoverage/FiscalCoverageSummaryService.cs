@@ -250,7 +250,7 @@ public class FiscalCoverageSummaryService(
             .OrderBy(i => i.ItemCode)
             .Select(i => new
             {
-                Key = i.Key!.Value, i.ItemCode, i.ItemName, i.UnitOfMeasureCode, i.Quantity, i.UnitPrice,
+                Key = i.Key!.Value, i.ItemCode, i.ItemName, i.UnitOfMeasureCode, i.Quantity, i.UnitPrice, i.SapLineTotal,
                 Return = i.SalesInvoice!.InvoiceType == SalesInvoiceType.Return,
             })
             .ToListAsync();
@@ -277,7 +277,8 @@ public class FiscalCoverageSummaryService(
                 ItemCode = l.ItemCode,
                 ItemName = l.ItemName ?? string.Empty,
                 LineQuantity = factor is { } f ? sign * Kg(l.Quantity * f) : 0m,
-                LineAmount = sign * Money(l.Quantity * l.UnitPrice),
+                // R$ da nota do SAP quando ela já foi lida (conferência real de 21/12/2026), senão o do Siagro.
+                LineAmount = sign * FiscalCoverageRules.LineAmount(l.SapLineTotal, l.Quantity, l.UnitPrice),
                 LinkedQuantity = quantity,
                 LinkedAmount = amount,
             };
