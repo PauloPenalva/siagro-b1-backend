@@ -1351,7 +1351,7 @@ public class SapInvoiceSyncService(
 
             // A conferência do total que a duplicidade pulou na adoção.
             if (match!.Invoice is { TotalUnknown: false } kept && kept.DocEntry == adopted
-                && Math.Abs(kept.DocTotal - invoice.GrandTotal) > SapSalesInvoiceDraftService.TotalTolerance)
+                && Math.Abs(kept.DocTotal - invoice.GrandTotal) > SapAmountTolerance.Of(invoice.Items.Select(i => i.Quantity)))
                 SapInvoicePendencies.TrySet(invoice,
                     SapSalesInvoiceIssueService.TotalMismatchMessage(kept.DocTotal, invoice.GrandTotal), logger, ReasonMaxLength);
 

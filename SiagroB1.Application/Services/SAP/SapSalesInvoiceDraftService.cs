@@ -10,6 +10,7 @@ using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra;
 using SiagroB1.Infra.Context;
+using SiagroB1.Infra.Sap;
 
 namespace SiagroB1.Application.Services.SAP;
 
@@ -51,9 +52,6 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
     NfeNumberReservationService? emissionLock = null, TimeProvider? clock = null,
     SapInvoiceDraftKeyLookup? draftKeyLookup = null, SapErpDbContext? sapErp = null) : ISalesInvoiceErpDraft
 {
-    /// <summary>Diferença aceita entre o total do SAP e o do documento (arredondamento de linha).</summary>
-    public const decimal TotalTolerance = 0.01m;
-
     public const string TimeoutMessage =
         "O SAP não respondeu a tempo e nenhum esboço foi criado. Tente faturar de novo.";
 
@@ -193,7 +191,8 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         // Daqui em diante existe um esboço no SAP: se a transação falhar, ele precisa ser apagado.
         _created[invoice.Key] = (requestKey, result.DocEntry, kind);
 
-        if (Math.Abs(result.DocTotal - invoice.GrandTotal) > TotalTolerance)
+        // Tolerância do preço em 6 casas no SAP, pela soma das quantidades (SapAmountTolerance).
+        if (Math.Abs(result.DocTotal - invoice.GrandTotal) > SapAmountTolerance.Of(invoice.Items.Select(i => i.Quantity)))
         {
             _created.Remove(invoice.Key);
             var outcome = returnDocumentDate is not null ? "NF-e não transmitida."

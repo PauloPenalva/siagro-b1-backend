@@ -8,6 +8,7 @@ using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra.Context;
 using SiagroB1.Infra.FiscalCoverage;
+using SiagroB1.Infra.Sap;
 
 namespace SiagroB1.Application.Services.FiscalCoverage;
 
@@ -198,7 +199,7 @@ public class FiscalCoverageSapAmountService(AppDbContext context, SapErpDbContex
         var result = new List<(Guid Key, decimal Total)>();
         foreach (var line in lines)
         {
-            var tolerance = FiscalCoverageRules.SapAmountTolerance(line.Quantity);
+            var tolerance = SapAmountTolerance.Of(line.Quantity);
             var match = sapLines
                 .Where(s => !used.Contains(s.LineNum)
                             && string.Equals(s.ItemCode?.Trim(), line.ItemCode.Trim(), StringComparison.OrdinalIgnoreCase)

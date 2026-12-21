@@ -10,6 +10,7 @@ using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra.FiscalCoverage;
 using SiagroB1.Infra.Context;
+using SiagroB1.Infra.Sap;
 
 namespace SiagroB1.Application.Services.FiscalCoverage;
 
@@ -25,7 +26,7 @@ public enum FiscalKeyVerification { Verified, NotFound, NotAuthorized, NoKey }
 /// Conferência real de 21/12/2026: autorizada não basta, a chave precisa ser DESTA nota. Primeiro contra a própria chave
 /// (sem chamar o TaxPlus): CNPJ do emitente = o da filial do documento, modelo 55, número e série = os do documento quando
 /// ele os tem. Depois contra a resposta do TaxPlus: CNPJ do emitente (<c>cNPJ</c>) e valor da nota (<c>valorDocumento</c>)
-/// a no máximo <see cref="SapSalesInvoiceDraftService.TotalTolerance"/> do total do documento (a mesma tolerância da nota do
+/// a no máximo <see cref="SapAmountTolerance"/> do total do documento (a mesma tolerância da nota do
 /// SAP). O destinatário não é conferido: a resposta não traz CNPJ/CPF do cliente. Divergência é recusa em pt-BR que diz o
 /// que divergiu, sem gravar nada; o vínculo continua pendente.
 /// </para>
@@ -206,12 +207,12 @@ public class FiscalKeyVerificationService(
         if (document.DocumentTotal is { } noteTotal)
         {
             // Total geral do documento (o vNF): soma das linhas, como SalesInvoice.GrandTotal. Tolerância do preço em 6 casas
-            // do SAP, a mesma do casamento da linha (FiscalCoverageRules.SapAmountTolerance), pela soma das quantidades.
+            // do SAP, a mesma do casamento da linha (SapAmountTolerance), pela soma das quantidades.
             var lines = await context.SalesInvoicesItems.AsNoTracking()
                 .Where(i => i.SalesInvoiceKey == invoice.Key)
                 .ToListAsync(ct);
             var total = lines.Sum(i => i.GrandTotal);
-            if (Math.Abs(noteTotal - total) > FiscalCoverageRules.SapAmountTolerance(lines.Sum(i => i.Quantity)))
+            if (Math.Abs(noteTotal - total) > SapAmountTolerance.Of(lines.Select(i => i.Quantity)))
                 parts.Add($"valor R$ {noteTotal.ToString("N2", PtBr)}, e o documento vale R$ {total.ToString("N2", PtBr)}");
         }
 

@@ -1499,6 +1499,26 @@ public class SapInvoiceSyncIssuedDocumentsTests
             saved.SapCancelPendingReason);
     }
 
+    /// <summary>Rodada 3 (P1): a conferência do total pulada na duplicidade usa a tolerância da quantidade (80.000 kg = R$ 0,09).</summary>
+    [Fact]
+    public async Task Periodic_round_accepts_the_sap_price_rounding_of_a_large_note_after_the_duplicate()
+    {
+        var invoice = await SeedIssuedWithItemAsync();
+        var item = await _context.SalesInvoicesItems.SingleAsync(i => i.SalesInvoiceKey == invoice.Key);
+        item.Quantity = 80_000m;
+        item.UnitPrice = 1.98333333m;
+        await _context.SaveChangesAsync();
+        _context.ChangeTracker.Clear();
+        await AddInvoiceByDraftKeyAsync(total: 158_666.64m);
+        await AddSecondInvoiceOfTheDraftAsync();
+        await SetPendencyAsync(invoice.Key, DuplicateReason);
+        await CancelSecondInvoiceOfTheDraftAsync();
+
+        await ServiceWithDraftKey().ExecuteAsync(CancellationToken.None);
+
+        Assert.False((await ReloadAsync(invoice.Key)).SapCancelPending);
+    }
+
     [Fact]
     public async Task Refresh_clears_the_resolved_duplicate_when_the_totals_match()
     {

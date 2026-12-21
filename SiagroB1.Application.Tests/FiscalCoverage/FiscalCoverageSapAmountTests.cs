@@ -339,4 +339,19 @@ public class FiscalCoverageSapAmountTests
             l => l.SalesInvoiceItemKey == newest.Items.Single().Key && l.Status != FiscalCoverageStatus.Reversed);
         Assert.Equal(79_333.32m, live.Amount);
     }
+
+    /// <summary>Rodada 3 (P1): faturado com a tolerância nova, o documento de 80.000 kg tem o vínculo realinhado ao SAP.</summary>
+    [Fact]
+    public async Task Large_note_billed_within_the_new_tolerance_gets_its_link_realigned_to_the_sap_value()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        await seed.InvoiceAsync(80_000m, seed.Contract45, NfeStatus.Authorized, IssuedInSap(310060));
+        Assert.Equal(158_666.67m, Assert.Single(await seed.LinksAsync()).Amount);
+        SapInvoice(310060, (FiscalCoverageSeed.Product, 80_000m, 158_666.64m));
+
+        Assert.Equal(1, await AlignAsync(seed));
+
+        var live = Assert.Single(await seed.LinksAsync(), l => l.Status != FiscalCoverageStatus.Reversed);
+        Assert.Equal(158_666.64m, live.Amount);
+    }
 }

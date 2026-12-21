@@ -33,18 +33,19 @@ public class SapSalesInvoiceDraftServiceTests : IDisposable
         Assert.Equal(references.Count, references.Distinct().Count());
     }
 
+    /// <summary>40.000 kg: a tolerância do arredondamento do preço é 0,01 + 0,000001 × 40.000 = R$ 0,05; 6 centavos recusa.</summary>
     [Fact]
-    public async Task Total_differing_by_more_than_one_cent_deletes_the_draft_and_refuses()
+    public async Task Total_differing_beyond_the_rounding_tolerance_deletes_the_draft_and_refuses()
     {
         await _s.SeedAsync();
-        _s.Sap.NextDraft = SapDraftBillingScenario.SapDraft(SapDraftBillingScenario.Total + 0.02m);
+        _s.Sap.NextDraft = SapDraftBillingScenario.SapDraft(SapDraftBillingScenario.Total + 0.06m);
         var invoice = _s.Invoice();
 
         var e = await Assert.ThrowsAnyAsync<Exception>(() => _s.Billing().ExecuteAsync(invoice, "tester"));
 
         var expected = string.Format(
             "O total calculado pelo SAP ({0:C2}) difere do total do documento ({1:C2}). Faturamento não realizado.",
-            SapDraftBillingScenario.Total + 0.02m, SapDraftBillingScenario.Total);
+            SapDraftBillingScenario.Total + 0.06m, SapDraftBillingScenario.Total);
         Assert.Equal(expected, e.Message);
         Assert.Equal([SapDraftBillingScenario.DraftEntry], _s.Sap.DeletedDrafts);
         Assert.Equal(["Begin", "Rollback"], _s.Recorder!.Log);
@@ -252,5 +253,50 @@ public class SapSalesInvoiceDraftServiceTests : IDisposable
         Assert.Null(await log.FindDraftReferenceAsync(documentKey, 1));
         Assert.Equal(requestKey, (await log.LastAsync(documentKey, SapRequestOperation.CreateDraft))!.Key);
         Assert.Null(await log.LastAsync(documentKey, SapRequestOperation.DeleteDraft));
+    }
+
+    // --- Rodada 3 (conferência real de 21/12/2026, P1) ---
+
+    /// <summary>
+    /// Caso real: 80.000 kg × 1,98333333 = 158.666,67 no Siagro; o SAP grava o preço com 6 casas e calcula 158.666,64. A
+    /// tolerância cresce com a quantidade (0,01 + 0,000001 × 80.000 = 0,09): o faturamento passa.
+    /// </summary>
+    [Fact]
+    public async Task Large_note_rounded_by_sap_to_six_price_decimals_is_accepted()
+    {
+        await _s.SeedAsync();
+        _s.Sap.NextDraft = SapDraftBillingScenario.SapDraft(158_666.64m);
+        var invoice = _s.Invoice();
+        var item = invoice.Items.Single();
+        item.Quantity = 80_000m;
+        item.UnitPrice = 1.98333333m;
+        Assert.Equal(158_666.67m, invoice.GrandTotal);
+
+        await _s.Billing().ExecuteAsync(invoice, "tester");
+
+        Assert.Equal(SapDraftBillingScenario.DraftEntry, invoice.SapDraftEntry);
+        Assert.Empty(_s.Sap.DeletedDrafts);
+    }
+
+    /// <summary>A trava continua pegando diferença de verdade: R$ 1,00 numa nota de 40.000 kg (teto R$ 0,05) recusa; 0,05 passa.</summary>
+    [Theory]
+    [InlineData(-0.05, true)]
+    [InlineData(1.00, false)]
+    public async Task Forty_tonnes_tolerate_five_cents_and_refuse_one_real(double difference, bool accepted)
+    {
+        await _s.SeedAsync();
+        _s.Sap.NextDraft = SapDraftBillingScenario.SapDraft(SapDraftBillingScenario.Total + (decimal)difference);
+        var invoice = _s.Invoice();
+
+        if (accepted)
+        {
+            await _s.Billing().ExecuteAsync(invoice, "tester");
+            Assert.Equal(SapDraftBillingScenario.DraftEntry, invoice.SapDraftEntry);
+        }
+        else
+        {
+            var e = await Assert.ThrowsAnyAsync<Exception>(() => _s.Billing().ExecuteAsync(invoice, "tester"));
+            Assert.StartsWith(TotalMismatchStart, e.Message);
+        }
     }
 }

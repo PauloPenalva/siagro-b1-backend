@@ -12,6 +12,7 @@ using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra;
 using SiagroB1.Infra.Context;
 using SiagroB1.Infra.FiscalStock;
+using SiagroB1.Infra.Sap;
 
 namespace SiagroB1.Application.Services.SAP;
 
@@ -509,7 +510,7 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
             logger.LogWarning("Nota {DocEntry} do SAP adotada no documento {Key} sem total no SAP: total não conferido.",
                 found.DocEntry, invoice.Key);
         }
-        else if (Math.Abs(found.DocTotal - invoice.GrandTotal) > SapSalesInvoiceDraftService.TotalTolerance)
+        else if (Math.Abs(found.DocTotal - invoice.GrandTotal) > SapAmountTolerance.Of(invoice.Items.Select(i => i.Quantity)))
         {
             var reason = TotalMismatchMessage(found.DocTotal, invoice.GrandTotal);
             logger.LogWarning("Nota {DocEntry} do SAP adotada no documento {Key} com total divergente: {Reason}",

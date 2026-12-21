@@ -1,12 +1,14 @@
 using SiagroB1.Domain.Dtos.Sap;
 using SiagroB1.Domain.Entities;
+using SiagroB1.Infra.Sap;
 
 namespace SiagroB1.Application.Services.SAP;
 
 /// <summary>
 /// Conferência do total do esboço da nota de entrada contra o documento (GAC-1226 fatia 3, spec §6.2 passo 3). Utilização
 /// sem cobrança (<c>OUSG.FreeChrgBP = 'Y'</c>, ex.: remessa 56) entra na linha do SAP com <c>LineTotal</c> cheio, mas fica
-/// fora do <c>DocTotal</c> (sondagem §4.1). Por isso são duas comparações, ambas com a tolerância da venda:
+/// fora do <c>DocTotal</c> (sondagem §4.1). Por isso são duas comparações, ambas com a tolerância do preço em 6 casas do
+/// SAP pela soma das quantidades (<see cref="SapAmountTolerance"/>):
 /// <c>DocTotal</c> × soma das linhas COM cobrança, e soma dos <c>LineTotal</c> × soma de TODAS as linhas.
 /// </summary>
 public static class SapPurchaseInvoiceTotalCheck
@@ -32,7 +34,7 @@ public static class SapPurchaseInvoiceTotalCheck
         IReadOnlySet<int> freeOfChargeUsages, string mismatchMessage, decimal withholding)
     {
         var docTotal = draft.DocTotal + withholding;
-        var tolerance = SapSalesInvoiceDraftService.TotalTolerance;
+        var tolerance = SapAmountTolerance.Of(orderedLines.Select(l => l.Quantity));
 
         var expected = orderedLines
             .Where(l => l.UsageCode is not { } usage || !freeOfChargeUsages.Contains(usage))
