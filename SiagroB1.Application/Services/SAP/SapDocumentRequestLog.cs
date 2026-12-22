@@ -58,14 +58,14 @@ public class SapDocumentRequestLog(IServiceScopeFactory scopes, ICompanyContext 
             : null;
 
     /// <summary>
-    /// Tipo do pedido de um documento de saída: a devolução marcada para nota vira nota de crédito no SAP
+    /// Tipo do pedido de um documento de saída: a devolução marcada para nota (física ou fiscal) vira nota de crédito no SAP
     /// (<see cref="SapRequestDocumentType.SalesReturn"/>); o resto, nota de saída.
     /// </summary>
     public static SapRequestDocumentType DocumentTypeOf(SalesInvoice invoice) =>
         DocumentTypeOf(invoice.InvoiceType, invoice.IsNfeReturn);
 
     private static SapRequestDocumentType DocumentTypeOf(SalesInvoiceType invoiceType, bool isNfeReturn) =>
-        invoiceType == SalesInvoiceType.Return && isNfeReturn
+        invoiceType.IsReturnDocument() && isNfeReturn
             ? SapRequestDocumentType.SalesReturn
             : SapRequestDocumentType.SalesInvoice;
 

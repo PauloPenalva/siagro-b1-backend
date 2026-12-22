@@ -227,6 +227,29 @@ public class SalesInvoicesFiscalComplementApplierTests
         Assert.Equal(5, invoice.PaymentConditionCode);
     }
 
+    /// <summary>
+    /// GAC-1226 parte A: o portão agora aceita o documento só fiscal, mas o complemento fiscal do contrato não se aplica a
+    /// ele — a natureza é a que o operador escolheu e o texto das informações complementares é o do próprio documento.
+    /// </summary>
+    [Theory]
+    [InlineData(SalesInvoiceType.Complement, false)]
+    [InlineData(SalesInvoiceType.FiscalReturn, true)]
+    public async Task Fiscal_only_documents_keep_the_operators_usage_and_text(SalesInvoiceType type, bool nfeReturn)
+    {
+        var contract = await SeedAsync(complement: Complete(usage: 3, condition: 11, info: "TEXTO DO CONTRATO"));
+        var (invoice, item) = Invoice(contract.Key, type, nfeReturn);
+        invoice.TaxPayerComments = "TEXTO DO OPERADOR";
+
+        await Applier("STANDALONE").ApplyToDocumentAsync(invoice);
+        await Applier("STANDALONE").ApplyToLineAsync(invoice, item);
+        await Applier("STANDALONE").ApplyToHeaderAsync(invoice);
+
+        Assert.Equal(2, item.UsageCode);
+        Assert.Equal(5, invoice.PaymentConditionCode);
+        Assert.Equal("TEXTO DO OPERADOR", invoice.TaxPayerComments);
+        Assert.Null(item.CustomerOrderNumber);
+    }
+
     [Fact]
     public async Task Line_without_contract_changes_nothing()
     {

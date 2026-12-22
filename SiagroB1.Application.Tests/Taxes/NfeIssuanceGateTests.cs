@@ -74,6 +74,32 @@ public class NfeIssuanceGateTests
         Assert.False(await Gate(await DbWithBranch(true, null, "02"), "SAPB1")
             .IsActiveForDocumentAsync("01", Guid.NewGuid(), SalesInvoiceType.Return, TaxDocumentKind.Nfe, true));
 
+    /// <summary>GAC-1226 parte A: documento só fiscal entra com ou sem carga; o resto da condição segue valendo.</summary>
+    [Theory]
+    [InlineData(SalesInvoiceType.Complement, TaxDocumentKind.Nfe, false, true, true)]
+    [InlineData(SalesInvoiceType.Complement, TaxDocumentKind.Nfe, false, false, true)]
+    [InlineData(SalesInvoiceType.FiscalReturn, TaxDocumentKind.Nfe, true, true, true)]
+    [InlineData(SalesInvoiceType.FiscalReturn, TaxDocumentKind.Nfe, true, false, true)]
+    [InlineData(SalesInvoiceType.FiscalReturn, TaxDocumentKind.Nfe, false, true, false)]
+    [InlineData(SalesInvoiceType.FiscalReturn, TaxDocumentKind.Nfe, false, false, false)]
+    [InlineData(SalesInvoiceType.Complement, TaxDocumentKind.Other, false, false, false)]
+    [InlineData(SalesInvoiceType.Complement, TaxDocumentKind.Nfe, true, false, false)]
+    [InlineData(SalesInvoiceType.Normal, TaxDocumentKind.Nfe, false, false, false)]
+    public async Task Sapb1_fiscal_only_documents_do_not_need_a_load(
+        SalesInvoiceType type, TaxDocumentKind kind, bool isNfeReturn, bool withLoad, bool expected) =>
+        Assert.Equal(expected, await Gate(await DbWithBranch(true, 44, "02"), "SAPB1")
+            .IsActiveForDocumentAsync("01", withLoad ? Guid.NewGuid() : null, type, kind, isNfeReturn));
+
+    [Fact]
+    public async Task Sapb1_fiscal_only_document_on_an_inactive_branch_is_out_of_scope() =>
+        Assert.False(await Gate(await DbWithBranch(true, null, "02"), "SAPB1")
+            .IsActiveForDocumentAsync("01", null, SalesInvoiceType.Complement, TaxDocumentKind.Nfe, false));
+
+    [Fact]
+    public async Task Standalone_fiscal_only_scope_equals_the_branch_rule() =>
+        Assert.True(await Gate(await DbWithBranch(true), "STANDALONE")
+            .IsActiveForDocumentAsync("01", null, SalesInvoiceType.Complement, TaxDocumentKind.Nfe, false));
+
     [Fact]
     public async Task Standalone_document_scope_equals_the_branch_rule() =>
         Assert.True(await Gate(await DbWithBranch(true), "STANDALONE")

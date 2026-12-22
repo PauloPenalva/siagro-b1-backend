@@ -52,7 +52,7 @@ public static class FiscalCoverageRules
         if (invoice.InvoiceStatus is null or InvoiceStatus.Pending)
             return (CoverageDocumentState.Dead, ConfirmationReversedReason);
 
-        var returnByThirdParty = invoice.InvoiceType == SalesInvoiceType.Return
+        var returnByThirdParty = invoice.InvoiceType.IsReturnDocument()
             && invoice.TaxDocumentIssuedByThirdParty
             && !string.IsNullOrWhiteSpace(invoice.TaxDocumentNumber);
 

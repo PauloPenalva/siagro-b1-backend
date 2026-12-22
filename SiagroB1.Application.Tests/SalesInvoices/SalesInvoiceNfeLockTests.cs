@@ -561,4 +561,19 @@ public class SalesInvoiceNfeLockTests
 
         Assert.Equal(SalesInvoiceNfeLock.ConfirmedMessage, e.Message);
     }
+
+    /// <summary>GAC-1226 parte A: o documento só fiscal confirmado congela como o Normal; a devolução fiscal pede a marca.</summary>
+    [Theory]
+    [InlineData(SalesInvoiceType.Normal, false, true)]
+    [InlineData(SalesInvoiceType.Complement, false, true)]
+    [InlineData(SalesInvoiceType.FiscalReturn, true, true)]
+    [InlineData(SalesInvoiceType.FiscalReturn, false, false)]
+    [InlineData(SalesInvoiceType.Return, true, true)]
+    [InlineData(SalesInvoiceType.Return, false, false)]
+    public void Confirmed_document_is_frozen_by_type(SalesInvoiceType type, bool nfeReturn, bool expected)
+    {
+        Assert.Equal(expected, SalesInvoiceNfeLock.IsConfirmedFrozen(InvoiceStatus.Confirmed, type, true, nfeReturn));
+        Assert.False(SalesInvoiceNfeLock.IsConfirmedFrozen(InvoiceStatus.Confirmed, type, false, nfeReturn));
+        Assert.False(SalesInvoiceNfeLock.IsConfirmedFrozen(InvoiceStatus.Pending, type, true, nfeReturn));
+    }
 }
