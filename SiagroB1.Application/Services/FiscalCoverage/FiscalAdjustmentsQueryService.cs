@@ -168,6 +168,7 @@ public class FiscalAdjustmentsQueryService(AppDbContext context, IConfiguration 
             var dead = FiscalCoverageRules.ReversesLinks(FiscalCoverageRules.StateOf(document, startDate));
 
             decimal quantity = 0m, amount = 0m, remainingQuantity = 0m, remainingAmount = 0m;
+            var valueOnly = false;
             foreach (var l in linesByDocument[d.Key])
             {
                 var line = new SalesInvoiceItem
@@ -176,6 +177,7 @@ public class FiscalAdjustmentsQueryService(AppDbContext context, IConfiguration 
                     SapLineTotal = l.SapLineTotal, ValueOnly = l.ValueOnly,
                 };
                 var factor = l.ValueOnly ? null : factors.GetValueOrDefault((l.ItemCode, l.UnitOfMeasureCode));
+                valueOnly |= l.ValueOnly;
                 amount += Math.Abs(FiscalCoverageRules.LineAmount(line));
                 if (factor is { } f)
                     quantity += FiscalCoverageSummaryService.Kg(Math.Abs(l.Quantity) * f);
@@ -205,6 +207,7 @@ public class FiscalAdjustmentsQueryService(AppDbContext context, IConfiguration 
                 Amount = FiscalCoverageSummaryService.Money(amount),
                 RemainingQuantity = remainingQuantity,
                 RemainingAmount = remainingAmount,
+                ValueOnly = valueOnly,
             });
         }
 

@@ -143,7 +143,7 @@ public class FiscalCoverageEdmTests
         Assert.Equal("FiscalAdjustmentRowDto", row.Name);
         Assert.Equal(
             ["Amount", "CardCode", "CardName", "InvoiceDate", "InvoiceNumber", "InvoiceStatus", "Key", "LoadCode", "NfeStatus",
-             "OriginInvoiceNumber", "OriginTaxDocumentNumber", "Quantity", "RemainingAmount", "RemainingQuantity", "TaxDocumentNumber", "Type"],
+             "OriginInvoiceNumber", "OriginTaxDocumentNumber", "Quantity", "RemainingAmount", "RemainingQuantity", "TaxDocumentNumber", "Type", "ValueOnly"],
             row.StructuralProperties().Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal));
 
         var search = Model.SchemaElements.OfType<IEdmAction>().Single(a => a.Name == "FiscalAdjustmentsSearchDeliveries");

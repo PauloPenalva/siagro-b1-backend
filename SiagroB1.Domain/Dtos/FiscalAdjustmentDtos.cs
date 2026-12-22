@@ -43,4 +43,7 @@ public class FiscalAdjustmentRowDto
     public decimal Amount { get; set; }
     public decimal RemainingQuantity { get; set; }
     public decimal RemainingAmount { get; set; }
+
+    /// <summary>Documento só de valor (linha sem kg): o rateio não tem kg.</summary>
+    public bool ValueOnly { get; set; }
 }

@@ -114,6 +114,22 @@ public class FiscalAdjustmentsQueryServiceTests
     }
 
     [Fact]
+    public async Task List_flags_value_only_documents()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var delivery = await DeliveryAsync(seed);
+        var withKg = await AdjustmentAsync(seed, SalesInvoiceType.Complement, delivery, 1_000m, 500m);
+        var valueOnly = await AdjustmentAsync(seed, SalesInvoiceType.Complement, delivery, 1_000m, 0m, valueOnly: true);
+        var fiscalReturn = await AdjustmentAsync(seed, SalesInvoiceType.FiscalReturn, delivery, 400m, 200m);
+
+        var rows = (await Query(seed).ListAsync(NoFilter)).ToDictionary(r => r.Key);
+
+        Assert.False(rows[withKg.Key].ValueOnly);
+        Assert.True(rows[valueOnly.Key].ValueOnly);
+        Assert.False(rows[fiscalReturn.Key].ValueOnly);
+    }
+
+    [Fact]
     public async Task List_leaves_out_normal_and_return_documents()
     {
         var seed = await FiscalCoverageSeed.CreateAsync();
