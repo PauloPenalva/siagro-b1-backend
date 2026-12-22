@@ -162,7 +162,8 @@ public static class NfeLoadRefusalTestSeed
     public static SalesInvoicesConfirmService ConfirmService(
         IUnitOfWork db, ShipmentLoadRefusalCompleteService? complete = null, string erp = "STANDALONE",
         IAccountingPostingService? accounting = null, ISalesInvoiceErpDraft? erpDraft = null,
-        FinancialDocumentsSalesFirmSyncService? salesFirmSync = null) =>
+        FinancialDocumentsSalesFirmSyncService? salesFirmSync = null,
+        FinancialDocumentsSalesNoContractService? salesNoContract = null) =>
         new(db,
             new SalesShipmentReleasesRecalculateShippedService(db.Context),
             new SalesContractsAllocationCreateService(db, new SalesContractsFixedVolumeService(db.Context)),
@@ -175,6 +176,7 @@ public static class NfeLoadRefusalTestSeed
             TaxTestServices.Gate(db, erp),
             complete,
             salesFirmSync: salesFirmSync,
+            salesNoContract: salesNoContract,
             accounting: accounting,
             issuanceGate: erpDraft is null ? null : TaxTestServices.IssuanceGate(db, erp),
             erpDraft: erpDraft);

@@ -154,8 +154,14 @@ public class FinancialDocumentsSalesFirmSyncService(
         // de ICMS (spec 2026-10-18 S8) nunca gera título, nem com contrato e natureza que gera financeiro na linha.
         if (invoice.InvoiceType == SalesInvoiceType.IcmsComplement ||
             invoice.InvoiceStatus is not (InvoiceStatus.Confirmed or InvoiceStatus.Returned) ||
-            invoice.CustodyRole != StorageCustodyRole.None || invoice.ShipmentReleaseKey != null ||
-            line.SalesContractKey is null)
+            invoice.CustodyRole != StorageCustodyRole.None || invoice.ShipmentReleaseKey != null)
+            return new Desired([], DocumentUndoneReason);
+
+        // GAC-1226 parte A (spec 2026-12-21 §7): a devolução fiscal não tem contrato nem ledger próprios.
+        if (invoice.InvoiceType == SalesInvoiceType.FiscalReturn)
+            return await FiscalReturnDesiredAsync(line);
+
+        if (line.SalesContractKey is null)
             return new Desired([], DocumentUndoneReason);
 
         // G4: "gera financeiro" da natureza (SAPB1 conta como gera).
@@ -164,6 +170,39 @@ public class FinancialDocumentsSalesFirmSyncService(
 
         var volumes = await LedgerVolumesAsync(line.Key!.Value);
         return new Desired(Distribute(line.GrandTotal, line.SalesContractKey.Value, volumes), ReallocatedReason);
+    }
+
+    /// <summary>
+    /// Devolução fiscal própria (GAC-1226 parte A, spec 2026-12-21 §7): o título de devolução é do DOCUMENTO, com o valor
+    /// da linha dela, repartido pelos contratos do ledger da LINHA DE ORIGEM (<c>SalesInvoiceItemOriginKey</c>), nas
+    /// proporções do volume líquido dela — a devolução fiscal não grava alocação. A compensação com o firme da origem é a
+    /// da devolução de sempre (<see cref="ApplyAsync"/>, regra 9). Origem sem ledger ou sem firme ativo: sem título, sem
+    /// erro. Os vínculos de ajuste (rateio) não entram aqui: criar, estornar ou mover vínculo não mexe em título.
+    /// </summary>
+    private async Task<Desired> FiscalReturnDesiredAsync(SalesInvoiceItem line)
+    {
+        if (line.SalesInvoiceItemOriginKey is not { } originKey)
+            return new Desired([], DocumentUndoneReason);
+
+        if (!await firmSync.CreatesFinancialDocumentAsync(line.UsageCode))
+            return new Desired([], PurchaseFirmPayableRules.NatureWithoutFinancialReason);
+
+        var context = db.Context;
+        var hasFirm = await context.FinancialDocuments.AsNoTracking()
+            .AnyAsync(d => d.OriginType == FinancialDocumentOrigin.SalesInvoice && d.OriginKey == originKey &&
+                           d.Nature == FinancialDocumentNature.Firm && d.Status != FinancialDocumentStatus.Canceled);
+        if (!hasFirm)
+            return new Desired([], DocumentUndoneReason);
+
+        var volumes = await LedgerVolumesAsync(originKey);
+        if (volumes.Sum(v => v.Volume) <= 0m)
+            return new Desired([], DocumentUndoneReason);
+
+        var originContractKey = await context.SalesInvoicesItems.AsNoTracking()
+            .Where(i => i.Key == originKey)
+            .Select(i => i.SalesContractKey)
+            .FirstOrDefaultAsync();
+        return new Desired(Distribute(line.GrandTotal, originContractKey ?? Guid.Empty, volumes), ReallocatedReason);
     }
 
     /// <summary>Σ do ledger por contrato: o gravado (rastreado) menos o Deleted, mais o Added ainda não gravado.</summary>
@@ -259,7 +298,7 @@ public class FinancialDocumentsSalesFirmSyncService(
             .Where(c => missing.Contains(c.Key))
             .Select(c => new { c.Key, c.Code })
             .ToDictionaryAsync(c => c.Key, c => c.Code);
-        var nature = invoice.InvoiceType == SalesInvoiceType.Return
+        var nature = invoice.InvoiceType.IsReturnDocument()
             ? FinancialDocumentNature.SalesReturn
             : FinancialDocumentNature.Firm;
         var issueDate = (invoice.InvoiceDate ?? DateTime.Today).Date;

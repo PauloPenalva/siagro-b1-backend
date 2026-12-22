@@ -133,8 +133,9 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
         await _s.Db.SaveChangesAsync();
     }
 
+    /// <param name="titles">Com os serviços de título do documento (firme/devolução e sem contrato), como no container.</param>
     private FiscalAdjustmentsCreateService Service(string erp = "SAPB1", bool failCommit = false,
-        ISalesInvoiceErpDraft? erpDraft = null)
+        ISalesInvoiceErpDraft? erpDraft = null, bool titles = false)
     {
         var db = _db;
         var config = TaxTestServices.Config(erp);
@@ -151,7 +152,9 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
             new SalesInvoicesCfopResolveService(db, usages, partners),
             TaxTestServices.InactiveApply(db), TaxTestServices.FiscalComplement(db, erp),
             NullLogger<SalesInvoicesCreateService>.Instance);
-        var confirm = NfeLoadRefusalTestSeed.ConfirmService(db, erp: erp, erpDraft: draft);
+        var confirm = NfeLoadRefusalTestSeed.ConfirmService(db, erp: erp, erpDraft: draft,
+            salesFirmSync: titles ? FinancialDocumentTestServices.SalesFirmSync(db, erp: erp) : null,
+            salesNoContract: titles ? FinancialDocumentTestServices.SalesNoContract(db, erp: erp) : null);
         var links = new FiscalAdjustmentLinksService(db.Context, config, new FakeNfeNumberReservationService { NonReentrant = true });
 
         _saves.Steps.Clear();
@@ -677,6 +680,90 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
         AssertProtocol("Rollback");
         Assert.Equal(before, await CountsAsync());
         Assert.Empty(_s.Sap.CreatedDrafts);
+    }
+
+    // ------------------------------------------------------------------ títulos do documento (Tarefa 6, spec §7)
+
+    /// <summary>Firme da NF citada (SAPB1: toda natureza gera), pelo serviço real: 40.000 kg × R$ 90,00 no contrato.</summary>
+    private async Task OriginFirmAsync()
+    {
+        await FinancialDocumentTestServices.SalesFirmSync(_s.Db, erp: "SAPB1").EnqueueSyncAsync([OriginItemKey], User);
+        await _s.Db.SaveChangesAsync();
+    }
+
+    private sealed record TitleRow(Guid Key, FinancialDocumentNature Nature, decimal NetAmount,
+        FinancialDocumentStatus Status, decimal SettledAmount, decimal OpenAmount);
+
+    private async Task<List<TitleRow>> TitlesAsync()
+    {
+        await using var context = new AppDbContext(TestDb.Options(_s.DatabaseName));
+        return (await context.FinancialDocuments.AsNoTracking().ToListAsync())
+            .OrderBy(d => d.Key)
+            .Select(d => new TitleRow(d.Key, d.Nature, d.NetAmount, d.Status, d.SettledAmount, d.OpenAmount))
+            .ToList();
+    }
+
+    [Fact]
+    public async Task Fiscal_return_emitted_by_the_service_nets_the_cited_notes_firm()
+    {
+        await SeedAsync();
+        await OriginFirmAsync();
+        NextDraft(1_000m * OriginPrice, "1202");
+
+        var key = await Service(titles: true).ExecuteAsync(FiscalReturn(1_000m), User);
+
+        await using var context = new AppDbContext(TestDb.Options(_s.DatabaseName));
+        var refund = await context.FinancialDocuments.AsNoTracking().SingleAsync(d => d.SalesInvoiceKey == key);
+        Assert.Equal((FinancialDocumentNature.SalesReturn, 90_000m, 90_000m, _s.Contract.Key),
+            (refund.Nature, refund.NetAmount, refund.SettledAmount, refund.SalesContractKey!.Value));
+        var firm = await context.FinancialDocuments.AsNoTracking().SingleAsync(d => d.SalesInvoiceKey == _origin.Key);
+        Assert.Equal((40_000m * OriginPrice, 90_000m), (firm.NetAmount, firm.SettledAmount));
+        AssertProtocol("Commit");
+    }
+
+    [Fact]
+    public async Task Sap_failure_with_the_title_services_leaves_no_title()
+    {
+        // A confirmação (dentro da transação) já gravou título de devolução e compensação quando o SAP recusa: o
+        // rollback apaga as linhas inseridas. O UPDATE do saldo do firme da NF citada só o SQL Server desfaz (o
+        // Recorder não emula UPDATE); aqui se prova que título e baixa inseridos não sobram.
+        await SeedAsync();
+        await OriginFirmAsync();
+        _s.Sap.FailCreateWith = new InvalidOperationException("SAP recusou o esboço.");
+        var before = await CountsAsync();
+        var firmKey = Assert.Single(await TitlesAsync()).Key;
+
+        await Assert.ThrowsAnyAsync<Exception>(() =>
+            Service(titles: true).ExecuteAsync(FiscalReturn(1_000m) with { Allocations = [Allocation(1_000m, 90_000m)] }, User));
+
+        AssertProtocol("Rollback");
+        Assert.Equal(before, await CountsAsync());
+        Assert.Equal(firmKey, Assert.Single(await TitlesAsync()).Key);
+        await using var context = new AppDbContext(TestDb.Options(_s.DatabaseName));
+        Assert.Equal(0, await context.FinancialSettlements.CountAsync());
+    }
+
+    [Fact]
+    public async Task Linking_does_not_change_titles()
+    {
+        await SeedAsync();
+        await OriginFirmAsync();
+        NextDraft(1_000m * OriginPrice, "1202");
+        var key = await Service(titles: true).ExecuteAsync(FiscalReturn(1_000m), User);
+        var before = await TitlesAsync();
+        Assert.Contains(before, t => t.Nature == FinancialDocumentNature.SalesReturn);
+
+        var config = TaxTestServices.Config("SAPB1");
+        var reservation = new FakeNfeNumberReservationService { NonReentrant = true };
+        await using var context = new AppDbContext(TestDb.Options(_s.DatabaseName));
+        var linkKey = Assert.Single(await new FiscalAdjustmentLinksService(context, config, reservation)
+            .AddAsync(key, [Allocation(1_000m, 90_000m)], User));
+        Assert.Equal(before, await TitlesAsync());
+
+        await new FiscalCoverageReverseLinkService(context, config, reservation).ExecuteAsync(linkKey, "Rateio errado", User);
+        Assert.Equal(FiscalCoverageStatus.Reversed,
+            (await context.FiscalCoverageLinks.AsNoTracking().SingleAsync(l => l.Key == linkKey)).Status);
+        Assert.Equal(before, await TitlesAsync());
     }
 
     // ------------------------------------------------------------------ POST cru

@@ -409,8 +409,8 @@ public class SalesInvoicesCancelService(
 
         // Decisão do usuário (01/12/2026, rodada residual 2): o firme da venda, a outra ponta da compensação automática,
         // não pode estar composto nem ter baixa real — recusa aqui, no ensaio de todo caminho (antes de SEFAZ/TaxPlus/SAP)
-        // e de novo no passo final.
-        if (invoice.InvoiceType == SalesInvoiceType.Return &&
+        // e de novo no passo final. Vale também para a devolução fiscal (GAC-1226 parte A), que compensa do mesmo jeito.
+        if (invoice.InvoiceType.IsReturnDocument() &&
             await SalesReturnAutoNetting.FirmBlockerAsync(db.Context, invoice.Key) is { } blocker)
             throw new DefaultException(blocker.ProvisionalCode is { } provisional
                 ? $"O título {blocker.FirmCode} da venda está composto no título {provisional}: desfaça a composição antes de cancelar a devolução {invoice.InvoiceNumber}."
@@ -454,7 +454,8 @@ public class SalesInvoicesCancelService(
     /// </summary>
     private async Task UndoReturnAutoNettingAsync(SalesInvoice invoice, string userName)
     {
-        if (invoice.InvoiceType != SalesInvoiceType.Return)
+        // A devolução fiscal (GAC-1226 parte A) compensa o firme da origem como a física: o cancelamento desfaz igual.
+        if (!invoice.InvoiceType.IsReturnDocument())
             return;
 
         var reverse = new FinancialDocumentsReverseSettlementService(db, accounting);
