@@ -46,9 +46,9 @@ public class FiscalCoverageEdmTests
         Assert.Equal(
             new[]
             {
-                "Assessment", "AuthorizedCount", "BalanceAmount", "BalanceQuantity", "CheckedQuantity", "Deliveries",
+                "AdjustmentAmount", "AdjustmentKind", "AdjustmentQuantity", "Assessment", "AuthorizedCount", "BalanceAmount", "BalanceQuantity", "CheckedQuantity", "Deliveries",
                 "DischargedQuantity", "Enabled", "FiscalAmount", "FiscalQuantity", "HasOlderDeliveries", "InvoiceExcessQuantity",
-                "InvoicedAmount", "InvoicedQuantity", "LineBalances", "Links", "MissingPrice", "PendingCount", "RealAmount", "RealQuantity",
+                "InvoicedAmount", "InvoicedQuantity", "IsAdjustment", "LineBalances", "Links", "MissingPrice", "PendingCount", "RealAmount", "RealQuantity",
                 "ShippedQuantity", "StartDate", "UnassessedAmount", "UnassessedCount", "UnassessedQuantity", "UnitWarning",
                 "WithinTolerance",
             },
@@ -106,7 +106,7 @@ public class FiscalCoverageEdmTests
 
         var summary = (IEdmComplexType)Function("FiscalCoverageForInvoice").ReturnType.Definition;
         var line = (IEdmComplexType)summary.FindProperty("LineBalances").Type.AsCollection().ElementType().Definition;
-        Assert.Equal(["ItemCode", "ItemName", "LineAmount", "LineQuantity", "LinkedAmount", "LinkedQuantity", "SalesInvoiceItemKey"],
+        Assert.Equal(["ItemCode", "ItemName", "LineAmount", "LineQuantity", "LinkedAmount", "LinkedQuantity", "RemainingAmount", "RemainingQuantity", "SalesInvoiceItemKey", "ValueOnly"],
             line.StructuralProperties().Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal));
     }
 }
