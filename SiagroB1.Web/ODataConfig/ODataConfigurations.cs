@@ -725,6 +725,52 @@ public static class ODataConfigurations
         fiscalCoverageLinkable.Parameter<Guid>("Key");
         fiscalCoverageLinkable.ReturnsCollection<FiscalCoverageDeliveryDto>();
 
+        // Ajustes fiscais de venda (GAC-1226 §9): criar, ratear, lista e busca de entregas. Permissão conferida no controller;
+        // kg e R$ como double (o OData recusa decimal como string) e rateio em coleções paralelas.
+        modelBuilder.ComplexType<FiscalAdjustmentRowDto>();
+        var fiscalAdjustmentsCreate = modelBuilder.Action("FiscalAdjustmentsCreate");
+        fiscalAdjustmentsCreate.Parameter<string>("Type");
+        fiscalAdjustmentsCreate.Parameter<Guid>("OriginInvoiceKey");
+        fiscalAdjustmentsCreate.Parameter<Guid?>("OriginItemKey").Optional();
+        fiscalAdjustmentsCreate.Parameter<int?>("UsageCode").Optional();
+        fiscalAdjustmentsCreate.Parameter<double>("Quantity");
+        fiscalAdjustmentsCreate.Parameter<double>("Amount");
+        fiscalAdjustmentsCreate.Parameter<int?>("PaymentConditionCode").Optional();
+        fiscalAdjustmentsCreate.Parameter<string>("TaxPayerComments").Optional();
+        fiscalAdjustmentsCreate.Parameter<Guid?>("ShipmentLoadKey").Optional();
+        fiscalAdjustmentsCreate.CollectionParameter<Guid>("DeliveryItemKeys");
+        fiscalAdjustmentsCreate.CollectionParameter<Guid>("SalesContractKeys");
+        fiscalAdjustmentsCreate.CollectionParameter<double>("Quantities");
+        fiscalAdjustmentsCreate.CollectionParameter<double>("Amounts");
+        fiscalAdjustmentsCreate.Returns<Guid>();
+
+        var fiscalAdjustmentsAllocate = modelBuilder.Action("FiscalAdjustmentsAllocate");
+        fiscalAdjustmentsAllocate.Parameter<Guid>("Key");
+        fiscalAdjustmentsAllocate.CollectionParameter<Guid>("DeliveryItemKeys");
+        fiscalAdjustmentsAllocate.CollectionParameter<Guid>("SalesContractKeys");
+        fiscalAdjustmentsAllocate.CollectionParameter<double>("Quantities");
+        fiscalAdjustmentsAllocate.CollectionParameter<double>("Amounts");
+
+        var fiscalAdjustmentsList = modelBuilder.Action("FiscalAdjustmentsList");
+        fiscalAdjustmentsList.Parameter<string>("CardCode").Optional();
+        fiscalAdjustmentsList.Parameter<Guid?>("SalesContractKey").Optional();
+        fiscalAdjustmentsList.Parameter<string>("CustomerContractNumber").Optional();
+        fiscalAdjustmentsList.Parameter<string>("Status").Optional();
+        fiscalAdjustmentsList.Parameter<bool>("OnlyUnallocated").Optional();
+        fiscalAdjustmentsList.Parameter<DateTimeOffset?>("DateFrom").Optional();
+        fiscalAdjustmentsList.Parameter<DateTimeOffset?>("DateTo").Optional();
+        fiscalAdjustmentsList.ReturnsCollection<FiscalAdjustmentRowDto>();
+
+        var fiscalAdjustmentsSearch = modelBuilder.Action("FiscalAdjustmentsSearchDeliveries");
+        fiscalAdjustmentsSearch.Parameter<Guid?>("Key").Optional();
+        fiscalAdjustmentsSearch.Parameter<Guid?>("OriginItemKey").Optional();
+        fiscalAdjustmentsSearch.Parameter<Guid?>("SalesContractKey").Optional();
+        fiscalAdjustmentsSearch.Parameter<string>("CustomerContractNumber").Optional();
+        fiscalAdjustmentsSearch.Parameter<string>("InvoiceNumber").Optional();
+        fiscalAdjustmentsSearch.Parameter<string>("TaxDocumentNumber").Optional();
+        fiscalAdjustmentsSearch.Parameter<string>("LoadCode").Optional();
+        fiscalAdjustmentsSearch.ReturnsCollection<FiscalCoverageDeliveryDto>();
+
         // Integração SAP (SAPB1, ADMIN): sincronização do cancelamento das invoices vinculadas (GAC-1226).
         // InvoiceSyncLastRunAt é só leitura: o servidor ignora o que vier do cliente.
         var sapIntegrationSettingsGet = modelBuilder.Function("SapIntegrationSettingsGet");

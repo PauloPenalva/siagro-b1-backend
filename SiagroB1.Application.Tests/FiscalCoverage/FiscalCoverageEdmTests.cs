@@ -109,4 +109,49 @@ public class FiscalCoverageEdmTests
         Assert.Equal(["ItemCode", "ItemName", "LineAmount", "LineQuantity", "LinkedAmount", "LinkedQuantity", "RemainingAmount", "RemainingQuantity", "SalesInvoiceItemKey", "ValueOnly"],
             line.StructuralProperties().Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal));
     }
+
+    [Fact]
+    public void Adjustment_actions_declare_parameters_with_double_amounts_and_collections()
+    {
+        var create = Model.SchemaElements.OfType<IEdmAction>().Single(a => a.Name == "FiscalAdjustmentsCreate");
+        Assert.False(create.IsBound);
+        Assert.Equal(
+            [("Type", "Edm.String"), ("OriginInvoiceKey", "Edm.Guid"), ("OriginItemKey", "Edm.Guid"), ("UsageCode", "Edm.Int32"),
+             ("Quantity", "Edm.Double"), ("Amount", "Edm.Double"), ("PaymentConditionCode", "Edm.Int32"), ("TaxPayerComments", "Edm.String"),
+             ("ShipmentLoadKey", "Edm.Guid"), ("DeliveryItemKeys", "Collection(Edm.Guid)"), ("SalesContractKeys", "Collection(Edm.Guid)"),
+             ("Quantities", "Collection(Edm.Double)"), ("Amounts", "Collection(Edm.Double)")],
+            create.Parameters.Select(p => (p.Name, p.Type.FullName())));
+        Assert.Equal("Edm.Guid", create.ReturnType.FullName());
+
+        var allocate = Model.SchemaElements.OfType<IEdmAction>().Single(a => a.Name == "FiscalAdjustmentsAllocate");
+        Assert.Equal(
+            [("Key", "Edm.Guid"), ("DeliveryItemKeys", "Collection(Edm.Guid)"), ("SalesContractKeys", "Collection(Edm.Guid)"),
+             ("Quantities", "Collection(Edm.Double)"), ("Amounts", "Collection(Edm.Double)")],
+            allocate.Parameters.Select(p => (p.Name, p.Type.FullName())));
+        Assert.Null(allocate.ReturnType);
+    }
+
+    [Fact]
+    public void Adjustment_list_and_search_are_actions_returning_collections_of_complex_types()
+    {
+        var list = Model.SchemaElements.OfType<IEdmAction>().Single(a => a.Name == "FiscalAdjustmentsList");
+        Assert.Equal(
+            [("CardCode", "Edm.String"), ("SalesContractKey", "Edm.Guid"), ("CustomerContractNumber", "Edm.String"), ("Status", "Edm.String"),
+             ("OnlyUnallocated", "Edm.Boolean"), ("DateFrom", "Edm.DateTimeOffset"), ("DateTo", "Edm.DateTimeOffset")],
+            list.Parameters.Select(p => (p.Name, p.Type.FullName())));
+        var row = (IEdmComplexType)list.ReturnType.AsCollection().ElementType().Definition;
+        Assert.Equal("FiscalAdjustmentRowDto", row.Name);
+        Assert.Equal(
+            ["Amount", "CardCode", "CardName", "InvoiceDate", "InvoiceNumber", "InvoiceStatus", "Key", "LoadCode", "NfeStatus",
+             "OriginInvoiceNumber", "OriginTaxDocumentNumber", "Quantity", "RemainingAmount", "RemainingQuantity", "TaxDocumentNumber", "Type"],
+            row.StructuralProperties().Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal));
+
+        var search = Model.SchemaElements.OfType<IEdmAction>().Single(a => a.Name == "FiscalAdjustmentsSearchDeliveries");
+        Assert.Equal(
+            [("Key", "Edm.Guid"), ("OriginItemKey", "Edm.Guid"), ("SalesContractKey", "Edm.Guid"), ("CustomerContractNumber", "Edm.String"),
+             ("InvoiceNumber", "Edm.String"), ("TaxDocumentNumber", "Edm.String"), ("LoadCode", "Edm.String")],
+            search.Parameters.Select(p => (p.Name, p.Type.FullName())));
+        Assert.Equal("FiscalCoverageDeliveryDto",
+            ((IEdmComplexType)search.ReturnType.AsCollection().ElementType().Definition).Name);
+    }
 }

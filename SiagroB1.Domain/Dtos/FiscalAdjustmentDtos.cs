@@ -18,3 +18,29 @@ public sealed record FiscalAdjustmentCreateRequest(
     SalesInvoiceType Type, Guid OriginInvoiceKey, Guid? OriginItemKey, int? UsageCode,
     decimal Quantity, decimal Amount, int? PaymentConditionCode, string? TaxPayerComments,
     Guid? ShipmentLoadKey, IReadOnlyList<FiscalAdjustmentAllocation> Allocations);
+
+/// <summary>
+/// Linha da lista "Ajustes fiscais de venda" (GAC-1226 §9). Tipo e situações em texto (nome do enum). Kg e R$ em módulo, do
+/// documento (teto do rateio); o saldo a ratear é o mesmo do <c>LineBalances</c> do resumo do documento (0 se cancelado).
+/// </summary>
+public class FiscalAdjustmentRowDto
+{
+    public Guid Key { get; set; }
+    public string InvoiceNumber { get; set; } = string.Empty;
+
+    /// <summary>"Complement" ou "FiscalReturn".</summary>
+    public string Type { get; set; } = string.Empty;
+    public string InvoiceStatus { get; set; } = string.Empty;
+    public string NfeStatus { get; set; } = string.Empty;
+    public string TaxDocumentNumber { get; set; } = string.Empty;
+    public DateTime? InvoiceDate { get; set; }
+    public string CardCode { get; set; } = string.Empty;
+    public string CardName { get; set; } = string.Empty;
+    public string OriginInvoiceNumber { get; set; } = string.Empty;
+    public string OriginTaxDocumentNumber { get; set; } = string.Empty;
+    public string LoadCode { get; set; } = string.Empty;
+    public decimal Quantity { get; set; }
+    public decimal Amount { get; set; }
+    public decimal RemainingQuantity { get; set; }
+    public decimal RemainingAmount { get; set; }
+}
