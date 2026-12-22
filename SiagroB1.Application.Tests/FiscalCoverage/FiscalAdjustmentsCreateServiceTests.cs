@@ -135,7 +135,7 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
 
     /// <param name="titles">Com os serviços de título do documento (firme/devolução e sem contrato), como no container.</param>
     private FiscalAdjustmentsCreateService Service(string erp = "SAPB1", bool failCommit = false,
-        ISalesInvoiceErpDraft? erpDraft = null, bool titles = false)
+        ISalesInvoiceErpDraft? erpDraft = null, bool titles = false, IFiscalAdjustmentLineLock? lineLock = null)
     {
         var db = _db;
         var config = TaxTestServices.Config(erp);
@@ -160,7 +160,8 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
         _saves.Steps.Clear();
         Transaction = new Recorder(db, _saves, _s.DatabaseName, failCommit);
         return new FiscalAdjustmentsCreateService(Transaction, config, create, confirm, links, usages, erpDraft ?? draft,
-            TaxTestServices.IssuanceGate(db, erp), new BrasiliaClock(), NullLogger<FiscalAdjustmentsCreateService>.Instance);
+            TaxTestServices.IssuanceGate(db, erp), new BrasiliaClock(), NullLogger<FiscalAdjustmentsCreateService>.Instance,
+            lineLock);
     }
 
     private FiscalAdjustmentCreateRequest Complement(decimal amount = 1_000m, decimal quantity = 0m) =>
@@ -635,6 +636,98 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
         Assert.Equal(5_000m, (await StoredAsync(key)).Items.Single().Quantity);
     }
 
+    // ------------------------------------------------------------------ D-B: dois "Emitir" ao mesmo tempo
+
+    /// <summary>
+    /// Trava da linha que registra o passo no protocolo e, ao ser concedida, pode simular o que a outra emissão gravou
+    /// enquanto esta esperava (no SQL Server, a segunda requisição só passa da trava depois do commit da primeira).
+    /// </summary>
+    private sealed class RecordingLineLock(List<string> steps, Func<Task>? whileWaiting = null) : IFiscalAdjustmentLineLock
+    {
+        public List<Guid> Keys { get; } = [];
+
+        public async Task LockAsync(Guid salesInvoiceItemKey, CancellationToken ct = default)
+        {
+            steps.Add("Lock");
+            Keys.Add(salesInvoiceItemKey);
+            if (whileWaiting is not null) await whileWaiting();
+        }
+    }
+
+    [Fact]
+    public async Task Fiscal_return_locks_the_cited_line_inside_the_transaction_before_anything_is_written()
+    {
+        await SeedAsync();
+        NextDraft(1_000m * OriginPrice, "1202");
+        var lineLock = new RecordingLineLock(_saves.Steps);
+
+        await Service(lineLock: lineLock).ExecuteAsync(FiscalReturn(1_000m), User);
+
+        Assert.Equal([OriginItemKey], lineLock.Keys);
+        Assert.Equal(["Begin", "Lock"], Transaction!.Steps.Take(2));
+        Assert.Equal("Commit", Transaction.Steps.Last());
+    }
+
+    [Fact]
+    public async Task Fiscal_return_rereads_the_ceiling_after_the_lock_and_refuses_what_the_other_issue_consumed()
+    {
+        await SeedAsync();
+        NextDraft(20_000m * OriginPrice, "1202");
+        // 40.000 kg na NF; enquanto esta emissão esperava a trava, outra gravou uma devolução fiscal de 30.000 kg.
+        var lineLock = new RecordingLineLock(_saves.Steps,
+            () => ReturnOfOriginAsync(SalesInvoiceType.FiscalReturn, 30_000m, InvoiceStatus.Confirmed));
+        var service = Service(lineLock: lineLock);
+        var before = await CountsAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => service.ExecuteAsync(FiscalReturn(20_000m), User));
+
+        Assert.Equal("A devolução passa do que resta da NF: 10.000,000 KG.", e.Message);
+        Assert.Equal(["Begin", "Lock", "Rollback"], Transaction!.Steps);
+        // Só a devolução da "outra emissão" a mais; desta, nada.
+        Assert.Equal((before.Invoices + 1, before.Items + 1), ((await CountsAsync()).Invoices, (await CountsAsync()).Items));
+        Assert.Empty(_s.Sap.CreatedDrafts);
+    }
+
+    [Fact]
+    public async Task Complement_does_not_take_the_line_lock()
+    {
+        await SeedAsync();
+        NextDraft(1_000m);
+        var lineLock = new RecordingLineLock(_saves.Steps);
+
+        await Service(lineLock: lineLock).ExecuteAsync(Complement(), User);
+
+        Assert.Empty(lineLock.Keys);
+    }
+
+    public static TheoryData<bool> Wrapped => new() { false, true };
+
+    /// <summary>
+    /// O que ainda escapar como conflito de concorrência otimista (o título firme da NF citada, compensado pela outra
+    /// devolução) é recusa de negócio, não 500; e nada fica gravado. O conflito chega cru (confirmação) ou embrulhado em
+    /// ApplicationException (criação).
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Wrapped))]
+    public async Task Concurrency_conflict_becomes_a_business_refusal_and_leaves_nothing(bool wrapped)
+    {
+        await SeedAsync();
+        NextDraft(1_000m * OriginPrice, "1202");
+        var service = Service(titles: true);
+        var before = await CountsAsync();
+        Exception conflict = new DbUpdateConcurrencyException("expected to affect 1 row(s), but actually affected 0 row(s)");
+        _saves.FailAtSave = 2; // a primeira gravação da confirmação
+        _saves.Failure = wrapped ? new ApplicationException(conflict.Message, conflict) : conflict;
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            service.ExecuteAsync(FiscalReturn(1_000m) with { Allocations = [Allocation(1_000m, 90_000m)] }, User));
+
+        Assert.Equal("Outro usuário alterou os mesmos dados ao mesmo tempo. Confira e tente de novo.", e.Message);
+        AssertProtocol("Rollback");
+        Assert.Equal(before, await CountsAsync());
+        Assert.Empty(_s.Sap.CreatedDrafts);
+    }
+
     // ------------------------------------------------------------------ regra 8 e 9: documento, confirmação, esboço
 
     [Fact]
@@ -924,9 +1017,15 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
         public List<string> Steps { get; } = [];
         public List<(IEntityType Type, object Entity)> Inserted { get; } = [];
 
+        /// <summary>Número da gravação (1 = a primeira desde a limpeza dos passos) que lança <see cref="Failure"/>.</summary>
+        public int? FailAtSave { get; set; }
+        public Exception? Failure { get; set; }
+
         private void Record(DbContext? context)
         {
             Steps.Add("Save");
+            if (FailAtSave is { } at && Steps.Count(s => s == "Save") == at && Failure is { } failure)
+                throw failure;
             if (context is null) return;
             Inserted.AddRange(context.ChangeTracker.Entries()
                 .Where(e => e.State == EntityState.Added)

@@ -124,6 +124,51 @@ public class FiscalAdjustmentLinksServiceTests
 
     // ---------------------------------------------------------------- valores
 
+    // ---------------------------------------------------------------- D-B: dois "Ratear" ao mesmo tempo
+
+    /// <summary>
+    /// Dois "Ratear" no mesmo documento: a trava de emissão do documento é tomada antes de ler o que resta e só é solta
+    /// depois da gravação; ocupada, recusa sem gravar nada (a segunda requisição não lê um saldo velho).
+    /// </summary>
+    [Fact]
+    public async Task Allocation_on_a_document_in_another_operation_is_refused_and_writes_nothing()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var delivery = await DeliveryAsync(seed);
+        var complement = await ComplementAsync(seed, delivery, 1_000m);
+        var busy = new FakeNfeNumberReservationService { EmissionBusy = true };
+
+        var e = await RefusedAsync(new FiscalAdjustmentLinksService(seed.NewDb().Context, Erp(), busy)
+            .AddAsync(complement.Key, [Alloc(delivery, seed.Contract45, 0m, 500m)], User));
+
+        Assert.Equal(FiscalCoverageManualGuard.BusyMessage, e.Message);
+        Assert.Empty(await AdjustmentLinksAsync(seed, complement));
+    }
+
+    private sealed class ConflictOnSave : Microsoft.EntityFrameworkCore.Diagnostics.SaveChangesInterceptor
+    {
+        public override ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int>> SavingChangesAsync(
+            Microsoft.EntityFrameworkCore.Diagnostics.DbContextEventData eventData,
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int> result, CancellationToken cancellationToken = default) =>
+            throw new DbUpdateConcurrencyException("expected to affect 1 row(s), but actually affected 0 row(s)");
+    }
+
+    /// <summary>O conflito de concorrência otimista na gravação do rateio é recusa de negócio, não 500.</summary>
+    [Fact]
+    public async Task Concurrency_conflict_on_save_becomes_a_business_refusal()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var delivery = await DeliveryAsync(seed);
+        var complement = await ComplementAsync(seed, delivery, 1_000m);
+        var context = TestDb.CreateUnitOfWork(seed.DatabaseName, new ConflictOnSave()).Context;
+
+        var e = await RefusedAsync(new FiscalAdjustmentLinksService(context, Erp(), new FakeNfeNumberReservationService { NonReentrant = true })
+            .AddAsync(complement.Key, [Alloc(delivery, seed.Contract45, 0m, 500m)], User));
+
+        Assert.Equal("Outro usuário alterou os mesmos dados ao mesmo tempo. Confira e tente de novo.", e.Message);
+        Assert.Empty(await AdjustmentLinksAsync(seed, complement));
+    }
+
     [Fact]
     public async Task Kg_and_amount_are_independent()
     {

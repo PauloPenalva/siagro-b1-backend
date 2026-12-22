@@ -117,7 +117,19 @@ public class FiscalAdjustmentLinksService(AppDbContext context, IConfiguration c
         }
 
         if (commitMode == CommitMode.Auto)
-            await context.SaveChangesAsync();
+        {
+            // Um SaveChanges só (atômico): no conflito nada fica gravado. Recusa de negócio, não 500 sem mensagem.
+            // Em Deferred quem grava é o dono da transação, e ele traduz (FiscalAdjustmentsCreateService).
+            try
+            {
+                await context.SaveChangesAsync();
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                context.ChangeTracker.Clear();
+                throw new DefaultException(FiscalCoverageManualGuard.ConcurrencyConflictMessage);
+            }
+        }
         return created;
     }
 

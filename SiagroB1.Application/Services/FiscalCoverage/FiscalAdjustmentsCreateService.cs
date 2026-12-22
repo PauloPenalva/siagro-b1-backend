@@ -32,7 +32,9 @@ namespace SiagroB1.Application.Services.FiscalCoverage;
 /// <para>
 /// Trava: este serviço NÃO toma a trava de emissão do documento (ela não é reentrante, e o rateio a toma para o documento
 /// novo e para os documentos das entregas — inclusive a NF citada, quando ela é uma das entregas). O documento novo só
-/// existe dentro desta transação; ninguém mais o vê até o commit.
+/// existe dentro desta transação; ninguém mais o vê até o commit. A devolução fiscal toma, logo depois do Begin, a trava
+/// da linha da NF citada (<see cref="IFiscalAdjustmentLineLock"/>, <c>UPDLOCK</c> até o commit) e confere o teto de novo
+/// depois dela: duas emissões sobre a mesma linha se enfileiram e a segunda enxerga a primeira.
 /// </para>
 /// </summary>
 public class FiscalAdjustmentsCreateService(
@@ -45,8 +47,11 @@ public class FiscalAdjustmentsCreateService(
     ISalesInvoiceErpDraft erpDraft,
     NfeIssuanceGate issuanceGate,
     TimeProvider clock,
-    ILogger<FiscalAdjustmentsCreateService> logger)
+    ILogger<FiscalAdjustmentsCreateService> logger,
+    IFiscalAdjustmentLineLock? lineLock = null)
 {
+    private readonly IFiscalAdjustmentLineLock _lineLock = lineLock ?? new SqlServerFiscalAdjustmentLineLock(db.Context);
+
     private const int SettingsKey = 1;
     private static readonly CultureInfo PtBr = CultureInfo.GetCultureInfo("pt-BR");
 
@@ -97,6 +102,15 @@ public class FiscalAdjustmentsCreateService(
         {
             await db.BeginTransactionAsync();
 
+            // D-B (dois "Emitir" ao mesmo tempo): o teto da devolução lido antes da transação não serializa — as duas
+            // requisições liam o mesmo restante e passavam. Trava a linha da NF citada AQUI, antes de qualquer gravação,
+            // e relê o restante depois dela: a segunda espera o commit da primeira e enxerga a devolução dela.
+            if (fiscalReturn)
+            {
+                await _lineLock.LockAsync(originLine.Key!.Value);
+                await EnsureWithinOriginLineAsync(originLine, invoice.Items.Single().Quantity);
+            }
+
             await create.ExecuteAsync(invoice, userName, CommitMode.Deferred, nfeReturn: fiscalReturn, fiscalAdjustment: true);
             await db.SaveChangesAsync();
 
@@ -132,6 +146,11 @@ public class FiscalAdjustmentsCreateService(
                 logger.LogWarning("Ajuste fiscal não emitido para a NF {Number}: {Message}", number, e.Message);
             else
                 logger.LogError(e, "Ajuste fiscal não emitido para a NF {Number}: {Message}", number, e.Message);
+
+            // Conflito de concorrência otimista que ainda escape da trava (ex.: o título firme da NF citada, compensado
+            // por outra operação): a transação já foi desfeita acima; é recusa de negócio, não 500 sem mensagem.
+            if (FiscalCoverageManualGuard.IsConcurrencyConflict(e))
+                throw new DefaultException(FiscalCoverageManualGuard.ConcurrencyConflictMessage);
             throw;
         }
 
@@ -234,17 +253,8 @@ public class FiscalAdjustmentsCreateService(
         if (quantity <= 0m)
             throw new DefaultException("Informe a quantidade a devolver.");
 
-        // Teto: a linha menos as devoluções não canceladas dela, físicas e fiscais.
-        var returned = await db.Context.SalesInvoicesItems.AsNoTracking()
-            .Where(x => x.SalesInvoiceItemOriginKey == originLine.Key
-                        && (x.SalesInvoice!.InvoiceType == SalesInvoiceType.Return
-                            || x.SalesInvoice.InvoiceType == SalesInvoiceType.FiscalReturn)
-                        && x.SalesInvoice.InvoiceStatus != InvoiceStatus.Cancelled)
-            .SumAsync(x => (decimal?)x.Quantity) ?? 0m;
-        var remaining = Math.Max(0m, originLine.Quantity - returned);
-        if (quantity > remaining + FiscalCoverageRules.QuantityTolerance)
-            throw new DefaultException(
-                $"A devolução passa do que resta da NF: {remaining.ToString("N3", PtBr)} {originLine.UnitOfMeasureCode}.");
+        // Recusa cedo, sem abrir transação; a conferência que vale é a de dentro da transação, depois da trava.
+        await EnsureWithinOriginLineAsync(originLine, quantity);
 
         var invoice = NewDocument(request, origin, SalesInvoiceType.FiscalReturn,
             $"DEVOLUÇÃO SIMBÓLICA REFERENTE A NOTA FISCAL Nº {number}");
@@ -258,6 +268,24 @@ public class FiscalAdjustmentsCreateService(
 
         invoice.AddItem(NewLine(originLine, quantity, originLine.UnitPrice, originLine.UsageCode));
         return invoice;
+    }
+
+    /// <summary>
+    /// Teto: a linha menos as devoluções não canceladas dela, físicas e fiscais. Dentro da transação de emissão, só depois
+    /// da trava da linha (<see cref="IFiscalAdjustmentLineLock"/>); fora dela, é só a recusa antecipada.
+    /// </summary>
+    private async Task EnsureWithinOriginLineAsync(SalesInvoiceItem originLine, decimal quantity)
+    {
+        var returned = await db.Context.SalesInvoicesItems.AsNoTracking()
+            .Where(x => x.SalesInvoiceItemOriginKey == originLine.Key
+                        && (x.SalesInvoice!.InvoiceType == SalesInvoiceType.Return
+                            || x.SalesInvoice.InvoiceType == SalesInvoiceType.FiscalReturn)
+                        && x.SalesInvoice.InvoiceStatus != InvoiceStatus.Cancelled)
+            .SumAsync(x => (decimal?)x.Quantity) ?? 0m;
+        var remaining = Math.Max(0m, originLine.Quantity - returned);
+        if (quantity > remaining + FiscalCoverageRules.QuantityTolerance)
+            throw new DefaultException(
+                $"A devolução passa do que resta da NF: {remaining.ToString("N3", PtBr)} {originLine.UnitOfMeasureCode}.");
     }
 
     /// <summary>Regra 8: cabeçalho tirado da NF citada; hoje em Brasília; NF-e; texto informado ou o padrão.</summary>

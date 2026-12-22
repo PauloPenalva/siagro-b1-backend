@@ -22,6 +22,21 @@ internal static class FiscalCoverageManualGuard
 
     public const string DisabledMessage = "A cobertura fiscal não está ligada.";
     public const string BusyMessage = "Outra operação está em andamento neste documento. Tente novamente em instantes.";
+    public const string ConcurrencyConflictMessage =
+        "Outro usuário alterou os mesmos dados ao mesmo tempo. Confira e tente de novo.";
+
+    /// <summary>
+    /// Conflito de concorrência otimista (<c>[Timestamp]</c> de outra linha, ex.: o título firme compensado pela devolução
+    /// fiscal) em qualquer ponto da cadeia: <c>SalesInvoicesCreateService</c> relança embrulhado em ApplicationException.
+    /// </summary>
+    public static bool IsConcurrencyConflict(Exception? e)
+    {
+        for (; e is not null; e = e.InnerException)
+            if (e is DbUpdateConcurrencyException)
+                return true;
+
+        return false;
+    }
 
     public sealed record Settings(DateTime StartDate, bool RequireSameItem);
 
