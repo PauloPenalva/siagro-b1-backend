@@ -167,14 +167,49 @@ public class SalesInvoiceCancelDependentsTests
         Assert.Equal(InvoiceStatus.Cancelled, saved.InvoiceStatus);
     }
 
+    /// <summary>
+    /// Ajustes que citam OUTRA NF, rateados nas entregas desta: sem dependente vivo, o cancelamento passa e estorna os
+    /// rateios — o aviso os lista.
+    /// </summary>
     [Fact]
     public async Task Warning_lists_the_adjustment_links_that_will_be_reversed()
     {
         var seed = await FiscalCoverageSeed.CreateAsync();
         var sale = await SaleAsync(seed);
-        var complement = await AdjustmentAsync(seed, SalesInvoiceType.Complement, sale, "000000005");
-        var fiscalReturn = await AdjustmentAsync(seed, SalesInvoiceType.FiscalReturn, sale, "000000007");
-        var reversed = await AdjustmentAsync(seed, SalesInvoiceType.Complement, sale, "000000008");
+        var cited = await seed.InvoiceAsync(1_000m, seed.Contract45, configure: (i, _) => i.TaxDocumentNumber = "198301");
+
+        var warning = await WarningWithLinksAsync(seed, sale, cited);
+
+        Assert.Empty(warning.Dependents);
+        Assert.Equal(
+            [("complemento 000000005", 0m, 500m), ("devolução fiscal 000000007", -1_000m, -2_000m)],
+            warning.ReversedAdjustmentLinks.Select(l => (l.Document, l.Quantity, l.Amount)).ToArray());
+    }
+
+    /// <summary>
+    /// E2E F4: a NF citada por ajuste vivo E com rateios de ajuste nas entregas dela. O cancelamento será recusado pelos
+    /// dependentes, então nenhum rateio será estornado: o aviso não os anuncia (lista vazia) e mantém os dependentes.
+    /// </summary>
+    [Fact]
+    public async Task Warning_announces_no_reversal_when_live_dependents_refuse_the_cancellation()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var sale = await SaleAsync(seed);
+
+        var warning = await WarningWithLinksAsync(seed, sale, sale);
+
+        Assert.Equal(["complemento 000000005 (Confirmada)", "complemento 000000008 (Confirmada)",
+            "devolução fiscal 000000007 (Confirmada)"], warning.Dependents);
+        Assert.Empty(warning.ReversedAdjustmentLinks);
+    }
+
+    /// <summary>Complemento e devolução fiscal que citam <paramref name="cited"/>, rateados nas entregas de <paramref name="sale"/>.</summary>
+    private static async Task<Domain.Dtos.NfeCancellationWarningDto> WarningWithLinksAsync(FiscalCoverageSeed seed,
+        SalesInvoice sale, SalesInvoice cited)
+    {
+        var complement = await AdjustmentAsync(seed, SalesInvoiceType.Complement, cited, "000000005");
+        var fiscalReturn = await AdjustmentAsync(seed, SalesInvoiceType.FiscalReturn, cited, "000000007");
+        var reversed = await AdjustmentAsync(seed, SalesInvoiceType.Complement, cited, "000000008");
         var saleItem = sale.Items.Single().Key!.Value;
         FiscalCoverageLink Link(SalesInvoice doc, FiscalCoverageKind kind, decimal kg, decimal amount, FiscalCoverageStatus status) => new()
         {
@@ -188,11 +223,7 @@ public class SalesInvoiceCancelDependentsTests
             Link(reversed, FiscalCoverageKind.Complement, 0m, 100m, FiscalCoverageStatus.Reversed));
         await seed.Db.SaveChangesAsync();
 
-        var warning = await new NfeCancellationWarningService(seed.NewDb().Context, TestConfiguration.Erp("SAPB1"),
+        return await new NfeCancellationWarningService(seed.NewDb().Context, TestConfiguration.Erp("SAPB1"),
             new ManualTimeProvider(DateTimeOffset.Now)).GetAsync(sale.Key);
-
-        Assert.Equal(
-            [("complemento 000000005", 0m, 500m), ("devolução fiscal 000000007", -1_000m, -2_000m)],
-            warning.ReversedAdjustmentLinks.Select(l => (l.Document, l.Quantity, l.Amount)).ToArray());
     }
 }

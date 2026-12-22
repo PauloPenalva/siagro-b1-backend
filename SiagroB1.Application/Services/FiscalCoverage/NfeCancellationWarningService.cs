@@ -45,6 +45,10 @@ public class NfeCancellationWarningService(AppDbContext context, IConfiguration 
         var elapsed = authorizedAt is { } at ? clock.GetLocalNow().DateTime - at : (TimeSpan?)null;
         var (shipped, discharged) = await GoodsAsync(invoice);
 
+        // Com dependente vivo o cancelamento é recusado (SalesInvoiceDependents): nenhum rateio será estornado, e o aviso
+        // não pode anunciar o estorno ao lado da recusa (E2E F4). A lista volta quando os dependentes forem cancelados.
+        var dependents = await SalesInvoiceDependents.ListAsync(context, invoice.Key);
+
         return new NfeCancellationWarningDto
         {
             AuthorizedAt = authorizedAt,
@@ -56,8 +60,8 @@ public class NfeCancellationWarningService(AppDbContext context, IConfiguration 
             Text = string.IsNullOrWhiteSpace(settings.NfeCancellationWarningText)
                 ? SapIntegrationSettings.DefaultCancellationWarningText
                 : settings.NfeCancellationWarningText,
-            Dependents = await SalesInvoiceDependents.ListAsync(context, invoice.Key),
-            ReversedAdjustmentLinks = await AdjustmentLinksAsync(invoice.Key),
+            Dependents = dependents,
+            ReversedAdjustmentLinks = dependents.Count > 0 ? [] : await AdjustmentLinksAsync(invoice.Key),
         };
     }
 
