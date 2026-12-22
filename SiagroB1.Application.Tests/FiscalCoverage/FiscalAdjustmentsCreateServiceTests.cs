@@ -1,0 +1,743 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Metadata;
+using Microsoft.Extensions.Logging.Abstractions;
+using SiagroB1.Application.Services.FiscalCoverage;
+using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.SalesInvoices;
+using SiagroB1.Application.Services.SAP;
+using SiagroB1.Application.Tests.ShipmentLoads;
+using SiagroB1.Application.Tests.Support;
+using SiagroB1.Domain.Dtos;
+using SiagroB1.Domain.Dtos.Sap;
+using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Entities.SAP;
+using SiagroB1.Domain.Enums;
+using SiagroB1.Domain.Exceptions;
+using SiagroB1.Domain.Models;
+using SiagroB1.Infra;
+using SiagroB1.Infra.Context;
+using UsageService = SiagroB1.Application.Services.UsageService;
+
+namespace SiagroB1.Application.Tests.FiscalCoverage;
+
+/// <summary>
+/// GAC-1226 parte A (spec §5.1, §6, §9): emitir o complemento e a devolução fiscal própria — criar, confirmar, ratear e
+/// gerar o esboço no SAP numa transação só. NF citada: venda Normal confirmada de 40.000 kg a R$ 90,00, emitida pelo
+/// Siagro no SAP (esboço 400, nota 500), na carga do cenário e alocada no contrato. Hoje (Brasília) = 22/12/2026.
+/// <para>
+/// O InMemory não desfaz transação: a unidade de trabalho daqui registra o protocolo (Begin/Save/Commit/Rollback) e, no
+/// Rollback, apaga as linhas INSERIDAS desde o Begin (o que o SQL Server faria). Ver <see cref="Recorder"/>.
+/// </para>
+/// </summary>
+public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
+{
+    private const string User = "maria";
+    private const int OriginDraftEntry = 400;
+    private const int OriginDocEntry = 500;
+    private const int DraftEntry = 777;
+    private const decimal OriginKg = SapDraftBillingScenario.Quantity;
+    private const decimal OriginPrice = SapDraftBillingScenario.Price;
+    private static readonly DateTime Today = new(2026, 12, 22);
+
+    private readonly SapDraftBillingScenario _s = new();
+    private readonly SapErpDbContext _sapErp = new(new DbContextOptionsBuilder<SapErpDbContext>()
+        .UseInMemoryDatabase("sap-erp-" + Guid.NewGuid()).Options);
+    private readonly SaveLog _saves = new();
+    private UnitOfWork _db = null!;
+    private int _saleUsage;
+    private int _complementUsage;
+    private SalesInvoice _origin = null!;
+
+    private Recorder? Transaction { get; set; }
+
+    public void Dispose()
+    {
+        _sapErp.Dispose();
+        _s.Dispose();
+    }
+
+    private sealed class BrasiliaClock : TimeProvider
+    {
+        // 01h UTC de 23/12 = 22h de 22/12 em Brasília: a data do documento é a de Brasília, não a UTC.
+        public override DateTimeOffset GetUtcNow() => new(2026, 12, 23, 1, 0, 0, TimeSpan.Zero);
+        public override TimeZoneInfo LocalTimeZone => NfeIssueInputAssembler.BrasiliaZone;
+    }
+
+    // ------------------------------------------------------------------ cenário
+
+    private async Task SeedAsync(bool adjustmentsEnabled = true, bool coverageEnabled = true)
+    {
+        await _s.SeedAsync();
+        _db = TestDb.CreateUnitOfWork(_s.DatabaseName, _saves);
+
+        _s.Db.Context.SapIntegrationSettings.Add(new SapIntegrationSettings
+        {
+            FiscalCoverageEnabled = coverageEnabled, FiscalCoverageStartDate = new DateTime(2026, 12, 1),
+            FiscalAdjustmentsEnabled = adjustmentsEnabled,
+        });
+        await _s.Db.SaveChangesAsync();
+
+        var usages = new UsageService(_s.Db, NullLogger<UsageService>.Instance);
+        _saleUsage = (await _s.Db.Context.Usages.AsNoTracking().SingleAsync()).Code;
+        _complementUsage = (await usages.CreateAsync(new UsageModel
+        {
+            Name = "Complemento de preço", Direction = UsageDirection.Outgoing, CfopOutgoingInState = "5102",
+            CfopOutgoingOutState = "6102",
+        })).Code;
+
+        _origin = await OriginAsync();
+    }
+
+    /// <summary>NF de venda emitida pelo Siagro no SAP, confirmada e autorizada, alocada no contrato do cenário.</summary>
+    private async Task<SalesInvoice> OriginAsync(string number = "9876", Action<SalesInvoice>? configure = null)
+    {
+        var origin = _s.Invoice();
+        origin.InvoiceNumber = $"00000{number}";
+        origin.TaxDocumentNumber = number;
+        origin.InvoiceDate = new DateTime(2026, 12, 10);
+        origin.InvoiceStatus = InvoiceStatus.Confirmed;
+        origin.NfeStatus = NfeStatus.Authorized;
+        origin.SapDraftEntry = OriginDraftEntry;
+        origin.SapDocEntry = OriginDocEntry;
+        origin.PaymentConditionCode = 1;
+        var item = origin.Items.Single();
+        item.UsageCode = _saleUsage;
+        configure?.Invoke(origin);
+
+        _s.Db.Context.SalesInvoices.Add(origin);
+        foreach (var line in origin.Items)
+            _s.Db.Context.SalesContractsAllocations.Add(new SalesContractAllocation
+            {
+                Key = Guid.NewGuid(), SalesContractKey = _s.Contract.Key, SalesInvoiceItemKey = line.Key!.Value,
+                Volume = line.Quantity, InvoiceUnitPrice = line.UnitPrice, ContractPrice = line.UnitPrice,
+                Origin = SalesContractAllocationOrigin.Billing, OwnsDeliveryDifference = true,
+            });
+        if (!await _sapErp.SapInvoiceLines.AnyAsync(l => l.DocEntry == OriginDocEntry))
+        {
+            _sapErp.SapInvoiceLines.Add(new SapInvoiceLine
+            {
+                DocEntry = OriginDocEntry, LineNum = 0, ItemCode = "SOJA", Quantity = OriginKg, Price = OriginPrice,
+            });
+            await _sapErp.SaveChangesAsync();
+        }
+
+        await _s.Db.SaveChangesAsync();
+        return origin;
+    }
+
+    private async Task UpdateOriginAsync(Action<SalesInvoice> change)
+    {
+        var stored = await _s.Db.Context.SalesInvoices.Include(i => i.Items).SingleAsync(i => i.Key == _origin.Key);
+        change(stored);
+        await _s.Db.SaveChangesAsync();
+    }
+
+    private FiscalAdjustmentsCreateService Service(string erp = "SAPB1", bool failCommit = false)
+    {
+        var db = _db;
+        var config = TaxTestServices.Config(erp);
+        var usages = new UsageService(db, NullLogger<UsageService>.Instance);
+        var partners = new FakeBusinessPartnerService(
+            names: new Dictionary<string, string> { [SapDraftBillingScenario.CardCode] = "CLIENTE TESTE" },
+            states: new Dictionary<string, string> { [SapDraftBillingScenario.CardCode] = "RS" });
+        var draft = new SapSalesInvoiceDraftService(db, TaxTestServices.IssuanceGate(db, erp), _s.Sap, _s.Log,
+            NullLogger<SapSalesInvoiceDraftService>.Instance, sapErp: _sapErp);
+        var create = new SalesInvoicesCreateService(
+            db, partners, new FakeItemService(new Dictionary<string, string> { ["SOJA"] = "SOJA EM GRAOS" }),
+            new FakeDocNumberSequenceService(),
+            new SalesInvoicesUsageGuardService(usages, config, TaxTestServices.IssuanceGate(db, erp)),
+            new SalesInvoicesCfopResolveService(db, usages, partners),
+            TaxTestServices.InactiveApply(db), TaxTestServices.FiscalComplement(db, erp),
+            NullLogger<SalesInvoicesCreateService>.Instance);
+        var confirm = NfeLoadRefusalTestSeed.ConfirmService(db, erp: erp, erpDraft: draft);
+        var links = new FiscalAdjustmentLinksService(db.Context, config, new FakeNfeNumberReservationService { NonReentrant = true });
+
+        _saves.Steps.Clear();
+        Transaction = new Recorder(db, _saves, _s.DatabaseName, failCommit);
+        return new FiscalAdjustmentsCreateService(Transaction, config, create, confirm, links, usages, draft, new BrasiliaClock(),
+            NullLogger<FiscalAdjustmentsCreateService>.Instance);
+    }
+
+    private FiscalAdjustmentCreateRequest Complement(decimal amount = 1_000m, decimal quantity = 0m) =>
+        new(SalesInvoiceType.Complement, _origin.Key, null, _complementUsage, quantity, amount, null, null, null, []);
+
+    private FiscalAdjustmentCreateRequest FiscalReturn(decimal quantity = 1_000m) =>
+        new(SalesInvoiceType.FiscalReturn, _origin.Key, null, null, quantity, 0m, null, null, null, []);
+
+    private Guid OriginItemKey => _origin.Items.Single().Key!.Value;
+
+    private FiscalAdjustmentAllocation Allocation(decimal kg, decimal amount) => new(OriginItemKey, _s.Contract.Key, kg, amount);
+
+    private void NextDraft(decimal total, string cfop = "5102") =>
+        _s.Sap.NextDraft = new SapDocumentResult(DraftEntry, null, total, null, null, [new SapDocumentLineResult("RTS-0001", cfop)]);
+
+    private async Task<SalesInvoice> StoredAsync(Guid key)
+    {
+        await using var context = new AppDbContext(TestDb.Options(_s.DatabaseName));
+        return await context.SalesInvoices.AsNoTracking().Include(i => i.Items).SingleAsync(i => i.Key == key);
+    }
+
+    private async Task<(int Invoices, int Items, int Links, int Titles, int Allocations)> CountsAsync()
+    {
+        await using var context = new AppDbContext(TestDb.Options(_s.DatabaseName));
+        return (await context.SalesInvoices.CountAsync(), await context.SalesInvoicesItems.CountAsync(),
+            await context.FiscalCoverageLinks.CountAsync(), await context.FinancialDocuments.CountAsync(),
+            await context.SalesContractsAllocations.CountAsync());
+    }
+
+    private async Task<string> RefusedAsync(FiscalAdjustmentCreateRequest request, string erp = "SAPB1")
+    {
+        var before = await CountsAsync();
+        var e = await Assert.ThrowsAnyAsync<Exception>(() => Service(erp).ExecuteAsync(request, User));
+        Assert.True(e is DefaultException or NotFoundException, $"{e.GetType().Name}: {e.Message}");
+        Assert.Empty(_s.Sap.CreatedDrafts);
+        Assert.Equal(before, await CountsAsync());
+        return e.Message;
+    }
+
+    // ------------------------------------------------------------------ regra 1: chave ligada, SAPB1
+
+    [Theory]
+    [InlineData(false, true, "SAPB1")]
+    [InlineData(true, false, "SAPB1")]
+    [InlineData(true, true, "STANDALONE")]
+    public async Task Disabled_flag_refuses_creation(bool adjustments, bool coverage, string erp)
+    {
+        await SeedAsync(adjustments, coverage);
+
+        Assert.Equal("Os ajustes fiscais não estão ligados.", await RefusedAsync(Complement(), erp));
+    }
+
+    // ------------------------------------------------------------------ regra 2: tipo
+
+    [Theory]
+    [InlineData(SalesInvoiceType.Normal)]
+    [InlineData(SalesInvoiceType.Return)]
+    [InlineData(SalesInvoiceType.IcmsComplement)]
+    public async Task Only_complement_and_fiscal_return_are_created(SalesInvoiceType type)
+    {
+        await SeedAsync();
+
+        Assert.Equal("O ajuste fiscal é complemento ou devolução fiscal.", await RefusedAsync(Complement() with { Type = type }));
+    }
+
+    // ------------------------------------------------------------------ regra 3: NF citada
+
+    [Fact]
+    public async Task Cited_note_must_exist()
+    {
+        await SeedAsync();
+
+        Assert.Equal("NF citada não encontrada.", await RefusedAsync(Complement() with { OriginInvoiceKey = Guid.NewGuid() }));
+    }
+
+    [Fact]
+    public async Task Cited_note_must_be_a_normal_sale()
+    {
+        await SeedAsync();
+        await UpdateOriginAsync(o => o.InvoiceType = SalesInvoiceType.Return);
+
+        Assert.Equal("A NF 9876 não é uma nota de venda normal.", await RefusedAsync(Complement()));
+    }
+
+    [Theory]
+    [InlineData(InvoiceStatus.Cancelled, NfeStatus.Authorized)]
+    [InlineData(InvoiceStatus.Pending, NfeStatus.Authorized)]
+    [InlineData(InvoiceStatus.Confirmed, NfeStatus.Cancelled)]
+    public async Task Cited_note_must_be_alive(InvoiceStatus status, NfeStatus nfe)
+    {
+        await SeedAsync();
+        await UpdateOriginAsync(o => (o.InvoiceStatus, o.NfeStatus) = (status, nfe));
+
+        Assert.Equal("A NF 9876 está cancelada ou com a confirmação estornada.", await RefusedAsync(Complement()));
+    }
+
+    [Fact]
+    public async Task Complement_needs_the_cited_note_in_the_sap()
+    {
+        await SeedAsync();
+        await UpdateOriginAsync(o => o.SapDocEntry = null);
+
+        Assert.Equal("A NF 9876 não tem nota no SAP.", await RefusedAsync(Complement()));
+    }
+
+    [Fact]
+    public async Task Complement_does_not_need_the_note_issued_by_siagro()
+    {
+        await SeedAsync();
+        await UpdateOriginAsync(o => o.SapDraftEntry = null);
+        NextDraft(1_000m);
+
+        var key = await Service().ExecuteAsync(Complement(), User);
+
+        Assert.Equal(InvoiceStatus.Confirmed, (await StoredAsync(key)).InvoiceStatus);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task Fiscal_return_needs_the_note_issued_by_siagro(bool hasDraft, bool hasDoc)
+    {
+        await SeedAsync();
+        await UpdateOriginAsync(o =>
+        {
+            o.SapDraftEntry = hasDraft ? OriginDraftEntry : null;
+            o.SapDocEntry = hasDoc ? OriginDocEntry : null;
+        });
+
+        Assert.Equal(
+            "A NF 9876 não foi emitida pelo Siagro: a devolução fiscal própria precisa de nota emitida por ele.",
+            await RefusedAsync(FiscalReturn()));
+    }
+
+    // ------------------------------------------------------------------ regra 4: linha de origem
+
+    [Fact]
+    public async Task Note_with_many_lines_needs_the_line()
+    {
+        await SeedAsync();
+        _origin = await OriginAsync("9877", o => o.AddItem(new SalesInvoiceItem
+        {
+            Key = Guid.NewGuid(), ItemCode = "SOJA", UnitOfMeasureCode = "KG", Quantity = 1_000m, UnitPrice = OriginPrice,
+            SalesContractKey = _s.Contract.Key, UsageCode = _saleUsage,
+        }));
+
+        Assert.Equal("Informe a linha da NF.", await RefusedAsync(Complement()));
+    }
+
+    [Fact]
+    public async Task Line_of_another_note_is_refused()
+    {
+        await SeedAsync();
+        var other = await OriginAsync("9877");
+
+        Assert.Equal("A linha informada não é da NF 9876.",
+            await RefusedAsync(Complement() with { OriginItemKey = other.Items.Single().Key }));
+    }
+
+    [Fact]
+    public async Task Informed_line_is_used()
+    {
+        await SeedAsync();
+        NextDraft(1_000m);
+
+        var key = await Service().ExecuteAsync(Complement() with { OriginItemKey = OriginItemKey }, User);
+
+        Assert.Equal(OriginItemKey, (await StoredAsync(key)).Items.Single().SalesInvoiceItemOriginKey);
+    }
+
+    // ------------------------------------------------------------------ regra 5: carga
+
+    [Fact]
+    public async Task Load_must_be_the_load_of_the_cited_note()
+    {
+        await SeedAsync();
+
+        Assert.Equal("A NF 9876 não é desta carga.", await RefusedAsync(Complement() with { ShipmentLoadKey = Guid.NewGuid() }));
+    }
+
+    [Fact]
+    public async Task Load_of_the_cited_note_is_kept_on_the_document()
+    {
+        await SeedAsync();
+        NextDraft(1_000m);
+
+        var key = await Service().ExecuteAsync(Complement() with { ShipmentLoadKey = _s.Load.Key }, User);
+
+        Assert.Equal(_s.Load.Key, (await StoredAsync(key)).ShipmentLoadKey);
+    }
+
+    // ------------------------------------------------------------------ regra 6: complemento
+
+    [Fact]
+    public async Task Complement_needs_a_usage()
+    {
+        await SeedAsync();
+
+        Assert.Equal("Informe a utilização do complemento.", await RefusedAsync(Complement() with { UsageCode = null }));
+    }
+
+    [Fact]
+    public async Task Complement_usage_must_exist_in_the_sap()
+    {
+        await SeedAsync();
+
+        Assert.Equal("A utilização 999 não existe no SAP.", await RefusedAsync(Complement() with { UsageCode = 999 }));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public async Task Complement_needs_a_positive_amount(decimal amount)
+    {
+        await SeedAsync();
+
+        Assert.Equal("Informe o valor do complemento.", await RefusedAsync(Complement(amount)));
+    }
+
+    [Fact]
+    public async Task Complement_quantity_is_not_negative()
+    {
+        await SeedAsync();
+
+        Assert.Equal("A quantidade do complemento não pode ser negativa.", await RefusedAsync(Complement(quantity: -1m)));
+    }
+
+    [Fact]
+    public async Task Value_only_complement_is_one_unit_at_full_price()
+    {
+        await SeedAsync();
+        NextDraft(1_234.56m);
+
+        var key = await Service().ExecuteAsync(Complement(1_234.56m), User);
+
+        var line = (await StoredAsync(key)).Items.Single();
+        Assert.Equal((1m, 1_234.56m, true), (line.Quantity, line.UnitPrice, line.ValueOnly));
+        Assert.Equal(SapDraftLine.Priced("SOJA", 1m, 1_234.56m, "02", _complementUsage),
+            Assert.Single(Assert.Single(_s.Sap.CreatedDrafts).DocumentLines));
+    }
+
+    [Fact]
+    public async Task Complement_with_quantity_prices_amount_over_quantity()
+    {
+        await SeedAsync();
+        NextDraft(1_000m);
+
+        var key = await Service().ExecuteAsync(Complement(1_000m, 30_000m), User);
+
+        var line = (await StoredAsync(key)).Items.Single();
+        Assert.Equal((30_000m, 0.03333333m, false), (line.Quantity, line.UnitPrice, line.ValueOnly));
+        Assert.Equal(1_000m, line.Total);
+    }
+
+    [Fact]
+    public async Task Complement_whose_amount_has_no_exact_unit_price_is_refused()
+    {
+        await SeedAsync();
+
+        Assert.Equal(
+            "O valor R$ 1,00 não se divide pela quantidade 3.000.000,000 em preço unitário exato: ajuste o valor ou a quantidade.",
+            await RefusedAsync(Complement(1m, 3_000_000m)));
+    }
+
+    [Fact]
+    public async Task Complement_payment_condition_is_the_informed_one_or_the_cited_notes()
+    {
+        await SeedAsync();
+        NextDraft(1_000m);
+        var informed = await Service().ExecuteAsync(Complement() with { PaymentConditionCode = 7 }, User);
+        _s.Sap.CreatedDrafts.Clear();
+        NextDraft(1_000m);
+        var inherited = await Service().ExecuteAsync(Complement(), User);
+
+        Assert.Equal(7, (await StoredAsync(informed)).PaymentConditionCode);
+        Assert.Equal(1, (await StoredAsync(inherited)).PaymentConditionCode);
+    }
+
+    [Fact]
+    public async Task Complement_without_payment_condition_is_refused()
+    {
+        await SeedAsync();
+        await UpdateOriginAsync(o => o.PaymentConditionCode = null);
+
+        Assert.Equal("Informe a condição de pagamento.", await RefusedAsync(Complement()));
+    }
+
+    // ------------------------------------------------------------------ regra 7: devolução fiscal
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-5)]
+    public async Task Fiscal_return_needs_a_quantity(decimal quantity)
+    {
+        await SeedAsync();
+
+        Assert.Equal("Informe a quantidade a devolver.", await RefusedAsync(FiscalReturn(quantity)));
+    }
+
+    [Fact]
+    public async Task Fiscal_return_takes_price_and_usage_from_the_origin_line_and_ignores_the_amount()
+    {
+        await SeedAsync();
+        NextDraft(1_000m * OriginPrice, "1202");
+
+        var key = await Service().ExecuteAsync(FiscalReturn(1_000m) with { Amount = 5m, UsageCode = _complementUsage }, User);
+
+        var stored = await StoredAsync(key);
+        var line = stored.Items.Single();
+        Assert.Equal((1_000m, OriginPrice, _saleUsage, false), (line.Quantity, line.UnitPrice, line.UsageCode, line.ValueOnly));
+        Assert.True(stored.IsNfeReturn);
+        Assert.Null(stored.PaymentConditionCode);
+        Assert.Equal((1_000m, 1_000m), (stored.GrossWeight, stored.NetWeight));
+        Assert.Equal("DEVOLUÇÃO SIMBÓLICA REFERENTE A NOTA FISCAL Nº 9876", stored.TaxPayerComments);
+        Assert.Equal(DraftEntry, stored.SapDraftEntry);
+        Assert.Equal("oCreditNotes", Assert.Single(_s.Sap.CreatedDrafts).DocObjectCode);
+    }
+
+    /// <summary>Devolução de outro documento sobre a mesma linha de origem, gravada como já existisse.</summary>
+    private async Task ReturnOfOriginAsync(SalesInvoiceType type, decimal kg, InvoiceStatus status)
+    {
+        var invoice = new SalesInvoice
+        {
+            Key = Guid.NewGuid(), CardCode = SapDraftBillingScenario.CardCode, BranchCode = "01", InvoiceType = type,
+            InvoiceStatus = status, InvoiceNumber = $"R{Guid.NewGuid():N}"[..9], InvoiceDate = new DateTime(2026, 12, 15),
+            SalesInvoiceOriginKey = _origin.Key, IsNfeReturn = true, TaxDocumentKind = TaxDocumentKind.Nfe,
+        };
+        invoice.AddItem(new SalesInvoiceItem
+        {
+            Key = Guid.NewGuid(), ItemCode = "SOJA", UnitOfMeasureCode = "KG", Quantity = kg, UnitPrice = OriginPrice,
+            SalesInvoiceItemOriginKey = OriginItemKey,
+        });
+        _s.Db.Context.SalesInvoices.Add(invoice);
+        await _s.Db.SaveChangesAsync();
+    }
+
+    [Fact]
+    public async Task Fiscal_return_ceiling_counts_live_physical_and_fiscal_returns()
+    {
+        await SeedAsync();
+        await ReturnOfOriginAsync(SalesInvoiceType.Return, 30_000m, InvoiceStatus.Confirmed);
+        await ReturnOfOriginAsync(SalesInvoiceType.FiscalReturn, 5_000m, InvoiceStatus.Pending);
+        await ReturnOfOriginAsync(SalesInvoiceType.Return, 5_000m, InvoiceStatus.Cancelled);
+
+        Assert.Equal("A devolução passa do que resta da NF: 5.000,000 KG.", await RefusedAsync(FiscalReturn(5_000.002m)));
+
+        NextDraft(5_000m * OriginPrice, "1202");
+        var key = await Service().ExecuteAsync(FiscalReturn(5_000m), User);
+        Assert.Equal(5_000m, (await StoredAsync(key)).Items.Single().Quantity);
+    }
+
+    // ------------------------------------------------------------------ regra 8 e 9: documento, confirmação, esboço
+
+    [Fact]
+    public async Task Creates_confirmed_complement_with_draft()
+    {
+        await SeedAsync();
+        NextDraft(1_000m);
+        var allocationsBefore = (await CountsAsync()).Allocations;
+
+        var key = await Service().ExecuteAsync(Complement(), User);
+
+        var stored = await StoredAsync(key);
+        var line = stored.Items.Single();
+        Assert.Equal((SalesInvoiceType.Complement, InvoiceStatus.Confirmed, DraftEntry), (stored.InvoiceType, stored.InvoiceStatus, stored.SapDraftEntry));
+        Assert.Equal((SapDraftBillingScenario.CardCode, "CLIENTE TESTE", "01"), (stored.CardCode, stored.CardName, stored.BranchCode));
+        Assert.Equal((_origin.Key, OriginItemKey), (stored.SalesInvoiceOriginKey, line.SalesInvoiceItemOriginKey));
+        Assert.Equal(("SOJA", "KG", _complementUsage), (line.ItemCode, line.UnitOfMeasureCode, line.UsageCode));
+        Assert.Null(line.SalesContractKey);
+        Assert.Equal(Today, stored.InvoiceDate);
+        Assert.Equal(TaxDocumentKind.Nfe, stored.TaxDocumentKind);
+        Assert.False(stored.IsNfeReturn);
+        Assert.Null(stored.ShipmentLoadKey);
+        Assert.Equal("COMPLEMENTO PARA PAGAMENTO REFERENTE A NOTA FISCAL Nº 9876", stored.TaxPayerComments);
+        Assert.Equal(allocationsBefore, (await CountsAsync()).Allocations);
+        Assert.Equal("oInvoices", Assert.Single(_s.Sap.CreatedDrafts).DocObjectCode);
+        AssertProtocol("Commit");
+    }
+
+    [Fact]
+    public async Task Informed_comments_replace_the_default_text()
+    {
+        await SeedAsync();
+        NextDraft(1_000m);
+
+        var key = await Service().ExecuteAsync(Complement() with { TaxPayerComments = "AJUSTE DE PREÇO DA SAFRA" }, User);
+
+        Assert.Equal("AJUSTE DE PREÇO DA SAFRA", (await StoredAsync(key)).TaxPayerComments);
+    }
+
+    [Fact]
+    public async Task Allocations_are_linked_in_the_same_transaction()
+    {
+        await SeedAsync();
+        NextDraft(1_000m);
+
+        var key = await Service().ExecuteAsync(Complement() with { Allocations = [Allocation(0m, 1_000m)] }, User);
+
+        await using var context = new AppDbContext(TestDb.Options(_s.DatabaseName));
+        var link = await context.FiscalCoverageLinks.AsNoTracking().SingleAsync();
+        var line = (await StoredAsync(key)).Items.Single();
+        Assert.Equal((line.Key, OriginItemKey, _s.Contract.Key, 0m, 1_000m),
+            (link.SalesInvoiceItemKey, link.DeliveryItemKey, link.SalesContractKey, link.Quantity, link.Amount));
+        Assert.Equal((FiscalCoverageKind.Complement, FiscalCoverageStatus.Pending), (link.Kind, link.Status));
+        AssertProtocol("Commit");
+    }
+
+    [Fact]
+    public async Task Fiscal_return_allocation_is_negative()
+    {
+        await SeedAsync();
+        NextDraft(1_000m * OriginPrice, "1202");
+
+        await Service().ExecuteAsync(FiscalReturn(1_000m) with { Allocations = [Allocation(1_000m, 90_000m)] }, User);
+
+        await using var context = new AppDbContext(TestDb.Options(_s.DatabaseName));
+        var link = await context.FiscalCoverageLinks.AsNoTracking().SingleAsync();
+        Assert.Equal((-1_000m, -90_000m, FiscalCoverageKind.FiscalReturn), (link.Quantity, link.Amount, link.Kind));
+    }
+
+    /// <summary>
+    /// Todas as gravações entre o Begin e o fim (Commit ou Rollback), e nenhuma depois. O esboço no SAP vem por último,
+    /// depois do rateio: a recusa do rateio não chega ao SAP.
+    /// </summary>
+    private void AssertProtocol(string end)
+    {
+        var steps = Transaction!.Steps;
+        Assert.Equal("Begin", steps.First());
+        Assert.Equal(end, steps.Last());
+        Assert.All(steps.Skip(1).SkipLast(1), s => Assert.Equal("Save", s));
+        Assert.DoesNotContain(end == "Commit" ? "Rollback" : "Commit", steps);
+    }
+
+    [Fact]
+    public async Task Sap_failure_leaves_nothing()
+    {
+        await SeedAsync();
+        _s.Sap.FailCreateWith = new InvalidOperationException("SAP recusou o esboço.");
+        var before = await CountsAsync();
+
+        var e = await Assert.ThrowsAnyAsync<Exception>(() =>
+            Service().ExecuteAsync(Complement() with { Allocations = [Allocation(0m, 1_000m)] }, User));
+
+        Assert.Equal("SAP recusou o esboço.", e.Message);
+        AssertProtocol("Rollback");
+        Assert.Equal(before, await CountsAsync());
+        Assert.Empty(_s.Sap.DeletedDrafts);
+    }
+
+    [Fact]
+    public async Task Commit_failure_deletes_the_draft_and_leaves_nothing()
+    {
+        await SeedAsync();
+        NextDraft(1_000m * OriginPrice, "1202");
+        var before = await CountsAsync();
+
+        await Assert.ThrowsAnyAsync<Exception>(() =>
+            Service(failCommit: true).ExecuteAsync(FiscalReturn() with { Allocations = [Allocation(1_000m, 90_000m)] }, User));
+
+        Assert.Equal(["Begin", "Commit", "Rollback"], Transaction!.Steps.Where(s => s != "Save"));
+        Assert.Equal(before, await CountsAsync());
+        Assert.Equal([DraftEntry], _s.Sap.DeletedDrafts);
+    }
+
+    [Fact]
+    public async Task Allocation_refusal_never_reaches_the_sap_and_leaves_nothing()
+    {
+        await SeedAsync();
+        NextDraft(1_000m);
+        var before = await CountsAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            Service().ExecuteAsync(Complement() with { Allocations = [Allocation(0m, 1_000.01m)] }, User));
+
+        Assert.StartsWith("O rateio passa do saldo do documento.", e.Message);
+        AssertProtocol("Rollback");
+        Assert.Equal(before, await CountsAsync());
+        Assert.Empty(_s.Sap.CreatedDrafts);
+    }
+
+    // ------------------------------------------------------------------ POST cru
+
+    [Theory]
+    [InlineData(SalesInvoiceType.Complement)]
+    [InlineData(SalesInvoiceType.FiscalReturn)]
+    public async Task Raw_post_refuses_fiscal_adjustment_documents(SalesInvoiceType type)
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var usages = new UsageService(db, NullLogger<UsageService>.Instance);
+        var partners = new FakeBusinessPartnerService();
+        var service = new SalesInvoicesCreateService(db, partners, new FakeItemService(), new FakeDocNumberSequenceService(),
+            new SalesInvoicesUsageGuardService(usages), new SalesInvoicesCfopResolveService(db, usages, partners),
+            TaxTestServices.InactiveApply(db), TaxTestServices.InactiveFiscalComplement(db),
+            NullLogger<SalesInvoicesCreateService>.Instance);
+        var invoice = new SalesInvoice
+        {
+            Key = Guid.NewGuid(), BranchCode = "01", CardCode = "C1", InvoiceType = type,
+            Items = [new SalesInvoiceItem { Key = Guid.NewGuid(), ItemCode = "SOJA", UnitOfMeasureCode = "KG", Quantity = 1m, UnitPrice = 1m }],
+        };
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => service.ExecuteAsync(invoice, User));
+
+        Assert.Equal("Documento de ajuste fiscal é criado pela tela de ajustes fiscais.", e.Message);
+        Assert.Equal(0, await db.Context.SalesInvoices.CountAsync());
+    }
+
+    // ------------------------------------------------------------------ transação emulada
+
+    /// <summary>Registra cada gravação e guarda as entidades inseridas (para o Rollback emulado apagá-las).</summary>
+    private sealed class SaveLog : SaveChangesInterceptor
+    {
+        public List<string> Steps { get; } = [];
+        public List<(IEntityType Type, object Entity)> Inserted { get; } = [];
+
+        private void Record(DbContext? context)
+        {
+            Steps.Add("Save");
+            if (context is null) return;
+            Inserted.AddRange(context.ChangeTracker.Entries()
+                .Where(e => e.State == EntityState.Added)
+                .Select(e => (e.Metadata, e.Entity)));
+        }
+
+        public override InterceptionResult<int> SavingChanges(DbContextEventData eventData, InterceptionResult<int> result)
+        {
+            Record(eventData.Context);
+            return base.SavingChanges(eventData, result);
+        }
+
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            Record(eventData.Context);
+            return base.SavingChangesAsync(eventData, result, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// Begin/Commit/Rollback do serviço. O InMemory ignora transação; no Rollback esta unidade de trabalho apaga as linhas
+    /// inseridas desde o Begin, que é o que o SQL Server desfaria. Não emula UPDATE desfeito: o serviço não altera linha
+    /// existente no caminho que falha (a prova disso é o protocolo: toda gravação entre Begin e Rollback).
+    /// </summary>
+    private sealed class Recorder(UnitOfWork inner, SaveLog saves, string databaseName, bool failCommit) : IUnitOfWork
+    {
+        private SaveLog Log => saves;
+        public List<string> Steps => Log.Steps;
+        public AppDbContext Context => inner.Context;
+
+        public Task BeginTransactionAsync()
+        {
+            Log.Steps.Add("Begin");
+            Log.Inserted.Clear();
+            return inner.BeginTransactionAsync();
+        }
+
+        public Task CommitAsync()
+        {
+            Log.Steps.Add("Commit");
+            return failCommit ? throw new InvalidOperationException("Falha simulada no commit.") : inner.CommitAsync();
+        }
+
+        public async Task RollbackAsync()
+        {
+            Log.Steps.Add("Rollback");
+            await inner.RollbackAsync();
+            inner.Context.ChangeTracker.Clear();
+
+            await using var context = new AppDbContext(TestDb.Options(databaseName));
+            foreach (var (type, entity) in Log.Inserted)
+            {
+                if (type.IsOwned() || type.HasSharedClrType)
+                    continue;
+                var key = type.FindPrimaryKey()!.Properties.Select(p => p.GetGetter().GetClrValue(entity)).ToArray();
+                if (await context.FindAsync(type.ClrType, key) is { } row)
+                    context.Remove(row);
+            }
+
+            await context.SaveChangesAsync();
+            Log.Inserted.Clear();
+        }
+
+        public Task SaveChangesAsync() => inner.SaveChangesAsync();
+    }
+}

@@ -127,6 +127,7 @@ public sealed class SapSalesFiscalAdjustmentDraftServiceTests : IDisposable
         var e = await Assert.ThrowsAsync<DefaultException>(() => Service().CreateAsync(invoice, "tester"));
 
         Assert.StartsWith("O total calculado pelo SAP (", e.Message);
+        Assert.EndsWith("Complemento não emitido.", e.Message);
         Assert.Equal([778], _s.Sap.DeletedDrafts);
         Assert.Null(invoice.SapDraftEntry);
     }

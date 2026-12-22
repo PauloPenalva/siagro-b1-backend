@@ -205,7 +205,9 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         {
             _created.Remove(invoice.Key);
             var outcome = returnDocumentDate is not null ? "NF-e não transmitida."
-                : kind == SapMarketingDocument.CreditMemo ? "Devolução não confirmada." : "Faturamento não realizado.";
+                : kind == SapMarketingDocument.CreditMemo ? "Devolução não confirmada."
+                : invoice.InvoiceType == SalesInvoiceType.Complement ? "Complemento não emitido."
+                : "Faturamento não realizado.";
             var message = $"O total calculado pelo SAP ({result.DocTotal:C2}) difere do total do documento ({invoice.GrandTotal:C2}). {outcome}";
             await DeleteRefusedDraftAsync(requestKey, result.DocEntry, message);
             throw new DefaultException(message);

@@ -28,8 +28,11 @@ public class SalesInvoicesCreateService(
     AccountingAssignmentDefaultsResolver? dimensionDefaults = null)
 {
     public async Task ExecuteAsync(
-        SalesInvoice salesInvoice, string userName, CommitMode commitMode = CommitMode.Auto, bool nfeReturn = false)
+        SalesInvoice salesInvoice, string userName, CommitMode commitMode = CommitMode.Auto, bool nfeReturn = false,
+        bool fiscalAdjustment = false)
     {
+        // fiscalAdjustment: entrada interna do FiscalAdjustmentsCreateService (complemento e devolução fiscal); o
+        // controller nunca a passa.
         if (salesInvoice.Items.Count == 0)
             throw new ApplicationException("Items can not be empty.");
 
@@ -41,6 +44,11 @@ public class SalesInvoicesCreateService(
         // que não passa por aqui). Um POST cru criaria um complemento órfão — sem original, sem vínculo nas linhas.
         if (salesInvoice.InvoiceType == SalesInvoiceType.IcmsComplement)
             throw new DefaultException(SalesInvoiceIcmsComplementLock.CreateMessage);
+
+        // Complemento e devolução fiscal (GAC-1226 parte A): só o FiscalAdjustmentsCreateService os cria, com as regras da
+        // NF citada, do teto e do esboço no SAP. O POST cru os recusa, como o complemento de ICMS acima.
+        if (salesInvoice.InvoiceType.IsFiscalOnly() && !fiscalAdjustment)
+            throw new DefaultException(SalesInvoiceFiscalOnlyLock.CreateMessage);
 
         // Frete, seguro, desconto e outras despesas da linha (spec 2026-10-05 §5): recusa antes de qualquer gravação,
         // em toda filial.

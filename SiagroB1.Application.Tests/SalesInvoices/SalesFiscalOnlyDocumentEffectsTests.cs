@@ -302,8 +302,9 @@ public class SalesFiscalOnlyDocumentEffectsTests
 
         var fiscalReturn = New(SalesInvoiceType.FiscalReturn);
         var complement = New(SalesInvoiceType.Complement);
-        await service.ExecuteAsync(fiscalReturn, User, nfeReturn: true);
-        await service.ExecuteAsync(complement, User, nfeReturn: true);
+        // Pela entrada interna do serviço de ajustes fiscais: o POST cru recusa os dois tipos.
+        await service.ExecuteAsync(fiscalReturn, User, nfeReturn: true, fiscalAdjustment: true);
+        await service.ExecuteAsync(complement, User, nfeReturn: true, fiscalAdjustment: true);
 
         Assert.True(fiscalReturn.IsNfeReturn);
         Assert.False(complement.IsNfeReturn);
@@ -365,7 +366,7 @@ public class SalesFiscalOnlyDocumentEffectsTests
             Items = [new SalesInvoiceItem { Key = Guid.NewGuid(), ItemCode = "SOJA", UnitOfMeasureCode = "KG", Quantity = 1m, UnitPrice = 1m, UsageCode = usageCode }],
         };
 
-        await service.ExecuteAsync(invoice, User, nfeReturn: type == SalesInvoiceType.FiscalReturn);
+        await service.ExecuteAsync(invoice, User, nfeReturn: type == SalesInvoiceType.FiscalReturn, fiscalAdjustment: true);
 
         Assert.Equal(StorageCustodyRole.None, invoice.CustodyRole);
         Assert.Null(invoice.CustodyStorageTransactionKey);

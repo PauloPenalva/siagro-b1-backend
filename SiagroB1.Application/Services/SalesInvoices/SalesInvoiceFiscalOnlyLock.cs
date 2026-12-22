@@ -12,6 +12,9 @@ namespace SiagroB1.Application.Services.SalesInvoices;
 /// </summary>
 public static class SalesInvoiceFiscalOnlyLock
 {
+    /// <summary>O POST cru do documento de saída não cria documento de ajuste fiscal.</summary>
+    public const string CreateMessage = "Documento de ajuste fiscal é criado pela tela de ajustes fiscais.";
+
     public const string EditMessage = "Documento de ajuste fiscal não é editado: cancele e emita outro.";
 
     public const string ReverseConfirmationMessage =
