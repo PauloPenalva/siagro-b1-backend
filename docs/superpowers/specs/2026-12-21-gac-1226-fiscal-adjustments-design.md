@@ -188,7 +188,9 @@ listados mostram o tipo novo. O Fiscal passa a somar complemento (+) e devoluç�
   CNPJ. `SapDraftRequest` ganha essa coleção. A gravação pelo esboço e o XML com a NF referenciada e a finalidade da
   utilização se conferem na conferência real (§11); se a Service Layer recusar a coleção no esboço, a alternativa é o
   texto em `Comments`, como a devolução já faz.
-- Texto padrão do `Comments`, editável: "COMPLEMENTO PARA PAGAMENTO REFERENTE A NOTA FISCAL Nº {número}".
+- Texto padrão, editável: "COMPLEMENTO PARA PAGAMENTO REFERENTE A NOTA FISCAL Nº {número}". Vai nas informações
+  complementares (`TaxPayerComments` → `ClosingRemarks`), como na venda; o `Comments` do SAP continua levando a
+  referência do Siagro, de que a recuperação de esboço depende.
 - Devolução fiscal própria: `SapSalesReturnDraftBuilder.BuildBased`, sem mudança.
 - Devolução do cliente (parte B): registrar no Siagro também lança a nota de crédito externa no SAP, por
   `BuildExternal` e `SapSalesReturnTaxDocumentService` [usuário, 22/12].
