@@ -229,4 +229,23 @@ public class NfeCancellationWarningDto
 
     /// <summary>Documentos que impedem o cancelamento, já descritos ("devolução 000123 (Confirmada)").</summary>
     public List<string> Dependents { get; set; } = [];
+
+    /// <summary>
+    /// Vínculos de complemento e devolução fiscal vigentes sobre as entregas desta NF: o cancelamento os estorna (o saldo
+    /// volta a ratear). Só informativo, não impede o cancelamento.
+    /// </summary>
+    public List<NfeCancellationAdjustmentLinkDto> ReversedAdjustmentLinks { get; set; } = [];
+}
+
+/// <summary>Vínculo de ajuste fiscal que o cancelamento da NF estorna (GAC-1226 parte A, RG10).</summary>
+public class NfeCancellationAdjustmentLinkDto
+{
+    /// <summary>"complemento 000123" ou "devolução fiscal 000124", pelo número do documento do ajuste.</summary>
+    public string Document { get; set; } = string.Empty;
+
+    /// <summary>Kg do vínculo, com sinal.</summary>
+    public decimal Quantity { get; set; }
+
+    /// <summary>R$ do vínculo, com sinal.</summary>
+    public decimal Amount { get; set; }
 }

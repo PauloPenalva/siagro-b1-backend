@@ -14,15 +14,34 @@ namespace SiagroB1.Application.Services.SalesInvoices;
 public static class SalesInvoiceDependents
 {
     /// <summary>"devolução 000123 (Confirmada)", pelo número do documento.</summary>
-    public static async Task<List<string>> ListAsync(AppDbContext context, Guid invoiceKey) =>
-        (await context.SalesInvoices.AsNoTracking()
-            .Where(x => x.SalesInvoiceOriginKey == invoiceKey && x.InvoiceType == SalesInvoiceType.Return
-                                                           && x.InvoiceStatus != InvoiceStatus.Cancelled)
-            .OrderBy(x => x.InvoiceNumber)
-            .Select(x => new { x.InvoiceNumber, x.InvoiceStatus })
-            .ToListAsync())
-        .Select(x => $"devolução {x.InvoiceNumber} ({Describe(x.InvoiceStatus)})")
-        .ToList();
+    public static async Task<List<string>> ListAsync(AppDbContext context, Guid invoiceKey)
+    {
+        // Devoluções físicas, complementos e devoluções fiscais não cancelados que citam a NF (cabeçalho ou linha de
+        // origem). Os de ajuste fiscal contam mesmo Pendentes; Cancelado nunca trava. Enum inline: IsReturnDocument()
+        // não traduz em consulta.
+        var rows = await context.SalesInvoices.AsNoTracking()
+            .Where(x => x.InvoiceStatus != InvoiceStatus.Cancelled
+                        && ((x.InvoiceType == SalesInvoiceType.Return && x.SalesInvoiceOriginKey == invoiceKey)
+                            || ((x.InvoiceType == SalesInvoiceType.Complement || x.InvoiceType == SalesInvoiceType.FiscalReturn)
+                                && (x.SalesInvoiceOriginKey == invoiceKey
+                                    || x.Items.Any(i => i.SalesInvoiceItemOrigin != null
+                                                        && i.SalesInvoiceItemOrigin.SalesInvoiceKey == invoiceKey)))))
+            .Select(x => new { x.InvoiceNumber, x.InvoiceStatus, x.InvoiceType })
+            .ToListAsync();
+
+        return rows
+            .OrderBy(x => x.InvoiceType == SalesInvoiceType.Return ? 0 : x.InvoiceType == SalesInvoiceType.Complement ? 1 : 2)
+            .ThenBy(x => x.InvoiceNumber, StringComparer.Ordinal)
+            .Select(x => $"{Label(x.InvoiceType)} {x.InvoiceNumber} ({Describe(x.InvoiceStatus)})")
+            .ToList();
+    }
+
+    private static string Label(SalesInvoiceType type) => type switch
+    {
+        SalesInvoiceType.Complement => "complemento",
+        SalesInvoiceType.FiscalReturn => "devolução fiscal",
+        _ => "devolução",
+    };
 
     public static string Message(SalesInvoice invoice, IEnumerable<string> dependents) =>
         $"A NF {SapNoteCancellation.NoteNumber(invoice)} tem documentos dependentes. Cancele antes: {string.Join(", ", dependents)}.";

@@ -57,7 +57,36 @@ public class NfeCancellationWarningService(AppDbContext context, IConfiguration 
                 ? SapIntegrationSettings.DefaultCancellationWarningText
                 : settings.NfeCancellationWarningText,
             Dependents = await SalesInvoiceDependents.ListAsync(context, invoice.Key),
+            ReversedAdjustmentLinks = await AdjustmentLinksAsync(invoice.Key),
         };
+    }
+
+    /// <summary>
+    /// Vínculos vigentes de complemento e devolução fiscal sobre as entregas desta NF: o cancelamento da entrega os
+    /// estorna e o saldo volta a ratear (sincronização dos vínculos, Tarefa 8).
+    /// </summary>
+    private async Task<List<NfeCancellationAdjustmentLinkDto>> AdjustmentLinksAsync(Guid invoiceKey)
+    {
+        var rows = await context.FiscalCoverageLinks.AsNoTracking()
+            .Where(l => l.Status != FiscalCoverageStatus.Reversed
+                        && (l.Kind == FiscalCoverageKind.Complement || l.Kind == FiscalCoverageKind.FiscalReturn)
+                        && l.DeliveryItem!.SalesInvoiceKey == invoiceKey)
+            .Select(l => new
+            {
+                l.Kind, l.Quantity, l.Amount,
+                Number = l.SalesInvoiceItem!.SalesInvoice!.InvoiceNumber,
+            })
+            .ToListAsync();
+
+        return rows
+            .OrderBy(r => r.Kind).ThenBy(r => r.Number, StringComparer.Ordinal)
+            .Select(r => new NfeCancellationAdjustmentLinkDto
+            {
+                Document = $"{(r.Kind == FiscalCoverageKind.Complement ? "complemento" : "devolução fiscal")} {r.Number}",
+                Quantity = r.Quantity,
+                Amount = r.Amount,
+            })
+            .ToList();
     }
 
     /// <summary>

@@ -695,6 +695,7 @@ public static class ODataConfigurations
 
         // Aviso antes de confirmar o cancelamento da NF (§8, RG10): leitura de quem lê o documento; vazio fora da cobertura.
         modelBuilder.ComplexType<NfeCancellationWarningDto>();
+        modelBuilder.ComplexType<NfeCancellationAdjustmentLinkDto>();
         var salesInvoicesGetCancellationWarning = modelBuilder.Function("SalesInvoicesGetCancellationWarning");
         salesInvoicesGetCancellationWarning.Parameter<Guid>("Key");
         salesInvoicesGetCancellationWarning.Returns<NfeCancellationWarningDto>();
