@@ -52,6 +52,9 @@ public class SalesInvoicesItemsDeleteService(
                 .Select(i => new { i.NfeStatus, i.InvoiceStatus, i.InvoiceType, i.BranchCode, i.InvoiceDate, i.SapDocEntry, i.ShipmentLoadKey, i.TaxDocumentKind, i.IsNfeReturn })
                 .FirstOrDefaultAsync();
 
+            // Complemento e devolução fiscal (GAC-1226 parte A): a linha única só sai com o documento.
+            SalesInvoiceFiscalOnlyLock.EnsureEditable(stored?.InvoiceType);
+
             // Linha que movimenta o estoque fiscal saindo de documento que já conta: mês fechado recusa.
             if (stored is not null && entity.MovesFiscalInventory && FiscalStockPeriodGuard.IsBookable(stored.InvoiceStatus))
                 await _periodGuard.EnsureOpenIfDatedAsync(stored.BranchCode, stored.InvoiceDate);

@@ -361,6 +361,14 @@ public class SalesInvoicesReturnService(
                 $"O documento {invoice.InvoiceNumber} é um complemento de ICMS e não pode ser retornado.");
         }
 
+        // GAC-1226 parte A (spec 2026-12-21 §2): complemento e devolução fiscal não têm mercadoria; o retorno físico
+        // reverteria romaneio e devolveria saldo ao contrato por eles.
+        if (invoice.InvoiceType.IsFiscalOnly())
+        {
+            throw new ApplicationException(
+                $"O documento {invoice.InvoiceNumber} é de ajuste fiscal e não pode ser retornado.");
+        }
+
         // A nota de CARGA tem tela própria de recusa, que sabe mexer no saldo da carga. Aqui ela
         // cairia num caminho que não conhece nenhuma das regras dela — e sua coleção de romaneios
         // é vazia, então nem haveria o que escolher.

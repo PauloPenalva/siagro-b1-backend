@@ -60,8 +60,9 @@ public class SalesInvoicesCreateService(
         SalesInvoiceNfeLock.ResetIssuanceFields(salesInvoice);
 
         // Só o "Devolver" (SalesInvoicesNfeReturnCreateService) marca a devolução com NF-e própria;
-        // o corpo da API nunca — senão um POST tiraria a nota da confirmação direta.
-        salesInvoice.IsNfeReturn = nfeReturn && salesInvoice.InvoiceType == SalesInvoiceType.Return;
+        // o corpo da API nunca — senão um POST tiraria a nota da confirmação direta. A devolução fiscal (GAC-1226 parte A)
+        // nasce marcada pelo caminho dela; o complemento nunca.
+        salesInvoice.IsNfeReturn = nfeReturn && salesInvoice.InvoiceType.IsReturnDocument();
 
         // O tipo só vale para o documento Normal: a devolução própria é NF-e, a do cliente não usa o campo.
         if (salesInvoice.InvoiceType != SalesInvoiceType.Normal)
@@ -138,7 +139,8 @@ public class SalesInvoicesCreateService(
             // Série escolhida (ou a padrão) e número digitado, se a série for manual. O catch
             // abaixo repassa a mensagem, então a recusa em pt-BR chega ao usuário.
             // Devolução gerada pelo sistema (sem número digitado) herda a série da origem, mas só se
-            // ela ainda for automática e ativa; senão cai na série padrão em vez de recusar.
+            // ela ainda for automática e ativa; senão cai na série padrão em vez de recusar. Só a devolução física: o
+            // complemento e a devolução fiscal (GAC-1226 parte A) também citam origem, mas usam a série escolhida.
             if (salesInvoice.InvoiceType == SalesInvoiceType.Return
                 && salesInvoice.SalesInvoiceOriginKey.HasValue
                 && string.IsNullOrWhiteSpace(salesInvoice.InvoiceNumber))

@@ -84,6 +84,9 @@ public class FiscalStockLedgerLoader(IUnitOfWork db)
                 .Include(i => i.SalesInvoice)), baseExclusive, toExclusive)
             .Where(i => i.SalesInvoice!.BranchCode == branchCode)
             .Where(i => i.SalesInvoice!.InvoiceType != SalesInvoiceType.IcmsComplement)
+            // Complemento e devolução fiscal (GAC-1226 parte A): só fiscais, ficam fora do estoque fiscal do Siagro.
+            .Where(i => i.SalesInvoice!.InvoiceType != SalesInvoiceType.Complement
+                        && i.SalesInvoice.InvoiceType != SalesInvoiceType.FiscalReturn)
             .Where(i => i.MovesFiscalInventory && i.ItemCode != null && i.ItemCode != "")
             .Where(i => item == null || i.ItemCode == item)
             .ToListAsync();

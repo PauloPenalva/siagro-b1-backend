@@ -51,6 +51,12 @@ public class SalesInvoicesReverseConfirmService(
             ?? throw new NotFoundException(
                 resource["SALES_INVOICE_NOT_FOUND"].Value);
 
+        // Complemento e devolução fiscal (GAC-1226 parte A): a confirmação não teve efeito físico a desfazer, e voltar a
+        // Pendente deixaria a nota do SAP sem documento vivo. O caminho é cancelar. Antes de tudo: nenhum ramo abaixo
+        // (devolução de carga, legado, normal) vale para eles.
+        if (invoice.InvoiceType.IsFiscalOnly())
+            throw new DefaultException(SalesInvoiceFiscalOnlyLock.ReverseConfirmationMessage);
+
         await StorageDepositRules.EnsureRemittanceHasNoReturnAsync(db.Context, key);
 
         if (invoice.IsNfeReturn)

@@ -480,8 +480,9 @@ public class ShipmentLoadsRefuseService(
                     $"O documento de saída {invoice.InvoiceNumber} não pertence à carga {load.Code}.");
 
             if (invoice.InvoiceType != SalesInvoiceType.Normal)
-                throw new ApplicationException(
-                    $"O documento {invoice.InvoiceNumber} é uma devolução e não pode ser recusado.");
+                throw new ApplicationException(invoice.InvoiceType.IsFiscalOnly()
+                    ? $"O documento {invoice.InvoiceNumber} é de ajuste fiscal e não pode ser recusado."
+                    : $"O documento {invoice.InvoiceNumber} é uma devolução e não pode ser recusado.");
 
             if (invoice.InvoiceStatus != InvoiceStatus.Confirmed)
                 throw new ApplicationException(

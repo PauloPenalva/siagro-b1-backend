@@ -122,8 +122,9 @@ public class SalesInvoicesCancelService(
         }
         else if (sapCancelledCreditMemo is { } creditMemo)
         {
-            // Só a devolução marcada cuja nota adotada é exatamente a nota de crédito cancelada no SAP.
-            if (existingInvoice.InvoiceType != SalesInvoiceType.Return || !existingInvoice.IsNfeReturn
+            // Só a devolução marcada cuja nota adotada é exatamente a nota de crédito cancelada no SAP — a física ou a
+            // fiscal (GAC-1226 parte A).
+            if (!existingInvoice.InvoiceType.IsReturnDocument() || !existingInvoice.IsNfeReturn
                 || existingInvoice.SapDraftEntry is null || existingInvoice.SapDocEntry != creditMemo)
                 throw new DefaultException(NotSapCancelledCreditMemoMessage);
 
@@ -312,8 +313,10 @@ public class SalesInvoicesCancelService(
 
             // Saldo da carga. Vale para os DOIS tipos: cancelar uma nota normal devolve saldo,
             // cancelar uma devolução volta a consumi-lo — o gancho deriva o sinal do delta. O complemento
-            // de ICMS não tem efeito em carga (spec 2026-10-18 S8): nada a desfazer, nem movimento a gravar.
-            if (!SalesInvoicesTaxApplyService.IsIcmsComplement(existingInvoice))
+            // de ICMS não tem efeito em carga (spec 2026-10-18 S8): nada a desfazer, nem movimento a gravar. Nem o
+            // complemento e a devolução fiscal (GAC-1226 parte A, spec 2026-12-21 §2).
+            if (!SalesInvoicesTaxApplyService.IsIcmsComplement(existingInvoice)
+                && !existingInvoice.InvoiceType.IsFiscalOnly())
             {
                 await loadHook.ApplyAsync(
                     existingInvoice,

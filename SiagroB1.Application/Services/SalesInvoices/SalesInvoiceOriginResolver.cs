@@ -37,7 +37,11 @@ public static class SalesInvoiceOriginResolver
     /// Documento que consome romaneio — por carga ou pelo caminho legado. É a condição dos
     /// dois pontos que antes perguntavam <c>SalesTransactions.Count > 0</c>.
     /// </summary>
+    /// <remarks>
+    /// Complemento e devolução fiscal (GAC-1226 parte A) nunca consomem: guardam a chave da carga só para aparecer nela.
+    /// </remarks>
     public static bool ConsumesShipments(SalesInvoice invoice) =>
+        !invoice.InvoiceType.IsFiscalOnly() &&
         Resolve(invoice) is SalesInvoiceOrigin.ShipmentLoad or SalesInvoiceOrigin.LegacyShipment;
 
     /// <summary>
@@ -55,6 +59,11 @@ public static class SalesInvoiceOriginResolver
         // Complemento de ICMS (spec 2026-10-18 S8): não afeta carga nenhuma, nem com a chave gravada nele. É a pergunta
         // dos ganchos de saldo e de situação e do estorno: o "nenhuma" daqui os torna no-op para o tipo.
         if (invoice.InvoiceType == SalesInvoiceType.IcmsComplement)
+            return null;
+
+        // Complemento e devolução fiscal (GAC-1226 parte A, spec 2026-12-21 §2): a chave gravada só lista o documento na
+        // carga. Para os ganchos de saldo e de situação, para o estorno e para a exclusão, não afetam carga nenhuma.
+        if (invoice.InvoiceType.IsFiscalOnly())
             return null;
 
         if (invoice.ShipmentLoadKey is { } own)

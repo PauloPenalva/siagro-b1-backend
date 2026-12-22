@@ -103,6 +103,8 @@ public class SalesInvoicesByPeriodReportService(
     {
         SalesInvoiceType.Return => "Devolução",
         SalesInvoiceType.IcmsComplement => "Complemento de ICMS",
+        SalesInvoiceType.Complement => "Complemento",
+        SalesInvoiceType.FiscalReturn => "Devolução fiscal",
         _ => "Normal",
     };
 }
