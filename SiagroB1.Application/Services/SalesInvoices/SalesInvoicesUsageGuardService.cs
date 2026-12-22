@@ -2,6 +2,7 @@ using Microsoft.Extensions.Configuration;
 using SiagroB1.Application.Services.StorageDeposits;
 using SiagroB1.Application.Services.Taxes;
 using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Domain.Models;
@@ -57,7 +58,7 @@ public class SalesInvoicesUsageGuardService(
             // faz a linha nascer com ela (a coluna só é nulável por causa do legado).
             item.UsageCode = usage.Code;
 
-            ValidateItem(item, usage, effectsOptional);
+            ValidateItem(item, usage, effectsOptional, invoice.InvoiceType.IsFiscalOnly());
 
             resolved.Add(new SalesInvoiceItemUsage(item, usage));
         }
@@ -89,7 +90,7 @@ public class SalesInvoicesUsageGuardService(
         return usage;
     }
 
-    private static void ValidateItem(SalesInvoiceItem item, UsageModel usage, bool effectsOptional)
+    private static void ValidateItem(SalesInvoiceItem item, UsageModel usage, bool effectsOptional, bool fiscalOnly)
     {
         if (usage.Inactive)
         {
@@ -108,7 +109,10 @@ public class SalesInvoicesUsageGuardService(
                 "Configure o efeito no cadastro de Naturezas de Operação antes de usá-la.");
         }
 
-        if (usage.RequiresContract && item.SalesContractKey is null)
+        // Complemento e devolução fiscal (GAC-1226 parte A, spec §5.1): a linha nasce SEM contrato por desenho — o vínculo
+        // com o contrato é o rateio (FISCAL_COVERAGE_LINKS), e o documento não mexe em saldo. A natureza herdada da NF
+        // citada (ex.: VENDA DE PRODUCAO) exige contrato para a venda, não para o ajuste. Só esta exigência é dispensada.
+        if (usage.RequiresContract && item.SalesContractKey is null && !fiscalOnly)
         {
             throw new DefaultException(
                 $"Natureza de operação {usage.Name} exige contrato de venda no item {item.ItemCode}.");

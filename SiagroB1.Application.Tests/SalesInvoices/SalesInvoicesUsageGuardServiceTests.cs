@@ -171,6 +171,63 @@ public class SalesInvoicesUsageGuardServiceTests
             Service(db).ValidateAsync(Invoice(usageCode)));
     }
 
+    /// <summary>
+    /// E2E D1 (GAC-1226 parte A): a exigência de contrato continua valendo para todo documento que não é só fiscal, com a
+    /// mesma mensagem.
+    /// </summary>
+    [Theory]
+    [InlineData(SalesInvoiceType.Normal)]
+    [InlineData(SalesInvoiceType.Return)]
+    public async Task Document_that_is_not_fiscal_only_without_contract_is_refused_with_the_usage_message(
+        SalesInvoiceType type)
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var usageCode = await SeedUsageAsync(db, requiresContract: true);
+        var invoice = Invoice(usageCode);
+        invoice.InvoiceType = type;
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service(db).ValidateAsync(invoice));
+
+        Assert.Equal("Natureza de operação Natureza de teste exige contrato de venda no item SOJA.", e.Message);
+    }
+
+    /// <summary>
+    /// E2E D1 (GAC-1226 parte A, spec §5.1): o complemento e a devolução fiscal nascem com a linha SEM contrato — o vínculo
+    /// com o contrato é o rateio (FISCAL_COVERAGE_LINKS). A natureza herdada da NF citada (ou escolhida) que exige contrato
+    /// não os recusa.
+    /// </summary>
+    [Theory]
+    [InlineData(SalesInvoiceType.Complement)]
+    [InlineData(SalesInvoiceType.FiscalReturn)]
+    public async Task Fiscal_only_document_is_exempt_from_the_contract_requirement(SalesInvoiceType type)
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var usageCode = await SeedUsageAsync(db, requiresContract: true);
+        var invoice = Invoice(usageCode);
+        invoice.InvoiceType = type;
+
+        var usage = (await Service(db).ValidateAsync(invoice)).Single().Usage;
+
+        Assert.True(usage.RequiresContract);
+    }
+
+    /// <summary>Só a exigência de contrato é dispensada: natureza inativa e peso exigido seguem valendo no ajuste fiscal.</summary>
+    [Theory]
+    [InlineData(SalesInvoiceType.Complement)]
+    [InlineData(SalesInvoiceType.FiscalReturn)]
+    public async Task Fiscal_only_document_keeps_the_other_usage_rules(SalesInvoiceType type)
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var inactive = Invoice(await SeedUsageAsync(db, requiresContract: true, inactive: true));
+        inactive.InvoiceType = type;
+        var weightless = Invoice(await SeedUsageAsync(db, requiresContract: true, requiresWeight: true));
+        weightless.InvoiceType = type;
+
+        await Assert.ThrowsAsync<DefaultException>(() => Service(db).ValidateAsync(inactive));
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service(db).ValidateAsync(weightless));
+        Assert.Equal("Natureza de operação Natureza de teste exige peso bruto e peso líquido.", e.Message);
+    }
+
     [Fact]
     public async Task Invoice_without_weight_fails_when_required()
     {

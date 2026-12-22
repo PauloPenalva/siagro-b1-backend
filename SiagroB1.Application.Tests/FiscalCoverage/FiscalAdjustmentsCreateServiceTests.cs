@@ -520,6 +520,52 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
         Assert.Equal("oCreditNotes", Assert.Single(_s.Sap.CreatedDrafts).DocObjectCode);
     }
 
+    // ------------------------------------------------------------------ natureza que exige contrato (E2E D1)
+
+    /// <summary>
+    /// Natureza de venda que exige contrato no item, como a 70 "VENDA DE PRODUCAO" da Yokotobi. A linha do ajuste fiscal
+    /// nasce sem contrato de propósito (o vínculo com o contrato é o rateio): a exigência não vale para ela.
+    /// </summary>
+    private async Task<int> ContractUsageAsync() =>
+        (await new UsageService(_s.Db, NullLogger<UsageService>.Instance).CreateAsync(new UsageModel
+        {
+            Name = "VENDA DE PRODUCAO", Direction = UsageDirection.Outgoing, CfopOutgoingInState = "5101",
+            CfopOutgoingOutState = "6101", ContractBalanceEffect = ContractBalanceEffect.Consume, RequiresContract = true,
+        })).Code;
+
+    [Fact]
+    public async Task Fiscal_return_inheriting_a_usage_that_requires_contract_is_issued()
+    {
+        await SeedAsync();
+        var usage = await ContractUsageAsync();
+        await UpdateOriginAsync(o => o.Items.Single().UsageCode = usage);
+        NextDraft(1_000m * OriginPrice, "1202");
+
+        var key = await Service().ExecuteAsync(FiscalReturn(1_000m), User);
+
+        var stored = await StoredAsync(key);
+        var line = stored.Items.Single();
+        Assert.Equal((usage, (Guid?)null), (line.UsageCode, line.SalesContractKey));
+        Assert.Equal(InvoiceStatus.Confirmed, stored.InvoiceStatus);
+        Assert.Equal(DraftEntry, stored.SapDraftEntry);
+    }
+
+    [Fact]
+    public async Task Complement_with_a_usage_that_requires_contract_is_issued()
+    {
+        await SeedAsync();
+        var usage = await ContractUsageAsync();
+        NextDraft(1_000m);
+
+        var key = await Service().ExecuteAsync(Complement() with { UsageCode = usage }, User);
+
+        var stored = await StoredAsync(key);
+        var line = stored.Items.Single();
+        Assert.Equal((usage, (Guid?)null), (line.UsageCode, line.SalesContractKey));
+        Assert.Equal(InvoiceStatus.Confirmed, stored.InvoiceStatus);
+        Assert.Equal(DraftEntry, stored.SapDraftEntry);
+    }
+
     /// <summary>Devolução de outro documento sobre a mesma linha de origem, gravada como já existisse.</summary>
     private async Task ReturnOfOriginAsync(SalesInvoiceType type, decimal kg, InvoiceStatus status)
     {
