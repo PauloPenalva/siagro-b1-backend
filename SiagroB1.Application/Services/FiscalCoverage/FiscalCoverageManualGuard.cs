@@ -50,6 +50,40 @@ internal static class FiscalCoverageManualGuard
     }
 
     /// <summary>
+    /// Todas as recusas da entrega que um vínculo à mão tem (documento Normal vivo e a partir do início, linha que não é nota
+    /// avulsa de ajuste, mesmo cliente, mesmo produto quando a configuração pede, volume no contrato), na ordem do vínculo
+    /// de NF. Compartilhada com o rateio de ajuste fiscal. <paramref name="covering"/> abre as mensagens de cliente e produto
+    /// ("A NF", "O documento"). Lê tudo do banco (<c>AsNoTracking</c>).
+    /// </summary>
+    public static async Task EnsureDeliveryAsync(AppDbContext context, SalesInvoice delivery, Guid deliveryItemKey,
+        string deliveryItemCode, string coveringCardCode, string coveringItemCode, Guid contractKey, Settings settings,
+        string covering = "A NF")
+    {
+        if (DeliveryRefusal(delivery, settings) is { } refusal)
+            throw new DefaultException(refusal);
+
+        var allocations = await context.SalesContractsAllocations.AsNoTracking()
+            .Where(a => a.SalesInvoiceItemKey == deliveryItemKey)
+            .Select(a => new { a.SalesContractKey, a.Volume, a.Origin })
+            .ToListAsync();
+        if (allocations.Any(a => a.Origin == SalesContractAllocationOrigin.FiscalAdjustment))
+            throw new DefaultException($"A linha do documento {delivery.InvoiceNumber} é de nota avulsa de ajuste e não é entrega.");
+
+        if (!string.Equals(coveringCardCode, delivery.CardCode, StringComparison.OrdinalIgnoreCase))
+            throw new DefaultException($"{covering} é do cliente {coveringCardCode} e a entrega é do {delivery.CardCode}.");
+        if (settings.RequireSameItem && !string.Equals(coveringItemCode, deliveryItemCode, StringComparison.OrdinalIgnoreCase))
+            throw new DefaultException($"{covering} é do produto {coveringItemCode} e a entrega é do {deliveryItemCode}.");
+
+        var contractCode = await context.SalesContracts.AsNoTracking()
+                               .Where(c => c.Key == contractKey)
+                               .Select(c => new { c.Code })
+                               .FirstOrDefaultAsync()
+                           ?? throw new NotFoundException("Contrato não encontrado.");
+        if (allocations.Where(a => a.SalesContractKey == contractKey).Sum(a => a.Volume) <= 0m)
+            throw new DefaultException($"A entrega do documento {delivery.InvoiceNumber} não tem volume no contrato {contractCode.Code}.");
+    }
+
+    /// <summary>
     /// Situação da NF que cobre e, quando ela não pode cobrir, o motivo (nomeando a nota). Devolução não se vincula à mão
     /// neste projeto: o vínculo dela segue a entrega de origem.
     /// </summary>

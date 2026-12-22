@@ -91,32 +91,10 @@ public class FiscalCoverageCreateLinkService(AppDbContext context, IConfiguratio
         return link.Key;
     }
 
-    private async Task EnsureDeliveryAsync(SalesInvoice note, Line noteLine, SalesInvoice delivery, Line deliveryLine,
-        Guid contractKey, FiscalCoverageManualGuard.Settings settings)
-    {
-        if (FiscalCoverageManualGuard.DeliveryRefusal(delivery, settings) is { } refusal)
-            throw new DefaultException(refusal);
-
-        var allocations = await context.SalesContractsAllocations.AsNoTracking()
-            .Where(a => a.SalesInvoiceItemKey == deliveryLine.Key)
-            .Select(a => new { a.SalesContractKey, a.Volume, a.Origin })
-            .ToListAsync();
-        if (allocations.Any(a => a.Origin == SalesContractAllocationOrigin.FiscalAdjustment))
-            throw new DefaultException($"A linha do documento {delivery.InvoiceNumber} é de nota avulsa de ajuste e não é entrega.");
-
-        if (!string.Equals(note.CardCode, delivery.CardCode, StringComparison.OrdinalIgnoreCase))
-            throw new DefaultException($"A NF é do cliente {note.CardCode} e a entrega é do {delivery.CardCode}.");
-        if (settings.RequireSameItem && !string.Equals(noteLine.ItemCode, deliveryLine.ItemCode, StringComparison.OrdinalIgnoreCase))
-            throw new DefaultException($"A NF é do produto {noteLine.ItemCode} e a entrega é do {deliveryLine.ItemCode}.");
-
-        var contractCode = await context.SalesContracts.AsNoTracking()
-                               .Where(c => c.Key == contractKey)
-                               .Select(c => new { c.Code })
-                               .FirstOrDefaultAsync()
-                           ?? throw new NotFoundException("Contrato não encontrado.");
-        if (allocations.Where(a => a.SalesContractKey == contractKey).Sum(a => a.Volume) <= 0m)
-            throw new DefaultException($"A entrega do documento {delivery.InvoiceNumber} não tem volume no contrato {contractCode.Code}.");
-    }
+    private Task EnsureDeliveryAsync(SalesInvoice note, Line noteLine, SalesInvoice delivery, Line deliveryLine,
+        Guid contractKey, FiscalCoverageManualGuard.Settings settings) =>
+        FiscalCoverageManualGuard.EnsureDeliveryAsync(context, delivery, deliveryLine.Key, deliveryLine.ItemCode, note.CardCode,
+            noteLine.ItemCode, contractKey, settings);
 
     private Task<Line?> LineAsync(Guid itemKey) =>
         context.SalesInvoicesItems.AsNoTracking()
