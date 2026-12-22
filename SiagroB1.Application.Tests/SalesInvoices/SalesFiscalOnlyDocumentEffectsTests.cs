@@ -60,30 +60,8 @@ public class SalesFiscalOnlyDocumentEffectsTests
         return (seed, sale, doc);
     }
 
-    private sealed record Snapshot(
-        int Allocations, decimal AllocatedVolume, decimal AvailableVolume,
-        decimal LoadInvoiced, decimal LoadAvailable, ShipmentLoadStatus LoadStatus, int LoadMovements, int LoadChangeLogs,
-        string Transactions, decimal SaleReturned, decimal SaleItemReturned, InvoiceStatus? SaleStatus,
-        SalesInvoiceDeliveryStatus SaleItemDelivery, decimal SaleItemDelivered);
-
-    private static async Task<Snapshot> SnapshotAsync(FiscalCoverageSeed seed, SalesInvoice sale)
-    {
-        var ctx = seed.NewDb().Context;
-        var contract = await ctx.SalesContracts.AsNoTracking().SingleAsync(c => c.Key == seed.Contract45.Key);
-        var load = await ctx.ShipmentLoads.AsNoTracking().SingleAsync(l => l.Key == seed.Load.Key);
-        var transactions = await ctx.StorageTransactions.AsNoTracking().OrderBy(t => t.Code).ToListAsync();
-        var saleRow = await ctx.SalesInvoices.AsNoTracking().Include(i => i.Items).SingleAsync(i => i.Key == sale.Key);
-        var saleItem = saleRow.Items.Single();
-
-        return new Snapshot(
-            await ctx.SalesContractsAllocations.CountAsync(), contract.AllocatedVolume, contract.AvaiableVolume,
-            load.InvoicedQuantity, load.AvailableQuantity, load.Status,
-            await ctx.ShipmentLoadMovements.CountAsync(), await ctx.ShipmentLoadsChangeLogs.CountAsync(),
-            string.Join(";", transactions.Select(t =>
-                $"{t.Code}|{t.TransactionStatus}|{t.SalesInvoiceKey}|{t.ReturnInvoiceKey}|{t.InvoiceQty}|{t.IsInvoiced}")),
-            saleRow.ReturnedQuantity, saleItem.ReturnedQuantity, saleRow.InvoiceStatus,
-            saleItem.DeliveryStatus, saleItem.DeliveredQuantity);
-    }
+    private static Task<FiscalOnlyEffectsSnapshot> SnapshotAsync(FiscalCoverageSeed seed, SalesInvoice sale) =>
+        FiscalOnlyEffectsSnapshot.TakeAsync(seed.NewDb().Context, seed.Contract45.Key, seed.Load.Key, sale.Key);
 
     [Theory]
     [InlineData(SalesInvoiceType.Complement)]
