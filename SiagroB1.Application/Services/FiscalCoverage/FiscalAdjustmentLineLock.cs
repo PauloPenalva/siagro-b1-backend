@@ -19,8 +19,21 @@ public interface IFiscalAdjustmentLineLock
 /// <c>UPDLOCK, ROWLOCK</c> na linha de <c>SALES_INVOICES_ITEMS</c>, na transação aberta do contexto: a trava dura até o
 /// commit/rollback. É trava de verdade (não versão de linha), então vale também com <c>READ_COMMITTED_SNAPSHOT</c> ligado:
 /// a leitura do teto logo depois é que pode vir do instantâneo, mas só acontece com a trava já concedida, isto é, com a
-/// outra emissão já gravada. Espera até <see cref="LockTimeoutMs"/>; depois recusa como ocupada. Fora do SQL Server
-/// (InMemory dos testes) não faz nada — mesma checagem de provider de <c>RoyaltyWriteOffsCreateService</c>.
+/// outra emissão já gravada. Fora do SQL Server (InMemory dos testes) não faz nada — mesma checagem de provider de
+/// <c>RoyaltyWriteOffsCreateService</c>.
+/// <para>
+/// ⚠️ A trava fica tomada da emissão até o commit, INCLUSIVE a ida e volta à Service Layer do SAP (POST do esboço). Quem
+/// espera atrás dela, e como falha:
+/// <list type="bullet">
+/// <item>outra devolução fiscal da mesma linha: esta instrução, até <see cref="LockTimeoutMs"/> ms → <see cref="BusyMessage"/>;</item>
+/// <item>a confirmação ou o cancelamento de uma devolução física da mesma NF, que regrava <c>ReturnedQuantity</c> na linha:
+/// o UPDATE espera até o tempo de comando (30 s padrão) e falha com erro de tempo esgotado; se ela já tiver gravado a
+/// devolução que o teto lê, é impasse (1205), e a vítima vira a recusa de concorrência
+/// (<c>FiscalCoverageManualGuard.IsConcurrencyConflict</c>);</item>
+/// <item>a sincronização com o SAP gravando <c>SapLineTotal</c> na linha citada (<c>FiscalCoverageSapAmountService</c>):
+/// tempo de comando esgotado, aviso no log, tenta na próxima rodada.</item>
+/// </list>
+/// </para>
 /// </summary>
 /// <remarks>
 /// A linha da NF citada (e não a NF inteira): devoluções de linhas diferentes não disputam o mesmo teto. Escolheu-se a
@@ -33,14 +46,15 @@ public interface IFiscalAdjustmentLineLock
 /// </remarks>
 public sealed class SqlServerFiscalAdjustmentLineLock(AppDbContext context) : IFiscalAdjustmentLineLock
 {
-    public const int LockTimeoutMs = 20_000;
+    /// <summary>Espera máxima pela trava, em milissegundos (texto: compõe o SQL em tempo de compilação).</summary>
+    public const string LockTimeoutMs = "20000";
     public const string BusyMessage = "Outro ajuste fiscal da mesma NF está sendo emitido. Tente de novo em instantes.";
 
     private const int LockTimeoutError = 1222;
 
-    // Texto fixo (o mesmo LockTimeoutMs): SQL montado por concatenação dispara o EF1003, mesmo com constante.
-    private const string Sql =
-        "SET LOCK_TIMEOUT 20000; SELECT COUNT(*) FROM SALES_INVOICES_ITEMS WITH (UPDLOCK, ROWLOCK) WHERE [Key] = @key;";
+    // Constante composta em tempo de compilação e passada pelo nome: SQL concatenado na chamada dispara o EF1003.
+    internal const string Sql =
+        "SET LOCK_TIMEOUT " + LockTimeoutMs + "; SELECT COUNT(*) FROM SALES_INVOICES_ITEMS WITH (UPDLOCK, ROWLOCK) WHERE [Key] = @key;";
 
     public async Task LockAsync(Guid salesInvoiceItemKey, CancellationToken ct = default)
     {

@@ -700,6 +700,16 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
         Assert.Empty(lineLock.Keys);
     }
 
+    [Fact]
+    public void Line_lock_sql_carries_the_lock_timeout_and_the_row_update_lock()
+    {
+        Assert.StartsWith("SET LOCK_TIMEOUT 20000;", SqlServerFiscalAdjustmentLineLock.Sql);
+        Assert.Equal("20000", SqlServerFiscalAdjustmentLineLock.LockTimeoutMs);
+        // Abaixo do tempo de comando padrão (30 s): quem responde é a trava (1222 → mensagem de ocupado), não o timeout.
+        Assert.True(int.Parse(SqlServerFiscalAdjustmentLineLock.LockTimeoutMs) < 30_000);
+        Assert.Contains("SALES_INVOICES_ITEMS WITH (UPDLOCK, ROWLOCK) WHERE [Key] = @key", SqlServerFiscalAdjustmentLineLock.Sql);
+    }
+
     public static TheoryData<bool> Wrapped => new() { false, true };
 
     /// <summary>
@@ -726,6 +736,75 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
         AssertProtocol("Rollback");
         Assert.Equal(before, await CountsAsync());
         Assert.Empty(_s.Sap.CreatedDrafts);
+    }
+
+    private static Microsoft.Data.SqlClient.SqlException Sql(int number) =>
+        SiagroB1.Application.Tests.FiscalStock.FiscalStockPeriodsServiceTests.FakeSqlException(number);
+
+    public static TheoryData<string> DeadlockChains => new() { "raw", "DbUpdateException", "ApplicationException" };
+
+    /// <summary>
+    /// Follow-up 1 (revisão de 96c800c5): a trava da linha abre um impasse possível com a confirmação de uma devolução
+    /// física da mesma NF (ela tem X na devolução e quer a linha; esta tem U na linha e lê as devoluções). A vítima (1205)
+    /// chega crua (leitura) ou embrulhada (gravação; criação relança em ApplicationException): recusa de negócio, nada fica.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(DeadlockChains))]
+    public async Task Deadlock_victim_becomes_a_business_refusal_and_leaves_nothing(string chain)
+    {
+        await SeedAsync();
+        NextDraft(1_000m * OriginPrice, "1202");
+        var service = Service();
+        var before = await CountsAsync();
+        Exception deadlock = Sql(1205);
+        if (chain != "raw") deadlock = new DbUpdateException("save", deadlock);
+        if (chain == "ApplicationException") deadlock = new ApplicationException(deadlock.Message, deadlock);
+        _saves.FailAtSave = 2;
+        _saves.Failure = deadlock;
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => service.ExecuteAsync(FiscalReturn(1_000m), User));
+
+        Assert.Equal("Outro usuário alterou os mesmos dados ao mesmo tempo. Confira e tente de novo.", e.Message);
+        AssertProtocol("Rollback");
+        Assert.Equal(before, await CountsAsync());
+    }
+
+    [Fact]
+    public async Task Other_sql_error_is_not_translated()
+    {
+        await SeedAsync();
+        NextDraft(1_000m * OriginPrice, "1202");
+        var service = Service();
+        var before = await CountsAsync();
+        _saves.FailAtSave = 2;
+        _saves.Failure = new DbUpdateException("save", Sql(547));
+
+        var e = await Assert.ThrowsAsync<DbUpdateException>(() => service.ExecuteAsync(FiscalReturn(1_000m), User));
+
+        Assert.Equal(547, Assert.IsType<Microsoft.Data.SqlClient.SqlException>(e.InnerException).Number);
+        AssertProtocol("Rollback");
+        Assert.Equal(before, await CountsAsync());
+    }
+
+    /// <summary>O conflito na gravação do esboço (depois de criado no SAP): o esboço é apagado no SAP, nada fica.</summary>
+    [Fact]
+    public async Task Concurrency_conflict_after_the_sap_draft_deletes_it_and_leaves_nothing()
+    {
+        await SeedAsync();
+        NextDraft(1_000m * OriginPrice, "1202");
+        var service = Service();
+        var before = await CountsAsync();
+        _saves.FailWhen = context => context.ChangeTracker.Entries<SalesInvoice>()
+            .Any(x => x.State == EntityState.Modified && x.Entity.SapDraftEntry == DraftEntry);
+        _saves.Failure = new DbUpdateConcurrencyException("expected to affect 1 row(s), but actually affected 0 row(s)");
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => service.ExecuteAsync(FiscalReturn(1_000m), User));
+
+        Assert.Equal("Outro usuário alterou os mesmos dados ao mesmo tempo. Confira e tente de novo.", e.Message);
+        Assert.Equal("oCreditNotes", Assert.Single(_s.Sap.CreatedDrafts).DocObjectCode);
+        Assert.Equal([DraftEntry], _s.Sap.DeletedDrafts);
+        AssertProtocol("Rollback");
+        Assert.Equal(before, await CountsAsync());
     }
 
     // ------------------------------------------------------------------ regra 8 e 9: documento, confirmação, esboço
@@ -1019,6 +1098,8 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
 
         /// <summary>Número da gravação (1 = a primeira desde a limpeza dos passos) que lança <see cref="Failure"/>.</summary>
         public int? FailAtSave { get; set; }
+        /// <summary>Lança <see cref="Failure"/> na gravação em que o contexto satisfaz a condição.</summary>
+        public Func<DbContext, bool>? FailWhen { get; set; }
         public Exception? Failure { get; set; }
 
         private void Record(DbContext? context)
@@ -1026,6 +1107,8 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
             Steps.Add("Save");
             if (FailAtSave is { } at && Steps.Count(s => s == "Save") == at && Failure is { } failure)
                 throw failure;
+            if (FailWhen is { } when && context is not null && when(context) && Failure is { } conditional)
+                throw conditional;
             if (context is null) return;
             Inserted.AddRange(context.ChangeTracker.Entries()
                 .Where(e => e.State == EntityState.Added)

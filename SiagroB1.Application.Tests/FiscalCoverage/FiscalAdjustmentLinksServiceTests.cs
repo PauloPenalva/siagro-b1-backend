@@ -145,28 +145,51 @@ public class FiscalAdjustmentLinksServiceTests
         Assert.Empty(await AdjustmentLinksAsync(seed, complement));
     }
 
-    private sealed class ConflictOnSave : Microsoft.EntityFrameworkCore.Diagnostics.SaveChangesInterceptor
+    private sealed class FailOnSave(Exception failure) : Microsoft.EntityFrameworkCore.Diagnostics.SaveChangesInterceptor
     {
         public override ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int>> SavingChangesAsync(
             Microsoft.EntityFrameworkCore.Diagnostics.DbContextEventData eventData,
             Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int> result, CancellationToken cancellationToken = default) =>
-            throw new DbUpdateConcurrencyException("expected to affect 1 row(s), but actually affected 0 row(s)");
+            throw failure;
     }
 
-    /// <summary>O conflito de concorrência otimista na gravação do rateio é recusa de negócio, não 500.</summary>
-    [Fact]
-    public async Task Concurrency_conflict_on_save_becomes_a_business_refusal()
+    public static TheoryData<string> Conflicts => new() { "concurrency", "deadlock" };
+
+    /// <summary>
+    /// Defensivo: a gravação do Ratear (modo Auto) só INSERE vínculos, então conflito otimista ali não é esperado; o impasse
+    /// (1205) é possível. Os dois viram recusa de negócio, não 500; um SaveChanges só, nada fica.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Conflicts))]
+    public async Task Concurrency_conflict_on_save_becomes_a_business_refusal(string conflict)
     {
         var seed = await FiscalCoverageSeed.CreateAsync();
         var delivery = await DeliveryAsync(seed);
         var complement = await ComplementAsync(seed, delivery, 1_000m);
-        var context = TestDb.CreateUnitOfWork(seed.DatabaseName, new ConflictOnSave()).Context;
+        Exception failure = conflict == "deadlock"
+            ? new DbUpdateException("save", SiagroB1.Application.Tests.FiscalStock.FiscalStockPeriodsServiceTests.FakeSqlException(1205))
+            : new DbUpdateConcurrencyException("expected to affect 1 row(s), but actually affected 0 row(s)");
+        var context = TestDb.CreateUnitOfWork(seed.DatabaseName, new FailOnSave(failure)).Context;
 
         var e = await RefusedAsync(new FiscalAdjustmentLinksService(context, Erp(), new FakeNfeNumberReservationService { NonReentrant = true })
             .AddAsync(complement.Key, [Alloc(delivery, seed.Contract45, 0m, 500m)], User));
 
         Assert.Equal("Outro usuário alterou os mesmos dados ao mesmo tempo. Confira e tente de novo.", e.Message);
         Assert.Empty(await AdjustmentLinksAsync(seed, complement));
+    }
+
+    [Fact]
+    public async Task Other_sql_error_on_save_is_not_translated()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var delivery = await DeliveryAsync(seed);
+        var complement = await ComplementAsync(seed, delivery, 1_000m);
+        var failure = new DbUpdateException("save", SiagroB1.Application.Tests.FiscalStock.FiscalStockPeriodsServiceTests.FakeSqlException(547));
+        var context = TestDb.CreateUnitOfWork(seed.DatabaseName, new FailOnSave(failure)).Context;
+
+        await Assert.ThrowsAsync<DbUpdateException>(() =>
+            new FiscalAdjustmentLinksService(context, Erp(), new FakeNfeNumberReservationService { NonReentrant = true })
+                .AddAsync(complement.Key, [Alloc(delivery, seed.Contract45, 0m, 500m)], User));
     }
 
     [Fact]

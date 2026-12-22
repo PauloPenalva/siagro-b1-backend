@@ -147,8 +147,10 @@ public class FiscalAdjustmentsCreateService(
             else
                 logger.LogError(e, "Ajuste fiscal não emitido para a NF {Number}: {Message}", number, e.Message);
 
-            // Conflito de concorrência otimista que ainda escape da trava (ex.: o título firme da NF citada, compensado
-            // por outra operação): a transação já foi desfeita acima; é recusa de negócio, não 500 sem mensagem.
+            // Conflito com outra transação que ainda escape da trava — concorrência otimista (o título firme da NF citada,
+            // compensado por outra operação) ou vítima de impasse 1205 (a trava da linha contra a confirmação de uma
+            // devolução física da mesma NF): o esboço já foi apagado e a transação desfeita acima (o rollback da
+            // transação zumbi do 1205 não lança: conferido no SQL Server); é recusa de negócio, não 500 sem mensagem.
             if (FiscalCoverageManualGuard.IsConcurrencyConflict(e))
                 throw new DefaultException(FiscalCoverageManualGuard.ConcurrencyConflictMessage);
             throw;

@@ -1,4 +1,5 @@
 using System.Linq.Expressions;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using SiagroB1.Application.Services.Nfe;
@@ -26,17 +27,24 @@ internal static class FiscalCoverageManualGuard
         "Outro usuário alterou os mesmos dados ao mesmo tempo. Confira e tente de novo.";
 
     /// <summary>
-    /// Conflito de concorrência otimista (<c>[Timestamp]</c> de outra linha, ex.: o título firme compensado pela devolução
-    /// fiscal) em qualquer ponto da cadeia: <c>SalesInvoicesCreateService</c> relança embrulhado em ApplicationException.
+    /// Conflito com outra transação, em qualquer ponto da cadeia (<c>SalesInvoicesCreateService</c> relança embrulhado em
+    /// ApplicationException; a gravação embrulha em DbUpdateException; a leitura chega crua): concorrência otimista
+    /// (<c>[Timestamp]</c> de outra linha, ex.: o título firme compensado pela devolução fiscal) ou vítima de impasse
+    /// (SQL Server 1205 — ex.: a trava da linha da NF citada contra a confirmação de uma devolução física da mesma NF).
+    /// Outro erro do SQL Server não é conflito e sobe como veio.
     /// </summary>
     public static bool IsConcurrencyConflict(Exception? e)
     {
         for (; e is not null; e = e.InnerException)
-            if (e is DbUpdateConcurrencyException)
+            if (e is DbUpdateConcurrencyException || IsDeadlockVictim(e))
                 return true;
 
         return false;
     }
+
+    private const int DeadlockVictimError = 1205;
+
+    private static bool IsDeadlockVictim(Exception e) => e is SqlException { Number: DeadlockVictimError };
 
     public sealed record Settings(DateTime StartDate, bool RequireSameItem);
 
