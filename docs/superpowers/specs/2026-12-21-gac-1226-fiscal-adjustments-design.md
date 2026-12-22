@@ -182,20 +182,22 @@ listados mostram o tipo novo. O Fiscal passa a somar complemento (+) e devoluç�
 - `NfeIssuanceGate`: passa a aceitar `Complement` e `FiscalReturn`, com ou sem carga.
 - Complemento: montador próprio, no molde do da venda. Nota de saída sem base, utilização da linha, sem transporte nem
   pesos. A NF citada vai como documento referenciado.
-  **Sondagem obrigatória antes do plano fixar o formato**: gravar na Service Layer do SAP de teste um esboço com a
-  coleção de documentos referenciados (o que a tela do SAP grava em `INV21`: `RefDocEntr`, `RefObjType 13`) e conferir
-  que o XML sai com a NF referenciada e a finalidade que a utilização define. `SapDraftRequest` ganha o campo
-  correspondente. Se a Service Layer não aceitar, a alternativa é o texto em `Comments`, como a devolução já faz.
+  Formato lido na Service Layer do SAP de teste em 22/12 (nota 309604, utilização 165, só leitura): coleção
+  `DocumentReferences` do documento, um item com `RefDocEntr` = `DocEntry` da NF citada,
+  `RefObjType = "rot_SalesInvoice"` e `LinkRefTyp = "lrt_00"`; o SAP preenche sozinho número, série, modelo, data e
+  CNPJ. `SapDraftRequest` ganha essa coleção. A gravação pelo esboço e o XML com a NF referenciada e a finalidade da
+  utilização se conferem na conferência real (§11); se a Service Layer recusar a coleção no esboço, a alternativa é o
+  texto em `Comments`, como a devolução já faz.
 - Texto padrão do `Comments`, editável: "COMPLEMENTO PARA PAGAMENTO REFERENTE A NOTA FISCAL Nº {número}".
 - Devolução fiscal própria: `SapSalesReturnDraftBuilder.BuildBased`, sem mudança.
-- Devolução do cliente (parte B): `BuildExternal`, pelo `SapSalesReturnTaxDocumentService` [proposta, a confirmar com o
-  usuário: registrar no Siagro também lança a nota de crédito no SAP].
+- Devolução do cliente (parte B): registrar no Siagro também lança a nota de crédito externa no SAP, por
+  `BuildExternal` e `SapSalesReturnTaxDocumentService` [usuário, 22/12].
 - Faturar, Transmitir, sincronização, arquivos fiscais e cancelamento: os mesmos da venda. A tolerância de valor é a
   `SapAmountTolerance`. O valor do SAP (`SapLineTotal`) vale como teto em R$, como no projeto 1.
 
-## 7. Financeiro [usuário: opção A; a forma é proposta, a confirmar]
+## 7. Financeiro [usuário: opção A em 21/12; título por documento em 22/12]
 
-O título é **do documento, não do rateio** [proposta]:
+O título é **do documento, não do rateio** [usuário, 22/12]:
 
 - **Complemento**: títulos a receber do documento, sem contrato, pela condição de pagamento informada nele, pelo
   mecanismo que já existe (`FinancialDocumentsSalesNoContractService`, que passa a aceitar `Complement`). Nascem na
@@ -208,13 +210,13 @@ O título é **do documento, não do rateio** [proposta]:
 - Ajuste contábil: sem título.
 
 Custo desta forma: o valor do complemento não aparece no saldo a receber de cada contrato, só no do cliente.
-Alternativa descartada na proposta: título por contrato seguindo o rateio. Mostra o complemento no contrato, mas todo
+Alternativa descartada pelo usuário em 22/12: título por contrato seguindo o rateio. Mostra o complemento no contrato, mas todo
 vínculo passaria a depender de o título estar solto: complemento pago antes do rateio não poderia mais ser rateado sem
 estornar a baixa.
 
 ## 8. Cancelamento (RG9)
 
-`SalesInvoiceDependents` passa a contar, além das devoluções, os **complementos vivos que citam a NF**. e as **devoluções fiscais
+`SalesInvoiceDependents` passa a contar, além das devoluções, os **complementos vivos que citam a NF** e as **devoluções fiscais
 vivas** da NF. O aviso antes de cancelar (RG10) lista também os vínculos de ajuste que
 apontam para entregas da NF e serão estornados (§5.2).
 
@@ -266,9 +268,8 @@ Yokotobi precisa do script de costume). Migrations antes do frontend.
 
 ## 12. Em aberto
 
-- Formato da NF referenciada na Service Layer (sondagem do §6).
+- Gravação da NF referenciada pelo esboço (o formato de leitura está no §6): confere-se na conferência real.
 - Se a nota de crédito baseada da devolução fiscal mexe no estoque do SAP da Yokotobi, e se isso é o que ela quer.
-- Devolução do cliente lançar ou não a nota de crédito no SAP (§6). Forma do título (§7).
 - Invent: carta de correção. Contabilidade: prazos e texto do aviso de cancelamento.
 
 ## 13. Deixado a quem constrói
