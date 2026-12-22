@@ -103,7 +103,7 @@ public class FiscalAdjustmentsQueryService(AppDbContext context, IConfiguration 
                                                               && a.SalesInvoiceItem!.SalesInvoiceKey == i.SalesInvoiceOriginKey));
         }
 
-        var ordered = documents.OrderByDescending(i => i.InvoiceDate).ThenByDescending(i => i.InvoiceNumber);
+        var ordered = documents.OrderByDescending(i => i.InvoiceDate).ThenByDescending(i => i.InvoiceNumber).ThenBy(i => i.Key);
         var rows = await (filter.OnlyUnallocated ? ordered : ordered.Take(ListLimit))
             .Select(i => new DocRow
             {

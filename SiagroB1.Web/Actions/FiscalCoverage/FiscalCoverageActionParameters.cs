@@ -56,20 +56,38 @@ internal static class FiscalCoverageActionParameters
     public static bool Bool(ODataActionParameters? parameters, string name) =>
         parameters is not null && parameters.TryGetValue(name, out var value) && value is true;
 
-    /// <summary>Data sem hora: aceita DateTimeOffset, DateTime, Edm.Date e texto ISO; o resto é nulo.</summary>
-    public static DateTime? Date(ODataActionParameters? parameters, string name)
+    /// <summary>
+    /// Data sem hora, "yyyy-MM-dd" (ou ISO com hora, de que só vale o dia). Ausente ou vazia = nulo sem erro;
+    /// enviada e inválida = <paramref name="invalid"/> (400 no controller).
+    /// </summary>
+    public static DateTime? Date(ODataActionParameters? parameters, string name, out bool invalid)
     {
-        if (parameters is null || !parameters.TryGetValue(name, out var value))
+        invalid = false;
+        if (parameters is null || !parameters.TryGetValue(name, out var value) || value is null
+            || value is string { Length: 0 })
             return null;
-        return value switch
+        DateTime? date = value switch
         {
             DateTimeOffset o => o.DateTime.Date,
             DateTime d => d.Date,
             Microsoft.OData.Edm.Date e => new DateTime(e.Year, e.Month, e.Day),
-            string s when DateTime.TryParse(s, System.Globalization.CultureInfo.InvariantCulture,
+            string s when DateTime.TryParse(s.Trim(), System.Globalization.CultureInfo.InvariantCulture,
                 System.Globalization.DateTimeStyles.None, out var parsed) => parsed.Date,
             _ => null,
         };
+        invalid = date is null;
+        return date;
+    }
+
+    /// <summary>Decimal opcional: ausente = nulo sem erro; enviado e inválido (NaN, infinito, texto) = <paramref name="invalid"/>.</summary>
+    public static decimal? OptionalDecimal(ODataActionParameters? parameters, string name, out bool invalid)
+    {
+        invalid = false;
+        if (parameters is null || !parameters.TryGetValue(name, out var value) || value is null)
+            return null;
+        var number = Decimal(parameters, name);
+        invalid = number is null;
+        return number;
     }
 
     /// <summary>

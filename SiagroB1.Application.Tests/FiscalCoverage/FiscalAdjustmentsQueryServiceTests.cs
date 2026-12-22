@@ -436,4 +436,18 @@ public class FiscalAdjustmentsQueryServiceTests
         var rows = await Query(seed).SearchDeliveriesAsync(Search(originItemKey: ItemOf(cited)));
         Assert.Equal(200, rows.Count);
     }
+
+    [Fact]
+    public async Task Ties_on_date_and_number_are_broken_by_key_in_the_list_and_in_the_search()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var cited = await DeliveryAsync(seed, configure: (i, _) => i.InvoiceNumber = "TIE");
+        var other = await DeliveryAsync(seed, configure: (i, _) => i.InvoiceNumber = "TIE");
+        var a = await AdjustmentAsync(seed, SalesInvoiceType.Complement, cited, 1_000m, 500m, configure: i => i.InvoiceNumber = "ADJ");
+        var b = await AdjustmentAsync(seed, SalesInvoiceType.Complement, cited, 1_000m, 500m, configure: i => i.InvoiceNumber = "ADJ");
+
+        Assert.Equal(new[] { a.Key, b.Key }.Order(), (await Query(seed).ListAsync(NoFilter)).Select(r => r.Key));
+        var search = (await Query(seed).SearchDeliveriesAsync(Search(key: a.Key))).Select(r => r.DeliveryItemKey).ToList();
+        Assert.Equal(new[] { ItemOf(cited), ItemOf(other) }.Order(), search);
+    }
 }

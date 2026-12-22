@@ -137,7 +137,7 @@ public class FiscalCoverageEdmTests
         var list = Model.SchemaElements.OfType<IEdmAction>().Single(a => a.Name == "FiscalAdjustmentsList");
         Assert.Equal(
             [("CardCode", "Edm.String"), ("SalesContractKey", "Edm.Guid"), ("CustomerContractNumber", "Edm.String"), ("Status", "Edm.String"),
-             ("OnlyUnallocated", "Edm.Boolean"), ("DateFrom", "Edm.DateTimeOffset"), ("DateTo", "Edm.DateTimeOffset")],
+             ("OnlyUnallocated", "Edm.Boolean"), ("DateFrom", "Edm.String"), ("DateTo", "Edm.String")],
             list.Parameters.Select(p => (p.Name, p.Type.FullName())));
         var row = (IEdmComplexType)list.ReturnType.AsCollection().ElementType().Definition;
         Assert.Equal("FiscalAdjustmentRowDto", row.Name);
@@ -153,5 +153,28 @@ public class FiscalCoverageEdmTests
             search.Parameters.Select(p => (p.Name, p.Type.FullName())));
         Assert.Equal("FiscalCoverageDeliveryDto",
             ((IEdmComplexType)search.ReturnType.AsCollection().ElementType().Definition).Name);
+    }
+
+    [Fact]
+    public void Adjustment_actions_declare_optional_only_what_the_controller_tolerates_absent()
+    {
+        static (string Name, bool Optional)[] Shape(IEdmAction a) =>
+            a.Parameters.Select(p => (p.Name, p is IEdmOptionalParameter)).ToArray();
+        IEdmAction Action(string name) => Model.SchemaElements.OfType<IEdmAction>().Single(a => a.Name == name);
+
+        // Obrigatórios: tipo e NF citada. O resto, ausente = padrão (kg/R$ 0, sem rateio, sem carga...).
+        Assert.Equal(
+            [("Type", false), ("OriginInvoiceKey", false), ("OriginItemKey", true), ("UsageCode", true), ("Quantity", true),
+             ("Amount", true), ("PaymentConditionCode", true), ("TaxPayerComments", true), ("ShipmentLoadKey", true),
+             ("DeliveryItemKeys", true), ("SalesContractKeys", true), ("Quantities", true), ("Amounts", true)],
+            Shape(Action("FiscalAdjustmentsCreate")));
+
+        // Ratear sem entrega não faz sentido: o documento e as quatro listas são obrigatórios.
+        Assert.Equal(
+            [("Key", false), ("DeliveryItemKeys", false), ("SalesContractKeys", false), ("Quantities", false), ("Amounts", false)],
+            Shape(Action("FiscalAdjustmentsAllocate")));
+
+        Assert.All(Shape(Action("FiscalAdjustmentsList")), p => Assert.True(p.Optional, p.Name));
+        Assert.All(Shape(Action("FiscalAdjustmentsSearchDeliveries")), p => Assert.True(p.Optional, p.Name));
     }
 }

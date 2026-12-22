@@ -18,7 +18,15 @@ public class FiscalCoverageReverseLinkController(
         // A permissão depende do tipo do vínculo: o de complemento e devolução fiscal exige FISCAL_ADJUSTMENT_MANAGE; os
         // demais seguem FISCAL_COVERAGE_MANAGE. Sem chave válida vale a regra do projeto 1 (e a resposta é 400).
         var linkKey = FiscalCoverageActionParameters.Guid(parameters, "Key");
-        if (!(linkKey is { } k ? await coverage.CanReverseLinkAsync(k, userName) : await coverage.CanManageAsync(userName)))
+        if (linkKey is { } k)
+        {
+            var (allowed, adjustment) = await coverage.AuthorizeReverseAsync(k, userName);
+            if (!allowed)
+                return StatusCode(StatusCodes.Status403Forbidden, adjustment
+                    ? FiscalCoverageActionParameters.AdjustmentsForbiddenMessage
+                    : FiscalCoverageActionParameters.ForbiddenMessage);
+        }
+        else if (!await coverage.CanManageAsync(userName))
             return StatusCode(StatusCodes.Status403Forbidden, FiscalCoverageActionParameters.ForbiddenMessage);
 
         // Edm ausente deixa os parâmetros nulos; o motivo pode vir nulo e o serviço recusa com a mensagem dele.

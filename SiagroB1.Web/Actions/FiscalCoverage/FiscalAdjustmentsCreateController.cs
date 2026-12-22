@@ -34,10 +34,17 @@ public class FiscalAdjustmentsCreateController(
         if (error is not null)
             return BadRequest(error);
 
+        // Ausente vale 0 (opcional); enviado e inválido (NaN, infinito, texto) é 400 com o nome do campo.
+        var quantity = FiscalCoverageActionParameters.OptionalDecimal(parameters, "Quantity", out var invalidQuantity);
+        if (invalidQuantity)
+            return BadRequest("Quantity inválida: informe um número.");
+        var amount = FiscalCoverageActionParameters.OptionalDecimal(parameters, "Amount", out var invalidAmount);
+        if (invalidAmount)
+            return BadRequest("Amount inválido: informe um número.");
+
         var request = new FiscalAdjustmentCreateRequest(type, originKey, FiscalCoverageActionParameters.Guid(parameters, "OriginItemKey"),
             FiscalCoverageActionParameters.Int(parameters, "UsageCode"),
-            FiscalCoverageActionParameters.Decimal(parameters, "Quantity") ?? 0m,
-            FiscalCoverageActionParameters.Decimal(parameters, "Amount") ?? 0m,
+            quantity ?? 0m, amount ?? 0m,
             FiscalCoverageActionParameters.Int(parameters, "PaymentConditionCode"),
             FiscalCoverageActionParameters.Text(parameters, "TaxPayerComments"), loadKey, allocations);
 

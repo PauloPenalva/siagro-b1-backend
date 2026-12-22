@@ -140,15 +140,18 @@ public class FiscalCoverageSummaryService(
     /// Estornar vínculo: de complemento ou devolução fiscal exige FISCAL_ADJUSTMENT_MANAGE; os demais (e vínculo
     /// inexistente, que o serviço recusa com 404) seguem FISCAL_COVERAGE_MANAGE como no projeto 1.
     /// </summary>
-    public async Task<bool> CanReverseLinkAsync(Guid linkKey, string userName)
+    public async Task<bool> CanReverseLinkAsync(Guid linkKey, string userName) =>
+        (await AuthorizeReverseAsync(linkKey, userName)).Allowed;
+
+    /// <summary>Como <see cref="CanReverseLinkAsync"/>, dizendo também se o vínculo é de ajuste (a mensagem do 403 muda).</summary>
+    public async Task<(bool Allowed, bool Adjustment)> AuthorizeReverseAsync(Guid linkKey, string userName)
     {
         var kind = await context.FiscalCoverageLinks.AsNoTracking()
             .Where(l => l.Key == linkKey)
             .Select(l => (FiscalCoverageKind?)l.Kind)
             .FirstOrDefaultAsync();
-        return kind is FiscalCoverageKind.Complement or FiscalCoverageKind.FiscalReturn
-            ? await CanManageAdjustmentsAsync(userName)
-            : await CanManageAsync(userName);
+        var adjustment = kind is FiscalCoverageKind.Complement or FiscalCoverageKind.FiscalReturn;
+        return (adjustment ? await CanManageAdjustmentsAsync(userName) : await CanManageAsync(userName), adjustment);
     }
 
     /// <summary>
@@ -275,7 +278,7 @@ public class FiscalCoverageSummaryService(
         }
 
         var ordered = (await lines
-                .OrderByDescending(i => i.SalesInvoice!.InvoiceDate).ThenByDescending(i => i.SalesInvoice!.InvoiceNumber)
+                .OrderByDescending(i => i.SalesInvoice!.InvoiceDate).ThenByDescending(i => i.SalesInvoice!.InvoiceNumber).ThenBy(i => i.Key)
                 .Select(i => i.Key!.Value)
                 .Take(limit)
                 .ToListAsync());

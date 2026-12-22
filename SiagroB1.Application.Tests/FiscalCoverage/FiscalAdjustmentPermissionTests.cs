@@ -11,6 +11,7 @@ using SiagroB1.Domain.Constants;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Web.Actions.FiscalCoverage;
+using SiagroB1.Web.Functions.FiscalCoverage;
 
 namespace SiagroB1.Application.Tests.FiscalCoverage;
 
@@ -110,6 +111,8 @@ public class FiscalAdjustmentPermissionTests
         var none = Coverage(seed);
         var manager = Coverage(seed, PermissionCodes.FiscalAdjustmentManage);
         var empty = new ODataActionParameters();
+        var adjustmentMessage = "Você não tem permissão para ajustes fiscais.";
+        var coverageMessage = "Você não tem permissão para alterar a cobertura fiscal.";
 
         // Criar sem carga: 403 sem permissão; com permissão passa (400 por parâmetros, sem chegar ao serviço).
         Assert.Equal(403, Status(await WithUser(new FiscalAdjustmentsCreateController(null!, none)).PostAsync(empty)));
@@ -129,8 +132,67 @@ public class FiscalAdjustmentPermissionTests
         var onAdjustment = new ODataActionParameters { ["Key"] = adjustmentLink };
         var onInvoice = new ODataActionParameters { ["Key"] = invoiceLink };
         var coverageManager = Coverage(seed, PermissionCodes.FiscalCoverageManage);
-        Assert.Equal(403, Status(await WithUser(new FiscalCoverageReverseLinkController(null!, coverageManager)).PostAsync(onAdjustment)));
-        Assert.Equal(403, Status(await WithUser(new FiscalCoverageReverseLinkController(null!, manager)).PostAsync(onInvoice)));
+        var adjustmentDenied = await WithUser(new FiscalCoverageReverseLinkController(null!, coverageManager)).PostAsync(onAdjustment);
+        Assert.Equal(403, Status(adjustmentDenied));
+        Assert.Equal(adjustmentMessage, ((ObjectResult)adjustmentDenied).Value);
+        var invoiceDenied = await WithUser(new FiscalCoverageReverseLinkController(null!, manager)).PostAsync(onInvoice);
+        Assert.Equal(403, Status(invoiceDenied));
+        Assert.Equal(coverageMessage, ((ObjectResult)invoiceDenied).Value);
+        Assert.Equal(adjustmentMessage, ((ObjectResult)await WithUser(new FiscalAdjustmentsCreateController(null!, none)).PostAsync(empty)).Value);
+    }
+
+    [Fact]
+    public async Task List_needs_the_permission_but_search_only_authentication()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var empty = new ODataActionParameters();
+        FiscalAdjustmentsController Controller(params string[] granted)
+        {
+            var coverage = Coverage(seed, granted);
+            var db = seed.NewDb();
+            return WithUser(new FiscalAdjustmentsController(new FiscalAdjustmentsQueryService(db.Context, Erp, coverage), coverage));
+        }
+
+        var denied = await Controller().ListAsync(empty);
+        Assert.Equal(403, Status(denied));
+        Assert.Equal("Você não tem permissão para ajustes fiscais.", ((ObjectResult)denied).Value);
+        Assert.Equal(200, Status(await Controller(PermissionCodes.FiscalAdjustmentManage).ListAsync(empty)));
+        Assert.Equal(200, Status(await Controller("ROLE:" + Roles.Admin).ListAsync(empty)));
+        Assert.Equal(403, Status(await Controller(PermissionCodes.FiscalCoverageManage).ListAsync(empty)));
+
+        // A busca não pede permissão: sem chave nem linha é 400 (e não 403).
+        Assert.Equal(400, Status(await Controller().SearchDeliveriesAsync(empty)));
+        Assert.Equal(400, Status(await Controller(PermissionCodes.FiscalAdjustmentManage).ListAsync(new ODataActionParameters { ["DateFrom"] = "ontem" })));
+    }
+
+    [Theory]
+    [InlineData("Quantity", double.NaN, "Quantity")]
+    [InlineData("Amount", double.PositiveInfinity, "Amount")]
+    [InlineData("Quantity", "abc", "Quantity")]
+    public async Task Create_refuses_a_sent_but_invalid_number_naming_the_field(string name, object value, string field)
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var parameters = new ODataActionParameters
+        {
+            ["Type"] = "Complement", ["OriginInvoiceKey"] = Guid.NewGuid(), [name] = value,
+        };
+
+        var result = await WithUser(new FiscalAdjustmentsCreateController(null!, Coverage(seed, PermissionCodes.FiscalAdjustmentManage)))
+            .PostAsync(parameters);
+
+        Assert.Equal(400, Status(result));
+        Assert.Contains(field, ((Microsoft.AspNetCore.OData.Results.BadRequestODataResult)result).Error.Message);
+    }
+
+    [Fact]
+    public async Task Create_treats_absent_quantity_and_amount_as_zero_and_goes_on_to_the_service()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var parameters = new ODataActionParameters { ["Type"] = "FiscalReturn", ["OriginInvoiceKey"] = Guid.NewGuid() };
+
+        // Passou de toda validação: só o serviço (nulo aqui) ainda faltou.
+        await Assert.ThrowsAsync<NullReferenceException>(() =>
+            WithUser(new FiscalAdjustmentsCreateController(null!, Coverage(seed, PermissionCodes.FiscalAdjustmentManage))).PostAsync(parameters));
     }
 
     private static int Status(IActionResult result) => result switch
