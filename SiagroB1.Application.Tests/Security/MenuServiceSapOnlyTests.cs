@@ -46,4 +46,39 @@ public class MenuServiceSapOnlyTests
     [Fact]
     public async Task Missing_erp_key_hides_the_sap_integration_item() =>
         Assert.Equal(["usages"], await ChildKeysAsync(null));
+
+    /// <summary>
+    /// GAC-1226 parte A (E2E D3): "Ajustes fiscais de venda" é tela só do SAPB1. A migration semeia o item com
+    /// StandaloneOnly = false em todos os bancos; quem o esconde fora do SAPB1 é a lista fixa do MenuService.
+    /// </summary>
+    private static async Task<List<string?>> SalesChildKeysAsync(string? erp)
+    {
+        var db = new CommonDbContext(new DbContextOptionsBuilder<CommonDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString())
+            .Options);
+        db.UserProfiles.Add(new UserProfile { UserId = UserId, ProfileCode = "P1", CompanyCode = "0001" });
+        db.ProfileRoles.Add(new ProfileRole { ProfileCode = "P1", RoleCode = "ADMIN" });
+        db.MenuItems.AddRange(
+            new MenuItem { Key = "sales", Title = "Vendas", Order = 3 },
+            new MenuItem { Key = "salesInvoices", Title = "Documentos de saída", Order = 5, ParentKey = "sales" },
+            new MenuItem { Key = "salesFiscalAdjustments", Title = "Ajustes fiscais de venda", Order = 17, ParentKey = "sales" });
+        db.RolesMenus.AddRange(
+            new RoleMenu { RoleCode = "ADMIN", MenuItemKey = "sales" },
+            new RoleMenu { RoleCode = "ADMIN", MenuItemKey = "salesInvoices" },
+            new RoleMenu { RoleCode = "ADMIN", MenuItemKey = "salesFiscalAdjustments" });
+        await db.SaveChangesAsync();
+
+        var menu = await new MenuService(db, TaxTestServices.Config(erp), new FakeCompanyContext("0001")).GetMenuAsync(UserId);
+        return Assert.Single(menu.Navigation).Items!.Select(i => i.Key).Order().ToList();
+    }
+
+    [Fact]
+    public async Task Sapb1_shows_the_sales_fiscal_adjustments_item() =>
+        Assert.Equal(["salesFiscalAdjustments", "salesInvoices"], await SalesChildKeysAsync("SAPB1"));
+
+    [Theory]
+    [InlineData("STANDALONE")]
+    [InlineData(null)]
+    public async Task Outside_sapb1_the_sales_fiscal_adjustments_item_is_hidden(string? erp) =>
+        Assert.Equal(["salesInvoices"], await SalesChildKeysAsync(erp));
 }
