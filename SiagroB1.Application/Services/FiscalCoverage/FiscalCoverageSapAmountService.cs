@@ -20,7 +20,7 @@ namespace SiagroB1.Application.Services.FiscalCoverage;
 /// só quantidade e preço), e se grava em <see cref="SalesInvoiceItem.SapLineTotal"/>. A gravação passa pelo interceptor da
 /// cobertura, que refaz os vínculos do sistema no valor do SAP (<c>FiscalCoverageLinkSync</c>) só quando o valor muda.
 /// <para>Só documento emitido pelo Siagro no SAP (<c>SapDraftEntry</c> e <c>SapDocEntry</c>), vivo, com algum vínculo (também o estornado à mão,
-/// que o "Vincular saldo" recompõe no valor da nota).
+/// que o "Vincular saldo" recompõe no valor da nota) ou só fiscal (complemento e devolução fiscal, mesmo sem rateio).
 /// Fica com o valor do Siagro: nota informada à mão, devolução com nota do cliente, esboço ainda não efetivado e o vínculo
 /// manual antigo com a nota do SAP (1 carga : N notas, sem correspondência de linha). A linha do SAP só serve se casar com a
 /// do Siagro (mesmo número de linhas, produto, quantidade e total a no máximo alguns centavos); senão, nada.</para>
@@ -138,7 +138,8 @@ public class FiscalCoverageSapAmountService(AppDbContext context, SapErpDbContex
 
     /// <summary>
     /// Linhas com algum vínculo (vigente OU estornado: o estornado à mão será recomposto pelo "Vincular saldo", que precisa
-    /// do valor da nota) de documento emitido pelo Siagro no SAP, ainda sem o total da nota. Documento mais novo primeiro:
+    /// do valor da nota) de documento emitido pelo Siagro no SAP, ainda sem o total da nota; e toda linha de complemento ou
+    /// devolução fiscal, com ou sem vínculo (o teto em R$ do rateio dela é o valor do SAP). Documento mais novo primeiro:
     /// a linha antiga que nunca casa desce na fila em vez de prendê-la. Traduz no SQL Server.
     /// </summary>
     private IQueryable<CandidateRow> Candidates(DateTime startDate)
@@ -156,7 +157,11 @@ public class FiscalCoverageSapAmountService(AppDbContext context, SapErpDbContex
                         && (i.SalesInvoice.InvoiceStatus == InvoiceStatus.Confirmed || i.SalesInvoice.InvoiceStatus == InvoiceStatus.Returned)
                         && i.SalesInvoice.NfeStatus != NfeStatus.Cancelled
                         && i.SalesInvoice.SapNoteCancelledAt == null
-                        && links.Any(l => l.SalesInvoiceItemKey == i.Key))
+                        // Documento só fiscal entra mesmo sem vínculo (O1): emitido sem rateio, o primeiro "Ratear" usa o
+                        // valor da nota do SAP como teto. Enum comparado aqui, não IsFiscalOnly(): precisa traduzir.
+                        && (i.SalesInvoice.InvoiceType == SalesInvoiceType.Complement
+                            || i.SalesInvoice.InvoiceType == SalesInvoiceType.FiscalReturn
+                            || links.Any(l => l.SalesInvoiceItemKey == i.Key)))
             .OrderByDescending(i => i.SalesInvoice!.InvoiceDate)
             .ThenBy(i => i.SalesInvoiceKey)
             .Select(i => new CandidateRow(i.Key!.Value, i.SalesInvoiceKey!.Value, i.SalesInvoice!.SapDocEntry!.Value,
