@@ -19,6 +19,8 @@ namespace SiagroB1.Application.Services.Financials;
 /// Um conjunto de parcelas por documento (origem SalesInvoiceNoContract, OriginKey = documento), pela condição de pagamento
 /// do documento, sobre a soma do GrandTotal das linhas sem contrato. Vale nos dois modos (em SAPB1 toda natureza conta como
 /// "gera", decisão do usuário em 19/10) e só para documentos com data a partir de <see cref="CutoverDateKey"/>.
+/// Em SAPB1 a condição é do SAP (GroupNum da OCTG): uma parcela só, na data do documento (GAC-1226, 22/12). O complemento
+/// de valor (GAC-1226 parte A) também gera título aqui.
 ///
 /// ENQUEUE-ONLY: quem chama grava. Devolução fica de fora (sem regra de compensação para título sem contrato).
 /// </summary>
@@ -49,7 +51,13 @@ public class FinancialDocumentsSalesNoContractService(
         if (amount <= 0m) return;
 
         var issueDate = (invoice.InvoiceDate ?? DateTime.Today).Date;
-        var installments = await PaymentInstallmentPlanner.PlanAsync(context, invoice.PaymentConditionCode, amount, issueDate);
+        // GAC-1226 (decisão de 22/12): em SAPB1 o PaymentConditionCode é o GroupNum da OCTG do SAP, outro espaço de
+        // códigos que o da tabela local PAYMENT_CONDITIONS — nunca procurado nela (nem lança, nem casa por acaso com uma
+        // condição local de mesmo número). Uma parcela do valor inteiro, na data do documento, como o firme. STANDALONE
+        // segue pela condição local.
+        var installments = ErpMode.IsStandalone(configuration)
+            ? await PaymentInstallmentPlanner.PlanAsync(context, invoice.PaymentConditionCode, amount, issueDate)
+            : [(1, issueDate, amount)];
         var taxDocument = R.TaxDocument(invoice.TaxDocumentNumber, invoice.TaxDocumentSeries, invoice.InvoiceNumber);
         var now = DateTime.Now;
 
@@ -90,9 +98,12 @@ public class FinancialDocumentsSalesNoContractService(
         }
     }
 
-    /// <summary>G1–G3 do firme (confirmado, sem complemento de ICMS, custódia nem liberação), sem devolução, e a data de corte.</summary>
+    /// <summary>
+    /// G1–G3 do firme (confirmado, sem complemento de ICMS, custódia nem liberação), sem devolução, e a data de corte.
+    /// O complemento de valor (GAC-1226 parte A, spec 2026-12-21 §7) entra: o título é do documento, sem contrato.
+    /// </summary>
     internal static bool Applies(SalesInvoice invoice, DateTime? cutover) =>
-        invoice.InvoiceType == SalesInvoiceType.Normal &&
+        invoice.InvoiceType is SalesInvoiceType.Normal or SalesInvoiceType.Complement &&
         invoice.InvoiceStatus == InvoiceStatus.Confirmed &&
         invoice.CustodyRole == StorageCustodyRole.None &&
         invoice.ShipmentReleaseKey == null &&

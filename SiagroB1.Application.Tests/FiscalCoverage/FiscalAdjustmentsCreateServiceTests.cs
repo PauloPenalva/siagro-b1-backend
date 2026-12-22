@@ -691,16 +691,49 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
         await _s.Db.SaveChangesAsync();
     }
 
-    private sealed record TitleRow(Guid Key, FinancialDocumentNature Nature, decimal NetAmount,
-        FinancialDocumentStatus Status, decimal SettledAmount, decimal OpenAmount);
+    private sealed record TitleRow(Guid Key, FinancialDocumentOrigin OriginType, FinancialDocumentNature Nature,
+        decimal NetAmount, DateTime DueDate, FinancialDocumentStatus Status, decimal SettledAmount, decimal OpenAmount);
 
     private async Task<List<TitleRow>> TitlesAsync()
     {
         await using var context = new AppDbContext(TestDb.Options(_s.DatabaseName));
         return (await context.FinancialDocuments.AsNoTracking().ToListAsync())
             .OrderBy(d => d.Key)
-            .Select(d => new TitleRow(d.Key, d.Nature, d.NetAmount, d.Status, d.SettledAmount, d.OpenAmount))
+            .Select(d => new TitleRow(d.Key, d.OriginType, d.Nature, d.NetAmount, d.DueDate, d.Status, d.SettledAmount,
+                d.OpenAmount))
             .ToList();
+    }
+
+    [Fact]
+    public async Task Complement_emitted_by_the_service_ends_with_its_title()
+    {
+        // SAPB1: a condição (GroupNum do SAP) não é procurada na tabela local — uma parcela na data do documento.
+        await SeedAsync();
+        NextDraft(10_000m);
+
+        var key = await Service(titles: true).ExecuteAsync(Complement(10_000m), User);
+
+        await using var context = new AppDbContext(TestDb.Options(_s.DatabaseName));
+        var title = await context.FinancialDocuments.AsNoTracking().SingleAsync();
+        Assert.Equal((FinancialDocumentOrigin.SalesInvoiceNoContract, key, 10_000m, Today, FinancialDocumentNature.Firm),
+            (title.OriginType, title.OriginKey!.Value, title.NetAmount, title.DueDate, title.Nature));
+        Assert.Null(title.SalesContractKey);
+        AssertProtocol("Commit");
+    }
+
+    [Fact]
+    public async Task Sap_failure_on_a_complement_with_the_title_services_leaves_no_title()
+    {
+        await SeedAsync();
+        _s.Sap.FailCreateWith = new InvalidOperationException("SAP recusou o esboço.");
+        var before = await CountsAsync();
+
+        await Assert.ThrowsAnyAsync<Exception>(() =>
+            Service(titles: true).ExecuteAsync(Complement(10_000m) with { Allocations = [Allocation(0m, 10_000m)] }, User));
+
+        AssertProtocol("Rollback");
+        Assert.Equal(before, await CountsAsync());
+        Assert.Empty(await TitlesAsync());
     }
 
     [Fact]
@@ -749,20 +782,29 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
         await SeedAsync();
         await OriginFirmAsync();
         NextDraft(1_000m * OriginPrice, "1202");
-        var key = await Service(titles: true).ExecuteAsync(FiscalReturn(1_000m), User);
+        var fiscalReturn = await Service(titles: true).ExecuteAsync(FiscalReturn(1_000m), User);
+        _s.Sap.CreatedDrafts.Clear();
+        NextDraft(1_000m);
+        var complement = await Service(titles: true).ExecuteAsync(Complement(1_000m), User);
         var before = await TitlesAsync();
         Assert.Contains(before, t => t.Nature == FinancialDocumentNature.SalesReturn);
+        Assert.Contains(before, t => t.OriginType == FinancialDocumentOrigin.SalesInvoiceNoContract);
 
         var config = TaxTestServices.Config("SAPB1");
         var reservation = new FakeNfeNumberReservationService { NonReentrant = true };
         await using var context = new AppDbContext(TestDb.Options(_s.DatabaseName));
-        var linkKey = Assert.Single(await new FiscalAdjustmentLinksService(context, config, reservation)
-            .AddAsync(key, [Allocation(1_000m, 90_000m)], User));
+        var links = new FiscalAdjustmentLinksService(context, config, reservation);
+        var linkKeys = new[]
+        {
+            Assert.Single(await links.AddAsync(fiscalReturn, [Allocation(1_000m, 90_000m)], User)),
+            Assert.Single(await links.AddAsync(complement, [Allocation(0m, 1_000m)], User)),
+        };
         Assert.Equal(before, await TitlesAsync());
 
-        await new FiscalCoverageReverseLinkService(context, config, reservation).ExecuteAsync(linkKey, "Rateio errado", User);
-        Assert.Equal(FiscalCoverageStatus.Reversed,
-            (await context.FiscalCoverageLinks.AsNoTracking().SingleAsync(l => l.Key == linkKey)).Status);
+        foreach (var linkKey in linkKeys)
+            await new FiscalCoverageReverseLinkService(context, config, reservation).ExecuteAsync(linkKey, "Rateio errado", User);
+        Assert.All(await context.FiscalCoverageLinks.AsNoTracking().Where(l => linkKeys.Contains(l.Key)).ToListAsync(),
+            l => Assert.Equal(FiscalCoverageStatus.Reversed, l.Status));
         Assert.Equal(before, await TitlesAsync());
     }
 

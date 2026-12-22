@@ -150,6 +150,144 @@ public class FinancialDocumentsFiscalAdjustmentTests
         Assert.Empty(await s.Seed.TitlesOfAsync(line, includeCanceled: true));
     }
 
+    // ---------------------------------------------------------------- complemento (rodada 2, decisão de 22/12)
+
+    /// <summary>Condição de pagamento do SAP (GroupNum da OCTG): -1 = "À Vista". Nunca existe na tabela local.</summary>
+    private const int SapCondition = -1;
+
+    private static readonly DateTime InvoiceDate = new(2026, 10, 15);
+
+    /// <summary>Complemento Pendente de uma linha sem contrato, confirmado pelo serviço real (SAPB1).</summary>
+    private static async Task<(SalesInvoice Invoice, SalesInvoiceItem Line)> ConfirmedComplementAsync(Scenario s,
+        decimal amount = 10_000m, bool valueOnly = true, int? condition = SapCondition)
+    {
+        var (invoice, line) = await s.Seed.AddInvoiceAsync(1m, amount, withContract: false,
+            type: SalesInvoiceType.Complement, originInvoiceKey: s.Origin.Key, originItemKey: s.OriginLine.Key,
+            number: "DS000002");
+        var tracked = await s.Seed.Context.SalesInvoices.Include(i => i.Items).SingleAsync(i => i.Key == invoice.Key);
+        tracked.PaymentConditionCode = condition;
+        tracked.Items.Single().ValueOnly = valueOnly;
+        await s.Seed.Context.SaveChangesAsync();
+
+        await s.Seed.Confirm(salesNoContract: NoContract(s.Seed)).ExecuteAsync(invoice.Key, "ana");
+        s.Seed.Context.ChangeTracker.Clear();
+        return (invoice, line);
+    }
+
+    private static Task<List<FinancialDocument>> NoContractTitlesAsync(Scenario s, SalesInvoice invoice) =>
+        s.Seed.Context.FinancialDocuments.AsNoTracking()
+            .Where(d => d.OriginType == FinancialDocumentOrigin.SalesInvoiceNoContract && d.OriginKey == invoice.Key)
+            .ToListAsync();
+
+    [Fact]
+    public async Task Complement_creates_no_contract_receivables()
+    {
+        var s = await OriginAsync();
+
+        var (invoice, line) = await ConfirmedComplementAsync(s);
+
+        var title = Assert.Single(await NoContractTitlesAsync(s, invoice));
+        Assert.Equal((10_000m, InvoiceDate, FinancialDocumentNature.Firm, FinancialDocumentStatus.Open),
+            (title.NetAmount, title.DueDate, title.Nature, title.Status));
+        Assert.Null(title.SalesContractKey);
+        Assert.Equal(invoice.Key, title.SalesInvoiceKey);
+        Assert.Empty(await s.Seed.TitlesOfAsync(line, includeCanceled: true));
+        Assert.False(await s.Seed.Context.SalesContractsAllocations.AnyAsync(a => a.SalesInvoiceItemKey == line.Key));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Complement_title_carries_the_full_amount(bool valueOnly)
+    {
+        var s = await OriginAsync();
+
+        var (invoice, _) = await ConfirmedComplementAsync(s, 1_234.56m, valueOnly);
+
+        Assert.Equal(1_234.56m, Assert.Single(await NoContractTitlesAsync(s, invoice)).NetAmount);
+    }
+
+    [Fact]
+    public async Task Complement_cancel_cancels_titles()
+    {
+        var s = await OriginAsync();
+        var (invoice, _) = await ConfirmedComplementAsync(s);
+
+        await s.Seed.Cancel(salesNoContract: NoContract(s.Seed)).ExecuteAsync(invoice.Key, "bia");
+
+        s.Seed.Context.ChangeTracker.Clear();
+        var title = Assert.Single(await NoContractTitlesAsync(s, invoice));
+        Assert.Equal(FinancialDocumentStatus.Canceled, title.Status);
+        Assert.Equal(FinancialDocumentsSalesFirmSyncService.DocumentUndoneReason, title.CancellationReason);
+    }
+
+    [Fact]
+    public async Task Complement_cancel_refused_when_settled()
+    {
+        var s = await OriginAsync();
+        var (invoice, _) = await ConfirmedComplementAsync(s);
+        var title = Assert.Single(await NoContractTitlesAsync(s, invoice));
+        s.Seed.Context.FinancialSettlements.Add(new FinancialSettlement
+        {
+            Key = Guid.NewGuid(), FinancialDocumentKey = title.Key, SettlementDate = DateTime.Today, Amount = 100m,
+            Origin = FinancialSettlementOrigin.Manual, CreatedAt = DateTime.Now, CreatedBy = "ana",
+        });
+        await s.Seed.Context.SaveChangesAsync();
+        await FinancialDocumentsRecalculateBalanceService.RecalculateAsync(s.Seed.Context, title.Key);
+        await s.Seed.Context.SaveChangesAsync();
+        s.Seed.Context.ChangeTracker.Clear();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            s.Seed.Cancel(salesNoContract: NoContract(s.Seed)).ExecuteAsync(invoice.Key, "bia"));
+
+        Assert.Equal($"O documento DS000002 possui baixa financeira (título {title.Code}). Cancelamento não permitido.",
+            e.Message);
+        s.Seed.Context.ChangeTracker.Clear();
+        Assert.NotEqual(FinancialDocumentStatus.Canceled, (await s.Seed.ReloadAsync(title.Key)).Status);
+    }
+
+    // ---------------------------------------------------------------- condição de pagamento por modo (rodada 2)
+
+    [Fact]
+    public async Task Sapb1_normal_without_contract_is_one_title_due_on_the_invoice_date()
+    {
+        // Antes: o GroupNum do SAP era procurado na tabela local e a confirmação lançava "A condição de pagamento -1 do
+        // documento não existe mais". Agora (decisão de 22/12): uma parcela do valor inteiro, na data do documento.
+        var f = await FinancialDocumentsSalesNoContractTests.Fixture.CreateAsync(erp: "SAPB1", cutover: null);
+        var invoice = await f.NoContractInvoiceAsync(condition: SapCondition);
+
+        await f.ConfirmAsync(invoice);
+
+        var title = Assert.Single(await f.TitlesAsync(invoice));
+        Assert.Equal((1_000m, InvoiceDate, 1), (title.NetAmount, title.DueDate, title.InstallmentNumber));
+    }
+
+    [Fact]
+    public async Task Sapb1_never_matches_a_local_condition_with_the_same_code()
+    {
+        var f = await FinancialDocumentsSalesNoContractTests.Fixture.CreateAsync(erp: "SAPB1", cutover: null);
+        var localCode = await f.AddConditionAsync("30,60");
+        var invoice = await f.NoContractInvoiceAsync(condition: localCode);
+
+        await f.ConfirmAsync(invoice);
+
+        var title = Assert.Single(await f.TitlesAsync(invoice));
+        Assert.Equal((1_000m, InvoiceDate), (title.NetAmount, title.DueDate));
+    }
+
+    [Fact]
+    public async Task Standalone_keeps_installments_by_the_local_condition()
+    {
+        var f = await FinancialDocumentsSalesNoContractTests.Fixture.CreateAsync(erp: "STANDALONE", cutover: null);
+        var invoice = await f.NoContractInvoiceAsync(condition: await f.AddConditionAsync("30,60"));
+
+        await f.ConfirmAsync(invoice);
+
+        var titles = await f.TitlesAsync(invoice);
+        Assert.Equal(new[] { (500m, InvoiceDate.AddDays(30)), (500m, InvoiceDate.AddDays(60)) },
+            titles.Select(t => (t.NetAmount, t.DueDate)));
+    }
+
     [Fact]
     public async Task Normal_sem_carga_e_Return_inalterados()
     {
