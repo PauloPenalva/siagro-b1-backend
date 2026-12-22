@@ -4,6 +4,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.SalesInvoices;
 using SiagroB1.Application.Services.SAP;
+using SiagroB1.Application.Services.Taxes;
 using SiagroB1.Domain.Dtos;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
@@ -42,6 +43,7 @@ public class FiscalAdjustmentsCreateService(
     FiscalAdjustmentLinksService links,
     IUsage usages,
     ISalesInvoiceErpDraft erpDraft,
+    NfeIssuanceGate issuanceGate,
     TimeProvider clock,
     ILogger<FiscalAdjustmentsCreateService> logger)
 {
@@ -51,6 +53,7 @@ public class FiscalAdjustmentsCreateService(
     public const string DisabledMessage = "Os ajustes fiscais não estão ligados.";
     public const string LineRequiredMessage = "Informe a linha da NF.";
     public const string PaymentConditionRequiredMessage = "Informe a condição de pagamento.";
+    public const string DraftMissingMessage = "O esboço do ajuste fiscal não foi criado no SAP: ajuste fiscal não emitido.";
 
     public async Task<Guid> ExecuteAsync(FiscalAdjustmentCreateRequest request, string userName)
     {
@@ -83,6 +86,12 @@ public class FiscalAdjustmentsCreateService(
             ? await FiscalReturnAsync(request, origin, originLine, number)
             : await ComplementAsync(request, origin, originLine, number);
 
+        // O documento só nasce com esboço no SAP: a filial precisa emitir NF-e pelo Siagro (o mesmo portão do esboço).
+        // Antes da transação: sem ele a confirmação gravaria um documento sem nota, que não se edita nem se estorna.
+        if (!await issuanceGate.IsActiveForDocumentAsync(invoice.BranchCode, invoice.ShipmentLoadKey, invoice.InvoiceType,
+                invoice.TaxDocumentKind, fiscalReturn))
+            throw new DefaultException($"A filial {invoice.BranchCode} não emite NF-e pelo Siagro: ajuste fiscal não emitido.");
+
         var draftCreated = false;
         try
         {
@@ -106,6 +115,11 @@ public class FiscalAdjustmentsCreateService(
             draftCreated = true;
             await erpDraft.CreateAsync(invoice, userName);
 
+            // Defesa: o serviço do esboço sai sem criar nada quando o documento está fora do escopo dele (portão,
+            // nota informada). Sem esboço não há como transmitir: desfaz tudo.
+            if (invoice.SapDraftEntry is null)
+                throw new DefaultException(DraftMissingMessage);
+
             await db.CommitAsync();
         }
         catch (Exception e)
@@ -114,7 +128,10 @@ public class FiscalAdjustmentsCreateService(
             // Melhor esforço, nunca lança; o que sobrar fica para a limpeza de órfãos.
             if (draftCreated) await erpDraft.CompensateAsync(invoice, userName);
             await db.RollbackAsync();
-            logger.LogError(e, "Ajuste fiscal não emitido para a NF {Number}: {Message}", number, e.Message);
+            if (e is DefaultException)
+                logger.LogWarning("Ajuste fiscal não emitido para a NF {Number}: {Message}", number, e.Message);
+            else
+                logger.LogError(e, "Ajuste fiscal não emitido para a NF {Number}: {Message}", number, e.Message);
             throw;
         }
 
@@ -140,8 +157,11 @@ public class FiscalAdjustmentsCreateService(
             throw new DefaultException($"A NF {number} não é uma nota de venda normal.");
 
         // Viva: o que a cobertura não mata. Antes do início da cobertura (None) ainda vale como NF citada.
-        if (FiscalCoverageRules.StateOf(origin, DateTime.MinValue).State == CoverageDocumentState.Dead)
-            throw new DefaultException($"A NF {number} está cancelada ou com a confirmação estornada.");
+        var (state, reason) = FiscalCoverageRules.StateOf(origin, DateTime.MinValue);
+        if (state == CoverageDocumentState.Dead)
+            throw new DefaultException(reason == FiscalCoverageRules.ConfirmationReversedReason
+                ? $"A NF {number} não está confirmada."
+                : $"A NF {number} está cancelada ou com a confirmação estornada.");
 
         if (fiscalReturn && (origin.SapDraftEntry is null || origin.SapDocEntry is null))
             throw new DefaultException(

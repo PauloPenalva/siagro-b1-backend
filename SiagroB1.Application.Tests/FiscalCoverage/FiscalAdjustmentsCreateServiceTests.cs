@@ -133,7 +133,8 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
         await _s.Db.SaveChangesAsync();
     }
 
-    private FiscalAdjustmentsCreateService Service(string erp = "SAPB1", bool failCommit = false)
+    private FiscalAdjustmentsCreateService Service(string erp = "SAPB1", bool failCommit = false,
+        ISalesInvoiceErpDraft? erpDraft = null)
     {
         var db = _db;
         var config = TaxTestServices.Config(erp);
@@ -155,8 +156,8 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
 
         _saves.Steps.Clear();
         Transaction = new Recorder(db, _saves, _s.DatabaseName, failCommit);
-        return new FiscalAdjustmentsCreateService(Transaction, config, create, confirm, links, usages, draft, new BrasiliaClock(),
-            NullLogger<FiscalAdjustmentsCreateService>.Instance);
+        return new FiscalAdjustmentsCreateService(Transaction, config, create, confirm, links, usages, erpDraft ?? draft,
+            TaxTestServices.IssuanceGate(db, erp), new BrasiliaClock(), NullLogger<FiscalAdjustmentsCreateService>.Instance);
     }
 
     private FiscalAdjustmentCreateRequest Complement(decimal amount = 1_000m, decimal quantity = 0m) =>
@@ -243,7 +244,6 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
 
     [Theory]
     [InlineData(InvoiceStatus.Cancelled, NfeStatus.Authorized)]
-    [InlineData(InvoiceStatus.Pending, NfeStatus.Authorized)]
     [InlineData(InvoiceStatus.Confirmed, NfeStatus.Cancelled)]
     public async Task Cited_note_must_be_alive(InvoiceStatus status, NfeStatus nfe)
     {
@@ -251,6 +251,48 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
         await UpdateOriginAsync(o => (o.InvoiceStatus, o.NfeStatus) = (status, nfe));
 
         Assert.Equal("A NF 9876 está cancelada ou com a confirmação estornada.", await RefusedAsync(Complement()));
+    }
+
+    [Fact]
+    public async Task Cited_note_must_be_confirmed()
+    {
+        await SeedAsync();
+        await UpdateOriginAsync(o => o.InvoiceStatus = InvoiceStatus.Pending);
+
+        Assert.Equal("A NF 9876 não está confirmada.", await RefusedAsync(Complement()));
+    }
+
+    // ------------------------------------------------------------------ esboço obrigatório
+
+    [Theory]
+    [InlineData(SalesInvoiceType.Complement)]
+    [InlineData(SalesInvoiceType.FiscalReturn)]
+    public async Task Branch_that_does_not_issue_nfe_through_siagro_is_refused(SalesInvoiceType type)
+    {
+        await SeedAsync();
+        var branch = await _s.Db.Context.Branchs.SingleAsync(b => b.Code == "01");
+        branch.IssuesNfe = false;
+        await _s.Db.SaveChangesAsync();
+        var request = type == SalesInvoiceType.Complement ? Complement() : FiscalReturn();
+
+        Assert.Equal("A filial 01 não emite NF-e pelo Siagro: ajuste fiscal não emitido.",
+            await RefusedAsync(request with { Allocations = [Allocation(0m, 1_000m)] }));
+        Assert.Null(Transaction!.Steps.FirstOrDefault());
+    }
+
+    [Fact]
+    public async Task Draft_service_that_creates_nothing_rolls_back_everything()
+    {
+        await SeedAsync();
+        var before = await CountsAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            Service(erpDraft: new NullSalesInvoiceErpDraft())
+                .ExecuteAsync(Complement() with { Allocations = [Allocation(0m, 1_000m)] }, User));
+
+        Assert.Equal("O esboço do ajuste fiscal não foi criado no SAP: ajuste fiscal não emitido.", e.Message);
+        AssertProtocol("Rollback");
+        Assert.Equal(before, await CountsAsync());
     }
 
     [Fact]
