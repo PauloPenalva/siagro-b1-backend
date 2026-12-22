@@ -520,6 +520,20 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
         Assert.Equal("oCreditNotes", Assert.Single(_s.Sap.CreatedDrafts).DocObjectCode);
     }
 
+    /// <summary>E2E F1: o texto da devolução fiscal (padrão ou informado) chega ao esboço da nota de crédito.</summary>
+    [Theory]
+    [InlineData(null, "DEVOLUÇÃO SIMBÓLICA REFERENTE A NOTA FISCAL Nº 9876")]
+    [InlineData("  Devolução simbólica parcial  ", "Devolução simbólica parcial")]
+    public async Task Fiscal_return_text_reaches_the_sap_draft(string? informed, string expected)
+    {
+        await SeedAsync();
+        NextDraft(1_000m * OriginPrice, "1202");
+
+        await Service().ExecuteAsync(FiscalReturn(1_000m) with { TaxPayerComments = informed }, User);
+
+        Assert.Equal(expected, Assert.Single(_s.Sap.CreatedDrafts).ClosingRemarks);
+    }
+
     // ------------------------------------------------------------------ natureza que exige contrato (E2E D1)
 
     /// <summary>
