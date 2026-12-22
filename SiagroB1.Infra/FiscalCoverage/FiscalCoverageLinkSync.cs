@@ -316,7 +316,9 @@ public static class FiscalCoverageLinkSync
     /// vai para os contratos que ganharam, na proporção do ganho. Partes do mesmo (linha, entrega, contrato, carga, origem)
     /// viram um vínculo só; a parte do sistema soma também o vínculo do sistema vigente da mesma combinação (estornado
     /// junto: vínculo é imutável e o índice único só admite um). Sinal, origem e situação se mantêm; <c>ReplacesLinkKey</c>
-    /// aponta o estornado de maior quantidade. <c>Return</c> não se move: segue a alocação do próprio item.
+    /// aponta o estornado de maior quantidade. <c>Return</c> não se move: segue a alocação do próprio item. Os vínculos à mão de
+    /// ajuste fiscal (<c>Complement</c>, <c>FiscalReturn</c>) se movem como os <c>Invoice</c>, com o sinal e o tipo mantidos
+    /// (a devolução fiscal segue negativa); o estornado à mão não está vigente e não volta.
     /// </summary>
     private static void Move(DbContext context, List<Guid> deliveryKeys, DateTime now, string userName)
     {
@@ -378,12 +380,13 @@ public static class FiscalCoverageLinkSync
             }
 
             foreach (var group in parts.GroupBy(p => (p.Source.SalesInvoiceItemKey, p.Source.DeliveryItemKey, p.Contract,
-                         p.Source.ShipmentLoadKey, p.Source.Origin)))
+                         p.Source.ShipmentLoadKey, p.Source.Origin, p.Source.Kind)))
             {
                 var members = group.ToList();
                 if (group.Key.Origin == FiscalCoverageOrigin.System
                     && live.FirstOrDefault(l => l.Status != FiscalCoverageStatus.Reversed
                                                 && l.Origin == FiscalCoverageOrigin.System
+                                                && l.Kind == group.Key.Kind
                                                 && l.SalesInvoiceItemKey == group.Key.SalesInvoiceItemKey
                                                 && l.SalesContractKey == group.Key.Contract
                                                 && l.ShipmentLoadKey == group.Key.ShipmentLoadKey) is { } existing)
@@ -405,7 +408,7 @@ public static class FiscalCoverageLinkSync
                     ShipmentLoadKey = group.Key.ShipmentLoadKey,
                     Quantity = members.Sum(m => m.Quantity),
                     Amount = members.Sum(m => m.Amount),
-                    Kind = FiscalCoverageKind.Invoice,
+                    Kind = group.Key.Kind,
                     Origin = group.Key.Origin,
                     Status = largest.Status,
                     CreatedAt = now,
@@ -561,20 +564,23 @@ public static class FiscalCoverageLinkSync
         return links;
     }
 
-    /// <summary>Vínculos <c>Invoice</c> das entregas, rastreados + os adicionados nesta gravação; o filtro de situação é refeito
+    /// <summary>Vínculos <c>Invoice</c> das entregas e os de ajuste fiscal à mão (<c>Complement</c>, <c>FiscalReturn</c>: seguem a
+    /// entrega que cobrem, GAC-1226 §5.2); <c>Return</c> fica de fora. Rastreados + os adicionados nesta gravação; o filtro de situação é refeito
     /// sobre os valores correntes.</summary>
     private static List<FiscalCoverageLink> LoadDeliveryLinks(DbContext context, List<Guid> deliveryKeys)
     {
         var links = context.Set<FiscalCoverageLink>()
             .Where(l => deliveryKeys.Contains(l.DeliveryItemKey)
-                        && l.Kind == FiscalCoverageKind.Invoice
+                        && (l.Kind == FiscalCoverageKind.Invoice || l.Kind == FiscalCoverageKind.Complement
+                            || l.Kind == FiscalCoverageKind.FiscalReturn)
                         && l.Status != FiscalCoverageStatus.Reversed)
             .ToList();
 
         var known = links.Select(l => l.Key).ToHashSet();
         foreach (var entry in context.ChangeTracker.Entries<FiscalCoverageLink>())
             if (entry.State == EntityState.Added && deliveryKeys.Contains(entry.Entity.DeliveryItemKey)
-                && entry.Entity.Kind == FiscalCoverageKind.Invoice && known.Add(entry.Entity.Key))
+                && entry.Entity.Kind is FiscalCoverageKind.Invoice or FiscalCoverageKind.Complement or FiscalCoverageKind.FiscalReturn
+                && known.Add(entry.Entity.Key))
                 links.Add(entry.Entity);
 
         return links.Where(l => l.Status != FiscalCoverageStatus.Reversed).ToList();

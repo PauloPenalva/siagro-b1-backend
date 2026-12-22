@@ -149,7 +149,9 @@ public class FiscalCoverageSapAmountService(AppDbContext context, SapErpDbContex
                         && i.SalesInvoice!.SapDocEntry != null
                         && i.SalesInvoice.SapDraftEntry != null
                         && !i.SalesInvoice.TaxDocumentIssuedByThirdParty
-                        && (i.SalesInvoice.InvoiceType == SalesInvoiceType.Normal || i.SalesInvoice.InvoiceType == SalesInvoiceType.Return)
+                        && (i.SalesInvoice.InvoiceType == SalesInvoiceType.Normal || i.SalesInvoice.InvoiceType == SalesInvoiceType.Return
+                            || i.SalesInvoice.InvoiceType == SalesInvoiceType.Complement
+                            || i.SalesInvoice.InvoiceType == SalesInvoiceType.FiscalReturn)
                         && i.SalesInvoice.InvoiceDate >= startDate
                         && (i.SalesInvoice.InvoiceStatus == InvoiceStatus.Confirmed || i.SalesInvoice.InvoiceStatus == InvoiceStatus.Returned)
                         && i.SalesInvoice.NfeStatus != NfeStatus.Cancelled
