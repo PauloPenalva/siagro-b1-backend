@@ -127,10 +127,16 @@ public class SalesInvoicesUsageGuardService(
 
     /// <summary>
     /// Peso é do CABEÇALHO, então basta UMA linha exigir para o documento ter que informá-lo.
+    /// Complemento e devolução fiscal (GAC-1226 parte A, spec §6) ficam de fora pelo TIPO: não movem mercadoria — o
+    /// complemento vai ao SAP com pesos zero; a devolução fiscal leva o peso pelo fator de kg quando há, mas a dispensa
+    /// não depende disso.
     /// </summary>
     private static void ValidateWeight(
         SalesInvoice invoice, IReadOnlyList<SalesInvoiceItemUsage> resolved)
     {
+        if (invoice.InvoiceType.IsFiscalOnly())
+            return;
+
         var demanding = resolved.FirstOrDefault(r => r.Usage.RequiresWeight);
 
         if (demanding is not null && (invoice.GrossWeight <= 0 || invoice.NetWeight <= 0))

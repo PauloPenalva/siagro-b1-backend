@@ -211,7 +211,7 @@ public class SalesInvoicesUsageGuardServiceTests
         Assert.True(usage.RequiresContract);
     }
 
-    /// <summary>Só a exigência de contrato é dispensada: natureza inativa e peso exigido seguem valendo no ajuste fiscal.</summary>
+    /// <summary>Contrato e peso são dispensados no ajuste fiscal; natureza inativa segue recusando.</summary>
     [Theory]
     [InlineData(SalesInvoiceType.Complement)]
     [InlineData(SalesInvoiceType.FiscalReturn)]
@@ -220,11 +220,43 @@ public class SalesInvoicesUsageGuardServiceTests
         var db = TestDb.CreateUnitOfWork();
         var inactive = Invoice(await SeedUsageAsync(db, requiresContract: true, inactive: true));
         inactive.InvoiceType = type;
-        var weightless = Invoice(await SeedUsageAsync(db, requiresContract: true, requiresWeight: true));
-        weightless.InvoiceType = type;
 
-        await Assert.ThrowsAsync<DefaultException>(() => Service(db).ValidateAsync(inactive));
-        var e = await Assert.ThrowsAsync<DefaultException>(() => Service(db).ValidateAsync(weightless));
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service(db).ValidateAsync(inactive));
+        Assert.Equal("Natureza de operação Natureza de teste está inativa.", e.Message);
+    }
+
+    /// <summary>
+    /// E2E D1, ruling 2a (GAC-1226 parte A, spec §6): o complemento não leva peso (pesos zero no TaxExtension do esboço), e
+    /// a devolução fiscal é simbólica. A natureza que exige peso não recusa o ajuste fiscal — pelo TIPO do documento, mesmo
+    /// com peso zero (a devolução fiscal costuma ter peso pelo fator de kg, mas a dispensa não depende disso).
+    /// </summary>
+    [Theory]
+    [InlineData(SalesInvoiceType.Complement)]
+    [InlineData(SalesInvoiceType.FiscalReturn)]
+    public async Task Fiscal_only_document_is_exempt_from_the_weight_requirement(SalesInvoiceType type)
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var invoice = Invoice(await SeedUsageAsync(db, requiresWeight: true));
+        invoice.InvoiceType = type;
+
+        var usage = (await Service(db).ValidateAsync(invoice)).Single().Usage;
+
+        Assert.True(usage.RequiresWeight);
+        Assert.Equal((0m, 0m), (invoice.GrossWeight, invoice.NetWeight));
+    }
+
+    /// <summary>Regressão do ruling 2a: fora do ajuste fiscal, a exigência de peso segue com a mesma mensagem.</summary>
+    [Theory]
+    [InlineData(SalesInvoiceType.Normal)]
+    [InlineData(SalesInvoiceType.Return)]
+    public async Task Document_that_is_not_fiscal_only_without_weight_is_refused_with_the_usage_message(SalesInvoiceType type)
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var invoice = Invoice(await SeedUsageAsync(db, requiresWeight: true));
+        invoice.InvoiceType = type;
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service(db).ValidateAsync(invoice));
+
         Assert.Equal("Natureza de operação Natureza de teste exige peso bruto e peso líquido.", e.Message);
     }
 

@@ -580,6 +580,28 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
         Assert.Equal(DraftEntry, stored.SapDraftEntry);
     }
 
+    /// <summary>E2E D1, ruling 2a: natureza que exige peso não recusa o complemento, que nunca leva peso (spec §6).</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(30_000)]
+    public async Task Complement_with_a_usage_that_requires_weight_is_issued(decimal quantity)
+    {
+        await SeedAsync();
+        var usage = (await new UsageService(_s.Db, NullLogger<UsageService>.Instance).CreateAsync(new UsageModel
+        {
+            Name = "VENDA COM PESO", Direction = UsageDirection.Outgoing, CfopOutgoingInState = "5101",
+            CfopOutgoingOutState = "6101", RequiresWeight = true,
+        })).Code;
+        NextDraft(1_000m);
+
+        var key = await Service().ExecuteAsync(Complement(1_000m, quantity) with { UsageCode = usage }, User);
+
+        var stored = await StoredAsync(key);
+        Assert.Equal((usage, 0m, 0m), (stored.Items.Single().UsageCode, stored.GrossWeight, stored.NetWeight));
+        Assert.Equal(InvoiceStatus.Confirmed, stored.InvoiceStatus);
+        Assert.Equal(DraftEntry, stored.SapDraftEntry);
+    }
+
     /// <summary>Devolução de outro documento sobre a mesma linha de origem, gravada como já existisse.</summary>
     private async Task ReturnOfOriginAsync(SalesInvoiceType type, decimal kg, InvoiceStatus status)
     {
