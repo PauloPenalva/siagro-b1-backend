@@ -86,8 +86,16 @@ public class SalesInvoicesCreateService(
 
         var lineUsages = await usageGuard.ValidateAsync(salesInvoice);
 
-        // Nota de custódia (spec 2026-10-12 §4): só nasce pelo romaneio; grava o papel no cabeçalho.
-        await StorageCustodyGuard.EnsureSalesAsync(db.Context, salesInvoice, salesInvoice.Items.ToList());
+        // Nota de custódia (spec 2026-10-12 §4): só nasce pelo romaneio; grava o papel no cabeçalho. O complemento e a
+        // devolução fiscal (GAC-1226 parte A) não têm romaneio, mesmo com a natureza de custódia herdada da NF citada:
+        // nascem sem papel e sem vínculo de custódia.
+        if (salesInvoice.InvoiceType.IsFiscalOnly())
+        {
+            salesInvoice.CustodyRole = StorageCustodyRole.None;
+            salesInvoice.CustodyStorageTransactionKey = null;
+        }
+        else
+            await StorageCustodyGuard.EnsureSalesAsync(db.Context, salesInvoice, salesInvoice.Items.ToList());
 
         // Documento nascido de romaneio — por CARGA ou pelo caminho legado. A coleção
         // SalesTransactions é vazia no documento de carga (ele chega ao romaneio pela carga),

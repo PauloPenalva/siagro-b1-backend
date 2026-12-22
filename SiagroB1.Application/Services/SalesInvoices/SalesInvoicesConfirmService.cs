@@ -181,7 +181,9 @@ public class SalesInvoicesConfirmService(
         var fiscalOnly = invoice.InvoiceType.IsFiscalOnly();
 
         // Nota de custódia editada pela tela depois de gerada: a confirmação recusa o que deixou de bater com o romaneio.
-        if (!icmsComplement)
+        // O complemento e a devolução fiscal (GAC-1226 parte A) também ficam de fora: a devolução fiscal herda a natureza
+        // da NF citada, que pode ser de custódia, e não tem romaneio — o papel fica None.
+        if (!icmsComplement && !fiscalOnly)
             await StorageCustodyGuard.EnsureSalesAsync(db.Context, invoice, invoice.Items.ToList());
 
         // Devolução marcada para nota (GAC-1226): confirma antes da NF-e, como o documento Normal (spec 2026-10-06 D1).

@@ -309,6 +309,68 @@ public class SalesFiscalOnlyDocumentEffectsTests
         Assert.False(complement.IsNfeReturn);
     }
 
+    /// <summary>Natureza de retorno de armazenagem: papel de custódia de saída.</summary>
+    private const int CustodyUsage = 950;
+
+    [Theory]
+    [InlineData(SalesInvoiceType.Complement)]
+    [InlineData(SalesInvoiceType.FiscalReturn)]
+    public async Task Confirm_with_custody_usage_skips_the_custody_guard(SalesInvoiceType type)
+    {
+        var (seed, sale, doc) = await SeedAsync(type);
+        seed.Db.Context.UsageEffects.Add(new UsageEffect { UsageCode = CustodyUsage, StorageCustodyRole = StorageCustodyRole.StorageReturn });
+        var line = await seed.Db.Context.SalesInvoicesItems.SingleAsync(i => i.Key == doc.Items.Single().Key);
+        line.UsageCode = CustodyUsage;
+        await seed.Db.SaveChangesAsync();
+        var before = await SnapshotAsync(seed, sale);
+
+        await seed.ConfirmAsync(doc.Key, User);
+
+        var stored = await seed.NewDb().Context.SalesInvoices.AsNoTracking().SingleAsync(i => i.Key == doc.Key);
+        Assert.Equal((InvoiceStatus.Confirmed, StorageCustodyRole.None, (Guid?)null),
+            (stored.InvoiceStatus, stored.CustodyRole, stored.CustodyStorageTransactionKey));
+        Assert.Equal(before, await SnapshotAsync(seed, sale));
+    }
+
+    [Theory]
+    [InlineData(SalesInvoiceType.Complement)]
+    [InlineData(SalesInvoiceType.FiscalReturn)]
+    public async Task Create_with_custody_usage_skips_the_custody_guard(SalesInvoiceType type)
+    {
+        var db = TestDb.CreateUnitOfWork();
+        db.Context.Branchs.Add(new Branch { Code = "01", BranchName = "MATRIZ", StateCode = "SP" });
+        await db.SaveChangesAsync();
+        var usages = new UsageService(db, NullLogger<UsageService>.Instance);
+        await usages.CreateAsync(new SiagroB1.Domain.Models.UsageModel
+        {
+            Name = "Retorno de armazenagem", CfopOutgoingInState = "5906", CfopOutgoingOutState = "6906",
+            RequiresQuantity = true,
+        });
+        var partners = new FakeBusinessPartnerService(names: new() { ["C1"] = "CLIENTE" }, states: new() { ["C1"] = "SP" });
+        var service = new SalesInvoicesCreateService(db, partners, new FakeItemService(), new FakeDocNumberSequenceService(),
+            new SalesInvoicesUsageGuardService(usages), new SalesInvoicesCfopResolveService(db, usages, partners),
+            TaxTestServices.InactiveApply(db), TaxTestServices.InactiveFiscalComplement(db),
+            NullLogger<SalesInvoicesCreateService>.Instance);
+        var usageCode = (await db.Context.Usages.AsNoTracking().SingleAsync()).Code;
+        // O papel de custódia mora no efeito da natureza (o mesmo registro que a guarda lê).
+        var effect = await db.Context.UsageEffects.SingleOrDefaultAsync(e => e.UsageCode == usageCode);
+        if (effect is null)
+            db.Context.UsageEffects.Add(new UsageEffect { UsageCode = usageCode, StorageCustodyRole = StorageCustodyRole.StorageReturn });
+        else
+            effect.StorageCustodyRole = StorageCustodyRole.StorageReturn;
+        await db.SaveChangesAsync();
+        var invoice = new SalesInvoice
+        {
+            Key = Guid.NewGuid(), BranchCode = "01", CardCode = "C1", InvoiceType = type, InvoiceDate = new DateTime(2026, 12, 10),
+            Items = [new SalesInvoiceItem { Key = Guid.NewGuid(), ItemCode = "SOJA", UnitOfMeasureCode = "KG", Quantity = 1m, UnitPrice = 1m, UsageCode = usageCode }],
+        };
+
+        await service.ExecuteAsync(invoice, User, nfeReturn: type == SalesInvoiceType.FiscalReturn);
+
+        Assert.Equal(StorageCustodyRole.None, invoice.CustodyRole);
+        Assert.Null(invoice.CustodyStorageTransactionKey);
+    }
+
     [Fact]
     public async Task Sap_cancelled_credit_memo_cancels_the_fiscal_return()
     {
