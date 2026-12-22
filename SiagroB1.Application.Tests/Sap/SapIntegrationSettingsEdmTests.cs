@@ -26,7 +26,7 @@ public class SapIntegrationSettingsEdmTests
         var type = Assert.IsAssignableFrom<IEdmComplexType>(function.ReturnType.Definition);
         Assert.Equal(
             [
-                "AdvanceBillingEnabled", "CoverageRequireSameItem", "CoverageToleranceAmount", "CoverageToleranceQuantity",
+                "AdvanceBillingEnabled", "CoverageRequireSameItem", "CoverageToleranceAmount", "CoverageToleranceQuantity", "FiscalAdjustmentsEnabled",
                 "FiscalCoverageEnabled", "FiscalCoverageStartDate", "InvoiceSyncEnabled", "InvoiceSyncIntervalMinutes",
                 "InvoiceSyncLastRunAt", "NfeCancellationDeadlineHours", "NfeCancellationWarningText", "RuralProducerGroupCodes",
             ],
@@ -57,6 +57,7 @@ public class SapIntegrationSettingsEdmTests
             ["FiscalCoverageEnabled"] = "Edm.Boolean",
             ["FiscalCoverageStartDate"] = "Edm.DateTimeOffset",
             ["AdvanceBillingEnabled"] = "Edm.Boolean",
+            ["FiscalAdjustmentsEnabled"] = "Edm.Boolean",
             ["CoverageRequireSameItem"] = "Edm.Boolean",
             ["CoverageToleranceQuantity"] = "Edm.Double",
             ["CoverageToleranceAmount"] = "Edm.Double",

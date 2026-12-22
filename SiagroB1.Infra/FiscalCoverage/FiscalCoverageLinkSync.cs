@@ -158,7 +158,7 @@ public static class FiscalCoverageLinkSync
             return;
 
         var own = items.ToHashSet();
-        foreach (var link in LoadDeliveryLinks(context, items).Where(l => !own.Contains(l.SalesInvoiceItemKey)))
+        foreach (var link in LoadDeliveryLinks(context, items).Where(l => l.SalesInvoiceItemKey is { } itemKey && !own.Contains(itemKey)))
             Reverse(context, link, now, userName, FiscalCoverageRules.DeliveryCancelledReason);
     }
 
@@ -201,7 +201,8 @@ public static class FiscalCoverageLinkSync
                 && KeyVerificationCleared(context, invoice.Key))
                 foreach (var link in invoiceLinks.Where(l => l.Status == FiscalCoverageStatus.Active))
                 {
-                    reopened.Add(link.SalesInvoiceItemKey);
+                    if (link.SalesInvoiceItemKey is { } reopenedKey)
+                        reopened.Add(reopenedKey);
                     Reverse(context, link, now, userName, FiscalCoverageRules.KeyChangedReason);
                     context.Set<FiscalCoverageLink>().Add(new FiscalCoverageLink
                     {
@@ -547,13 +548,14 @@ public static class FiscalCoverageLinkSync
     /// <summary>Vínculos das linhas, rastreados (a sincronização muda a situação deles) + os adicionados nesta gravação.</summary>
     private static List<FiscalCoverageLink> LoadLinks(DbContext context, List<Guid> itemKeys)
     {
+        var nullableKeys = itemKeys.Select(k => (Guid?)k).ToList();
         var links = context.Set<FiscalCoverageLink>()
-            .Where(l => itemKeys.Contains(l.SalesInvoiceItemKey))
+            .Where(l => nullableKeys.Contains(l.SalesInvoiceItemKey))
             .ToList();
 
         var known = links.Select(l => l.Key).ToHashSet();
         foreach (var entry in context.ChangeTracker.Entries<FiscalCoverageLink>())
-            if (entry.State == EntityState.Added && itemKeys.Contains(entry.Entity.SalesInvoiceItemKey) && known.Add(entry.Entity.Key))
+            if (entry.State == EntityState.Added && nullableKeys.Contains(entry.Entity.SalesInvoiceItemKey) && known.Add(entry.Entity.Key))
                 links.Add(entry.Entity);
 
         return links;

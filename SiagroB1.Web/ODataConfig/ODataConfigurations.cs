@@ -737,6 +737,7 @@ public static class ODataConfigurations
         sapIntegrationSettingsSave.Parameter<bool?>("FiscalCoverageEnabled").Optional();
         sapIntegrationSettingsSave.Parameter<DateTimeOffset?>("FiscalCoverageStartDate").Optional();
         sapIntegrationSettingsSave.Parameter<bool?>("AdvanceBillingEnabled").Optional();
+        sapIntegrationSettingsSave.Parameter<bool?>("FiscalAdjustmentsEnabled").Optional();
         sapIntegrationSettingsSave.Parameter<bool?>("CoverageRequireSameItem").Optional();
         sapIntegrationSettingsSave.Parameter<double?>("CoverageToleranceQuantity").Optional();
         sapIntegrationSettingsSave.Parameter<double?>("CoverageToleranceAmount").Optional();

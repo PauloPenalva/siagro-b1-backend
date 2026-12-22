@@ -182,4 +182,44 @@ public class SapIntegrationSettingsServiceTests
     [Fact]
     public void ParseGroupCodes_ignores_what_is_not_a_number() =>
         Assert.Equal(new HashSet<short> { 112, 113 }, SapIntegrationSettingsService.ParseGroupCodes("112,113,x"));
+
+    [Fact]
+    public async Task Adjustments_require_coverage_on()
+    {
+        var service = new SapIntegrationSettingsService(TestDb.CreateUnitOfWork());
+        var model = Base();
+        model.FiscalAdjustmentsEnabled = true;
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => service.SaveAsync(model));
+        Assert.Equal("Os ajustes fiscais exigem a cobertura fiscal ligada.", e.Message);
+    }
+
+    [Fact]
+    public async Task Adjustments_save_with_coverage_on_and_null_keeps_them()
+    {
+        var service = new SapIntegrationSettingsService(TestDb.CreateUnitOfWork());
+        var model = Base();
+        model.FiscalCoverageEnabled = true;
+        model.FiscalCoverageStartDate = new DateTime(2026, 12, 1);
+        model.FiscalAdjustmentsEnabled = true;
+        Assert.True((await service.SaveAsync(model)).FiscalAdjustmentsEnabled);
+
+        Assert.True((await service.SaveAsync(Base())).FiscalAdjustmentsEnabled);
+    }
+
+    [Fact]
+    public async Task Turning_coverage_off_with_adjustments_on_is_refused()
+    {
+        var service = new SapIntegrationSettingsService(TestDb.CreateUnitOfWork());
+        var model = Base();
+        model.FiscalCoverageEnabled = true;
+        model.FiscalCoverageStartDate = new DateTime(2026, 12, 1);
+        model.FiscalAdjustmentsEnabled = true;
+        await service.SaveAsync(model);
+
+        var off = Base();
+        off.FiscalCoverageEnabled = false;
+        var e = await Assert.ThrowsAsync<DefaultException>(() => service.SaveAsync(off));
+        Assert.Equal("Os ajustes fiscais exigem a cobertura fiscal ligada.", e.Message);
+    }
 }

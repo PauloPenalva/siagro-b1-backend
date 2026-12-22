@@ -37,7 +37,7 @@ public class FiscalCoverageSummaryService(
     private const int SettingsKey = 1;
 
     private sealed record Coverage(DateTime StartDate, bool AdvanceBillingEnabled, decimal ToleranceQuantity, decimal ToleranceAmount,
-        bool RequireSameItem);
+        bool RequireSameItem, bool AdjustmentsEnabled);
 
     private sealed record LoadInfo(Guid Key, string? Code, decimal TotalQuantity, decimal InvoiceExcessQuantity);
 
@@ -114,12 +114,19 @@ public class FiscalCoverageSummaryService(
             AdvanceBillingEnabled = coverage.AdvanceBillingEnabled,
             StartDate = coverage.StartDate,
             CanManage = canManage,
+            AdjustmentsEnabled = coverage.AdjustmentsEnabled,
+            CanManageAdjustments = await CanManageAdjustmentsAsync(userName),
         };
     }
 
     /// <summary>Pode estornar e vincular à mão: FISCAL_COVERAGE_MANAGE ou o papel ADMIN (via perfil, não a flag IsAdmin).</summary>
     public async Task<bool> CanManageAsync(string userName) =>
         await permissions.HasAsync(userName, PermissionCodes.FiscalCoverageManage)
+        || await permissions.HasRoleAsync(userName, Domain.Constants.Roles.Admin);
+
+    /// <summary>Pode ratear depois e estornar ajustes fiscais: FISCAL_ADJUSTMENT_MANAGE ou o papel ADMIN.</summary>
+    public async Task<bool> CanManageAdjustmentsAsync(string userName) =>
+        await permissions.HasAsync(userName, PermissionCodes.FiscalAdjustmentManage)
         || await permissions.HasRoleAsync(userName, Domain.Constants.Roles.Admin);
 
     /// <summary>
@@ -290,12 +297,13 @@ public class FiscalCoverageSummaryService(
         if (lines.Count == 0)
             return [];
 
-        var keys = lines.Select(l => l.Key).ToList();
+        var keys = lines.Select(l => (Guid?)l.Key).ToList();
         var linked = (await context.FiscalCoverageLinks.AsNoTracking()
                 .Where(l => keys.Contains(l.SalesInvoiceItemKey) && l.Status != FiscalCoverageStatus.Reversed)
                 .Select(l => new { l.SalesInvoiceItemKey, l.Quantity, l.Amount })
                 .ToListAsync())
-            .GroupBy(l => l.SalesInvoiceItemKey)
+            .Where(l => l.SalesInvoiceItemKey != null)
+            .GroupBy(l => l.SalesInvoiceItemKey!.Value)
             .ToDictionary(g => g.Key, g => (Quantity: g.Sum(l => l.Quantity), Amount: g.Sum(l => l.Amount)));
         var factors = await KgFactorsAsync(lines.Select(l => (l.ItemCode, l.UnitOfMeasureCode)));
 
@@ -329,13 +337,13 @@ public class FiscalCoverageSummaryService(
             .Select(s => new
             {
                 s.FiscalCoverageEnabled, s.FiscalCoverageStartDate, s.AdvanceBillingEnabled,
-                s.CoverageToleranceQuantity, s.CoverageToleranceAmount, s.CoverageRequireSameItem,
+                s.CoverageToleranceQuantity, s.CoverageToleranceAmount, s.CoverageRequireSameItem, s.FiscalAdjustmentsEnabled,
             })
             .FirstOrDefaultAsync();
 
         return settings is { FiscalCoverageEnabled: true, FiscalCoverageStartDate: { } start }
             ? new Coverage(start.Date, settings.AdvanceBillingEnabled, settings.CoverageToleranceQuantity, settings.CoverageToleranceAmount,
-                settings.CoverageRequireSameItem)
+                settings.CoverageRequireSameItem, settings.FiscalAdjustmentsEnabled)
             : null;
     }
 
@@ -688,7 +696,7 @@ public class FiscalCoverageSummaryService(
     {
         Key = row.Link.Key,
         SalesInvoiceKey = row.InvoiceKey,
-        SalesInvoiceItemKey = row.Link.SalesInvoiceItemKey,
+        SalesInvoiceItemKey = row.Link.SalesInvoiceItemKey ?? Guid.Empty,
         DeliveryItemKey = row.Link.DeliveryItemKey,
         SalesContractKey = row.Link.SalesContractKey,
         ShipmentLoadKey = row.Link.ShipmentLoadKey,

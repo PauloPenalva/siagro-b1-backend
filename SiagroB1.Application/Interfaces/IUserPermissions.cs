@@ -14,6 +14,9 @@ public static class PermissionCodes
     /// <summary>Estornar e refazer vínculos da cobertura fiscal (GAC-1226).</summary>
     public const string FiscalCoverageManage = "FISCAL_COVERAGE_MANAGE";
 
+    /// <summary>Criar ajuste fiscal avulso, ratear depois e estornar (GAC-1226).</summary>
+    public const string FiscalAdjustmentManage = "FISCAL_ADJUSTMENT_MANAGE";
+
     /// <summary>Liberar o pagamento do contrato de compra por departamento (GAC-1188).</summary>
     public const string PaymentReleaseStock = "PAYMENT_RELEASE_STOCK";
     public const string PaymentReleaseLegal = "PAYMENT_RELEASE_LEGAL";

@@ -163,6 +163,12 @@ public class FiscalCoverageOptionsDto
 
     /// <summary>Pode estornar e vincular à mão: FISCAL_COVERAGE_MANAGE ou papel ADMIN.</summary>
     public bool CanManage { get; set; }
+
+    /// <summary>Ajustes fiscais de venda ligados (chave da configuração SAP).</summary>
+    public bool AdjustmentsEnabled { get; set; }
+
+    /// <summary>Pode ratear depois e estornar ajustes: FISCAL_ADJUSTMENT_MANAGE ou papel ADMIN.</summary>
+    public bool CanManageAdjustments { get; set; }
 }
 
 /// <summary>

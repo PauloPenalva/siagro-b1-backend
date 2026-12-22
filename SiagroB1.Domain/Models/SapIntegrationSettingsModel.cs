@@ -18,6 +18,7 @@ public class SapIntegrationSettingsModel
     public bool? FiscalCoverageEnabled { get; set; }
     public DateTime? FiscalCoverageStartDate { get; set; }
     public bool? AdvanceBillingEnabled { get; set; }
+    public bool? FiscalAdjustmentsEnabled { get; set; }
     public bool? CoverageRequireSameItem { get; set; }
     public decimal? CoverageToleranceQuantity { get; set; }
     public decimal? CoverageToleranceAmount { get; set; }
