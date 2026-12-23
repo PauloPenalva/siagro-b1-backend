@@ -26,6 +26,7 @@ public class FiscalAccountingAdjustmentsCreateServiceTests
     {
         var seed = await FiscalCoverageSeed.CreateAsync();
         seed.Contract45.Price = 0.90m;
+        (await seed.Db.Context.SapIntegrationSettings.SingleAsync()).FiscalAdjustmentsEnabled = true;
         await seed.Db.SaveChangesAsync();
         var delivery = await seed.InvoiceAsync(40_000m, seed.Contract45, NfeStatus.Authorized);
         var db = seed.NewDb();
@@ -78,6 +79,38 @@ public class FiscalAccountingAdjustmentsCreateServiceTests
         await db.SaveChangesAsync();
 
         Assert.Equal("Os ajustes fiscais não estão ligados.", await RefusedAsync(seed, Request(seed, delivery)));
+    }
+
+    private static async Task SetAdjustmentsKeyAsync(FiscalCoverageSeed seed, bool enabled)
+    {
+        var db = seed.NewDb();
+        (await db.Context.SapIntegrationSettings.SingleAsync()).FiscalAdjustmentsEnabled = enabled;
+        await db.SaveChangesAsync();
+    }
+
+    [Fact]
+    public async Task Refuses_with_adjustments_key_off()
+    {
+        var (seed, delivery) = await ScenarioAsync();
+        await SetAdjustmentsKeyAsync(seed, false);
+
+        Assert.Equal("Os ajustes fiscais não estão ligados.", await RefusedAsync(seed, Request(seed, delivery)));
+        Assert.Empty(await AdjustmentsAsync(seed));
+    }
+
+    [Fact]
+    public async Task Reverse_works_with_adjustments_key_off()
+    {
+        var (seed, delivery) = await ScenarioAsync();
+        var key = await Service(seed).ExecuteAsync(Request(seed, delivery), User);
+        await SetAdjustmentsKeyAsync(seed, false);
+
+        await new FiscalCoverageReverseLinkService(seed.NewDb().Context, TestConfiguration.Erp("SAPB1"),
+            new FakeNfeNumberReservationService { NonReentrant = true }).ExecuteAsync(key, "Lançamento errado", User);
+
+        Assert.Equal(FiscalCoverageStatus.Reversed, Assert.Single(await AdjustmentsAsync(seed)).Status);
+        var pair = await Summary(seed).PairAsync(ItemOf(delivery), seed.Contract45.Key);
+        Assert.Equal((-500m, -450m), (pair!.BalanceQuantity, pair.BalanceAmount));
     }
 
     [Theory]

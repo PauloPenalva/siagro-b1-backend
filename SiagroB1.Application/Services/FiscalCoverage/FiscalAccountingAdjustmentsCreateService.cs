@@ -22,6 +22,8 @@ namespace SiagroB1.Application.Services.FiscalCoverage;
 public class FiscalAccountingAdjustmentsCreateService(AppDbContext context, IConfiguration configuration,
     NfeNumberReservationService reservation, FiscalCoverageSummaryService summary)
 {
+    private const int SettingsKey = 1;
+
     public const int MaxReasonLength = 500;
     public const int MaxReferenceLength = 100;
 
@@ -45,6 +47,14 @@ public class FiscalAccountingAdjustmentsCreateService(AppDbContext context, ICon
         {
             throw new DefaultException(FiscalAdjustmentsCreateService.DisabledMessage);
         }
+
+        // A chave dos ajustes fiscais só barra a criação (o estorno segue valendo com ela desligada).
+        var adjustmentsEnabled = await context.SapIntegrationSettings.AsNoTracking()
+            .Where(s => s.Key == SettingsKey)
+            .Select(s => s.FiscalAdjustmentsEnabled)
+            .FirstOrDefaultAsync();
+        if (!adjustmentsEnabled)
+            throw new DefaultException(FiscalAdjustmentsCreateService.DisabledMessage);
 
         // 2 e 3. Motivo e referência aparados.
         var reason = request.Reason?.Trim();
