@@ -168,43 +168,79 @@ public class FiscalAdjustmentLinkSyncTests
             .Select(l => (l.Quantity, l.Amount)).Single());
     }
 
+    /// <remarks>
+    /// T8 da revisão final: sem o vizinho vivo, o teste passava com a sincronização desligada (nada se movia e o estornado
+    /// continuava sozinho). A devolução fiscal vigente na MESMA entrega prova que a mudança de contrato passou pela
+    /// sincronização; o complemento estornado à mão prova que ela pula o estornado. Quebra se: (1) a sincronização não
+    /// roda na realocação (o vínculo da devolução não se divide); (2) o Move passa a levar vínculo estornado — os filtros
+    /// <c>Status != Reversed</c> de <c>LoadDeliveryLinks</c> e do <c>live</c> do <c>Move</c> (o estornado ganha substitutos).
+    /// </remarks>
     [Fact]
     public async Task Manually_reversed_adjustment_link_does_not_come_back_on_move()
     {
         var seed = await FiscalCoverageSeed.CreateAsync();
         var delivery = await seed.InvoiceAsync(40_000m, seed.Contract45, NfeStatus.Authorized);
         var complement = await ComplementAsync(seed, delivery, 1_000m);
+        var fiscalReturn = await FiscalReturnAsync(seed, delivery);
         var keys = await Service(seed).AddAsync(complement.Key, [Alloc(delivery, seed.Contract45, 0m, 1_000m)], User);
+        await Service(seed).AddAsync(fiscalReturn.Key, [Alloc(delivery, seed.Contract45, 1_000m, 2_000m)], User);
         var reverse = new FiscalCoverageReverseLinkService(seed.NewDb().Context, Erp(), new FakeNfeNumberReservationService { NonReentrant = true });
         await reverse.ExecuteAsync(keys.Single(), "engano", User);
 
         await MoveAsync(seed, delivery, seed.Contract45, seed.Contract46, 10_000m);
 
-        Assert.Empty(Live(await LinksOfAsync(seed, complement)));
-        Assert.Single(await LinksOfAsync(seed, complement));
+        // O vizinho vivo se moveu: a sincronização rodou nesta realocação.
+        var returnLinks = await LinksOfAsync(seed, fiscalReturn);
+        Assert.Equal("Entrega movida do contrato CV000045 para o CV000046",
+            Assert.Single(returnLinks, l => l.Status == FiscalCoverageStatus.Reversed).ReversalReason);
+        Assert.Equal(2, Live(returnLinks).Count);
+
+        // O estornado à mão ficou como estava: nada vivo, nenhum substituto apontando para ele.
+        var complementLinks = await LinksOfAsync(seed, complement);
+        var manual = Assert.Single(complementLinks);
+        Assert.Equal((FiscalCoverageStatus.Reversed, true, "engano"), (manual.Status, manual.ReversedManually, manual.ReversalReason));
+        Assert.DoesNotContain(await seed.LinksAsync(), l => l.ReplacesLinkKey == manual.Key);
     }
 
     // ---------------------------------------------------------------- nunca cria
 
+    /// <remarks>
+    /// T8 da revisão final: só com os ajustes, o teste passava com a sincronização desligada (sem sincronização, nada se
+    /// cria para ninguém). A venda normal autorizada na MESMA gravação prova que a sincronização rodou sobre ela; os
+    /// ajustes, na mesma gravação, continuam sem vínculo; o complemento tem ledger próprio, para a criação ter o que
+    /// repartir. Quebra se: (1) a sincronização não roda na gravação (o vínculo da venda não passa a Vigente); (2) caem as
+    /// duas barreiras de criação de <c>FiscalCoverageLinkSync</c> — o filtro <c>InvoiceType is not (Normal or Return)</c> em
+    /// <c>SyncDocuments</c> e o "alocação FiscalAdjustment não é entrega" em <c>Create</c> (o complemento ganha vínculo do
+    /// sistema). Cada barreira sozinha segura a outra.
+    /// </remarks>
     [Fact]
     public async Task Sync_never_creates_links_for_adjustment_documents()
     {
         var seed = await FiscalCoverageSeed.CreateAsync();
         var delivery = await seed.InvoiceAsync(10_000m, seed.Contract45, NfeStatus.Authorized);
+        var sale = await seed.InvoiceAsync(5_000m, seed.Contract46, NfeStatus.None);
         var complement = await ComplementAsync(seed, delivery, 500m, NfeStatus.None);
         var fiscalReturn = await FiscalReturnAsync(seed, delivery, NfeStatus.None);
+        // Complemento com natureza de efeito no contrato: ganha ledger próprio (origem FiscalAdjustment), que não é entrega.
+        seed.Db.Context.SalesContractsAllocations.Add(FiscalCoverageSeed.NewAllocation(complement.Items.Single(), seed.Contract45,
+            500m, SalesContractAllocationOrigin.FiscalAdjustment));
+        await seed.Db.SaveChangesAsync();
+        Assert.All(Live(await LinksOfAsync(seed, sale)), l => Assert.Equal(FiscalCoverageStatus.Pending, l.Status));
 
-        // Autoriza, muda a nota do SAP, confirma e cancela: nada disso cria vínculo.
-        foreach (var doc in new[] { complement, fiscalReturn })
+        // Autoriza, muda a nota do SAP e cancela: nada disso cria vínculo para os ajustes. A venda vai junto.
+        var db = seed.NewDb();
+        var keys = new[] { sale.Key, complement.Key, fiscalReturn.Key };
+        foreach (var stored in await db.Context.SalesInvoices.Include(i => i.Items).Where(i => keys.Contains(i.Key)).ToListAsync())
         {
-            var db = seed.NewDb();
-            var stored = await db.Context.SalesInvoices.Include(i => i.Items).SingleAsync(i => i.Key == doc.Key);
             stored.NfeStatus = NfeStatus.Authorized;
-            stored.Items.Single().SapLineTotal = stored.Items.Single().Total;
-            await db.SaveChangesAsync();
+            if (stored.InvoiceType != SalesInvoiceType.Normal)
+                stored.Items.Single().SapLineTotal = stored.Items.Single().Total;
         }
+        await db.SaveChangesAsync();
         await CancelAsync(seed, complement.Key, User);
 
+        var saleLink = Assert.Single(Live(await LinksOfAsync(seed, sale)));
+        Assert.Equal((FiscalCoverageStatus.Active, FiscalCoverageOrigin.System), (saleLink.Status, saleLink.Origin));
         Assert.DoesNotContain(await seed.LinksAsync(), l => l.SalesInvoiceItemKey == ItemOf(complement) || l.SalesInvoiceItemKey == ItemOf(fiscalReturn));
     }
 

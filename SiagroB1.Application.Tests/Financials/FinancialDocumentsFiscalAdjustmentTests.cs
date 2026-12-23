@@ -38,13 +38,15 @@ public class FinancialDocumentsFiscalAdjustmentTests
 
     /// <summary>Devolução fiscal Pendente de 10 t, sem contrato na linha, confirmada pelo serviço real.</summary>
     private static async Task<(SalesInvoice Invoice, SalesInvoiceItem Line)> ConfirmedFiscalReturnAsync(Scenario s,
-        decimal quantity = 10m)
+        decimal quantity = 10m, DateTime? date = null)
     {
         var (invoice, line) = await s.Seed.AddInvoiceAsync(quantity, 1_000m, withContract: false,
             type: SalesInvoiceType.FiscalReturn, originInvoiceKey: s.Origin.Key, originItemKey: s.OriginLine.Key,
             number: "DS000002");
         var tracked = await s.Seed.Context.SalesInvoices.SingleAsync(i => i.Key == invoice.Key);
         tracked.IsNfeReturn = true;
+        if (date is { } d)
+            tracked.InvoiceDate = d;
         await s.Seed.Context.SaveChangesAsync();
 
         await s.Seed.Confirm(salesNoContract: NoContract(s.Seed)).ExecuteAsync(invoice.Key, "ana");
@@ -148,6 +150,84 @@ public class FinancialDocumentsFiscalAdjustmentTests
         var (_, line) = await ConfirmedFiscalReturnAsync(s);
 
         Assert.Empty(await s.Seed.TitlesOfAsync(line, includeCanceled: true));
+    }
+
+    // ---------------------------------------------------------------- T6 da revisão final: data, resíduo, ledger negativo
+
+    /// <summary>Origem com ledger escolhido (linhas assinadas), firme sincronizado depois do ledger inteiro.</summary>
+    private static async Task<Scenario> OriginWithLedgerAsync(Func<Scenario, Task> ledger)
+    {
+        var s = await OriginAsync(ledger: false, firm: false);
+        await ledger(s);
+        await s.Seed.SyncAsync(s.OriginLine);
+        s.Seed.Context.ChangeTracker.Clear();
+        return s;
+    }
+
+    [Fact]
+    public async Task Fiscal_return_title_is_dated_and_due_on_the_return_date()
+    {
+        var s = await OriginAsync();
+
+        var (_, line) = await ConfirmedFiscalReturnAsync(s, date: new DateTime(2026, 11, 3));
+
+        Assert.All(await s.Seed.TitlesOfAsync(line), t =>
+            Assert.Equal((new DateTime(2026, 11, 3), new DateTime(2026, 11, 3)), (t.DocumentDate, t.DueDate)));
+    }
+
+    /// <summary>
+    /// R$ 100,00 em três terços que não fecham (33,333 / 33,333 / 33,334 t): R$ 33,33 cada e o centavo que sobra vai para
+    /// a MAIOR parte (o VC-3), não para o contrato da linha (VC-1); a soma é o documento, ao centavo.
+    /// </summary>
+    [Fact]
+    public async Task Fiscal_return_split_puts_the_rounding_cent_on_the_largest_share()
+    {
+        SalesContract third = null!;
+        var s = await OriginWithLedgerAsync(async s =>
+        {
+            third = await s.Seed.AddContractAsync("VC-3");
+            await s.Seed.AllocateAsync(s.OriginLine, s.Seed.Contract, 33.333m);
+            await s.Seed.AllocateAsync(s.OriginLine, s.Second, 33.333m);
+            await s.Seed.AllocateAsync(s.OriginLine, third, 33.334m);
+        });
+
+        var (_, line) = await ConfirmedFiscalReturnAsync(s, quantity: 0.1m);
+
+        var stored = await s.Seed.Context.SalesInvoicesItems.AsNoTracking().SingleAsync(i => i.Key == line.Key);
+        var refunds = await s.Seed.TitlesOfAsync(line);
+        Assert.Equal(100m, stored.GrandTotal);
+        Assert.Equal(stored.GrandTotal, refunds.Sum(t => t.NetAmount));
+        Assert.Equal(
+            new[] { (s.Seed.Contract.Key, 33.33m), (s.Second.Key, 33.33m), (third.Key, 33.34m) }.OrderBy(x => x.Item1),
+            refunds.Select(t => (t.SalesContractKey!.Value, t.NetAmount)).OrderBy(x => x.Item1));
+    }
+
+    /// <summary>
+    /// Ledger com linhas negativas (realocação): vale o líquido por contrato. VC-1 60 − 20 = 40 t, VC-2 40 + 20 = 60 t, VC-3
+    /// 10 − 10 = 0 t (fora). R$ 10.000,00 → 4.000 / 6.000, nada no VC-3.
+    /// </summary>
+    [Fact]
+    public async Task Fiscal_return_split_uses_the_net_origin_ledger_with_negative_rows()
+    {
+        SalesContract third = null!;
+        var s = await OriginWithLedgerAsync(async s =>
+        {
+            third = await s.Seed.AddContractAsync("VC-3");
+            await s.Seed.AllocateAsync(s.OriginLine, s.Seed.Contract, 60m);
+            await s.Seed.AllocateAsync(s.OriginLine, s.Second, 40m);
+            await s.Seed.AllocateAsync(s.OriginLine, third, 10m);
+            await s.Seed.AllocateAsync(s.OriginLine, third, -10m, SalesContractAllocationOrigin.Reallocation);
+            await s.Seed.AllocateAsync(s.OriginLine, s.Seed.Contract, -20m, SalesContractAllocationOrigin.Reallocation);
+            await s.Seed.AllocateAsync(s.OriginLine, s.Second, 20m, SalesContractAllocationOrigin.Reallocation);
+        });
+
+        var (_, line) = await ConfirmedFiscalReturnAsync(s);
+
+        var refunds = await s.Seed.TitlesOfAsync(line);
+        Assert.Equal(
+            new[] { (s.Seed.Contract.Key, 4_000m), (s.Second.Key, 6_000m) }.OrderBy(x => x.Item1),
+            refunds.Select(t => (t.SalesContractKey!.Value, t.NetAmount)).OrderBy(x => x.Item1));
+        Assert.DoesNotContain(refunds, t => t.SalesContractKey == third.Key);
     }
 
     // ---------------------------------------------------------------- complemento (rodada 2, decisão de 22/12)
