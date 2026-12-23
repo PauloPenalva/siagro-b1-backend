@@ -308,16 +308,27 @@ public class FiscalAdjustmentsCreateService(
     /// enquanto o documento e o título ficavam em R$ 1.000,00 (passava pela tolerância do esboço). Agora, se quantidade ×
     /// preço de 6 casas não reproduz o valor pedido, recusa já na montagem — antes de numerar e de chamar o SAP —: nota e
     /// título saem sempre pelo mesmo valor. O complemento só de valor não passa por aqui.
+    /// <para>
+    /// Follow-up 3b: o produto que termina em meio centavo (1.500,04 / 15.000 → 0,100003 → 1.500,045) dá um valor meio para o
+    /// par e outro meio para longe do zero, e como o SAP arredonda esse empate não foi conferido. Só fecha quando os DOIS
+    /// arredondamentos dão o valor pedido; a mensagem mostra o que não é o pedido. O <c>Total</c> do documento não muda.
+    /// </para>
     /// </summary>
     private static decimal UnitPrice(decimal amount, decimal quantity)
     {
         var price = decimal.Round(amount / quantity, SapPriceDecimals, MidpointRounding.ToEven);
-        var total = decimal.Round(quantity * price, 2, MidpointRounding.ToEven);
-        if (total != amount)
+        var product = quantity * price;
+        var toEven = decimal.Round(product, 2, MidpointRounding.ToEven);
+        var awayFromZero = decimal.Round(product, 2, MidpointRounding.AwayFromZero);
+        if (toEven != amount || awayFromZero != amount)
+        {
+            var total = toEven != amount ? toEven : awayFromZero;
             throw new DefaultException(
                 $"O valor R$ {amount.ToString("N2", PtBr)} não fecha com a quantidade {quantity.ToString("N3", PtBr)}: " +
                 $"com preço de 6 casas a nota sairia por R$ {total.ToString("N2", PtBr)}. " +
                 "Ajuste o valor ou emita um complemento só de valor.");
+        }
+
         return price;
     }
 

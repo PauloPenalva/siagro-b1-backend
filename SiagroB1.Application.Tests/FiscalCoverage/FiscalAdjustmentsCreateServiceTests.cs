@@ -639,6 +639,29 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
         Assert.Empty(_s.Sap.CreatedDrafts);
     }
 
+    /// <summary>
+    /// Follow-up 3b: produto que termina em meio centavo. 1.500,04 / 15.000 → preço 0,100003 → 1.500,045: meio para o par
+    /// dá 1.500,04, meio para longe do zero dá 1.500,05. O arredondamento do SAP nesse empate não foi conferido: só fecha
+    /// quando os dois dão o valor pedido; a mensagem mostra o que não é o pedido.
+    /// </summary>
+    [Theory]
+    [InlineData("1500.04", "15000", "1.500,04", "15.000,000", "1.500,05")]
+    [InlineData("0.04", "15000", "0,04", "15.000,000", "0,05")]
+    public async Task Complement_whose_product_ends_in_half_a_cent_is_refused(string amount, string quantity,
+        string amountText, string quantityText, string sapText)
+    {
+        await SeedAsync();
+        var before = await CountsAsync();
+
+        Assert.Equal(
+            $"O valor R$ {amountText} não fecha com a quantidade {quantityText}: com preço de 6 casas a nota sairia por " +
+            $"R$ {sapText}. Ajuste o valor ou emita um complemento só de valor.",
+            await RefusedAsync(Complement(decimal.Parse(amount, System.Globalization.CultureInfo.InvariantCulture),
+                decimal.Parse(quantity, System.Globalization.CultureInfo.InvariantCulture))));
+        Assert.Equal(before, await CountsAsync());
+        Assert.Empty(_s.Sap.CreatedDrafts);
+    }
+
     [Fact]
     public async Task Complement_whose_six_decimal_price_rounds_to_zero_is_refused()
     {
