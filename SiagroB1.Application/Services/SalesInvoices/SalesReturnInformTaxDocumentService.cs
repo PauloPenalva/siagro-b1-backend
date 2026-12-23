@@ -33,6 +33,13 @@ public class SalesReturnInformTaxDocumentService(
     public const string VoidNfeMessage =
         "Esta devolução teve NF-e denegada, cancelada ou inutilizada: cancele a devolução e registre outra para informar a nota do cliente.";
     public const string AlreadyInformedMessage = "Esta devolução já tem a nota do cliente informada.";
+
+    /// <summary>
+    /// GAC-1226 I3: a devolução fiscal (só fiscal, parte A) sai pela nota do SAP. A devolução emitida pelo cliente é da
+    /// parte B; até lá o "Informar" a recusa — senão apagaria o esboço baseado e lançaria uma nota de crédito externa.
+    /// </summary>
+    public const string FiscalReturnMessage =
+        "A devolução fiscal sai pela nota do SAP; devolução emitida pelo cliente ainda não é atendida.";
     public const string KeyLengthMessage = "A chave de acesso deve ter 44 dígitos.";
     public const string CheckDigitMessage = "Chave de acesso inválida: dígito verificador não confere.";
     public const string ModelMessage = "A chave de acesso não é de uma NF-e (modelo 55).";
@@ -170,6 +177,10 @@ public class SalesReturnInformTaxDocumentService(
 
     private static void EnsureCanInform(SalesInvoice invoice)
     {
+        // Antes do estado: a devolução fiscal também é IsNfeReturn e passaria como "nota pendente".
+        if (invoice.InvoiceType == SalesInvoiceType.FiscalReturn)
+            throw new DefaultException(FiscalReturnMessage);
+
         switch (SalesReturnTaxDocument.StateOf(invoice))
         {
             case SalesReturnTaxDocumentState.NotTracked:

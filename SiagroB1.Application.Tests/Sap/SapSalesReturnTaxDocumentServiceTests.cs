@@ -290,6 +290,28 @@ public sealed partial class SapSalesReturnTaxDocumentServiceTests : IDisposable
 
     // ---------------------------------------------------------------- recusas antes de tocar no SAP
 
+    /// <summary>
+    /// GAC-1226 I3: chamado direto (o "Informar" já recusa antes), o lado do SAP também recusa a devolução fiscal, antes
+    /// de apagar o esboço baseado ou lançar a nota de crédito externa.
+    /// </summary>
+    [Fact]
+    public async Task Fiscal_return_is_refused_before_touching_the_sap()
+    {
+        var ret = await ConfirmedReturnAsync();
+        var stored = await _s.Db.Context.SalesInvoices.SingleAsync(i => i.Key == ret.Key);
+        stored.InvoiceType = SalesInvoiceType.FiscalReturn;
+        await _s.Db.SaveChangesAsync();
+        var requestsBefore = (await RequestsAsync(ret.Key)).Count;
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => TaxDocument().RegisterAsync(stored, Request(ret.Key), "tester"));
+
+        Assert.Equal("A devolução fiscal sai pela nota do SAP; devolução emitida pelo cliente ainda não é atendida.", e.Message);
+        Assert.Empty(_sap.DeletedDrafts);
+        Assert.Empty(_sap.ConvertedDrafts);
+        Assert.Single(_sap.CreatedDrafts); // só o baseado da recusa
+        Assert.Equal(requestsBefore, (await RequestsAsync(ret.Key)).Count);
+    }
+
     [Fact]
     public async Task Blocked_service_layer_refuses_before_deleting_anything()
     {

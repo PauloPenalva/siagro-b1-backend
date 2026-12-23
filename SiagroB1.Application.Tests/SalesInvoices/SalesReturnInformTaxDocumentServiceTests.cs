@@ -95,6 +95,20 @@ public class SalesReturnInformTaxDocumentServiceTests
         Assert.Empty(s.Erp.Registered);
     }
 
+    /// <summary>
+    /// GAC-1226 I3: a devolução fiscal (só fiscal) sai pela nota do SAP; a nota emitida pelo cliente é da parte B. Sem esta
+    /// recusa o "Informar" apagaria o esboço baseado e lançaria uma nota de crédito externa por cima.
+    /// </summary>
+    [Fact]
+    public async Task Fiscal_return_is_refused()
+    {
+        var s = new Scenario();
+        await s.SeedAsync(r => r.InvoiceType = SalesInvoiceType.FiscalReturn);
+
+        await AssertRefusedAsync(s, s.Request(),
+            "A devolução fiscal sai pela nota do SAP; devolução emitida pelo cliente ainda não é atendida.");
+    }
+
     [Fact]
     public async Task Informing_stores_the_five_fields_and_the_state_becomes_informed()
     {
