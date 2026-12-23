@@ -592,26 +592,61 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
             Assert.Single(Assert.Single(_s.Sap.CreatedDrafts).DocumentLines));
     }
 
+    /// <summary>
+    /// Follow-up 3 (decisão do usuário, I4/D-C): o SAP guarda o preço com 6 casas. R$ 999,99 em 30.000 kg é 0,033333 exato:
+    /// nota e título saem pelo mesmo valor.
+    /// </summary>
     [Fact]
-    public async Task Complement_with_quantity_prices_amount_over_quantity()
+    public async Task Complement_with_quantity_prices_amount_over_quantity_with_six_decimals()
     {
         await SeedAsync();
-        NextDraft(1_000m);
+        NextDraft(999.99m);
 
-        var key = await Service().ExecuteAsync(Complement(1_000m, 30_000m), User);
+        var key = await Service().ExecuteAsync(Complement(999.99m, 30_000m), User);
 
         var line = (await StoredAsync(key)).Items.Single();
-        Assert.Equal((30_000m, 0.03333333m, false), (line.Quantity, line.UnitPrice, line.ValueOnly));
-        Assert.Equal(1_000m, line.Total);
+        Assert.Equal((30_000m, 0.033333m, false), (line.Quantity, line.UnitPrice, line.ValueOnly));
+        Assert.Equal(999.99m, line.Total);
     }
 
     [Fact]
-    public async Task Complement_whose_amount_has_no_exact_unit_price_is_refused()
+    public async Task Complement_with_an_exact_unit_price_is_accepted()
+    {
+        await SeedAsync();
+        NextDraft(2_500m);
+
+        var key = await Service().ExecuteAsync(Complement(2_500m, 1_000m), User);
+
+        var line = (await StoredAsync(key)).Items.Single();
+        Assert.Equal((1_000m, 2.5m, 2_500m), (line.Quantity, line.UnitPrice, line.Total));
+    }
+
+    /// <summary>
+    /// R$ 1.000,00 em 30.000 kg: com preço de 6 casas o SAP faz 0,033333 × 30.000 = 999,99, e a nota sairia um centavo
+    /// abaixo do título. Recusa antes de numerar e antes do SAP; nada gravado.
+    /// </summary>
+    [Fact]
+    public async Task Complement_whose_amount_does_not_close_with_a_six_decimal_price_is_refused()
+    {
+        await SeedAsync();
+        var before = await CountsAsync();
+
+        Assert.Equal(
+            "O valor R$ 1.000,00 não fecha com a quantidade 30.000,000: com preço de 6 casas a nota sairia por R$ 999,99. " +
+            "Ajuste o valor ou emita um complemento só de valor.",
+            await RefusedAsync(Complement(1_000m, 30_000m)));
+        Assert.Equal(before, await CountsAsync());
+        Assert.Empty(_s.Sap.CreatedDrafts);
+    }
+
+    [Fact]
+    public async Task Complement_whose_six_decimal_price_rounds_to_zero_is_refused()
     {
         await SeedAsync();
 
         Assert.Equal(
-            "O valor R$ 1,00 não se divide pela quantidade 3.000.000,000 em preço unitário exato: ajuste o valor ou a quantidade.",
+            "O valor R$ 1,00 não fecha com a quantidade 3.000.000,000: com preço de 6 casas a nota sairia por R$ 0,00. " +
+            "Ajuste o valor ou emita um complemento só de valor.",
             await RefusedAsync(Complement(1m, 3_000_000m)));
     }
 
@@ -747,9 +782,9 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
         await SeedAsync();
         NextDraft(1_000m);
 
-        var key = await Service().ExecuteAsync(Complement(1_000.000m, 30_000.0000m), User);
+        var key = await Service().ExecuteAsync(Complement(1_000.000m, 40_000.0000m), User);
 
-        Assert.Equal((30_000m, 1_000m), (await StoredAsync(key)).Items.Single() is var l ? (l.Quantity, l.Total) : default);
+        Assert.Equal((40_000m, 1_000m), (await StoredAsync(key)).Items.Single() is var l ? (l.Quantity, l.Total) : default);
     }
 
     // ------------------------------------------------------------------ follow-up 2: natureza sem CFOP (SAP real)
@@ -768,7 +803,7 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
 
     [Theory]
     [InlineData(0)]
-    [InlineData(30_000)]
+    [InlineData(40_000)]
     public async Task Sapb1_complement_with_a_usage_without_cfop_is_issued_and_sap_decides_the_cfop(int quantity)
     {
         await SeedAsync();
@@ -913,7 +948,7 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
     /// <summary>E2E D1, ruling 2a: natureza que exige peso não recusa o complemento, que nunca leva peso (spec §6).</summary>
     [Theory]
     [InlineData(0)]
-    [InlineData(30_000)]
+    [InlineData(40_000)]
     public async Task Complement_with_a_usage_that_requires_weight_is_issued(decimal quantity)
     {
         await SeedAsync();

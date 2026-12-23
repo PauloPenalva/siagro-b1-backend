@@ -299,19 +299,25 @@ public class FiscalAdjustmentsCreateService(
     private static decimal Scaled(decimal value, int decimals, string message) =>
         decimal.Round(value, decimals) == value ? value : throw new DefaultException(message);
 
+    /// <summary>Casas do preço unitário no SAP (conferido na base real do cliente, 23/12/2026).</summary>
+    private const int SapPriceDecimals = 6;
+
     /// <summary>
-    /// Preço = valor ÷ quantidade, nas 8 casas da coluna (<see cref="SalesInvoiceItem.UnitPrice"/>). O total da linha
-    /// (<see cref="SalesInvoiceItem.Total"/>, 2 casas) precisa reproduzir o valor pedido: senão a nota sairia com outro
-    /// total, e ela recusa. Com 8 casas isso só acontece acima de 1.000.000 de unidades. O SAP guarda o preço em 6 casas;
-    /// a diferença que isso causa no total dele fica dentro da tolerância do esboço (<c>SapAmountTolerance</c>).
+    /// Preço = valor ÷ quantidade, nas 6 casas que o SAP guarda (follow-up 3, decisão do usuário sobre o I4/D-C). Antes eram
+    /// as 8 da coluna, e o SAP refazia o total com 6: R$ 1.000,00 em 30.000 kg virava 0,033333 × 30.000 = R$ 999,99 na nota,
+    /// enquanto o documento e o título ficavam em R$ 1.000,00 (passava pela tolerância do esboço). Agora, se quantidade ×
+    /// preço de 6 casas não reproduz o valor pedido, recusa já na montagem — antes de numerar e de chamar o SAP —: nota e
+    /// título saem sempre pelo mesmo valor. O complemento só de valor não passa por aqui.
     /// </summary>
     private static decimal UnitPrice(decimal amount, decimal quantity)
     {
-        var price = decimal.Round(amount / quantity, 8, MidpointRounding.ToEven);
-        if (decimal.Round(quantity * price, 2, MidpointRounding.ToEven) != amount)
+        var price = decimal.Round(amount / quantity, SapPriceDecimals, MidpointRounding.ToEven);
+        var total = decimal.Round(quantity * price, 2, MidpointRounding.ToEven);
+        if (total != amount)
             throw new DefaultException(
-                $"O valor R$ {amount.ToString("N2", PtBr)} não se divide pela quantidade {quantity.ToString("N3", PtBr)} " +
-                "em preço unitário exato: ajuste o valor ou a quantidade.");
+                $"O valor R$ {amount.ToString("N2", PtBr)} não fecha com a quantidade {quantity.ToString("N3", PtBr)}: " +
+                $"com preço de 6 casas a nota sairia por R$ {total.ToString("N2", PtBr)}. " +
+                "Ajuste o valor ou emita um complemento só de valor.");
         return price;
     }
 
