@@ -480,3 +480,16 @@ mensagem do servidor na recusa física acima do teto (só a trava da tela foi ex
 (a carga usada não tinha saldo de cobertura; saiu pela tela avulsa).
 
 Suíte no commit final `ba41eb66`: `SiagroB1.Application.Tests` 11.878 / 11.878 (relato do implementador), build 0 erros.
+
+## Decisões do usuário depois da conferência real (23/12/2026)
+
+| Assunto | Decisão | Efeito no código |
+|---|---|---|
+| Centavos do complemento com quantidade (D-C / I4 / D-R5, parte do 1 centavo) | Adotar a recomendação | `b781ad5f` e `1b0f5a06`: preço com 6 casas (as do SAP) e recusa, antes de numerar e de chamar o SAP, do valor que não fecha com quantidade × preço — inclusive quando o produto cai em meio centavo (1.500,04 / 15.000), porque a direção do arredondamento do SAP nesse empate não foi conferida. Mensagem: "O valor R$ … não fecha com a quantidade …: com preço de 6 casas a nota sairia por R$ …. Ajuste o valor ou emita um complemento só de valor." |
+| Título × parcelas da nota do SAP (I6 / D-R5) | Fica como está | Uma parcela, valor cheio, vencendo na data do documento |
+| Complemento rejeitado pela SEFAZ (D-R6) | Fica como está | Cancela-se a nota no SAP; o Siagro acompanha pela sincronização (mesma regra de toda nota emitida no SAP) |
+| Realocação bloqueada por devolução fiscal, tipo imposto pela carga, aviso do desenho §5.1 ausente, trailers "Opus 5.5" | Ficam como estão | Nenhum |
+
+`b781ad5f` foi revisado (um achado importante, o empate de meio centavo, fechado em `1b0f5a06`, cujo diff o controlador
+leu). Nenhum dos dois foi conferido no navegador nem no SAP real. Suíte no commit final de código `1b0f5a06`:
+`SiagroB1.Application.Tests` 11.882 / 11.882 e build 0 erros (relato do implementador).
