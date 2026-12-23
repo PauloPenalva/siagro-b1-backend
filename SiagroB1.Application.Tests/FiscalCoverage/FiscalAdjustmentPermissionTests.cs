@@ -85,6 +85,8 @@ public class FiscalAdjustmentPermissionTests
     [InlineData(FiscalCoverageKind.Complement, PermissionCodes.FiscalCoverageManage, false)]
     [InlineData(FiscalCoverageKind.FiscalReturn, PermissionCodes.FiscalAdjustmentManage, true)]
     [InlineData(FiscalCoverageKind.FiscalReturn, PermissionCodes.FiscalCoverageManage, false)]
+    [InlineData(FiscalCoverageKind.AccountingAdjustment, PermissionCodes.FiscalAdjustmentManage, true)]
+    [InlineData(FiscalCoverageKind.AccountingAdjustment, PermissionCodes.FiscalCoverageManage, false)]
     [InlineData(FiscalCoverageKind.Invoice, PermissionCodes.FiscalCoverageManage, true)]
     [InlineData(FiscalCoverageKind.Invoice, PermissionCodes.FiscalAdjustmentManage, false)]
     [InlineData(FiscalCoverageKind.Return, PermissionCodes.FiscalCoverageManage, true)]
@@ -194,6 +196,161 @@ public class FiscalAdjustmentPermissionTests
         await Assert.ThrowsAsync<NullReferenceException>(() =>
             WithUser(new FiscalAdjustmentsCreateController(null!, Coverage(seed, PermissionCodes.FiscalAdjustmentManage))).PostAsync(parameters));
     }
+
+    [Fact]
+    public async Task New_part_b_actions_answer_403_without_the_permission_and_pass_it_with()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var empty = new ODataActionParameters();
+        var message = "Você não tem permissão para ajustes fiscais.";
+
+        foreach (var granted in new[] { Array.Empty<string>(), [PermissionCodes.FiscalCoverageManage] })
+        {
+            var register = await WithUser(new FiscalAdjustmentsRegisterCustomerReturnController(null!, Coverage(seed, granted))).PostAsync(empty);
+            Assert.Equal(403, Status(register));
+            Assert.Equal(message, ((ObjectResult)register).Value);
+            var accounting = await WithUser(new FiscalAccountingAdjustmentsCreateController(null!, Coverage(seed, granted))).PostAsync(empty);
+            Assert.Equal(403, Status(accounting));
+            Assert.Equal(message, ((ObjectResult)accounting).Value);
+        }
+
+        // Com FISCAL_ADJUSTMENT_MANAGE e com ADMIN passa da permissão: 400 por parâmetros, sem chegar ao serviço.
+        foreach (var granted in new[] { PermissionCodes.FiscalAdjustmentManage, "ROLE:" + Roles.Admin })
+        {
+            Assert.Equal(400, Status(await WithUser(new FiscalAdjustmentsRegisterCustomerReturnController(null!, Coverage(seed, granted))).PostAsync(empty)));
+            Assert.Equal(400, Status(await WithUser(new FiscalAccountingAdjustmentsCreateController(null!, Coverage(seed, granted))).PostAsync(empty)));
+        }
+    }
+
+    private static ODataActionParameters CustomerReturn(object? issueDate) => new()
+    {
+        ["CardCode"] = "C0001", ["BranchCode"] = "01", ["AccessKey"] = new string('1', 44), ["Number"] = "10", ["Series"] = "1",
+        ["IssueDate"] = issueDate, ["Quantity"] = 100d, ["Amount"] = 200d,
+    };
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("ontem")]
+    [InlineData("2026-13-45")]
+    public async Task Register_customer_return_refuses_a_missing_or_invalid_issue_date(string? issueDate)
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+
+        var result = await WithUser(new FiscalAdjustmentsRegisterCustomerReturnController(null!,
+            Coverage(seed, PermissionCodes.FiscalAdjustmentManage))).PostAsync(CustomerReturn(issueDate));
+
+        Assert.Equal(400, Status(result));
+        Assert.Equal("Data de emissão inválida.", Message(result));
+    }
+
+    [Theory]
+    [InlineData("Quantity", double.NaN)]
+    [InlineData("Amount", double.PositiveInfinity)]
+    public async Task Register_customer_return_refuses_a_sent_but_invalid_number_naming_the_field(string name, double value)
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var parameters = CustomerReturn("2026-12-20");
+        parameters[name] = value;
+
+        var result = await WithUser(new FiscalAdjustmentsRegisterCustomerReturnController(null!,
+            Coverage(seed, PermissionCodes.FiscalAdjustmentManage))).PostAsync(parameters);
+
+        Assert.Equal(400, Status(result));
+        Assert.Contains(name, Message(result));
+    }
+
+    [Fact]
+    public async Task Register_customer_return_passes_valid_parameters_and_signed_allocations_to_the_service()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var parameters = CustomerReturn("2026-12-20");
+        parameters["DeliveryItemKeys"] = new List<Guid> { Guid.NewGuid() };
+        parameters["SalesContractKeys"] = new List<Guid> { Guid.NewGuid() };
+        parameters["Quantities"] = new List<double> { -300d };
+        parameters["Amounts"] = new List<double> { -270d };
+
+        // Passou de toda validação (data e rateio com sinal): só o serviço (nulo aqui) ainda faltou.
+        await Assert.ThrowsAsync<NullReferenceException>(() =>
+            WithUser(new FiscalAdjustmentsRegisterCustomerReturnController(null!, Coverage(seed, PermissionCodes.FiscalAdjustmentManage)))
+                .PostAsync(parameters));
+        var (allocations, error) = FiscalCoverageActionParameters.Allocations(parameters);
+        Assert.Null(error);
+        Assert.Equal((-300m, -270m), (allocations.Single().Quantity, allocations.Single().Amount));
+    }
+
+    [Fact]
+    public async Task Register_customer_return_refuses_mismatched_allocation_lists()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var parameters = CustomerReturn("2026-12-20");
+        parameters["DeliveryItemKeys"] = new List<Guid> { Guid.NewGuid() };
+
+        var result = await WithUser(new FiscalAdjustmentsRegisterCustomerReturnController(null!,
+            Coverage(seed, PermissionCodes.FiscalAdjustmentManage))).PostAsync(parameters);
+
+        Assert.Equal(400, Status(result));
+    }
+
+    [Fact]
+    public async Task Accounting_adjustment_without_keys_is_400_and_missing_text_gets_the_service_message()
+    {
+        var (seed, delivery) = await FiscalAccountingAdjustmentsCreateServiceTests.ScenarioAsync();
+        FiscalAccountingAdjustmentsCreateController Controller() => WithUser(new FiscalAccountingAdjustmentsCreateController(
+            FiscalAccountingAdjustmentsCreateServiceTests.Service(seed), Coverage(seed, PermissionCodes.FiscalAdjustmentManage)));
+        var item = delivery.Items.Single().Key!.Value;
+
+        var noKeys = await Controller().PostAsync(new ODataActionParameters { ["Quantity"] = -500d, ["Amount"] = -450d });
+        Assert.Equal(400, Status(noKeys));
+
+        // Motivo e referência ausentes chegam ao serviço, que responde com a mensagem dele.
+        var noReason = await Controller().PostAsync(new ODataActionParameters
+        {
+            ["DeliveryItemKey"] = item, ["SalesContractKey"] = seed.Contract45.Key, ["Quantity"] = -500d, ["Amount"] = -450d,
+            ["AccountingReference"] = "LC 4512",
+        });
+        Assert.Equal(400, Status(noReason));
+        Assert.Equal(FiscalAccountingAdjustmentsCreateService.ReasonRequiredMessage, Message(noReason));
+        var noReference = await Controller().PostAsync(new ODataActionParameters
+        {
+            ["DeliveryItemKey"] = item, ["SalesContractKey"] = seed.Contract45.Key, ["Quantity"] = -500d, ["Amount"] = -450d,
+            ["Reason"] = "Quebra aceita",
+        });
+        Assert.Equal(FiscalAccountingAdjustmentsCreateService.ReferenceRequiredMessage, Message(noReference));
+
+        var unknown = await Controller().PostAsync(new ODataActionParameters
+        {
+            ["DeliveryItemKey"] = Guid.NewGuid(), ["SalesContractKey"] = seed.Contract45.Key, ["Quantity"] = -500d, ["Amount"] = -450d,
+            ["Reason"] = "x", ["AccountingReference"] = "y",
+        });
+        Assert.True(Status(unknown) is 400 or 404);
+    }
+
+    [Fact]
+    public async Task Accounting_adjustment_goes_through_with_signed_values_and_returns_the_key()
+    {
+        var (seed, delivery) = await FiscalAccountingAdjustmentsCreateServiceTests.ScenarioAsync();
+        var controller = WithUser(new FiscalAccountingAdjustmentsCreateController(
+            FiscalAccountingAdjustmentsCreateServiceTests.Service(seed), Coverage(seed, PermissionCodes.FiscalAdjustmentManage)));
+
+        var result = await controller.PostAsync(new ODataActionParameters
+        {
+            ["DeliveryItemKey"] = delivery.Items.Single().Key!.Value, ["SalesContractKey"] = seed.Contract45.Key,
+            ["Quantity"] = -500d, ["Amount"] = -450d, ["Reason"] = "Quebra aceita", ["AccountingReference"] = "LC 4512",
+        });
+
+        Assert.Equal(200, Status(result));
+        var link = Assert.Single((await seed.LinksAsync()).Where(l => l.Kind == FiscalCoverageKind.AccountingAdjustment));
+        Assert.Equal(link.Key, ((ObjectResult)result).Value);
+        Assert.Equal((-500m, -450m), (link.Quantity, link.Amount));
+    }
+
+    private static string Message(IActionResult result) => result switch
+    {
+        Microsoft.AspNetCore.OData.Results.BadRequestODataResult b => b.Error.Message,
+        ObjectResult o => o.Value?.ToString() ?? string.Empty,
+        _ => string.Empty,
+    };
 
     private static int Status(IActionResult result) => result switch
     {

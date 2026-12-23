@@ -55,7 +55,10 @@ public class FiscalAdjustmentsController(FiscalAdjustmentsQueryService service, 
                 FiscalCoverageActionParameters.Text(parameters, "CustomerContractNumber"),
                 FiscalCoverageActionParameters.Text(parameters, "InvoiceNumber"),
                 FiscalCoverageActionParameters.Text(parameters, "TaxDocumentNumber"),
-                FiscalCoverageActionParameters.Text(parameters, "LoadCode"))));
+                FiscalCoverageActionParameters.Text(parameters, "LoadCode"),
+                FiscalCoverageActionParameters.Text(parameters, "CardCode"),
+                FiscalCoverageActionParameters.Text(parameters, "ItemCode"),
+                FiscalCoverageActionParameters.Bool(parameters, "OnlyFinalWithBalance"))));
         }
         catch (NotFoundException e)
         {

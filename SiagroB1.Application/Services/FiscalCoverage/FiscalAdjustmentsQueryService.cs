@@ -16,9 +16,15 @@ namespace SiagroB1.Application.Services.FiscalCoverage;
 public sealed record FiscalAdjustmentListFilter(string? CardCode, Guid? SalesContractKey, string? CustomerContractNumber,
     string? Status, bool OnlyUnallocated, DateTime? DateFrom, DateTime? DateTo);
 
-/// <summary>Busca de entregas do rateio: o documento já criado (<see cref="Key"/>) ou a linha da NF citada, antes de criar.</summary>
+/// <summary>
+/// Busca de entregas do rateio, por um de três caminhos, nesta precedência: o documento já criado (<see cref="Key"/>), a linha
+/// da NF citada (<see cref="OriginItemKey"/>) ou o cliente (<see cref="CardCode"/>, devolução do cliente sem NF citada; sem
+/// <see cref="ItemCode"/>, qualquer produto dele). <see cref="OnlyFinalWithBalance"/>: só entregas definitivas com saldo (ajuste
+/// contábil).
+/// </summary>
 public sealed record FiscalAdjustmentDeliverySearch(Guid? Key, Guid? OriginItemKey, Guid? SalesContractKey,
-    string? CustomerContractNumber, string? InvoiceNumber, string? TaxDocumentNumber, string? LoadCode);
+    string? CustomerContractNumber, string? InvoiceNumber, string? TaxDocumentNumber, string? LoadCode,
+    string? CardCode = null, string? ItemCode = null, bool OnlyFinalWithBalance = false);
 
 /// <summary>
 /// Consultas da tela "Ajustes fiscais de venda" (GAC-1226 §9): a lista de complementos e devoluções fiscais com o saldo a
@@ -227,12 +233,13 @@ public class FiscalAdjustmentsQueryService(AppDbContext context, IConfiguration 
     /// </summary>
     public async Task<List<FiscalCoverageDeliveryDto>> SearchDeliveriesAsync(FiscalAdjustmentDeliverySearch search)
     {
-        if (search.Key is null && search.OriginItemKey is null)
-            throw new DefaultException("Informe o documento de ajuste ou a linha da NF citada.");
+        if (search.Key is null && search.OriginItemKey is null && string.IsNullOrWhiteSpace(search.CardCode))
+            throw new DefaultException("Informe o documento de ajuste, a linha da NF citada ou o cliente.");
         if (await FiscalCoverageManualGuard.TrySettingsAsync(context, configuration) is null)
             return [];
 
-        string cardCode, itemCode;
+        string cardCode;
+        string? itemCode;
         if (search.Key is { } key)
         {
             var document = await context.SalesInvoices.AsNoTracking()
@@ -244,7 +251,7 @@ public class FiscalAdjustmentsQueryService(AppDbContext context, IConfiguration 
                 throw new DefaultException("O documento não é um ajuste fiscal.");
             (cardCode, itemCode) = (document.CardCode, document.ItemCode ?? string.Empty);
         }
-        else
+        else if (search.OriginItemKey is not null)
         {
             var line = await context.SalesInvoicesItems.AsNoTracking()
                            .Where(i => i.Key == search.OriginItemKey)
@@ -253,10 +260,14 @@ public class FiscalAdjustmentsQueryService(AppDbContext context, IConfiguration 
                        ?? throw new NotFoundException("Linha da NF não encontrada.");
             (cardCode, itemCode) = (line.CardCode, line.ItemCode);
         }
+        else
+        {
+            (cardCode, itemCode) = (search.CardCode!.Trim(), string.IsNullOrWhiteSpace(search.ItemCode) ? null : search.ItemCode.Trim());
+        }
 
         return await summary.SearchAdjustmentDeliveriesAsync(cardCode, itemCode,
             new FiscalCoverageSummaryService.DeliverySearchFilter(search.SalesContractKey, search.CustomerContractNumber,
                 search.InvoiceNumber, search.TaxDocumentNumber, search.LoadCode),
-            SearchLimit);
+            SearchLimit, search.OnlyFinalWithBalance);
     }
 }

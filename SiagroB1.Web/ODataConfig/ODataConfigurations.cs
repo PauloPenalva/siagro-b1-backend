@@ -770,7 +770,41 @@ public static class ODataConfigurations
         fiscalAdjustmentsSearch.Parameter<string>("InvoiceNumber").Optional();
         fiscalAdjustmentsSearch.Parameter<string>("TaxDocumentNumber").Optional();
         fiscalAdjustmentsSearch.Parameter<string>("LoadCode").Optional();
+        fiscalAdjustmentsSearch.Parameter<string>("CardCode").Optional(); // devolução do cliente / ajuste contábil: sem Key nem linha
+        fiscalAdjustmentsSearch.Parameter<string>("ItemCode").Optional();
+        fiscalAdjustmentsSearch.Parameter<bool>("OnlyFinalWithBalance").Optional();
         fiscalAdjustmentsSearch.ReturnsCollection<FiscalCoverageDeliveryDto>();
+
+        // Parte B (GAC-1226): devolução emitida pelo cliente e ajuste contábil. Tudo Optional: o controller entrega o que falta ao
+        // serviço, que responde com a mensagem dele (400), em vez de o leitor de parâmetros recusar antes. Kg e R$ com sinal.
+        var fiscalAdjustmentsRegisterCustomerReturn = modelBuilder.Action("FiscalAdjustmentsRegisterCustomerReturn");
+        fiscalAdjustmentsRegisterCustomerReturn.Parameter<string>("CardCode").Optional();
+        fiscalAdjustmentsRegisterCustomerReturn.Parameter<string>("BranchCode").Optional();
+        fiscalAdjustmentsRegisterCustomerReturn.Parameter<string>("AccessKey").Optional();
+        fiscalAdjustmentsRegisterCustomerReturn.Parameter<string>("Number").Optional();
+        fiscalAdjustmentsRegisterCustomerReturn.Parameter<string>("Series").Optional();
+        fiscalAdjustmentsRegisterCustomerReturn.Parameter<string>("IssueDate").Optional(); // "yyyy-MM-dd"
+        fiscalAdjustmentsRegisterCustomerReturn.Parameter<Guid?>("OriginInvoiceKey").Optional();
+        fiscalAdjustmentsRegisterCustomerReturn.Parameter<Guid?>("OriginItemKey").Optional();
+        fiscalAdjustmentsRegisterCustomerReturn.Parameter<string>("ItemCode").Optional();
+        fiscalAdjustmentsRegisterCustomerReturn.Parameter<int?>("UsageCode").Optional();
+        fiscalAdjustmentsRegisterCustomerReturn.Parameter<double>("Quantity").Optional();
+        fiscalAdjustmentsRegisterCustomerReturn.Parameter<double>("Amount").Optional();
+        fiscalAdjustmentsRegisterCustomerReturn.Parameter<string>("TaxPayerComments").Optional();
+        fiscalAdjustmentsRegisterCustomerReturn.CollectionParameter<Guid>("DeliveryItemKeys").Optional();
+        fiscalAdjustmentsRegisterCustomerReturn.CollectionParameter<Guid>("SalesContractKeys").Optional();
+        fiscalAdjustmentsRegisterCustomerReturn.CollectionParameter<double>("Quantities").Optional();
+        fiscalAdjustmentsRegisterCustomerReturn.CollectionParameter<double>("Amounts").Optional();
+        fiscalAdjustmentsRegisterCustomerReturn.Returns<Guid>();
+
+        var fiscalAccountingAdjustmentsCreate = modelBuilder.Action("FiscalAccountingAdjustmentsCreate");
+        fiscalAccountingAdjustmentsCreate.Parameter<Guid?>("DeliveryItemKey").Optional();
+        fiscalAccountingAdjustmentsCreate.Parameter<Guid?>("SalesContractKey").Optional();
+        fiscalAccountingAdjustmentsCreate.Parameter<double>("Quantity").Optional();
+        fiscalAccountingAdjustmentsCreate.Parameter<double>("Amount").Optional();
+        fiscalAccountingAdjustmentsCreate.Parameter<string>("Reason").Optional();
+        fiscalAccountingAdjustmentsCreate.Parameter<string>("AccountingReference").Optional();
+        fiscalAccountingAdjustmentsCreate.Returns<Guid>();
 
         // Integração SAP (SAPB1, ADMIN): sincronização do cancelamento das invoices vinculadas (GAC-1226).
         // InvoiceSyncLastRunAt é só leitura: o servidor ignora o que vier do cliente.

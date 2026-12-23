@@ -243,13 +243,19 @@ public class FiscalCoverageSummaryService(
     internal sealed record DeliverySearchFilter(Guid? SalesContractKey, string? CustomerContractNumber, string? InvoiceNumber,
         string? TaxDocumentNumber, string? LoadCode);
 
+    /// <summary>Páginas (de <c>limit</c> linhas) que <c>OnlyFinalWithBalance</c> varre à procura de entrega definitiva com saldo.</summary>
+    private const int MaxBalancePages = 10;
+
     /// <summary>
-    /// Entregas que um documento de ajuste do cliente e produto dados pode ratear, por contrato, com Real, Fiscal e Saldo —
-    /// as mesmas aceitas por <see cref="FiscalCoverageManualGuard.EnsureDeliveryAsync"/>. Mais recentes primeiro, até
-    /// <paramref name="limit"/> entregas. Vazia em STANDALONE ou com a cobertura desligada.
+    /// Entregas que um documento de ajuste do cliente (e produto) dados pode ratear, por contrato, com Real, Fiscal e Saldo —
+    /// as mesmas aceitas por <see cref="FiscalCoverageManualGuard.EnsureDeliveryAsync"/>. <paramref name="itemCode"/> nulo =
+    /// qualquer produto do cliente (devolução do cliente sem NF citada). <paramref name="onlyFinalWithBalance"/> deixa só as
+    /// entregas definitivas (<c>Closed</c>) com saldo (kg acima da tolerância de 0,001 ou R$ ≠ 0, já líquido do ajuste
+    /// contábil): o ajuste contábil só serve a elas. Mais recentes primeiro, até <paramref name="limit"/> entregas. Vazia em
+    /// STANDALONE ou com a cobertura desligada.
     /// </summary>
-    internal async Task<List<FiscalCoverageDeliveryDto>> SearchAdjustmentDeliveriesAsync(string cardCode, string itemCode,
-        DeliverySearchFilter filter, int limit)
+    internal async Task<List<FiscalCoverageDeliveryDto>> SearchAdjustmentDeliveriesAsync(string cardCode, string? itemCode,
+        DeliverySearchFilter filter, int limit, bool onlyFinalWithBalance = false)
     {
         if (await CoverageAsync() is not { } coverage)
             return [];
@@ -267,8 +273,10 @@ public class FiscalCoverageSummaryService(
         var lines = candidates.SelectMany(d => d.Items)
             .Where(i => !context.SalesContractsAllocations.Any(a => a.SalesInvoiceItemKey == i.Key!.Value
                                                                     && a.Origin == SalesContractAllocationOrigin.FiscalAdjustment));
-        if (coverage.RequireSameItem)
+        if (coverage.RequireSameItem && itemCode is not null)
             lines = lines.Where(i => i.ItemCode == itemCode);
+        if (onlyFinalWithBalance)
+            lines = lines.Where(i => i.DeliveryStatus == SalesInvoiceDeliveryStatus.Closed); // Final = Closed (AssessmentOf)
         if (filter.SalesContractKey is { } contractKey)
             lines = lines.Where(i => context.SalesContractsAllocations.Any(a => a.SalesInvoiceItemKey == i.Key!.Value
                                                                                && a.SalesContractKey == contractKey));
@@ -279,40 +287,54 @@ public class FiscalCoverageSummaryService(
                                                                                && a.SalesContract!.Complement!.Contains(text)));
         }
 
-        var ordered = (await lines
-                .OrderByDescending(i => i.SalesInvoice!.InvoiceDate).ThenByDescending(i => i.SalesInvoice!.InvoiceNumber).ThenBy(i => i.Key)
-                .Select(i => i.Key!.Value)
-                .Take(limit)
-                .ToListAsync());
-        if (ordered.Count == 0)
-            return [];
-
-        // Só o par entrega × contrato com volume no ledger da própria entrega: é o que o rateio aceita.
-        var withVolume = (await context.SalesContractsAllocations.AsNoTracking()
-                .Where(a => ordered.Contains(a.SalesInvoiceItemKey))
-                .GroupBy(a => new { a.SalesInvoiceItemKey, a.SalesContractKey })
-                .Where(g => g.Sum(a => a.Volume) > 0m)
-                .Select(g => new { g.Key.SalesInvoiceItemKey, g.Key.SalesContractKey })
-                .ToListAsync())
-            .Select(p => (p.SalesInvoiceItemKey, p.SalesContractKey))
-            .ToHashSet();
-
-        var summary = await SummarizeAsync(coverage, ordered, contractKey: null, coveringInvoiceKey: null, load: null);
-        var rank = ordered.Select((key, index) => (key, index)).ToDictionary(p => p.key, p => p.index);
+        var orderedLines = lines
+            .OrderByDescending(i => i.SalesInvoice!.InvoiceDate).ThenByDescending(i => i.SalesInvoice!.InvoiceNumber).ThenBy(i => i.Key)
+            .Select(i => i.Key!.Value);
         var customerText = filter.CustomerContractNumber?.Trim();
         var contractComplements = string.IsNullOrWhiteSpace(customerText)
             ? null
             : (await context.SalesContracts.AsNoTracking().Where(c => c.Complement!.Contains(customerText)).Select(c => c.Key).ToListAsync())
             .ToHashSet();
 
-        return summary.Deliveries
-            .Where(d => withVolume.Contains((d.DeliveryItemKey, d.SalesContractKey)))
-            .Where(d => filter.SalesContractKey is null || d.SalesContractKey == filter.SalesContractKey)
-            .Where(d => contractComplements is null || contractComplements.Contains(d.SalesContractKey))
-            .OrderBy(d => rank[d.DeliveryItemKey]).ThenBy(d => d.ContractCode, StringComparer.Ordinal)
-            .Take(limit)
-            .ToList();
+        // Sem o filtro de saldo basta uma página. Com ele, o saldo só se sabe depois do resumo: varre páginas (as mais recentes
+        // primeiro) até juntar `limit` entregas ou acabar as linhas, no máximo MaxBalancePages páginas.
+        var result = new List<FiscalCoverageDeliveryDto>();
+        for (var page = 0; page < (onlyFinalWithBalance ? MaxBalancePages : 1) && result.Count < limit; page++)
+        {
+            var ordered = await orderedLines.Skip(page * limit).Take(limit).ToListAsync();
+            if (ordered.Count == 0)
+                break;
+
+            // Só o par entrega × contrato com volume no ledger da própria entrega: é o que o rateio aceita.
+            var withVolume = (await context.SalesContractsAllocations.AsNoTracking()
+                    .Where(a => ordered.Contains(a.SalesInvoiceItemKey))
+                    .GroupBy(a => new { a.SalesInvoiceItemKey, a.SalesContractKey })
+                    .Where(g => g.Sum(a => a.Volume) > 0m)
+                    .Select(g => new { g.Key.SalesInvoiceItemKey, g.Key.SalesContractKey })
+                    .ToListAsync())
+                .Select(p => (p.SalesInvoiceItemKey, p.SalesContractKey))
+                .ToHashSet();
+
+            var summary = await SummarizeAsync(coverage, ordered, contractKey: null, coveringInvoiceKey: null, load: null);
+            var rank = ordered.Select((key, index) => (key, index)).ToDictionary(p => p.key, p => p.index);
+            result.AddRange(summary.Deliveries
+                .Where(d => withVolume.Contains((d.DeliveryItemKey, d.SalesContractKey)))
+                .Where(d => filter.SalesContractKey is null || d.SalesContractKey == filter.SalesContractKey)
+                .Where(d => contractComplements is null || contractComplements.Contains(d.SalesContractKey))
+                .Where(d => !onlyFinalWithBalance || HasFinalBalance(d))
+                .OrderBy(d => rank[d.DeliveryItemKey]).ThenBy(d => d.ContractCode, StringComparer.Ordinal));
+            if (ordered.Count < limit)
+                break;
+        }
+
+        return result.Take(limit).ToList();
     }
+
+    /// <summary>Entrega definitiva com saldo: kg acima da tolerância ou R$ diferente de zero (saldo já líquido do ajuste contábil).</summary>
+    private static bool HasFinalBalance(FiscalCoverageDeliveryDto delivery) =>
+        delivery.Assessment == CoverageAssessment.Final
+        && ((delivery.BalanceQuantity is { } kg && Math.Abs(kg) > FiscalCoverageRules.QuantityTolerance)
+            || (delivery.BalanceAmount is { } amount && amount != 0m));
 
     public async Task<FiscalCoverageSummaryDto> ForLoadAsync(Guid loadKey)
     {

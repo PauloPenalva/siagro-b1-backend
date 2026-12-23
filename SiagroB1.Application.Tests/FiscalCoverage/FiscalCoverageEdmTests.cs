@@ -63,12 +63,23 @@ public class FiscalCoverageEdmTests
         var delivery = (IEdmComplexType)deliveries.AsCollection().ElementType().Definition;
         Assert.IsAssignableFrom<IEdmEnumType>(delivery.FindProperty("Assessment").Type.Definition);
         Assert.NotNull(delivery.FindProperty("RealAmount"));
+        Assert.Equal(
+            ["AccountingAdjustmentAmount", "AccountingAdjustmentQuantity", "AdjustmentAmount", "AdjustmentQuantity", "Assessment", "BalanceAmount",
+             "BalanceQuantity", "ContractCode", "DeliveryItemKey", "FiscalAmount", "FiscalQuantity", "InvoiceNumber", "LoadCode", "RealAmount",
+             "RealQuantity", "RestorableAmount", "RestorableQuantity", "RestoresReversedLink", "SalesContractKey", "SalesInvoiceKey",
+             "ShipmentLoadKey", "TaxDocumentNumber"],
+            delivery.StructuralProperties().Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal));
 
         var links = type.FindProperty("Links").Type;
         Assert.True(links.IsCollection());
         var link = (IEdmComplexType)links.AsCollection().ElementType().Definition;
         Assert.Equal("Edm.String", link.FindProperty("Status").Type.FullName());
         Assert.NotNull(link.FindProperty("AccessKey"));
+        Assert.Equal(
+            ["AccessKey", "AccountingReference", "AdjustmentReason", "Amount", "ContractCode", "CreatedAt", "CreatedBy", "DeliveryItemKey",
+             "InvoiceNumber", "IsAdjustment", "Key", "Kind", "LoadCode", "NfeStatus", "Origin", "Quantity", "ReversalReason", "ReversedAt",
+             "ReversedBy", "SalesContractKey", "SalesInvoiceItemKey", "SalesInvoiceKey", "ShipmentLoadKey", "Status", "TaxDocumentNumber"],
+            link.StructuralProperties().Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal));
     }
 
     [Fact]
@@ -150,7 +161,8 @@ public class FiscalCoverageEdmTests
         var search = Model.SchemaElements.OfType<IEdmAction>().Single(a => a.Name == "FiscalAdjustmentsSearchDeliveries");
         Assert.Equal(
             [("Key", "Edm.Guid"), ("OriginItemKey", "Edm.Guid"), ("SalesContractKey", "Edm.Guid"), ("CustomerContractNumber", "Edm.String"),
-             ("InvoiceNumber", "Edm.String"), ("TaxDocumentNumber", "Edm.String"), ("LoadCode", "Edm.String")],
+             ("InvoiceNumber", "Edm.String"), ("TaxDocumentNumber", "Edm.String"), ("LoadCode", "Edm.String"),
+             ("CardCode", "Edm.String"), ("ItemCode", "Edm.String"), ("OnlyFinalWithBalance", "Edm.Boolean")],
             search.Parameters.Select(p => (p.Name, p.Type.FullName())));
         Assert.Equal("FiscalCoverageDeliveryDto",
             ((IEdmComplexType)search.ReturnType.AsCollection().ElementType().Definition).Name);
@@ -177,5 +189,33 @@ public class FiscalCoverageEdmTests
 
         Assert.All(Shape(Action("FiscalAdjustmentsList")), p => Assert.True(p.Optional, p.Name));
         Assert.All(Shape(Action("FiscalAdjustmentsSearchDeliveries")), p => Assert.True(p.Optional, p.Name));
+    }
+
+    [Fact]
+    public void Customer_return_and_accounting_adjustment_actions_declare_signed_double_amounts_all_optional()
+    {
+        IEdmAction Action(string name) => Model.SchemaElements.OfType<IEdmAction>().Single(a => a.Name == name);
+
+        var register = Action("FiscalAdjustmentsRegisterCustomerReturn");
+        Assert.False(register.IsBound);
+        Assert.Equal(
+            [("CardCode", "Edm.String"), ("BranchCode", "Edm.String"), ("AccessKey", "Edm.String"), ("Number", "Edm.String"),
+             ("Series", "Edm.String"), ("IssueDate", "Edm.String"), ("OriginInvoiceKey", "Edm.Guid"), ("OriginItemKey", "Edm.Guid"),
+             ("ItemCode", "Edm.String"), ("UsageCode", "Edm.Int32"), ("Quantity", "Edm.Double"), ("Amount", "Edm.Double"),
+             ("TaxPayerComments", "Edm.String"), ("DeliveryItemKeys", "Collection(Edm.Guid)"), ("SalesContractKeys", "Collection(Edm.Guid)"),
+             ("Quantities", "Collection(Edm.Double)"), ("Amounts", "Collection(Edm.Double)")],
+            register.Parameters.Select(p => (p.Name, p.Type.FullName())));
+        Assert.Equal("Edm.Guid", register.ReturnType.FullName());
+        // O controller devolve a mensagem do serviço para o que falta: nada pode ser recusado antes pelo leitor de parâmetros.
+        Assert.All(register.Parameters, p => Assert.True(p is IEdmOptionalParameter, p.Name));
+
+        var accounting = Action("FiscalAccountingAdjustmentsCreate");
+        Assert.False(accounting.IsBound);
+        Assert.Equal(
+            [("DeliveryItemKey", "Edm.Guid"), ("SalesContractKey", "Edm.Guid"), ("Quantity", "Edm.Double"), ("Amount", "Edm.Double"),
+             ("Reason", "Edm.String"), ("AccountingReference", "Edm.String")],
+            accounting.Parameters.Select(p => (p.Name, p.Type.FullName())));
+        Assert.Equal("Edm.Guid", accounting.ReturnType.FullName());
+        Assert.All(accounting.Parameters, p => Assert.True(p is IEdmOptionalParameter, p.Name));
     }
 }

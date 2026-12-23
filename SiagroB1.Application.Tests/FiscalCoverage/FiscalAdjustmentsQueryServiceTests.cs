@@ -466,4 +466,102 @@ public class FiscalAdjustmentsQueryServiceTests
         var search = (await Query(seed).SearchDeliveriesAsync(Search(key: a.Key))).Select(r => r.DeliveryItemKey).ToList();
         Assert.Equal(new[] { ItemOf(cited), ItemOf(other) }.Order(), search);
     }
+
+    // ---------------------------------------------------- busca por cliente (parte B, tarefa 11)
+
+    private static FiscalAdjustmentDeliverySearch ByCustomer(string cardCode = FiscalCoverageSeed.Customer, string? itemCode = null,
+        bool onlyFinalWithBalance = false) =>
+        new(null, null, null, null, null, null, null, cardCode, itemCode, onlyFinalWithBalance);
+
+    private static async Task SetDeliveryAsync(FiscalCoverageSeed seed, SalesInvoice delivery, decimal delivered,
+        SalesInvoiceDeliveryStatus status, decimal ticket = 0m)
+    {
+        var db = seed.NewDb();
+        var item = await db.Context.SalesInvoicesItems.SingleAsync(i => i.Key == ItemOf(delivery));
+        item.DeliveredQuantity = delivered;
+        item.TicketDeliveredQuantity = ticket;
+        item.DeliveryStatus = status;
+        await db.SaveChangesAsync();
+    }
+
+    [Fact]
+    public async Task Search_by_customer_without_product_offers_any_product_of_that_customer_only()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var a = await DeliveryAsync(seed);
+        var b = await DeliveryAsync(seed, seed.Contract46, 5_000m, (_, item) => item.ItemCode = OtherProduct);
+        await DeliveryAsync(seed, seed.Contract45, configure: (i, _) => i.CardCode = OtherCustomer);
+
+        var rows = await Query(seed).SearchDeliveriesAsync(ByCustomer());
+
+        Assert.Equal(new[] { ItemOf(a), ItemOf(b) }.Order(), rows.Select(r => r.DeliveryItemKey).Order());
+    }
+
+    [Fact]
+    public async Task Search_by_customer_and_product_keeps_only_that_product()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        await DeliveryAsync(seed);
+        var other = await DeliveryAsync(seed, seed.Contract46, 5_000m, (_, item) => item.ItemCode = OtherProduct);
+
+        var rows = await Query(seed).SearchDeliveriesAsync(ByCustomer(itemCode: OtherProduct));
+
+        Assert.Equal([ItemOf(other)], rows.Select(r => r.DeliveryItemKey));
+    }
+
+    [Fact]
+    public async Task Search_key_wins_over_origin_line_and_origin_line_over_customer()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var cited = await DeliveryAsync(seed);
+        await DeliveryAsync(seed, seed.Contract46, 5_000m, (_, item) => item.ItemCode = OtherProduct);
+        var complement = await AdjustmentAsync(seed, SalesInvoiceType.Complement, cited, 1_000m, 500m);
+
+        // Com a linha citada, o produto dela manda; o cliente e o produto do pedido são ignorados.
+        var byLine = await Query(seed).SearchDeliveriesAsync(
+            ByCustomer(OtherCustomer, OtherProduct) with { OriginItemKey = ItemOf(cited) });
+        Assert.Equal([ItemOf(cited)], byLine.Select(r => r.DeliveryItemKey));
+        var byKey = await Query(seed).SearchDeliveriesAsync(
+            ByCustomer(OtherCustomer, OtherProduct) with { Key = complement.Key, OriginItemKey = Guid.NewGuid() });
+        Assert.Equal([ItemOf(cited)], byKey.Select(r => r.DeliveryItemKey));
+    }
+
+    [Fact]
+    public async Task Search_only_final_with_balance_leaves_out_provisional_and_balanced_deliveries()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var balanced = await DeliveryAsync(seed);
+        var short1 = await DeliveryAsync(seed, seed.Contract45, 10_000m);
+        await SetDeliveryAsync(seed, short1, 9_500m, SalesInvoiceDeliveryStatus.Closed);
+        var provisional = await DeliveryAsync(seed, seed.Contract45, 10_000m);
+        await SetDeliveryAsync(seed, provisional, 0m, SalesInvoiceDeliveryStatus.Open, ticket: 9_500m);
+
+        var all = await Query(seed).SearchDeliveriesAsync(ByCustomer());
+        var onlyFinal = await Query(seed).SearchDeliveriesAsync(ByCustomer(onlyFinalWithBalance: true));
+
+        Assert.Equal(3, all.Count);
+        Assert.Contains(all, r => r.DeliveryItemKey == ItemOf(provisional) && r.Assessment == CoverageAssessment.Provisional);
+        Assert.Equal([ItemOf(short1)], onlyFinal.Select(r => r.DeliveryItemKey));
+        Assert.DoesNotContain(onlyFinal, r => r.DeliveryItemKey == ItemOf(balanced));
+    }
+
+    [Fact]
+    public async Task Search_only_final_with_balance_leaves_out_a_delivery_already_zeroed_by_an_accounting_adjustment()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var delivery = await DeliveryAsync(seed);
+        await SetDeliveryAsync(seed, delivery, 9_500m, SalesInvoiceDeliveryStatus.Closed);
+        var before = await Query(seed).SearchDeliveriesAsync(ByCustomer(onlyFinalWithBalance: true));
+        var row = Assert.Single(before);
+        var db = seed.NewDb();
+        db.Context.FiscalCoverageLinks.Add(new FiscalCoverageLink
+        {
+            Key = Guid.NewGuid(), SalesInvoiceItemKey = null, SalesContractKey = seed.Contract45.Key, DeliveryItemKey = ItemOf(delivery),
+            Quantity = row.BalanceQuantity!.Value, Amount = row.BalanceAmount!.Value, Kind = FiscalCoverageKind.AccountingAdjustment,
+            Origin = FiscalCoverageOrigin.Manual, Status = FiscalCoverageStatus.Active, CreatedAt = DateTime.Now, CreatedBy = User,
+        });
+        await db.SaveChangesAsync();
+
+        Assert.Empty(await Query(seed).SearchDeliveriesAsync(ByCustomer(onlyFinalWithBalance: true)));
+    }
 }
