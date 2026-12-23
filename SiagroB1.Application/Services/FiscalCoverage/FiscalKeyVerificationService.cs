@@ -258,7 +258,7 @@ public class FiscalKeyVerificationService(
     private async Task<List<Guid>> RoundKeysAsync(CancellationToken ct)
     {
         var candidates = await context.FiscalCoverageLinks.AsNoTracking()
-            .Where(l => l.Status == FiscalCoverageStatus.Pending)
+            .Where(l => l.Status == FiscalCoverageStatus.Pending && l.SalesInvoiceItemKey != null)
             .Select(l => l.SalesInvoiceItem!.SalesInvoice!)
             .Where(i => i.SapDraftEntry == null
                         && i.FiscalKeyVerifiedAt == null

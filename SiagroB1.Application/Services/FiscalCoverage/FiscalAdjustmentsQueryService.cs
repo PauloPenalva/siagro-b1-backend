@@ -88,7 +88,7 @@ public class FiscalAdjustmentsQueryService(AppDbContext context, IConfiguration 
         // Contrato: o das entregas com vínculo vigente do documento ou o da NF citada.
         if (filter.SalesContractKey is { } contractKey)
             documents = documents.Where(i =>
-                context.FiscalCoverageLinks.Any(l => l.SalesInvoiceItem!.SalesInvoiceKey == i.Key
+                context.FiscalCoverageLinks.Any(l => l.SalesInvoiceItemKey != null && l.SalesInvoiceItem!.SalesInvoiceKey == i.Key
                                                      && l.Status != FiscalCoverageStatus.Reversed && l.SalesContractKey == contractKey)
                 || context.SalesContractsAllocations.Any(a => a.SalesContractKey == contractKey
                                                               && a.SalesInvoiceItem!.SalesInvoiceKey == i.SalesInvoiceOriginKey));
@@ -96,7 +96,7 @@ public class FiscalAdjustmentsQueryService(AppDbContext context, IConfiguration 
         {
             var text = filter.CustomerContractNumber.Trim();
             documents = documents.Where(i =>
-                context.FiscalCoverageLinks.Any(l => l.SalesInvoiceItem!.SalesInvoiceKey == i.Key
+                context.FiscalCoverageLinks.Any(l => l.SalesInvoiceItemKey != null && l.SalesInvoiceItem!.SalesInvoiceKey == i.Key
                                                      && l.Status != FiscalCoverageStatus.Reversed
                                                      && l.SalesContract!.Complement!.Contains(text))
                 || context.SalesContractsAllocations.Any(a => a.SalesContract!.Complement!.Contains(text)

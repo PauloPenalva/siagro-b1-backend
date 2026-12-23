@@ -30,7 +30,8 @@ public class FiscalCoverageSweepService(AppDbContext context)
 
         // Chaves primeiro (DISTINCT só da chave), documentos depois: a consulta fica no índice dos vínculos.
         var keys = await context.FiscalCoverageLinks.AsNoTracking()
-            .Where(l => l.Status != FiscalCoverageStatus.Reversed)
+            // Sem linha de documento (ajuste contábil) não há NF a varrer: o JOIN nulo daria documento "vazio" e chave nula.
+            .Where(l => l.Status != FiscalCoverageStatus.Reversed && l.SalesInvoiceItemKey != null)
             .Select(l => l.SalesInvoiceItem!.SalesInvoice!)
             .Where(i => i.InvoiceStatus == null
                         || i.InvoiceStatus == InvoiceStatus.Pending
