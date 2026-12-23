@@ -60,6 +60,15 @@ public class FiscalAdjustmentsCreateService(
     public const string PaymentConditionRequiredMessage = "Informe a condição de pagamento.";
     public const string DraftMissingMessage = "O esboço do ajuste fiscal não foi criado no SAP: ajuste fiscal não emitido.";
     public const string ForbiddenMessage = "Você não tem permissão para ajustes fiscais.";
+    public const string AmountScaleMessage = "Informe o valor com até 2 casas decimais.";
+    public const string QuantityScaleMessage = "Informe a quantidade com até 3 casas decimais.";
+
+    /// <summary>
+    /// M3 da revisão final: <see cref="SalesInvoice.TaxPayerComments"/> é VARCHAR(5000), o limite do infCpl da NF-e. O texto
+    /// também vai inteiro para o ClosingRemarks do esboço, e o código não conhece limite do SAP para ele: vale o da coluna.
+    /// Passar disso estourava no SaveChanges, depois do esboço já criado no SAP.
+    /// </summary>
+    public const int TaxPayerCommentsMaxLength = 5000;
 
     /// <param name="canManage">
     /// Quem chama tem FISCAL_ADJUSTMENT_MANAGE ou ADMIN (o mesmo teste da lista). Sem ele (I2 da revisão final), só pela
@@ -75,6 +84,11 @@ public class FiscalAdjustmentsCreateService(
             throw new DefaultException("O ajuste fiscal é complemento ou devolução fiscal.");
 
         var fiscalReturn = request.Type == SalesInvoiceType.FiscalReturn;
+
+        // M3: o texto cabe na coluna (e no esboço), conferido antes de qualquer gravação e do esboço no SAP.
+        if (request.TaxPayerComments?.Trim() is { Length: > TaxPayerCommentsMaxLength })
+            throw new DefaultException(
+                $"O texto fiscal passa de {TaxPayerCommentsMaxLength.ToString("N0", PtBr)} caracteres.");
 
         // Regra 3: a NF citada.
         var origin = await db.Context.SalesInvoices.AsNoTracking()
@@ -259,8 +273,9 @@ public class FiscalAdjustmentsCreateService(
         if (await usages.GetByIdAsync(usageCode) is null)
             throw new DefaultException($"A utilização {usageCode} não existe no SAP.");
 
-        var amount = decimal.Round(request.Amount, 2, MidpointRounding.ToEven);
-        var quantity = decimal.Round(request.Quantity, 3, MidpointRounding.ToEven);
+        // M5: nada de arredondar em silêncio — o documento sairia com outro valor/quantidade do que foi pedido.
+        var amount = Scaled(request.Amount, 2, AmountScaleMessage);
+        var quantity = Scaled(request.Quantity, 3, QuantityScaleMessage);
         if (amount <= 0m)
             throw new DefaultException("Informe o valor do complemento.");
         if (quantity < 0m)
@@ -279,6 +294,10 @@ public class FiscalAdjustmentsCreateService(
         invoice.AddItem(line);
         return invoice;
     }
+
+    /// <summary>O valor com no máximo <paramref name="decimals"/> casas; zeros à direita além delas não contam.</summary>
+    private static decimal Scaled(decimal value, int decimals, string message) =>
+        decimal.Round(value, decimals) == value ? value : throw new DefaultException(message);
 
     /// <summary>
     /// Preço = valor ÷ quantidade, nas 8 casas da coluna (<see cref="SalesInvoiceItem.UnitPrice"/>). O total da linha
@@ -300,7 +319,7 @@ public class FiscalAdjustmentsCreateService(
     private async Task<SalesInvoice> FiscalReturnAsync(FiscalAdjustmentCreateRequest request, SalesInvoice origin,
         SalesInvoiceItem originLine, string number)
     {
-        var quantity = decimal.Round(request.Quantity, 3, MidpointRounding.ToEven);
+        var quantity = Scaled(request.Quantity, 3, QuantityScaleMessage);
         if (quantity <= 0m)
             throw new DefaultException("Informe a quantidade a devolver.");
 

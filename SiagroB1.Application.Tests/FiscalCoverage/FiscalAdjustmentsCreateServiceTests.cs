@@ -675,6 +675,75 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
         Assert.Equal(expected, Assert.Single(_s.Sap.CreatedDrafts).ClosingRemarks);
     }
 
+    // ------------------------------------------------------------------ texto e casas decimais (M3 e M5 da revisão final)
+
+    /// <summary>
+    /// M3: o texto vai inteiro para a coluna (VARCHAR(5000), o limite do infCpl da NF-e) e para o ClosingRemarks do esboço;
+    /// passar disso estourava no SaveChanges depois do esboço criado no SAP. Recusa antes de qualquer coisa.
+    /// </summary>
+    [Theory]
+    [InlineData(SalesInvoiceType.Complement)]
+    [InlineData(SalesInvoiceType.FiscalReturn)]
+    public async Task Tax_payer_text_longer_than_the_column_is_refused(SalesInvoiceType type)
+    {
+        await SeedAsync();
+        var request = type == SalesInvoiceType.Complement ? Complement() : FiscalReturn();
+
+        Assert.Equal("O texto fiscal passa de 5.000 caracteres.",
+            await RefusedAsync(request with { TaxPayerComments = new string('x', 5_001) }));
+        Assert.Empty(_s.Sap.CreatedDrafts);
+    }
+
+    [Fact]
+    public async Task Tax_payer_text_at_the_limit_after_trimming_is_accepted()
+    {
+        await SeedAsync();
+        NextDraft(1_000m * OriginPrice, "1202");
+        var text = new string('x', 5_000);
+
+        await Service().ExecuteAsync(FiscalReturn(1_000m) with { TaxPayerComments = $"  {text}  " }, User);
+
+        Assert.Equal(text, Assert.Single(_s.Sap.CreatedDrafts).ClosingRemarks);
+    }
+
+    /// <summary>M5: o valor e a quantidade não são arredondados em silêncio — o documento sairia com outro número.</summary>
+    [Fact]
+    public async Task Complement_amount_with_more_than_two_decimals_is_refused()
+    {
+        await SeedAsync();
+
+        Assert.Equal("Informe o valor com até 2 casas decimais.", await RefusedAsync(Complement(1_000.005m)));
+        Assert.Empty(_s.Sap.CreatedDrafts);
+    }
+
+    [Fact]
+    public async Task Complement_quantity_with_more_than_three_decimals_is_refused()
+    {
+        await SeedAsync();
+
+        Assert.Equal("Informe a quantidade com até 3 casas decimais.", await RefusedAsync(Complement(1_000m, 30_000.0005m)));
+    }
+
+    [Fact]
+    public async Task Fiscal_return_quantity_with_more_than_three_decimals_is_refused()
+    {
+        await SeedAsync();
+
+        Assert.Equal("Informe a quantidade com até 3 casas decimais.", await RefusedAsync(FiscalReturn(1_000.0004m)));
+        Assert.Empty(_s.Sap.CreatedDrafts);
+    }
+
+    [Fact]
+    public async Task Trailing_zeros_beyond_the_scale_are_not_extra_decimals()
+    {
+        await SeedAsync();
+        NextDraft(1_000m);
+
+        var key = await Service().ExecuteAsync(Complement(1_000.000m, 30_000.0000m), User);
+
+        Assert.Equal((30_000m, 1_000m), (await StoredAsync(key)).Items.Single() is var l ? (l.Quantity, l.Total) : default);
+    }
+
     // ------------------------------------------------------------------ natureza que exige contrato (E2E D1)
 
     /// <summary>
