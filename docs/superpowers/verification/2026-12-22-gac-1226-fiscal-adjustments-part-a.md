@@ -434,3 +434,49 @@ com Settled 77.800 (começou em 44.400); devoluções 2495/2496 com título comp
 "Ajustes fiscais" desligada ao fim; `DOC_NUMBERS(8).NextNumber` 2525. Sementes temporárias (USAGE_EFFECTS, preços,
 CFOP/endereços no stub, usuário `e2enoadj`) foram restauradas ou apagadas e conferidas por SQL. Reaproveitar essas
 cópias para outro teste exige restaurar dos backups ou repor esses itens.
+
+## Conferência real de 23/12/2026
+
+Autorizada pelo usuário no dia. Base SAP de teste `SBO_YOKOTOBI_YJ_TST` (Service Layer e TaxPlus de teste, SEFAZ em
+homologação); bancos do Siagro = cópias locais `IDX_SIAGRO_DEV_GAC1226FC_REAL` e `IDX_SIAGRO_COMMON_GAC1226FC_REAL`, com
+as duas migrations deste branch aplicadas. O SAP só foi gravado pelo app, com uma exceção registrada abaixo. Evidências
+(XMLs, telas, SQL, `notes.md`, `README.md`): `C:\Projetos\SiagroB1\integracao nfe sap\teste-2026-12-23-ajustes-fiscais-sapb1\`.
+NF citada em todos os itens: NF 198241 (documento `000002442`, OINV 310035), viva desde 01/12 e deixada como estava.
+
+Esta seção substitui o item "conferência real: não feita" da seção de não verificado. Foi feita em duas rodadas: a
+primeira no commit `d7e60974`, a segunda no `ba41eb66` (correção do achado D-R1).
+
+| Item | Resultado | Evidência |
+|---|---|---|
+| Devolução fiscal (150 kg, tela avulsa) | PASS | `000002454`: esboço 131483 → ORIN 18793 baseada (BaseType 13, BaseEntry 310035, BaseLine 0), R$ 297,50; NF 198269 autorizada, `finNFe` 4, `refNFe` = chave da 198241; `SapLineTotal` 297,50; título `FN000292` compensa `FN000280`; sem `OINM` |
+| Recusa física com devolução fiscal viva | PASS | teto oferecido 1.750 (3.000 − 1.100 − 150); 1.751 barrado na tela; devolução fiscal sem "Informar Nota Fiscal" |
+| Texto fiscal longo | PASS | 2.000 e 4.900 caracteres chegam inteiros a `ClosingRemarks` e à `infCpl`; o TaxPlus acrescenta " Vendedor: -Nenhum vendedor-" (28 caracteres) |
+| Complemento só de valor (R$ 100,00, utilização 165) | FAIL na 1ª rodada (D-R1); PASS na 2ª | `000002456`: esboço 131485 → OINV 310048 sem base, 1 linha em `INV21` (RefDocEntr 310035, RefObjType 13); CFOP nasce nulo e vira 5502 com a resposta do esboço; NF 198271 autorizada, `finNFe` 2, `refNFe` = chave da 198241; sem `OINM` |
+| Complemento de quantidade e valor (30.000 kg, R$ 1.000,00, utilização 87) | Emitido no SAP; **rejeitado pela SEFAZ** | `000002457`: OINV 310049, preço 0,033333, total 999,99 (aceito pela tolerância); NF 198272 rejeitada: "Cód. 930 - Rejeição: CST com benefício fiscal e não informado o código de benefício fiscal [nItem: 1]" |
+| Cancelamento de tudo | PASS com ressalva | devoluções fiscais e complemento de valor cancelados pelo app (SEFAZ e SAP); o complemento rejeitado só saiu por `POST Invoices(310049)/Cancel` direto na Service Layer de teste |
+
+Estado final no SAP, conferido por SQL: ORIN 18793 e 18794 `CANCELED=Y`; OINV 310048 e 310049 `CANCELED=Y`; esboços
+fechados; OINV 310035 com OpenQty 2.400 e PaidToDate 1.190, como no início.
+
+### Achados da conferência real
+
+| Id | Gravidade | O que é | Situação |
+|---|---|---|---|
+| D-R1 | Alta | Nenhum complemento saía em SAPB1: as utilizações de complemento do SAP não têm CFOP (lá o CFOP vem do código de imposto) e o Siagro recusava. O SAP de mentira tinha CFOP semeado | Corrigido em `ba41eb66` (só tipos fiscais, só SAPB1); revisado; reconferido no SAP real (complemento de valor) |
+| D-R4 | Alta, fora do Siagro | O TaxPlus não preenche `cBenef` no CST 41 da utilização 87 (preenche na 165 com o mesmo código de imposto): o complemento de quantidade é rejeitado pela SEFAZ (930) | Não corrigido: é cadastro do TaxPlus. Conferir a produção antes de usar complemento de quantidade |
+| D-R5 | Média | Título do Siagro × parcelas do SAP: condição de 2 parcelas (`INV6` 2 × 50,00, 07/01 e 22/01/2027) e o Siagro cria um título de 100,00 vencendo na data do documento; no complemento de quantidade o título fica 1 centavo acima da nota (1.000,00 × 999,99) | Decisão do usuário pendente (já estava aberta) |
+| D-R6 | Média | Complemento rejeitado pela SEFAZ não se cancela pelo app ("cancele a nota no SAP…", `SalesInvoiceNfeLock`); o número 198272 fica sem inutilização | Não corrigido |
+| D-R2 | Média | Com os 28 caracteres do TaxPlus, texto do Siagro acima de ~4.972 passaria dos 5.000 da SEFAZ; o Siagro aceita até 5.000 | Não provocado, não corrigido |
+| D-R7 | Baixa | `INV21.LinkRefTyp` sai NULL; os complementos reais do SAP têm '00' | Não corrigido; a SEFAZ autorizou assim |
+| D-R3 | Baixa | Na recusa física, a mensagem da tela não nomeia a devolução fiscal (o teto já vem reduzido) | Não corrigido |
+| D-R8 | Baixa | Detalhe do documento fica em "Processando" depois da sincronização, até recarregar | Não corrigido |
+
+Confirmado por leitura do SAP real: `PriceDec` = 6 (R$ 1.000,00 / 30.000 kg = 999,99, como no SAP de mentira); o
+depósito 02 da filial Pilar é de entrega direta (`DropShip='Y'`), então venda, complemento e nota de crédito ali não
+geram `OINM`. Tempos: emitir 2 a 10 s; durante uma emissão o resumo de cobertura da NF citada esperou 2,87 s.
+
+Continua sem conferência no SAP real: XML autorizado do complemento de quantidade (rejeitado), caso de meio centavo,
+mensagem do servidor na recusa física acima do teto (só a trava da tela foi exercitada) e devolução fiscal pela carga
+(a carga usada não tinha saldo de cobertura; saiu pela tela avulsa).
+
+Suíte no commit final `ba41eb66`: `SiagroB1.Application.Tests` 11.878 / 11.878 (relato do implementador), build 0 erros.
