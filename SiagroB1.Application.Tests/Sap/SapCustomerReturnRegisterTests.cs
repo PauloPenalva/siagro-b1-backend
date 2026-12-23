@@ -45,8 +45,9 @@ public sealed class SapCustomerReturnRegisterTests : IAsyncLifetime
     private static InformTaxDocumentRequest Request(string number = CustomerNumber) =>
         new(Guid.NewGuid(), number, "007", new string('1', 44), new DateTime(2026, 12, 18));
 
-    private SapSalesReturnTaxDocumentService Service(IUnitOfWork db, SapServiceLayerOptions? options = null) =>
-        new(db, _s.Sap, _s.Log, options ?? _s.Options, _s.IssueService(db), _s.DraftService(db),
+    private SapSalesReturnTaxDocumentService Service(IUnitOfWork db, SapServiceLayerOptions? options = null,
+        SapDocumentRequestLog? log = null) =>
+        new(db, _s.Sap, log ?? _s.Log, options ?? _s.Options, _s.IssueService(db), _s.DraftService(db),
             new SapFiscalAdjustmentScenario.BrasiliaClock(), _logger);
 
     private async Task<(IUnitOfWork Db, SalesInvoice Doc)> LoadAsync()
@@ -332,6 +333,56 @@ public sealed class SapCustomerReturnRegisterTests : IAsyncLifetime
 
         Assert.Equal(SapSalesReturnTaxDocumentService.CustomerReturnSaveFailedMessage, e.Message);
         await Service(db).CompensateNewAsync(doc, "tester");
+        Assert.Equal([SapFiscalAdjustmentScenario.CreditMemoNoteEntry], _s.Sap.CancelledCreditMemos);
+    }
+
+    // ------------------------------------------------------------ fix round 2
+
+    private sealed class BrokenScopeFactory : Microsoft.Extensions.DependencyInjection.IServiceScopeFactory
+    {
+        public Microsoft.Extensions.DependencyInjection.IServiceScope CreateScope() =>
+            throw new InvalidOperationException("banco fora do ar");
+    }
+
+    [Fact]
+    public async Task Credit_memo_that_appears_only_after_the_delete_is_cancelled_and_the_create_request_is_closed()
+    {
+        var (db, doc) = await UncertainConversionAsync();
+        _s.Sap.AfterDelete = () => _s.Sap.CreditMemoByReference = _s.Note();
+        await RollbackAsync();
+        Assert.Single(await CleanerCandidatesAsync());
+
+        await Service(db).CompensateNewAsync(doc, "tester");
+
+        Assert.Equal([SapFiscalAdjustmentScenario.CreditMemoNoteEntry], _s.Sap.CancelledCreditMemos);
+        Assert.Empty(await CleanerCandidatesAsync());
+    }
+
+    [Fact]
+    public async Task Failed_reprobe_after_the_delete_keeps_the_create_request_a_cleaner_candidate()
+    {
+        var (db, doc) = await UncertainConversionAsync();
+        _s.Sap.AfterDelete = () => _s.Sap.FailFindCreditMemoWith = new InvalidOperationException("SAP fora do ar");
+        await RollbackAsync();
+
+        await Service(db).CompensateNewAsync(doc, "tester");
+
+        Assert.Equal([CustomerDraftEntry], _s.Sap.DeletedDrafts);
+        Assert.DoesNotContain(await _s.RequestsAsync(SapRequestOperation.DeleteDraft), r => r.Status == SapRequestStatus.Succeeded);
+        Assert.Single(await CleanerCandidatesAsync());
+        Assert.Contains(_logger.Entries, x => x.Level == LogLevel.Error
+            && x.Message == string.Format(UncertainText, CustomerDraftEntry, doc.Key));
+    }
+
+    [Fact]
+    public async Task Reference_lookup_failing_does_not_prevent_the_cancel()
+    {
+        var (db, doc) = await LoadAsync();
+        await Service(db).RegisterNewAsync(doc, _s.Origin, Request(), "tester");
+        var broken = new SapDocumentRequestLog(new BrokenScopeFactory(), new FakeCompanyContext());
+
+        await Service(db, log: broken).CompensateNewAsync(doc, "tester");
+
         Assert.Equal([SapFiscalAdjustmentScenario.CreditMemoNoteEntry], _s.Sap.CancelledCreditMemos);
     }
 }
