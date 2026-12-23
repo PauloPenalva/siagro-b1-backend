@@ -687,6 +687,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageSummaryService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageReverseLinkService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageCreateLinkService>();
+        services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalAccountingAdjustmentsCreateService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalAdjustmentLinksService>();
         // GAC-1226 parte A: emitir complemento/devolução fiscal. Recusa fora do SAPB1 pela chave; as dependências
         // (IUsage, ISalesInvoiceErpDraft) existem nos dois modos.

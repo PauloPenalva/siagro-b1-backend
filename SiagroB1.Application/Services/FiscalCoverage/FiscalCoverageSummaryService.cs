@@ -139,7 +139,7 @@ public class FiscalCoverageSummaryService(
         fromLoad || await CanManageAdjustmentsAsync(userName);
 
     /// <summary>
-    /// Estornar vínculo: de complemento ou devolução fiscal exige FISCAL_ADJUSTMENT_MANAGE; os demais (e vínculo
+    /// Estornar vínculo: de complemento, devolução fiscal ou ajuste contábil exige FISCAL_ADJUSTMENT_MANAGE; os demais (e vínculo
     /// inexistente, que o serviço recusa com 404) seguem FISCAL_COVERAGE_MANAGE como no projeto 1.
     /// </summary>
     public async Task<bool> CanReverseLinkAsync(Guid linkKey, string userName) =>
@@ -152,7 +152,7 @@ public class FiscalCoverageSummaryService(
             .Where(l => l.Key == linkKey)
             .Select(l => (FiscalCoverageKind?)l.Kind)
             .FirstOrDefaultAsync();
-        var adjustment = kind is FiscalCoverageKind.Complement or FiscalCoverageKind.FiscalReturn;
+        var adjustment = kind is FiscalCoverageKind.Complement or FiscalCoverageKind.FiscalReturn or FiscalCoverageKind.AccountingAdjustment;
         return (adjustment ? await CanManageAdjustmentsAsync(userName) : await CanManageAsync(userName), adjustment);
     }
 

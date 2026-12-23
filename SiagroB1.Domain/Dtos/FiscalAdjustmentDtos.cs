@@ -63,3 +63,11 @@ public class FiscalAdjustmentRowDto
     /// <summary>Devolução do cliente: devolução fiscal com NF emitida pelo cliente (GAC-1226 parte B).</summary>
     public bool IssuedByCustomer { get; set; }
 }
+
+/// <summary>
+/// Pedido de ajuste contábil (GAC-1226 parte B, §5.3): fecha sem NF a divergência definitiva (entrega <c>Closed</c> com
+/// Real ≠ Fiscal) de uma entrega num contrato. Kg e R$ gravados como vieram, na convenção do Saldo (Real − Fiscal − ajuste):
+/// para zerar saldo −500 kg / −R$ 450,00 informa-se −500 / −450,00.
+/// </summary>
+public sealed record FiscalAccountingAdjustmentRequest(Guid DeliveryItemKey, Guid SalesContractKey,
+    decimal Quantity, decimal Amount, string? Reason, string? AccountingReference);
