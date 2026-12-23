@@ -5,9 +5,11 @@ using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Dtos.Sap;
 using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Entities.SAP;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
+using SiagroB1.Infra.Context;
 using SiagroB1.Infra.Sap;
 
 namespace SiagroB1.Application.Tests.Sap;
@@ -190,5 +192,146 @@ public sealed class SapCustomerReturnRegisterTests : IAsyncLifetime
         await Service(db).CompensateNewAsync(doc, "tester");
 
         Assert.Contains(_logger.Entries, x => x.Level == LogLevel.Error && x.Message.Contains(CustomerDraftEntry.ToString()));
+    }
+
+    // ------------------------------------------------------------ fix round 1: compensação confere o SAP antes de apagar
+
+    private const string UncertainText =
+        "Esboço {0} da devolução do cliente {1} ficou no SAP com resultado incerto: confira no SAP se virou nota de crédito e cancele-a.";
+
+    /// <summary>Efetivação incerta (timeout): o documento fica só com o ponteiro do esboço.</summary>
+    private async Task<(IUnitOfWork Db, SalesInvoice Doc)> UncertainConversionAsync()
+    {
+        var (db, doc) = await LoadAsync();
+        _s.Sap.FailConvertWith = new SapResultUnknownException("timeout");
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service(db).RegisterNewAsync(doc, _s.Origin, Request(), "tester"));
+        Assert.Equal(SapSalesReturnTaxDocumentService.CustomerReturnUnconfirmedMessage, e.Message);
+        Assert.Equal(CustomerDraftEntry, doc.SapDraftEntry);
+        Assert.Null(doc.SapDocEntry);
+        _s.Sap.FailConvertWith = null;
+        return (db, doc);
+    }
+
+    /// <summary>O rollback de quem chama: a linha do documento volta sem nada do SAP (os pedidos ao SAP ficam).</summary>
+    private Task RollbackAsync() => _s.UpdateDocAsync(d =>
+    {
+        d.SapDraftEntry = null;
+        d.SapDocEntry = null;
+        d.SapDocNum = null;
+    });
+
+    private async Task<List<SapDocumentRequest>> CleanerCandidatesAsync()
+    {
+        await using var app = new AppDbContext(TestDb.Options(_s.Seed.DatabaseName));
+        return await SapDraftOrphanCleaner.SaleCandidatesQuery(app, DateTime.Now.AddHours(1)).ToListAsync();
+    }
+
+    [Fact]
+    public async Task Uncertain_conversion_with_the_credit_memo_existing_is_cancelled_not_just_deleted()
+    {
+        var (db, doc) = await UncertainConversionAsync();
+        _s.Sap.CreditMemoByReference = _s.Note();
+        _s.Sap.DraftStates[CustomerDraftEntry] = SapDraftState.Closed;
+        await RollbackAsync();
+        Assert.Single(await CleanerCandidatesAsync());
+
+        await Service(db).CompensateNewAsync(doc, "tester");
+
+        Assert.Equal([SapFiscalAdjustmentScenario.CreditMemoNoteEntry], _s.Sap.CancelledCreditMemos);
+        Assert.Empty(_s.Sap.DeletedDrafts);
+        Assert.Empty(await CleanerCandidatesAsync());
+    }
+
+    [Fact]
+    public async Task Uncertain_conversion_with_the_state_undeterminable_does_not_delete_and_logs_for_manual_action()
+    {
+        var (db, doc) = await UncertainConversionAsync();
+        _s.Sap.FailFindCreditMemoWith = new InvalidOperationException("SAP fora do ar");
+
+        await Service(db).CompensateNewAsync(doc, "tester");
+
+        Assert.Empty(_s.Sap.DeletedDrafts);
+        Assert.Empty(_s.Sap.CancelledCreditMemos);
+        Assert.Contains(_logger.Entries, x => x.Level == LogLevel.Error
+            && x.Message == string.Format(UncertainText, CustomerDraftEntry, doc.Key));
+        // O pedido segue examinável pela limpeza de órfãos (que acha a nota e pede análise).
+        await RollbackAsync();
+        Assert.Single(await CleanerCandidatesAsync());
+    }
+
+    [Fact]
+    public async Task Draft_closed_in_the_sap_without_a_note_found_is_not_deleted()
+    {
+        var (db, doc) = await UncertainConversionAsync();
+        _s.Sap.DraftStates[CustomerDraftEntry] = SapDraftState.Closed;
+
+        await Service(db).CompensateNewAsync(doc, "tester");
+
+        Assert.Empty(_s.Sap.DeletedDrafts);
+        Assert.Contains(_logger.Entries, x => x.Level == LogLevel.Error
+            && x.Message == string.Format(UncertainText, CustomerDraftEntry, doc.Key));
+    }
+
+    [Fact]
+    public async Task Uncertain_conversion_with_the_draft_still_open_deletes_it_and_leaves_the_cleaner_nothing()
+    {
+        var (db, doc) = await UncertainConversionAsync();
+        await RollbackAsync();
+        Assert.Single(await CleanerCandidatesAsync());
+
+        await Service(db).CompensateNewAsync(doc, "tester");
+
+        Assert.Equal([CustomerDraftEntry], _s.Sap.DeletedDrafts);
+        Assert.Empty(await CleanerCandidatesAsync());
+        Assert.Contains(await _s.RequestsAsync(SapRequestOperation.DeleteDraft), r => r.Status == SapRequestStatus.Succeeded);
+    }
+
+    [Fact]
+    public async Task Cancelled_credit_memo_closes_the_create_request_so_the_cleaner_does_not_raise_a_false_alarm()
+    {
+        var (db, doc) = await LoadAsync();
+        await Service(db).RegisterNewAsync(doc, _s.Origin, Request(), "tester");
+        await RollbackAsync();
+        Assert.Single(await CleanerCandidatesAsync());
+
+        await Service(db).CompensateNewAsync(doc, "tester");
+
+        Assert.Equal([SapFiscalAdjustmentScenario.CreditMemoNoteEntry], _s.Sap.CancelledCreditMemos);
+        Assert.Empty(await CleanerCandidatesAsync());
+    }
+
+    [Fact]
+    public async Task Uncertain_draft_creation_throws_the_customer_return_text()
+    {
+        var (db, doc) = await LoadAsync();
+        _s.Sap.FailCreateWith = new SapResultUnknownException("timeout");
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service(db).RegisterNewAsync(doc, _s.Origin, Request(), "tester"));
+
+        Assert.Equal(SapSalesReturnTaxDocumentService.CustomerReturnUnconfirmedMessage, e.Message);
+    }
+
+    [Fact]
+    public async Task Failed_lookup_after_conversion_throws_the_customer_return_text()
+    {
+        var (db, doc) = await LoadAsync();
+        _s.Sap.CreditMemoAfterConvert = null;
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service(db).RegisterNewAsync(doc, _s.Origin, Request(), "tester"));
+
+        Assert.Equal(SapSalesReturnTaxDocumentService.CustomerReturnUnconfirmedMessage, e.Message);
+    }
+
+    [Fact]
+    public async Task Save_failure_after_conversion_throws_the_customer_return_text_and_compensation_cancels()
+    {
+        var (db, doc) = await LoadAsync();
+        _s.Sap.BeforeConvert = _ => db.Context.Dispose(); // a gravação do documento depois da efetivação falha
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service(db).RegisterNewAsync(doc, _s.Origin, Request(), "tester"));
+
+        Assert.Equal(SapSalesReturnTaxDocumentService.CustomerReturnSaveFailedMessage, e.Message);
+        await Service(db).CompensateNewAsync(doc, "tester");
+        Assert.Equal([SapFiscalAdjustmentScenario.CreditMemoNoteEntry], _s.Sap.CancelledCreditMemos);
     }
 }
