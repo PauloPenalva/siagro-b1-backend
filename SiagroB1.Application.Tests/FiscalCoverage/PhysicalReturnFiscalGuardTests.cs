@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.ShipmentLoads;
 using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Entities;
@@ -217,5 +218,101 @@ public class PhysicalReturnFiscalGuardTests
 
         Assert.Equal($"A NF {sale.TaxDocumentNumber} tem devoluções fiscais {FiscalReturnNumber} de 9.000,000 KG, " +
                      "000009002 de 1.000,000 KG: cancele-as antes de devolver esta quantidade.", e.Message);
+    }
+
+    // ─── Follow-up D-P4-1: duas devoluções físicas da mesma linha ao mesmo tempo ───
+
+    /// <summary>Trava que falha como o SQL Server falharia (impasse, tempo da trava esgotado, outro erro).</summary>
+    private sealed class FailingLineLock(Func<Exception> failure) : IFiscalAdjustmentLineLock
+    {
+        public Task LockAsync(Guid salesInvoiceItemKey, CancellationToken ct = default) => throw failure();
+    }
+
+    private static Microsoft.Data.SqlClient.SqlException Sql(int number) =>
+        SiagroB1.Application.Tests.FiscalStock.FiscalStockPeriodsServiceTests.FakeSqlException(number);
+
+    /// <summary>
+    /// A vítima do impasse chega crua (leitura), embrulhada pelo EF como falha transitória (o texto em inglês que a recusa
+    /// mostrava) ou numa DbUpdateException.
+    /// </summary>
+    private static Exception DeadlockChain(string chain) => chain switch
+    {
+        "raw" => Sql(1205),
+        "transient" => new InvalidOperationException(
+            "An exception has been raised that is likely due to a transient failure. Consider enabling transient error " +
+            "resiliency by adding 'EnableRetryOnFailure' to the 'UseSqlServer' call.", Sql(1205)),
+        _ => new DbUpdateException("save", Sql(1205)),
+    };
+
+    public static TheoryData<string> DeadlockChains => new() { "raw", "transient", "DbUpdateException" };
+
+    private static async Task ConfirmPendingReturnAsync(NfeLoadRefusalScenario s, Guid saleKey, decimal quantity,
+        IFiscalAdjustmentLineLock lineLock)
+    {
+        var db = TestDb.CreateUnitOfWork(s.DatabaseName);
+        var returnKey = await NfeLoadRefusalTestSeed.CreatePendingTrackedReturnAsync(db, saleKey, quantity, "SAPB1");
+        await NfeLoadRefusalTestSeed.ConfirmService(TestDb.CreateUnitOfWork(s.DatabaseName), erp: "SAPB1", lineLock: lineLock)
+            .ExecuteAsync(returnKey, User);
+    }
+
+    [Theory]
+    [MemberData(nameof(DeadlockChains))]
+    public async Task Sapb1_deadlock_victim_confirming_a_return_gets_the_neutral_message_and_nothing_is_written(string chain)
+    {
+        var (s, sale, _) = await SeedAsync("SAPB1");
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            ConfirmPendingReturnAsync(s, sale.Key, 1_000m, new FailingLineLock(() => DeadlockChain(chain))));
+
+        Assert.Equal(PhysicalReturnFiscalGuard.BusyMessage, e.Message);
+        Assert.Equal("Outra operação está em andamento nesta NF. Tente de novo em instantes.", e.Message);
+        Assert.Equal(0, await ConfirmedReturnsAsync(s));
+    }
+
+    /// <summary>
+    /// O caminho do defeito: a recusa de carga, com a vítima embrulhada pelo EF. A devolução já foi inserida quando a guarda
+    /// trava (Deferred, dentro da transação da recusa): "nada gravado" é a recusa desfazer a transação dela — o InMemory não
+    /// desfaz, então vale o protocolo.
+    /// </summary>
+    [Fact]
+    public async Task Sapb1_deadlock_victim_refusing_a_load_gets_the_neutral_message_and_rolls_back()
+    {
+        var (s, sale, _) = await SeedAsync("SAPB1");
+        var db = TestDb.CreateUnitOfWork(s.DatabaseName);
+        var transaction = new SiagroB1.Application.Tests.ShipmentLoads.SapDraftBillingScenario.RecordingUnitOfWork(db);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            NfeLoadRefusalTestSeed.RefuseService(db, "SAPB1", transaction: transaction,
+                    lineLock: new FailingLineLock(() => DeadlockChain("transient")))
+                .ExecuteAsync(new RefusalRequest(s.Load.Key, [new RefusalLine(sale.Key, 1_000m)],
+                    RefusalDestination.Rebilling, null, "Recusa por umidade"), User));
+
+        Assert.Equal(PhysicalReturnFiscalGuard.BusyMessage, e.Message);
+        Assert.Equal(["Begin", "Rollback"], transaction.Log);
+    }
+
+    [Fact]
+    public async Task Sapb1_other_sql_error_confirming_a_return_surfaces_unchanged()
+    {
+        var (s, sale, _) = await SeedAsync("SAPB1");
+
+        var e = await Assert.ThrowsAsync<DbUpdateException>(() =>
+            ConfirmPendingReturnAsync(s, sale.Key, 1_000m, new FailingLineLock(() => new DbUpdateException("save", Sql(547)))));
+
+        Assert.Equal(547, Assert.IsType<Microsoft.Data.SqlClient.SqlException>(e.InnerException).Number);
+        Assert.Equal(0, await ConfirmedReturnsAsync(s));
+    }
+
+    /// <summary>Trava da linha esgotada: a devolução física mostra o texto neutro, não o da emissão do ajuste fiscal.</summary>
+    [Fact]
+    public async Task Sapb1_line_lock_busy_confirming_a_return_gets_the_neutral_message()
+    {
+        var (s, sale, _) = await SeedAsync("SAPB1");
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            ConfirmPendingReturnAsync(s, sale.Key, 1_000m, new FailingLineLock(() => new FiscalAdjustmentLineBusyException())));
+
+        Assert.Equal(PhysicalReturnFiscalGuard.BusyMessage, e.Message);
+        Assert.Equal(0, await ConfirmedReturnsAsync(s));
     }
 }

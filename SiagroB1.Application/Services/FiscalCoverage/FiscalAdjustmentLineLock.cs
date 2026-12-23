@@ -16,6 +16,14 @@ public interface IFiscalAdjustmentLineLock
 }
 
 /// <summary>
+/// A trava da linha não veio no tempo (<see cref="SqlServerFiscalAdjustmentLineLock.LockTimeoutMs"/>). Tipo próprio para
+/// quem chama trocar o texto: a emissão do ajuste fiscal mostra este; a devolução física
+/// (<c>PhysicalReturnFiscalGuard</c>) mostra o seu, neutro (follow-up D-P4-1).
+/// </summary>
+public sealed class FiscalAdjustmentLineBusyException()
+    : DefaultException(SqlServerFiscalAdjustmentLineLock.BusyMessage);
+
+/// <summary>
 /// <c>UPDLOCK, ROWLOCK</c> na linha de <c>SALES_INVOICES_ITEMS</c>, na transação aberta do contexto: a trava dura até o
 /// commit/rollback. É trava de verdade (não versão de linha), então vale também com <c>READ_COMMITTED_SNAPSHOT</c> ligado:
 /// a leitura do teto logo depois é que pode vir do instantâneo, mas só acontece com a trava já concedida, isto é, com a
@@ -69,7 +77,7 @@ public sealed class SqlServerFiscalAdjustmentLineLock(AppDbContext context) : IF
         }
         catch (SqlException e) when (e.Number == LockTimeoutError)
         {
-            throw new DefaultException(BusyMessage);
+            throw new FiscalAdjustmentLineBusyException();
         }
     }
 }

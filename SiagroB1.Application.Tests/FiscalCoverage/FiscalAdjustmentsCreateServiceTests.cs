@@ -897,6 +897,24 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
         Assert.Empty(_s.Sap.CreatedDrafts);
     }
 
+    /// <summary>Follow-up D-P4-1: a emissão do ajuste fiscal mantém o próprio texto de trava esgotada.</summary>
+    [Fact]
+    public async Task Fiscal_return_keeps_its_own_busy_text_when_the_line_lock_times_out()
+    {
+        await SeedAsync();
+        NextDraft(1_000m * OriginPrice, "1202");
+        var before = await CountsAsync();
+        var lineLock = new RecordingLineLock(_saves.Steps, () => throw new FiscalAdjustmentLineBusyException());
+
+        var e = await Assert.ThrowsAsync<FiscalAdjustmentLineBusyException>(() =>
+            Service(lineLock: lineLock).ExecuteAsync(FiscalReturn(1_000m), User));
+
+        Assert.Equal("Outro ajuste fiscal da mesma NF está sendo emitido. Tente de novo em instantes.", e.Message);
+        Assert.Equal(["Begin", "Lock", "Rollback"], Transaction!.Steps);
+        Assert.Equal(before, await CountsAsync());
+        Assert.Empty(_s.Sap.CreatedDrafts);
+    }
+
     [Fact]
     public async Task Complement_does_not_take_the_line_lock()
     {

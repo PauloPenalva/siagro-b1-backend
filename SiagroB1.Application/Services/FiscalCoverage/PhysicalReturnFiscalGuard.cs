@@ -32,6 +32,12 @@ public class PhysicalReturnFiscalGuard(IUnitOfWork db, IConfiguration configurat
 {
     private static readonly CultureInfo PtBr = CultureInfo.GetCultureInfo("pt-BR");
 
+    /// <summary>
+    /// Follow-up D-P4-1: a devolução física que perde a disputa pela linha da NF (vítima de impasse ou trava esgotada)
+    /// recebe este texto, neutro — quem segura a linha pode ser outra devolução física, não só um ajuste fiscal.
+    /// </summary>
+    public const string BusyMessage = "Outra operação está em andamento nesta NF. Tente de novo em instantes.";
+
     private readonly IFiscalAdjustmentLineLock _lineLock = lineLock ?? new SqlServerFiscalAdjustmentLineLock(db.Context);
 
     /// <summary>
@@ -81,23 +87,48 @@ public class PhysicalReturnFiscalGuard(IUnitOfWork db, IConfiguration configurat
         if (requested.Count == 0)
             return;
 
-        // Sempre na mesma ordem (por chave): duas devoluções de várias linhas não se travam em cruz.
-        if (lockLines)
-            foreach (var line in requested)
-                await _lineLock.LockAsync(line.OriginItemKey);
-
         var keys = requested.Select(l => l.OriginItemKey).ToList();
         var nullableKeys = keys.Select(k => (Guid?)k).ToList();
-        var origins = await db.Context.SalesInvoicesItems.AsNoTracking()
-            .Where(i => nullableKeys.Contains(i.Key))
-            .Select(i => new
-            {
-                Key = i.Key!.Value, i.Quantity, i.UnitOfMeasureCode,
-                i.SalesInvoice!.TaxDocumentNumber, i.SalesInvoice.InvoiceNumber,
-            })
-            .ToListAsync();
-        var live = await LiveReturnsAsync(keys, excludingReturnKey);
 
+        // Follow-up D-P4-1: a trava vem depois dos INSERTs da devolução (recusa, retorno), então duas devoluções físicas da
+        // mesma linha podem fechar um impasse aqui (esta tem U na linha e lê as devoluções; a outra tem X na devolução
+        // dela). A vítima (1205, crua ou embrulhada pelo EF como falha transitória) e a trava esgotada viram o texto neutro.
+        // Só troca a exceção: quem chama desfaz como em qualquer outra (rollback da confirmação em Auto, do dono da
+        // transação em Deferred; esboço do SAP ainda não criado — ele sai só antes do commit — e compensado como sempre).
+        try
+        {
+            // Sempre na mesma ordem (por chave): duas devoluções de várias linhas não se travam em cruz.
+            if (lockLines)
+                foreach (var line in requested)
+                    await _lineLock.LockAsync(line.OriginItemKey);
+
+            var origins = await db.Context.SalesInvoicesItems.AsNoTracking()
+                .Where(i => nullableKeys.Contains(i.Key))
+                .Select(i => new
+                {
+                    Key = i.Key!.Value, i.Quantity, i.UnitOfMeasureCode,
+                    i.SalesInvoice!.TaxDocumentNumber, i.SalesInvoice.InvoiceNumber,
+                })
+                .ToListAsync();
+            var live = await LiveReturnsAsync(keys, excludingReturnKey);
+            Ensure(requested, origins.Select(o => new Origin(o.Key, o.Quantity, o.UnitOfMeasureCode,
+                o.TaxDocumentNumber, o.InvoiceNumber)).ToList(), live);
+        }
+        catch (FiscalAdjustmentLineBusyException)
+        {
+            throw new DefaultException(BusyMessage);
+        }
+        catch (Exception e) when (e is not DefaultException && FiscalCoverageManualGuard.IsConcurrencyConflict(e))
+        {
+            throw new DefaultException(BusyMessage);
+        }
+    }
+
+    private sealed record Origin(Guid Key, decimal Quantity, string? UnitOfMeasureCode, string? TaxDocumentNumber,
+        string? InvoiceNumber);
+
+    private static void Ensure(List<PhysicalReturnLine> requested, List<Origin> origins, List<LiveReturn> live)
+    {
         foreach (var line in requested)
         {
             var origin = origins.FirstOrDefault(o => o.Key == line.OriginItemKey);
