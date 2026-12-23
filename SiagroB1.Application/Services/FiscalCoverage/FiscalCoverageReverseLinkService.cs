@@ -55,8 +55,8 @@ public class FiscalCoverageReverseLinkService(AppDbContext context, IConfigurati
     }
 
     /// <summary>
-    /// Vínculo de devolução do cliente (GAC-1226 parte B): sem ele, a soma com sinal dos vínculos da linha precisa continuar em
-    /// [−teto, 0] (kg com a tolerância de 0,001). Só o estorno manual passa por aqui; o do sistema (NF cancelada) não.
+    /// Vínculo de devolução do cliente (GAC-1226 parte B): recusa o estorno que TIRA a soma com sinal dos vínculos da linha de
+    /// [−teto, 0] (kg com a tolerância de 0,001); com a soma já fora, passa. Só o estorno manual passa por aqui; o do sistema (NF cancelada) não.
     /// Chamar com as travas tomadas.
     /// </summary>
     private async Task EnsureCustomerReturnStaysWithinNoteAsync(FiscalCoverageLink link)
@@ -80,11 +80,21 @@ public class FiscalCoverageReverseLinkService(AppDbContext context, IConfigurati
         }
 
         var (ceilingKg, ceilingAmount) = FiscalCoverageRules.AdjustmentCeiling(line, factor);
-        var others = await context.FiscalCoverageLinks.AsNoTracking()
-            .Where(l => l.SalesInvoiceItemKey == line.Key && l.Status != FiscalCoverageStatus.Reversed && l.Key != link.Key)
-            .Select(l => new { l.Quantity, l.Amount })
+        var current = await context.FiscalCoverageLinks.AsNoTracking()
+            .Where(l => l.SalesInvoiceItemKey == line.Key && l.Status != FiscalCoverageStatus.Reversed)
+            .Select(l => new { l.Key, l.Quantity, l.Amount })
             .ToListAsync();
-        if (!FiscalCoverageRules.IsWithinSignedAdjustment(ceilingKg, ceilingAmount, others.Sum(l => l.Quantity), others.Sum(l => l.Amount), 0m, 0m))
+        var currentKg = current.Sum(l => l.Quantity);
+        var currentAmount = current.Sum(l => l.Amount);
+        var thisLink = current.FirstOrDefault(l => l.Key == link.Key);
+        var withoutKg = currentKg - (thisLink?.Quantity ?? 0m);
+        var withoutAmount = currentAmount - (thisLink?.Amount ?? 0m);
+
+        // Só recusa o estorno que TIRA a soma da NF: dentro hoje (kg e R$) e fora sem o vínculo (kg ou R$). Com a soma já fora
+        // (ex.: o sistema estornou o vínculo do outro sinal), o estorno manual passa.
+        var insideNow = FiscalCoverageRules.IsWithinSignedAdjustment(ceilingKg, ceilingAmount, currentKg, currentAmount, 0m, 0m);
+        var insideWithout = FiscalCoverageRules.IsWithinSignedAdjustment(ceilingKg, ceilingAmount, withoutKg, withoutAmount, 0m, 0m);
+        if (insideNow && !insideWithout)
             throw new DefaultException(
                 "Estornar este vínculo deixaria o rateio da devolução do cliente fora da NF: estorne antes os vínculos do outro sinal.");
     }

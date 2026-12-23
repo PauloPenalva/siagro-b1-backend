@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Tests.Support;
@@ -5,6 +6,7 @@ using SiagroB1.Domain.Dtos;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
+using SiagroB1.Infra.FiscalCoverage;
 
 namespace SiagroB1.Application.Tests.FiscalCoverage;
 
@@ -184,6 +186,43 @@ public class CustomerReturnAllocationTests
 
         var links = await LinksOfAsync(seed, document);
         Assert.Equal(FiscalCoverageStatus.Reversed, links.Single(l => l.Key == first).Status);
+    }
+
+    /// <summary>
+    /// A guarda só recusa o estorno que TIRA a soma da NF: com a soma já fora (o sistema estornou o vínculo do outro sinal, ex.:
+    /// entrega cancelada), o estorno manual passa, senão não haveria saída sem criar vínculo novo.
+    /// </summary>
+    [Fact]
+    public async Task Manual_reversal_is_accepted_when_sum_is_already_out_of_range_after_system_reversal()
+    {
+        var (seed, a, b, document) = await ScenarioAsync();
+        var c = await DeliveryAsync(seed, seed.Contract45);
+        var db = seed.NewDb();
+        FiscalCoverageLink Link(SalesInvoice delivery, decimal kg, decimal amount) => new()
+        {
+            Key = Guid.NewGuid(), SalesInvoiceItemKey = ItemOf(document), SalesContractKey = seed.Contract45.Key,
+            DeliveryItemKey = ItemOf(delivery), ShipmentLoadKey = seed.Load.Key, Quantity = kg, Amount = amount,
+            Kind = FiscalCoverageKind.FiscalReturn, Origin = FiscalCoverageOrigin.Manual, Status = FiscalCoverageStatus.Active,
+            CreatedAt = DateTime.Now, CreatedBy = User,
+        };
+        var linkA = Link(a, -11_000m, -9_900m);
+        var linkC = Link(c, -11_000m, -9_900m);
+        var linkB = Link(b, 12_000m, 10_800m);
+        db.Context.FiscalCoverageLinks.AddRange(linkA, linkC, linkB);
+        await db.SaveChangesAsync();
+
+        // Soma −10.000 kg e −R$ 9.000,00: dentro. O sistema estorna o vínculo de B (entrega cancelada): −22.000 kg, fora.
+        var system = seed.NewDb();
+        var tracked = await system.Context.FiscalCoverageLinks.SingleAsync(l => l.Key == linkB.Key);
+        tracked.Status = FiscalCoverageStatus.Reversed;
+        tracked.ReversedAt = DateTime.Now;
+        tracked.ReversalReason = FiscalCoverageRules.DeliveryCancelledReason;
+        await system.SaveChangesAsync();
+
+        await Reverse(seed).ExecuteAsync(linkA.Key, "Entrega errada", User);
+
+        var links = await LinksOfAsync(seed, document);
+        Assert.Equal(FiscalCoverageStatus.Reversed, links.Single(l => l.Key == linkA.Key).Status);
     }
 
     // ---------------------------------------------------------------- regressão da parte A (o caminho de sinal único não muda)
