@@ -21,7 +21,14 @@ public class SalesInvoicesCfopResolveService(
     IUsage usageService,
     IBusinessPartnerService businessPartnerService)
 {
-    public async Task<string> ResolveAsync(int usageCode, string? branchCode, string cardCode)
+    public async Task<string> ResolveAsync(int usageCode, string? branchCode, string cardCode) =>
+        (await ResolveAsync(usageCode, branchCode, cardCode, allowMissingCfop: false))!;
+
+    /// <param name="allowMissingCfop">
+    /// Natureza sem o CFOP pedido devolve nulo em vez de recusar (complemento e devolução fiscal em SAPB1, GAC-1226
+    /// follow-up 2: o CFOP vem do código de imposto do SAP). Só esta lacuna: filial, parceiro e UF continuam erro.
+    /// </param>
+    public async Task<string?> ResolveAsync(int usageCode, string? branchCode, string cardCode, bool allowMissingCfop)
     {
         var usage = await usageService.GetByIdAsync(usageCode)
                     ?? throw new DefaultException("Natureza de operação não encontrada.");
@@ -57,6 +64,9 @@ public class SalesInvoicesCfopResolveService(
 
         if (string.IsNullOrWhiteSpace(cfop))
         {
+            if (allowMissingCfop)
+                return null;
+
             throw new DefaultException(sameState
                 ? $"Natureza de operação {usage.Name} está sem CFOP de saída dentro do estado."
                 : $"Natureza de operação {usage.Name} está sem CFOP de saída fora do estado.");

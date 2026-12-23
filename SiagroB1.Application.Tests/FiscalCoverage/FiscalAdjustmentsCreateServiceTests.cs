@@ -140,18 +140,9 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
         var db = _db;
         var config = TaxTestServices.Config(erp);
         var usages = new UsageService(db, NullLogger<UsageService>.Instance);
-        var partners = new FakeBusinessPartnerService(
-            names: new Dictionary<string, string> { [SapDraftBillingScenario.CardCode] = "CLIENTE TESTE" },
-            states: new Dictionary<string, string> { [SapDraftBillingScenario.CardCode] = "RS" });
         var draft = new SapSalesInvoiceDraftService(db, TaxTestServices.IssuanceGate(db, erp), _s.Sap, _s.Log,
             NullLogger<SapSalesInvoiceDraftService>.Instance, sapErp: _sapErp);
-        var create = new SalesInvoicesCreateService(
-            db, partners, new FakeItemService(new Dictionary<string, string> { ["SOJA"] = "SOJA EM GRAOS" }),
-            new FakeDocNumberSequenceService(),
-            new SalesInvoicesUsageGuardService(usages, config, TaxTestServices.IssuanceGate(db, erp)),
-            new SalesInvoicesCfopResolveService(db, usages, partners),
-            TaxTestServices.InactiveApply(db), TaxTestServices.FiscalComplement(db, erp),
-            NullLogger<SalesInvoicesCreateService>.Instance);
+        var create = CreateService(erp);
         var confirm = NfeLoadRefusalTestSeed.ConfirmService(db, erp: erp, erpDraft: draft,
             salesFirmSync: titles ? FinancialDocumentTestServices.SalesFirmSync(db, erp: erp) : null,
             salesNoContract: titles ? FinancialDocumentTestServices.SalesNoContract(db, erp: erp) : null);
@@ -162,6 +153,23 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
         return new FiscalAdjustmentsCreateService(Transaction, config, create, confirm, links, usages, erpDraft ?? draft,
             TaxTestServices.IssuanceGate(db, erp), new BrasiliaClock(), NullLogger<FiscalAdjustmentsCreateService>.Instance,
             lineLock);
+    }
+
+    /// <summary>A criação do documento como no container: com a configuração do modo (SAPB1 decide a tolerância de CFOP).</summary>
+    private SalesInvoicesCreateService CreateService(string erp)
+    {
+        var db = _db;
+        var usages = new UsageService(db, NullLogger<UsageService>.Instance);
+        var partners = new FakeBusinessPartnerService(
+            names: new Dictionary<string, string> { [SapDraftBillingScenario.CardCode] = "CLIENTE TESTE" },
+            states: new Dictionary<string, string> { [SapDraftBillingScenario.CardCode] = "RS" });
+        return new SalesInvoicesCreateService(
+            db, partners, new FakeItemService(new Dictionary<string, string> { ["SOJA"] = "SOJA EM GRAOS" }),
+            new FakeDocNumberSequenceService(),
+            new SalesInvoicesUsageGuardService(usages, TaxTestServices.Config(erp), TaxTestServices.IssuanceGate(db, erp)),
+            new SalesInvoicesCfopResolveService(db, usages, partners),
+            TaxTestServices.InactiveApply(db), TaxTestServices.FiscalComplement(db, erp),
+            NullLogger<SalesInvoicesCreateService>.Instance, configuration: TaxTestServices.Config(erp));
     }
 
     private FiscalAdjustmentCreateRequest Complement(decimal amount = 1_000m, decimal quantity = 0m) =>
@@ -742,6 +750,118 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
         var key = await Service().ExecuteAsync(Complement(1_000.000m, 30_000.0000m), User);
 
         Assert.Equal((30_000m, 1_000m), (await StoredAsync(key)).Items.Single() is var l ? (l.Quantity, l.Total) : default);
+    }
+
+    // ------------------------------------------------------------------ follow-up 2: natureza sem CFOP (SAP real)
+
+    /// <summary>
+    /// Na base real do cliente as utilizações de complemento (U_finNfe=2) não têm CFOP no OUSG: o SAP tira o CFOP do código
+    /// de imposto. Natureza assim, criada aqui.
+    /// </summary>
+    private async Task<int> UsageWithoutCfopAsync(string name = "Compl. EXP Valor") =>
+        (await new UsageService(_s.Db, NullLogger<UsageService>.Instance).CreateAsync(new UsageModel
+        {
+            Name = name, Direction = UsageDirection.Outgoing,
+        })).Code;
+
+    private static string Json(object value) => System.Text.Json.JsonSerializer.Serialize(value);
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(30_000)]
+    public async Task Sapb1_complement_with_a_usage_without_cfop_is_issued_and_sap_decides_the_cfop(int quantity)
+    {
+        await SeedAsync();
+        var usage = await UsageWithoutCfopAsync();
+        NextDraft(1_000m, cfop: "5102");
+
+        var key = await Service().ExecuteAsync(Complement(1_000m, quantity) with { UsageCode = usage }, User);
+
+        // O esboço não leva CFOP (nem vazio, nem zero): quem decide é o SAP, pelo código de imposto.
+        var draft = Assert.Single(_s.Sap.CreatedDrafts);
+        Assert.DoesNotContain("cfop", Json(draft), StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(usage, Assert.Single(draft.DocumentLines).Usage);
+        // A linha fica com o CFOP que o SAP decidiu, como no faturamento de romaneio.
+        Assert.Equal("5102", (await StoredAsync(key)).Items.Single().Cfop);
+    }
+
+    [Fact]
+    public async Task Sapb1_fiscal_return_whose_origin_usage_has_no_cfop_is_issued_and_sap_decides_the_cfop()
+    {
+        await SeedAsync();
+        var usage = await UsageWithoutCfopAsync("VENDA SEM CFOP");
+        await UpdateOriginAsync(o => o.Items.Single().UsageCode = usage);
+        NextDraft(1_000m * OriginPrice, "1202");
+
+        var key = await Service().ExecuteAsync(FiscalReturn(1_000m), User);
+
+        var draft = Assert.Single(_s.Sap.CreatedDrafts);
+        Assert.Equal("oCreditNotes", draft.DocObjectCode);
+        Assert.DoesNotContain("cfop", Json(draft), StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("1202", (await StoredAsync(key)).Items.Single().Cfop);
+    }
+
+    /// <summary>A natureza COM CFOP segue igual: resolvida pelo cadastro e trocada pela do SAP depois do esboço.</summary>
+    [Fact]
+    public async Task Sapb1_complement_with_a_usage_with_cfop_is_unchanged()
+    {
+        await SeedAsync();
+        NextDraft(1_000m, cfop: "5949");
+
+        var key = await Service().ExecuteAsync(Complement(1_000m), User);
+
+        Assert.DoesNotContain("cfop", Json(Assert.Single(_s.Sap.CreatedDrafts)), StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("5949", (await StoredAsync(key)).Items.Single().Cfop);
+    }
+
+    private SalesInvoice DirectDocument(SalesInvoiceType type, int usage)
+    {
+        var invoice = new SalesInvoice
+        {
+            Key = Guid.NewGuid(), BranchCode = _origin.BranchCode, CardCode = _origin.CardCode, InvoiceType = type,
+            InvoiceDate = new DateTime(2026, 12, 22), SalesInvoiceOriginKey = type == SalesInvoiceType.Normal ? null : _origin.Key,
+        };
+        invoice.AddItem(new SalesInvoiceItem
+        {
+            Key = Guid.NewGuid(), ItemCode = "SOJA", UnitOfMeasureCode = "KG", Quantity = 1m, UnitPrice = 100m,
+            UsageCode = usage, ValueOnly = type == SalesInvoiceType.Complement,
+        });
+        return invoice;
+    }
+
+    private const string WithoutCfopPattern = @"^Natureza de operação Compl\. EXP Valor está sem CFOP de saída (dentro|fora) do estado\.$";
+
+    /// <summary>STANDALONE: o mesmo documento de ajuste, pela mesma entrada interna, continua recusado.</summary>
+    [Fact]
+    public async Task Standalone_fiscal_adjustment_document_with_a_usage_without_cfop_is_still_refused()
+    {
+        await SeedAsync();
+        var usage = await UsageWithoutCfopAsync();
+        var before = await CountsAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => CreateService("STANDALONE").ExecuteAsync(
+            DirectDocument(SalesInvoiceType.Complement, usage), User, fiscalAdjustment: true));
+
+        Assert.Matches(WithoutCfopPattern, e.Message);
+        Assert.Equal(before, await CountsAsync());
+    }
+
+    /// <summary>
+    /// SAPB1, venda Normal avulsa (sem romaneio): antes e depois, recusada com a mesma mensagem. A tolerância é só do
+    /// complemento e da devolução fiscal (e a do faturamento de romaneio, que já existia).
+    /// </summary>
+    [Fact]
+    public async Task Sapb1_normal_sale_with_a_usage_without_cfop_is_still_refused()
+    {
+        await SeedAsync();
+        var usage = await UsageWithoutCfopAsync();
+        var before = await CountsAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => CreateService("SAPB1").ExecuteAsync(
+            DirectDocument(SalesInvoiceType.Normal, usage), User));
+
+        Assert.Matches(WithoutCfopPattern, e.Message);
+        Assert.Equal(before, await CountsAsync());
     }
 
     // ------------------------------------------------------------------ natureza que exige contrato (E2E D1)
