@@ -29,11 +29,12 @@ correções (rodada final)", no fim):
 
 | # | Situação |
 |---|---|
-| D-1 | corrigido e reconferido pelo contrato e pela carga; pela tela avulsa o diálogo não abre (R-1) |
+| D-1 | corrigido e reconferido pelo contrato, pela carga e pela tela avulsa (esta depois do R-1) |
 | D-2 | corrigido e reconferido |
 | D-3 | corrigido e reconferido |
 | D-4 | corrigido e reconferido |
-| D-5 | **ainda falha**: a correção impede os dois diálogos novos de abrir (R-1, bloqueia uso) |
+| D-5 | corrigido e reconferido nos quatro campos (frontend `b85973e`, "R-1 corrigido") |
+| R-1 | corrigido e reconferido: os três diálogos abrem, sem erro de `Form` no console (frontend `b85973e`) |
 
 | Medida | Resultado |
 |---|---|
@@ -755,3 +756,80 @@ primeira, com o esboço do SAP de mentira atrasado.
   - saídas `a-app.txt`, `a-tsc.txt`, `a-lint.txt`, `a-qunit.txt`;
   - `shots\` (capturas, `pb2-console-errors.txt`, `pb2-network.txt`);
   - `fakes\requests.log`.
+
+### R-1 corrigido
+
+Data: 23/12/2026. Frontend `b85973e` (sobre `948be8c`), backend `6016fd3c` (código igual ao `58d3d94a`). Mesmo
+ambiente da rodada final: as mesmas cópias `*_GAC1226FC`, `fake_sap3.py` em `127.0.0.1:50850`, Web `:50810`
+(`Yokotobi-Development`, `Erp=SAPB1`), Gateway `:50820`, `ui5 serve` `:50880`. As conexões da Web foram conferidas em
+`sys.dm_exec_sessions`: só as cópias. Nenhuma requisição saiu do localhost.
+
+**A correção.** O Input e o botão X deixaram de ficar dentro de um `HBox` e viraram dois campos irmãos do mesmo
+`FormElement`, cada um com `ColumnElementData`. O botão ocupa 2 células (rótulo em cima) ou 1 (rótulo ao lado). As
+células do Input dependem da mesma condição da visibilidade do botão: 10/7 com o botão, 12/8 sem ele. Assim, sem a
+chave, o Input volta à largura toda e não sobra buraco. O comportamento do F-3 não mudou: sem `showClearIcon`, o X só
+aparece com a chave preenchida e usa os mesmos handlers e tooltips. Nenhum outro fragmento de `d7d5239..948be8c` pôs
+controle que não é de formulário dentro de `FormElement`: os `VBox` novos ficam em células de tabela.
+
+**Proteção automática.** O QUnit novo `test/unit/view/FiscalAdjustmentDialogFragments.qunit.ts` segue o padrão de
+`DistributionRuleFragments.qunit.ts`. Ele carrega os dois fragmentos e confere que todo campo de `FormElement` é
+`IFormContent`. Com os fragmentos do `948be8c` falha nos dois casos (1.116/1.119); com a correção passa.
+
+| Suíte | Resultado |
+|---|---|
+| `yarn ts-typecheck` | sem erros |
+| `yarn lint` | sem erros ("expression bindings ok") |
+| QUnit (unidade) | 1.118 / 1.119 (+2 testes novos); a falha é a conhecida `PaymentReleaseExportHelpers ▶ cabeçalhos dos departamentos na ordem da lista` |
+| `ui5lint` nos dois fragmentos | só o aviso antigo de `valueHelpOnly` obsoleto, que já existia em todo o projeto |
+
+| Item | Resultado |
+|---|---|
+| "Registrar devolução do cliente" abre (tela avulsa) | **passou** |
+| "Ajuste contábil" abre pela tela avulsa (modo busca) | **passou** |
+| "Ratear" de devolução do cliente abre (página do documento 000002550) | **passou** |
+| "Ajuste contábil" em modo par pelo contrato 00000341 | **passou** (abre no par, só leitura) |
+| Console: sem "not a valid Form content" e sem erro novo | **passou** (só o ruído conhecido do servidor de desenvolvimento) |
+| D-5/F-3 — NF citada: sem ícone no campo; X só com a NF; o X limpa a NF, a linha, o produto, a utilização e as 61 entregas buscadas; produto e utilização voltam a ser editáveis; o value help não abre | **passou** |
+| D-5/F-3 — contrato da devolução: X só com o contrato; depois de limpar, a busca vai sem `SalesContractKey`; o value help não abre | **passou** |
+| D-5/F-3 — produto do ajuste: o X limpa código e nome; a busca seguinte vai sem `ItemCode` | **passou** |
+| D-5/F-3 — contrato do ajuste: o X limpa chave e código; a busca seguinte vai só com `CardCode` e `OnlyFinalWithBalance` | **passou** |
+| D-5/F-3 — layout em 1280 e em 1920 px: Input e X alinhados; sem o X, o Input volta à largura toda | **passou**; veja a observação sobre o texto da NF citada |
+| F-2 modo busca — dica nova | **passou** |
+| F-2 modo busca — 1.500 kg com saldo de 1.000 pede confirmação ("kg: 1.500 kg passa do saldo de 1.000 kg.") | **passou** |
+| F-2 modo busca — "Não" mantém o diálogo e não grava | **passou** |
+| F-2 modo busca — "Sim" grava um único vínculo (`0A6CF2D0`, entrega 186267 / contrato 00000477) | **passou** |
+| S1 pela tela — doc 000002550, NF 000900122, sem NF citada; nota de crédito 9134 com a chave; "Ratear" com −150/−300 e +50/+100 → "Rateio gravado." (dois vínculos Kind 3 ativos) | **passou** |
+| S2 pela tela — doc 000002551, NF 000900123, cita a NF 5161 e rateia −10 kg / −R$ 22,08 no ato; nota de crédito 9135, utilização 9, CFOP 1201 | **passou** |
+| F-6 — cliente inativo no value help do ajuste contábil | **passou**: o C999999 foi marcado `frozenFor='Y'` no stub e aparece na lista; a marca foi desfeita |
+| F-7 — linha da NF citada em unidade ≠ KG | **não feito**: a cópia não tem NF em outra unidade, e criar uma não sai barato |
+
+**Observações**
+
+- Com o X visível, o Input da NF citada perde cerca de 17% da largura. O texto "NF 000005161 (documento 000002411)"
+  fica cortado no fim, em 1280 e em 1920 px. A informação completa continua no value help e nos campos só leitura
+  abaixo. Cosmético.
+- No "Ratear" e na busca da devolução, as colunas "Saldo kg" e "Saldo R$" vêm vazias para as entregas listadas: o
+  servidor não manda saldo fora de `OnlyFinalWithBalance`. Não investigado, e anterior a esta correção.
+- No "Ajuste contábil" em 1920 px, a busca fica em 2 colunas e o terceiro grupo (Nº NF, Documento) desce. É o layout
+  que já existia.
+
+**Processos, sementes e resíduos**
+
+- Processos iniciados nesta rodada e parados por PID (lista em `pb-e2e3\pids.txt`):
+  - `ui5 serve` do QUnit 65168;
+  - SAP de mentira 73548 (pai 65976);
+  - Web 44380 (pai 66412);
+  - Gateway 79352 (pai 54224);
+  - `ui5 serve` 77660.
+
+  Portas 50810, 50820, 50850, 50880 e 50881 livres no fim, e o navegador foi fechado.
+- Sementes, todas desfeitas e conferidas por SQL:
+  - no stub: colunas `ORIN.U_ChaveAcesso`/`TaxDate` e `OWHS.DropShip` (removidas), CFOPs de entrada da 9/70 (de volta
+    a 5101/6101), `OCRD.frozenFor` do C999999 (de volta a `N`);
+  - no app: `FiscalCoverageStartDate` voltou a 01/12/2026, e a chave "Ajustes fiscais" voltou a desligada;
+  - no banco comum: os usuários `e2epb` e `e2enoadj` e o papel/perfil `E2E_NOADJ` foram apagados (0 linhas, nenhuma
+    sessão órfã).
+- Resíduos novos, só nas cópias: documentos 000002550 e 000002551, notas de crédito 9134 e 9135 no stub, e o ajuste
+  contábil `0A6CF2D0`.
+- Material em `C:\Users\Penalva\AppData\Local\Temp\claude\s\907668927193\scratchpad\pb-e2e3\`: `shots\` (24 capturas
+  e `pb3-console.txt`), `pids.txt`, `qunit.txt`, `qunit-red.txt`.
