@@ -494,9 +494,16 @@ public class FiscalCoverageSummaryService(
         Remaining(line, kgFactor, linkedQuantity, linkedAmount, signed: false);
 
     /// <summary>
-    /// Como a de cima; com <paramref name="signed"/> (devolução do cliente, §5.2) os vinculados chegam como a soma COM SINAL
-    /// dos vínculos (negativos e positivos se compensam) e o saldo é teto − |soma|, nunca negativo. Sem ele, a conta da
-    /// parte A (vínculos de sinal único, em módulo), inalterada.
+    /// Como a de cima, escolhendo a conta pelo tipo do documento:
+    /// <list type="bullet">
+    /// <item><paramref name="signed"/> = false (complemento e devolução fiscal própria, vínculos de sinal único): teto − |soma
+    /// dos vinculados|, nunca negativo — a conta da parte A, inalterada.</item>
+    /// <item><paramref name="signed"/> = true (devolução do cliente, §5.2): a soma COM SINAL dos vínculos vigentes precisa
+    /// fechar em −teto (o rateio aceita a soma final em [−teto, 0]), então falta max(0, teto + soma). Igual a teto − |soma|
+    /// com a soma ≤ 0; com a soma positiva (ex.: o sistema estornou o −15.000 e sobrou o +5.000 numa linha de 10.000) falta
+    /// 15.000, não 5.000.</item>
+    /// </list>
+    /// Kg e R$ independentes, cada um com o seu arredondamento.
     /// </summary>
     internal static (decimal Quantity, decimal Amount) Remaining(SalesInvoiceItem line, decimal? kgFactor, decimal linkedQuantity,
         decimal linkedAmount, bool signed)
@@ -504,9 +511,8 @@ public class FiscalCoverageSummaryService(
         var (ceilingKg, ceilingAmount) = line.ValueOnly || kgFactor is not null
             ? FiscalCoverageRules.AdjustmentCeiling(line, kgFactor)
             : (0m, Math.Abs(FiscalCoverageRules.LineAmount(line)));
-        // As duas contas são teto − |vinculado|: na parte A (sinal único) |soma| é a soma dos módulos; na devolução do cliente
-        // (signed) o vinculado é a soma com sinal, em que −15.000 e +5.000 valem 10.000 rateados, não 20.000.
-        _ = signed;
+        if (signed)
+            return (Kg(Math.Max(0m, ceilingKg + linkedQuantity)), Money(Math.Max(0m, ceilingAmount + linkedAmount)));
         return (Kg(Math.Max(0m, ceilingKg - Math.Abs(linkedQuantity))), Money(Math.Max(0m, ceilingAmount - Math.Abs(linkedAmount))));
     }
 

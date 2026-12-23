@@ -309,4 +309,33 @@ public class FiscalAdjustmentSummaryTests
         Assert.False((await Summary(other).ForInvoiceAsync(own.Key)).IssuedByCustomer);
         Assert.False((await ListRowAsync(other, own)).IssuedByCustomer);
     }
+
+    [Fact]
+    public async Task Customer_return_with_positive_signed_sum_remaining_is_ceiling_plus_sum()
+    {
+        // O sistema estornou o −15.000 (entrega cancelada) e sobrou o +5.000 ativo: para fechar com a NF falta ratear
+        // −15.000 kg / −R$ 13.500,00, não 5.000.
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var a = await ClosedDeliveryAsync(seed);
+        var b = await seed.InvoiceAsync(10_000m, seed.Contract46, NfeStatus.Authorized);
+        var document = await CustomerReturnAsync(seed, a);
+        await Links(seed).AddAsync(document.Key,
+        [
+            new FiscalAdjustmentAllocation(ItemOf(a), seed.Contract45.Key, -15_000m, -13_500m),
+            new FiscalAdjustmentAllocation(ItemOf(b), seed.Contract46.Key, 5_000m, 4_500m),
+        ], User);
+        var db = seed.NewDb();
+        var negative = await db.Context.FiscalCoverageLinks.SingleAsync(l => l.SalesInvoiceItemKey == ItemOf(document) && l.Quantity < 0m);
+        negative.Status = FiscalCoverageStatus.Reversed;
+        negative.ReversedAt = DateTime.Now;
+        negative.ReversedBy = "system";
+        negative.ReversalReason = "Entrega cancelada";
+        await db.SaveChangesAsync();
+
+        var line = Assert.Single((await Summary(seed).ForInvoiceAsync(document.Key)).LineBalances);
+        Assert.Equal((5_000m, 4_500m), (line.LinkedQuantity, line.LinkedAmount));
+        Assert.Equal((15_000m, 13_500m), (line.RemainingQuantity, line.RemainingAmount));
+        var row = await ListRowAsync(seed, document);
+        Assert.Equal((15_000m, 13_500m), (row.RemainingQuantity, row.RemainingAmount));
+    }
 }
