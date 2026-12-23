@@ -49,7 +49,7 @@ public class CustomerTaxDocumentChecks(IUnitOfWork db, IBusinessPartnerService p
 
         await EnsureIssuerIsCustomerAsync(document.CardCode, accessKey);
         EnsureIssueDate(document);
-        await EnsureKeyNotUsedAsync(document.IgnoreInvoiceKey, accessKey);
+        await EnsureAccessKeyNotUsedAsync(accessKey, document.IgnoreInvoiceKey);
 
         // Gravados no formato da NF-e própria (número com 9 dígitos, série sem zeros à esquerda): listas, relatórios e
         // buscas não divergem entre a nota emitida e a informada (revisão final A-M1).
@@ -101,7 +101,12 @@ public class CustomerTaxDocumentChecks(IUnitOfWork db, IBusinessPartnerService p
             throw new DefaultException(document.IssueDateMessage);
     }
 
-    private async Task EnsureKeyNotUsedAsync(Guid? ignoreInvoiceKey, string accessKey)
+    /// <summary>
+    /// Só a unicidade: a chave (normalizada) não está em outra saída viva nem em entrada viva. Pública para a devolução do
+    /// cliente refazê-la dentro da transação, depois da trava da chave (GAC-1226 parte B). <paramref name="ignoreInvoiceKey"/>
+    /// é o documento que recebe a nota.
+    /// </summary>
+    public async Task EnsureAccessKeyNotUsedAsync(string accessKey, Guid? ignoreInvoiceKey = null)
     {
         var sale = await db.Context.SalesInvoices.AsNoTracking()
             .Where(i => i.ChaveNFe == accessKey && (ignoreInvoiceKey == null || i.Key != ignoreInvoiceKey)

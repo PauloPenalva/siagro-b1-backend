@@ -32,8 +32,10 @@ namespace SiagroB1.Application.Services.FiscalCoverage;
 /// cliente).
 /// </para>
 /// <para>
-/// Trava: com NF citada, a linha dela (<see cref="IFiscalAdjustmentLineLock"/>, a mesma da devolução fiscal própria e da
-/// devolução física), logo depois do Begin, e o teto relido depois dela.
+/// Travas, logo depois do Begin e nesta ordem: a da chave de acesso da nota do cliente
+/// (<see cref="IFiscalAdjustmentLineLock.LockAccessKeyAsync"/>; sem índice único, é o que impede duas registrações da mesma
+/// nota) e, com NF citada, a da linha dela (a mesma da devolução fiscal própria e da devolução física), com o teto relido;
+/// depois das duas, a chave é relida (<see cref="CustomerTaxDocumentChecks.EnsureAccessKeyNotUsedAsync"/>).
 /// </para>
 /// </summary>
 public class FiscalCustomerReturnCreateService(
@@ -154,12 +156,19 @@ public class FiscalCustomerReturnCreateService(
         {
             await db.BeginTransactionAsync();
 
+            // Ordem fixa das travas (chave → linha), para duas registrações não se travarem em cruz. A chave não tem
+            // índice único: duas registrações da mesma nota do cliente se enfileiram aqui (com ou sem NF citada).
+            await lineLock.LockAccessKeyAsync(checkedDocument.AccessKey);
+
             // Duas devoluções sobre a mesma linha citada se enfileiram e a segunda enxerga a primeira.
             if (originLine is not null)
             {
                 await lineLock.LockAsync(originLine.Key!.Value);
                 await FiscalAdjustmentDocumentRules.EnsureWithinOriginLineAsync(db.Context, originLine, quantity);
             }
+
+            // A chave relida depois da trava: a segunda registração da mesma nota enxerga a primeira.
+            await taxDocumentChecks.EnsureAccessKeyNotUsedAsync(checkedDocument.AccessKey);
 
             await create.ExecuteAsync(invoice, userName, CommitMode.Deferred, nfeReturn: true, fiscalAdjustment: true);
 

@@ -1033,6 +1033,8 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
     {
         public List<Guid> Keys { get; } = [];
 
+        public Task LockAccessKeyAsync(string accessKey, CancellationToken ct = default) => Task.CompletedTask;
+
         public async Task LockAsync(Guid salesInvoiceItemKey, CancellationToken ct = default)
         {
             steps.Add("Lock");

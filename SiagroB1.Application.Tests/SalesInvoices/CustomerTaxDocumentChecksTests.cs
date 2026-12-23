@@ -150,6 +150,28 @@ public class CustomerTaxDocumentChecksTests
         Assert.Equal("7", result.Series);
     }
 
+    /// <summary>
+    /// Só a unicidade da chave (GAC-1226 parte B, correção da tarefa 6): a devolução do cliente a refaz dentro da
+    /// transação, depois da trava da chave. Saída viva, depois entrada viva; o próprio documento não conta.
+    /// </summary>
+    [Fact]
+    public async Task Access_key_not_used_check_alone_refuses_live_documents_and_ignores_the_own_one()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var own = Guid.NewGuid();
+        db.Context.SalesInvoices.Add(new SalesInvoice
+            { Key = own, CardCode = CardCode, InvoiceNumber = "D1", ChaveNFe = Key, InvoiceStatus = InvoiceStatus.Confirmed });
+        db.Context.PurchaseInvoices.Add(new PurchaseInvoice
+            { Key = Guid.NewGuid(), CardCode = CardCode, InvoiceNumber = "E7", ChaveNFe = Key, InvoiceStatus = InvoiceStatus.Confirmed });
+        await db.SaveChangesAsync();
+
+        var sale = await Assert.ThrowsAsync<DefaultException>(() => Checks(db).EnsureAccessKeyNotUsedAsync(Key));
+        Assert.Equal("Esta chave de acesso já está em outro documento (D1).", sale.Message);
+        var purchase = await Assert.ThrowsAsync<DefaultException>(() => Checks(db).EnsureAccessKeyNotUsedAsync(Key, own));
+        Assert.Equal("Esta chave de acesso já está em outro documento (E7).", purchase.Message);
+        await Checks(db).EnsureAccessKeyNotUsedAsync(Key[..43] + "0");
+    }
+
     private static Task RefusedAsync(CustomerTaxDocument doc, string message, UnitOfWork? db, string taxId)
     {
         db ??= TestDb.CreateUnitOfWork();

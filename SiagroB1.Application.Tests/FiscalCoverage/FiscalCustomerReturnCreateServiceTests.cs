@@ -235,7 +235,7 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
         var steps = Transaction!.Steps;
         Assert.Equal("Begin", steps.First());
         Assert.Equal(end, steps.Last());
-        Assert.All(steps.Skip(1).SkipLast(1), s => Assert.True(s is "Save" or "Lock", s));
+        Assert.All(steps.Skip(1).SkipLast(1), s => Assert.True(s is "Save" or "Lock" or "KeyLock", s));
         Assert.DoesNotContain(end == "Commit" ? "Rollback" : "Commit", steps);
     }
 
@@ -832,9 +832,22 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
 
     // ------------------------------------------------------------------ trava da linha citada
 
-    private sealed class RecordingLineLock(List<string> steps, Func<Task>? whileWaiting = null) : IFiscalAdjustmentLineLock
+    /// <summary>
+    /// Registra as travas no protocolo ("KeyLock" a da chave, "Lock" a da linha) e, ao concedê-las, pode simular o que a
+    /// outra requisição gravou enquanto esta esperava.
+    /// </summary>
+    private sealed class RecordingLineLock(List<string> steps, Func<Task>? whileWaiting = null,
+        Func<Task>? whileWaitingForKey = null) : IFiscalAdjustmentLineLock
     {
         public List<Guid> Keys { get; } = [];
+        public List<string> AccessKeys { get; } = [];
+
+        public async Task LockAccessKeyAsync(string accessKey, CancellationToken ct = default)
+        {
+            steps.Add("KeyLock");
+            AccessKeys.Add(accessKey);
+            if (whileWaitingForKey is not null) await whileWaitingForKey();
+        }
 
         public async Task LockAsync(Guid salesInvoiceItemKey, CancellationToken ct = default)
         {
@@ -845,27 +858,86 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task With_cited_note_the_line_is_locked_inside_the_transaction_before_anything_is_written()
+    public async Task With_cited_note_the_key_then_the_line_are_locked_inside_the_transaction_before_anything_is_written()
     {
         await SeedAsync();
         var lineLock = new RecordingLineLock(_saves.Steps);
 
         await Service(lineLock: lineLock).ExecuteAsync(Cited(), User);
 
+        Assert.Equal([Key()], lineLock.AccessKeys);
         Assert.Equal([OriginItemKey], lineLock.Keys);
-        Assert.Equal(["Begin", "Lock"], Transaction!.Steps.Take(2));
+        Assert.Equal(["Begin", "KeyLock", "Lock"], Transaction!.Steps.Take(3));
         Assert.Equal("Commit", Transaction.Steps.Last());
     }
 
     [Fact]
-    public async Task Without_cited_note_no_line_is_locked()
+    public async Task Without_cited_note_only_the_key_is_locked()
     {
         await SeedAsync();
         var lineLock = new RecordingLineLock(_saves.Steps);
 
-        await Service(lineLock: lineLock).ExecuteAsync(Uncited(), User);
+        await Service(lineLock: lineLock).ExecuteAsync(Uncited() with { AccessKey = $" {Key()[..22]}.{Key()[22..]} " }, User);
 
+        // A chave normalizada (sem espaços nem pontos) é o recurso da trava.
+        Assert.Equal([Key()], lineLock.AccessKeys);
         Assert.Empty(lineLock.Keys);
+        Assert.Equal(["Begin", "KeyLock"], Transaction!.Steps.Take(2));
+    }
+
+    /// <summary>Documento vivo com a mesma chave, gravado por "outra requisição" enquanto esta esperava a trava da chave.</summary>
+    private async Task SaleWithTheSameKeyAsync()
+    {
+        var other = _s.Invoice(OtherCustomer);
+        other.InvoiceNumber = "000005555";
+        other.InvoiceStatus = InvoiceStatus.Confirmed;
+        other.ChaveNFe = Key();
+        _s.Db.Context.SalesInvoices.Add(other);
+        await _s.Db.SaveChangesAsync();
+    }
+
+    [Fact]
+    public async Task Concurrent_registration_of_the_same_key_without_cited_note_is_refused_after_the_key_lock()
+    {
+        await SeedAsync();
+        var lineLock = new RecordingLineLock(_saves.Steps, whileWaitingForKey: SaleWithTheSameKeyAsync);
+        var service = Service(titles: true, lineLock: lineLock);
+        var before = await CountsAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => service.ExecuteAsync(Uncited(), User));
+
+        Assert.Equal("Esta chave de acesso já está em outro documento (000005555).", e.Message);
+        Assert.Equal(["Begin", "KeyLock", "Rollback"], Transaction!.Steps);
+        var after = await CountsAsync();
+        Assert.Equal(before with { Invoices = before.Invoices + 1, Items = before.Items + 1 }, after);
+        Assert.Empty(_s.Sap.CreatedDrafts);
+    }
+
+    [Fact]
+    public async Task Concurrent_registration_of_the_same_key_with_cited_note_is_refused_after_the_locks()
+    {
+        await SeedAsync();
+        var lineLock = new RecordingLineLock(_saves.Steps, whileWaitingForKey: SaleWithTheSameKeyAsync);
+        var service = Service(titles: true, lineLock: lineLock);
+        var before = await CountsAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => service.ExecuteAsync(Cited(), User));
+
+        Assert.Equal("Esta chave de acesso já está em outro documento (000005555).", e.Message);
+        Assert.Equal(["Begin", "KeyLock", "Lock", "Rollback"], Transaction!.Steps);
+        var after = await CountsAsync();
+        Assert.Equal(before with { Invoices = before.Invoices + 1, Items = before.Items + 1 }, after);
+        Assert.Empty(_s.Sap.CreatedDrafts);
+    }
+
+    [Fact]
+    public void Access_key_lock_is_a_transaction_owned_applock_with_the_line_lock_timeout()
+    {
+        Assert.Equal(
+            "EXEC @result = sp_getapplock @Resource = @resource, @LockMode = 'Exclusive', @LockOwner = 'Transaction', " +
+            "@LockTimeout = 20000;", SqlServerFiscalAdjustmentLineLock.AccessKeySql);
+        Assert.Equal("siagro:customer-tax-document:", SqlServerFiscalAdjustmentLineLock.AccessKeyResourcePrefix);
+        Assert.True(("siagro:customer-tax-document:" + Key()).Length <= 255);
     }
 
     [Fact]
@@ -881,7 +953,7 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
         var e = await Assert.ThrowsAsync<DefaultException>(() => service.ExecuteAsync(Cited(), User));
 
         Assert.Equal("A devolução passa do que resta da NF: 500,000 KG.", e.Message);
-        Assert.Equal(["Begin", "Lock", "Rollback"], Transaction!.Steps);
+        Assert.Equal(["Begin", "KeyLock", "Lock", "Rollback"], Transaction!.Steps);
         var after = await CountsAsync();
         Assert.Equal((before.Invoices + 1, before.Items + 1), (after.Invoices, after.Items));
         Assert.Empty(_s.Sap.CreatedDrafts);
