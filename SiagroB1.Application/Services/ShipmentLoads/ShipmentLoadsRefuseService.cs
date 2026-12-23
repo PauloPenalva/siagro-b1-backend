@@ -1,5 +1,6 @@
 ﻿using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.SalesInvoices;
 using SiagroB1.Application.Services.SalesInvoices.Factories;
 using SiagroB1.Application.Services.ShipmentReleases;
@@ -86,7 +87,8 @@ public class ShipmentLoadsRefuseService(
     ILogger<ShipmentLoadsRefuseService> logger,
     RefusalTaxDocumentRule? taxDocumentRule = null,
     SalesInvoiceNfeReturnBuilder? nfeReturnBuilder = null,
-    ISalesInvoiceErpDraft? erpDraft = null)
+    ISalesInvoiceErpDraft? erpDraft = null,
+    PhysicalReturnFiscalGuard? fiscalReturnGuard = null)
 {
     private const decimal Tolerance = 0.001m;
 
@@ -493,6 +495,12 @@ public class ShipmentLoadsRefuseService(
             SalesInvoiceNfeLock.EnsureNoUntransmittedSapDraft(invoice);
 
             var (quantities, remainingAfterRefusal) = await ResolveItemQuantitiesAsync(invoice, line.Quantity);
+
+            // GAC-1226 I1: a devolução fiscal viva tira da linha o que ela já devolveu na nota (só SAPB1). Recusa cedo,
+            // antes de montar devolução ou falar com o SAP; a conferência que vale, sob a trava da linha, é a da
+            // confirmação de cada devolução, dentro da transação.
+            if (fiscalReturnGuard is not null)
+                await fiscalReturnGuard.EnsureWithinAsync(quantities.Select(q => new PhysicalReturnLine(q.Key, q.Value)));
 
             resolved.Add(new ResolvedLine(invoice, line.Quantity, quantities, remainingAfterRefusal));
         }

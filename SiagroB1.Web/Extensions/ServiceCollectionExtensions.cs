@@ -689,6 +689,9 @@ public static class ServiceCollectionExtensions
         // (IUsage, ISalesInvoiceErpDraft) existem nos dois modos.
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.IFiscalAdjustmentLineLock,
             SiagroB1.Application.Services.FiscalCoverage.SqlServerFiscalAdjustmentLineLock>();
+        // GAC-1226 I1: teto da devolução física descontando a devolução fiscal viva. Registrada nos dois modos: só age
+        // em SAPB1 (lê a chave Erp); confirmação, recusa, retorno e a lista de recusáveis a recebem opcional.
+        services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.PhysicalReturnFiscalGuard>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalAdjustmentsCreateService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalAdjustmentsQueryService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageDocumentLockService>();

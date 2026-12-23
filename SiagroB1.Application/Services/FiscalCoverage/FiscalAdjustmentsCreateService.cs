@@ -279,10 +279,9 @@ public class FiscalAdjustmentsCreateService(
     private async Task EnsureWithinOriginLineAsync(SalesInvoiceItem originLine, decimal quantity)
     {
         var returned = await db.Context.SalesInvoicesItems.AsNoTracking()
-            .Where(x => x.SalesInvoiceItemOriginKey == originLine.Key
-                        && (x.SalesInvoice!.InvoiceType == SalesInvoiceType.Return
-                            || x.SalesInvoice.InvoiceType == SalesInvoiceType.FiscalReturn)
-                        && x.SalesInvoice.InvoiceStatus != InvoiceStatus.Cancelled)
+            .Where(x => x.SalesInvoiceItemOriginKey == originLine.Key)
+            // O mesmo "viva" da guarda da devolução física (I1): os dois tetos da linha não divergem.
+            .Where(PhysicalReturnFiscalGuard.IsLiveReturn)
             .SumAsync(x => (decimal?)x.Quantity) ?? 0m;
         var remaining = Math.Max(0m, originLine.Quantity - returned);
         if (quantity > remaining + FiscalCoverageRules.QuantityTolerance)

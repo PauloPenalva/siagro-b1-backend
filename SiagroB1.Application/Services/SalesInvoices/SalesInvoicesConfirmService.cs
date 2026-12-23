@@ -39,7 +39,8 @@ public class SalesInvoicesConfirmService(
     SiagroB1.Application.Services.Accounting.Postings.IAccountingPostingService? accounting = null,
     SiagroB1.Infra.Context.SapErpDbContext? sapErp = null,
     NfeIssuanceGate? issuanceGate = null,
-    ISalesInvoiceErpDraft? erpDraft = null)
+    ISalesInvoiceErpDraft? erpDraft = null,
+    SiagroB1.Application.Services.FiscalCoverage.PhysicalReturnFiscalGuard? fiscalReturnGuard = null)
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
@@ -271,6 +272,16 @@ public class SalesInvoicesConfirmService(
                 // dele, e quem o compensa se a transação falhar. STANDALONE nunca chama o ERP.
                 draftsInErp = erpDraft is not null && commitMode == CommitMode.Auto && invoice.IsNfeReturn &&
                               invoice.SapDocEntry is null && issuanceGate is { IsSapB1: true };
+
+                // GAC-1226 I1: a devolução física não passa do que a devolução fiscal viva deixou na linha da NF. Aqui é a
+                // última linha de defesa de toda devolução física (recusa, retorno, "Confirmar" da tela), dentro da
+                // transação: trava a linha da NF como a emissão da devolução fiscal, e só então lê. Só SAPB1.
+                if (fiscalReturnGuard is not null)
+                    await fiscalReturnGuard.EnsureWithinAsync(
+                        invoice.Items.Where(i => i.SalesInvoiceItemOriginKey != null)
+                            .Select(i => new SiagroB1.Application.Services.FiscalCoverage.PhysicalReturnLine(
+                                i.SalesInvoiceItemOriginKey!.Value, i.Quantity)),
+                        excludingReturnKey: invoice.Key, lockLines: true);
 
                 await ProcessReturnInvoiceAsync(
                     invoice,

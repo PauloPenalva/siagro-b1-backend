@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using SiagroB1.Application.Services;
 using SiagroB1.Application.Services.Accounting.Postings;
+using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.SalesContracts;
 using SiagroB1.Application.Services.SalesInvoices;
@@ -179,7 +180,12 @@ public static class NfeLoadRefusalTestSeed
             salesNoContract: salesNoContract,
             accounting: accounting,
             issuanceGate: erpDraft is null ? null : TaxTestServices.IssuanceGate(db, erp),
-            erpDraft: erpDraft);
+            erpDraft: erpDraft,
+            fiscalReturnGuard: FiscalReturnGuard(db, erp));
+
+    /// <summary>A guarda da devolução fiscal (GAC-1226 I1), como no container: só age em SAPB1.</summary>
+    public static PhysicalReturnFiscalGuard FiscalReturnGuard(IUnitOfWork db, string erp) =>
+        new(db, TaxTestServices.Config(erp));
 
     /// <summary>
     /// A recusa com as dependências do deploy: a confirmação das devoluções leva a conclusão da recusa
@@ -201,7 +207,8 @@ public static class NfeLoadRefusalTestSeed
             NullLogger<ShipmentLoadsRefuseService>.Instance,
             new RefusalTaxDocumentRule(TaxTestServices.Gate(db, erp), TaxTestServices.IssuanceGate(db, erp)),
             new SalesInvoiceNfeReturnBuilder(db, NfeTestSeed.Clock, NfeIssueInputAssembler.BrasiliaZone),
-            erpDraft);
+            erpDraft,
+            FiscalReturnGuard(db, erp));
 
     /// <summary>
     /// Devolução marcada para nota ainda Pendente, como o "Devolver" do documento de saída a grava (GAC-1226 §6.3): a
