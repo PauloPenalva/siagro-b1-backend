@@ -443,6 +443,23 @@ public sealed class SapCustomerReturnCancelSyncTests : IDisposable
         await checks.EnsureAccessKeyNotUsedAsync(cancelled.ChaveNFe!);
     }
 
+    [Fact]
+    public async Task Already_cancelled_customer_return_answers_already_cancelled_not_cancel_in_the_sap()
+    {
+        await SeedAsync();
+        var key = await CustomerReturnAsync(cited: false);
+        await CancelCreditMemoInSapAsync();
+        await RoundAsync();
+        await using var scope = _provider.CreateAsyncScope();
+        var service = scope.ServiceProvider.GetRequiredService<SalesInvoicesCancelService>();
+
+        var cancel = await Assert.ThrowsAsync<DefaultException>(() => service.ExecuteAsync(key, User));
+        var rehearsal = await Assert.ThrowsAsync<DefaultException>(() => service.EnsureCanCancelAsync(key));
+
+        Assert.Equal("Documento já está cancelado.", cancel.Message);
+        Assert.Equal("Documento já está cancelado.", rehearsal.Message);
+    }
+
     // ------------------------------------------------------------------ "Cancelar" do Siagro e do TaxPlus
 
     [Theory]

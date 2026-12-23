@@ -408,6 +408,11 @@ public class SalesInvoicesCancelService(
     /// <summary>A devolução do cliente: <c>FiscalReturn</c> marcada para nota com a NF emitida pelo cliente.</summary>
     private static void EnsureNotCustomerReturn(SalesInvoice invoice)
     {
+        // A devolução do cliente cancelada mantém o flag de terceiro (D-4): o já cancelado responde antes.
+        if (invoice.InvoiceStatus == InvoiceStatus.Cancelled && invoice.InvoiceType == SalesInvoiceType.FiscalReturn
+            && invoice.IsNfeReturn && invoice.TaxDocumentIssuedByThirdParty)
+            throw new DefaultException("Documento já está cancelado.");
+
         if (invoice.InvoiceType == SalesInvoiceType.FiscalReturn && invoice.IsNfeReturn
             && invoice.TaxDocumentIssuedByThirdParty)
             throw new DefaultException(CustomerReturnCancelMessage);

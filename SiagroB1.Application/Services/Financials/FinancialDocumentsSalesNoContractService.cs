@@ -119,7 +119,7 @@ public class FinancialDocumentsSalesNoContractService(
     /// <c>Items</c>: o chamador precisa tê-los carregados (a confirmação carrega).
     /// </summary>
     internal static bool IsCustomerReturnWithoutCitedNote(SalesInvoice invoice) =>
-        FiscalCoverageRules.IsCustomerReturn(invoice) &&
+        FiscalCoverageRules.IsCustomerReturn(invoice) && invoice.Items.Count > 0 &&
         invoice.Items.All(l => l.SalesInvoiceItemOriginKey is null);
 
     private DateTime? Cutover()

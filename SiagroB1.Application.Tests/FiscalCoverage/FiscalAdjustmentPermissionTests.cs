@@ -168,6 +168,36 @@ public class FiscalAdjustmentPermissionTests
         Assert.Equal(400, Status(await Controller(PermissionCodes.FiscalAdjustmentManage).ListAsync(new ODataActionParameters { ["DateFrom"] = "ontem" })));
     }
 
+    [Fact]
+    public async Task Search_by_customer_needs_the_permission_but_by_document_or_line_only_authentication()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        FiscalAdjustmentsController Controller(params string[] granted)
+        {
+            var coverage = Coverage(seed, granted);
+            var db = seed.NewDb();
+            return WithUser(new FiscalAdjustmentsController(new FiscalAdjustmentsQueryService(db.Context, Erp, coverage), coverage));
+        }
+        var byCustomer = new ODataActionParameters { ["CardCode"] = FiscalCoverageSeed.Customer };
+        var byDocument = new ODataActionParameters { ["Key"] = Guid.NewGuid(), ["CardCode"] = FiscalCoverageSeed.Customer };
+        var byLine = new ODataActionParameters { ["OriginItemKey"] = Guid.NewGuid(), ["CardCode"] = FiscalCoverageSeed.Customer };
+
+        var denied = await Controller().SearchDeliveriesAsync(byCustomer);
+        Assert.Equal(403, Status(denied));
+        Assert.Equal("Você não tem permissão para ajustes fiscais.", ((ObjectResult)denied).Value);
+        Assert.Equal(403, Status(await Controller(PermissionCodes.FiscalCoverageManage).SearchDeliveriesAsync(byCustomer)));
+        Assert.Equal(200, Status(await Controller(PermissionCodes.FiscalAdjustmentManage).SearchDeliveriesAsync(byCustomer)));
+        Assert.Equal(200, Status(await Controller("ROLE:" + Roles.Admin).SearchDeliveriesAsync(byCustomer)));
+
+        // Com a chave do documento ou a linha citada (parte A) não há permissão: a chave inexistente dá 404, nunca 403.
+        Assert.Equal(404, Status(await Controller().SearchDeliveriesAsync(byDocument)));
+        Assert.Equal(404, Status(await Controller().SearchDeliveriesAsync(byLine)));
+
+        // Sem caminho algum, com ou sem permissão: 400.
+        Assert.Equal(400, Status(await Controller().SearchDeliveriesAsync(new ODataActionParameters())));
+        Assert.Equal(400, Status(await Controller(PermissionCodes.FiscalAdjustmentManage).SearchDeliveriesAsync(new ODataActionParameters())));
+    }
+
     [Theory]
     [InlineData("Quantity", double.NaN, "Quantity")]
     [InlineData("Amount", double.PositiveInfinity, "Amount")]

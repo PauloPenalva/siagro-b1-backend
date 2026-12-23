@@ -240,6 +240,7 @@ public class FiscalAdjustmentsQueryService(AppDbContext context, IConfiguration 
 
         string cardCode;
         string? itemCode;
+        var byCustomer = false;
         if (search.Key is { } key)
         {
             var document = await context.SalesInvoices.AsNoTracking()
@@ -263,11 +264,12 @@ public class FiscalAdjustmentsQueryService(AppDbContext context, IConfiguration 
         else
         {
             (cardCode, itemCode) = (search.CardCode!.Trim(), string.IsNullOrWhiteSpace(search.ItemCode) ? null : search.ItemCode.Trim());
+            byCustomer = true;
         }
 
         return await summary.SearchAdjustmentDeliveriesAsync(cardCode, itemCode,
             new FiscalCoverageSummaryService.DeliverySearchFilter(search.SalesContractKey, search.CustomerContractNumber,
                 search.InvoiceNumber, search.TaxDocumentNumber, search.LoadCode),
-            SearchLimit, search.OnlyFinalWithBalance);
+            SearchLimit, search.OnlyFinalWithBalance, alwaysFilterByItem: byCustomer);
     }
 }

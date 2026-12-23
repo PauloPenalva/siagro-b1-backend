@@ -252,10 +252,12 @@ public class FiscalCoverageSummaryService(
     /// qualquer produto do cliente (devolução do cliente sem NF citada). <paramref name="onlyFinalWithBalance"/> deixa só as
     /// entregas definitivas (<c>Closed</c>) com saldo (kg acima da tolerância de 0,001 ou R$ ≠ 0, já líquido do ajuste
     /// contábil): o ajuste contábil só serve a elas. Mais recentes primeiro, até <paramref name="limit"/> entregas. Vazia em
-    /// STANDALONE ou com a cobertura desligada.
+    /// STANDALONE ou com a cobertura desligada. <paramref name="alwaysFilterByItem"/>: aplica <paramref name="itemCode"/> também com
+    /// "mesmo produto" desligado (a busca por cliente).
     /// </summary>
     internal async Task<List<FiscalCoverageDeliveryDto>> SearchAdjustmentDeliveriesAsync(string cardCode, string? itemCode,
-        DeliverySearchFilter filter, int limit, bool onlyFinalWithBalance = false, int maxPages = MaxBalancePages)
+        DeliverySearchFilter filter, int limit, bool onlyFinalWithBalance = false, int maxPages = MaxBalancePages,
+        bool alwaysFilterByItem = false)
     {
         if (await CoverageAsync() is not { } coverage)
             return [];
@@ -273,7 +275,8 @@ public class FiscalCoverageSummaryService(
         var lines = candidates.SelectMany(d => d.Items)
             .Where(i => !context.SalesContractsAllocations.Any(a => a.SalesInvoiceItemKey == i.Key!.Value
                                                                     && a.Origin == SalesContractAllocationOrigin.FiscalAdjustment));
-        if (coverage.RequireSameItem && itemCode is not null)
+        // Busca por cliente: o produto informado vale mesmo com "mesmo produto" desligado (alwaysFilterByItem).
+        if ((coverage.RequireSameItem || alwaysFilterByItem) && itemCode is not null)
             lines = lines.Where(i => i.ItemCode == itemCode);
         if (onlyFinalWithBalance)
             lines = lines.Where(i => i.DeliveryStatus == SalesInvoiceDeliveryStatus.Closed); // Final = Closed (AssessmentOf)

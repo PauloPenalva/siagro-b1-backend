@@ -50,6 +50,17 @@ public class FinancialDocumentsCustomerReturnTests
             .ToListAsync();
 
     [Fact]
+    public void Customer_return_without_any_line_is_not_a_return_without_cited_note()
+    {
+        var invoice = new SalesInvoice
+        {
+            CardCode = "C1", InvoiceType = SalesInvoiceType.FiscalReturn, IsNfeReturn = true, TaxDocumentIssuedByThirdParty = true, Items = [],
+        };
+
+        Assert.False(FinancialDocumentsSalesNoContractService.IsCustomerReturnWithoutCitedNote(invoice));
+    }
+
+    [Fact]
     public async Task Customer_return_without_cited_note_creates_one_return_title()
     {
         var seed = await SalesFirmReceivableSeed.CreateAsync(erp: "SAPB1");

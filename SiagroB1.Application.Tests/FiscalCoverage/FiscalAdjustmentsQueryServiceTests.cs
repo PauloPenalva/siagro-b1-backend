@@ -510,6 +510,21 @@ public class FiscalAdjustmentsQueryServiceTests
     }
 
     [Fact]
+    public async Task Search_by_customer_and_product_keeps_only_that_product_even_with_same_item_rule_off()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var settings = seed.NewDb();
+        (await settings.Context.SapIntegrationSettings.SingleAsync()).CoverageRequireSameItem = false;
+        await settings.SaveChangesAsync();
+        await DeliveryAsync(seed);
+        var other = await DeliveryAsync(seed, seed.Contract46, 5_000m, (_, item) => item.ItemCode = OtherProduct);
+
+        var rows = await Query(seed).SearchDeliveriesAsync(ByCustomer(itemCode: OtherProduct));
+
+        Assert.Equal([ItemOf(other)], rows.Select(r => r.DeliveryItemKey));
+    }
+
+    [Fact]
     public async Task Search_key_wins_over_origin_line_and_origin_line_over_customer()
     {
         var seed = await FiscalCoverageSeed.CreateAsync();
