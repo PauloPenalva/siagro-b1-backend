@@ -572,6 +572,8 @@ public class ContractStatementReportService(IUnitOfWork db, IFastReportService r
         SalesInvoiceType.Normal => "Normal",
         SalesInvoiceType.Return => "Devolução",
         SalesInvoiceType.IcmsComplement => "Compl. ICMS",
+        SalesInvoiceType.Complement => "Complemento",
+        SalesInvoiceType.FiscalReturn => "Devolução fiscal",
         _ => type.ToString(),
     };
 

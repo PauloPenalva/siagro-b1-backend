@@ -409,7 +409,11 @@ public class SapSalesInvoiceIssueService(IUnitOfWork db, NfeIssuanceGate gate, I
         if (invoiceDay != today)
             throw new DefaultException(
                 $"A data do documento ({invoiceDay:dd/MM/yyyy}) precisa ser a de hoje para transmitir a NF-e: " +
-                "estorne a confirmação, altere a data e confirme de novo.");
+                // O complemento (documento de ajuste fiscal) não é editado nem tem a confirmação estornada: "estornar e
+                // alterar a data" seria um beco sem saída. A devolução fiscal não passa por aqui (esboço refeito de hoje).
+                (invoice.InvoiceType.IsFiscalOnly()
+                    ? "documento de ajuste fiscal não é editado nem tem a confirmação estornada, cancele-o e emita outro com a data de hoje."
+                    : "estorne a confirmação, altere a data e confirme de novo."));
 
         await new FiscalStockPeriodGuard(db).EnsureOpenAsync(invoice);
     }

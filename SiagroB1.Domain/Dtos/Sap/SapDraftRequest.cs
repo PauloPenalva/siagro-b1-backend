@@ -20,6 +20,8 @@ namespace SiagroB1.Domain.Dtos.Sap;
 /// <param name="SequenceModel">Modelo fiscal ("39" na nota do cliente).</param>
 /// <param name="UserFields">Campos de usuário que já existem no SAP, achatados no nível do documento. Só chaves
 /// começando com <c>U_</c>; o único usado é <c>U_ChaveAcesso</c>. Nunca se cria campo no SAP.</param>
+/// <param name="DocumentReferences">Notas citadas pelo documento (<c>DocumentReferences</c> da Service Layer). Só o complemento de
+/// valor envia, citando a NF original (GAC-1226 parte A); nulo = omitido do JSON, e a venda segue igual.</param>
 /// <param name="DiscountPercent">Desconto do cabeçalho. Só a devolução de compra envia 0 (GAC-1226 fatia 5): baseada numa
 /// nota de entrada com retenção, o SAP herda um desconto igual à retenção; nulo = omitido.</param>
 public record SapDraftRequest(
@@ -39,7 +41,8 @@ public record SapDraftRequest(
     string? SeriesString = null,
     string? SequenceModel = null,
     [property: JsonIgnore] IDictionary<string, object>? UserFields = null,
-    decimal? DiscountPercent = null)
+    decimal? DiscountPercent = null,
+    IReadOnlyList<SapDraftDocumentReference>? DocumentReferences = null)
 {
     /// <summary>
     /// <see cref="UserFields"/> como propriedades do próprio documento no JSON (dados de extensão: o nome desta propriedade
@@ -61,6 +64,12 @@ public record SapDraftRequest(
         return fields;
     }
 }
+
+/// <summary>
+/// Referência a outro documento do SAP (<c>DocumentReferences</c>): <c>RefObjType</c> = "rot_SalesInvoice" e
+/// <c>LinkRefTyp</c> = "lrt_00" (valores lidos na Service Layer de teste, nota 309604); <c>RefDocEntr</c> = DocEntry da nota citada.
+/// </summary>
+public record SapDraftDocumentReference(int RefDocEntr, string RefObjType, string LinkRefTyp);
 
 /// <summary>Dados de transporte do esboço (<c>TaxExtension</c> da Service Layer).</summary>
 public record SapDraftTaxExtension(

@@ -684,6 +684,16 @@ public static class ServiceCollectionExtensions
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageSummaryService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageReverseLinkService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageCreateLinkService>();
+        services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalAdjustmentLinksService>();
+        // GAC-1226 parte A: emitir complemento/devolução fiscal. Recusa fora do SAPB1 pela chave; as dependências
+        // (IUsage, ISalesInvoiceErpDraft) existem nos dois modos.
+        services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.IFiscalAdjustmentLineLock,
+            SiagroB1.Application.Services.FiscalCoverage.SqlServerFiscalAdjustmentLineLock>();
+        // GAC-1226 I1: teto da devolução física descontando a devolução fiscal viva. Registrada nos dois modos: só age
+        // em SAPB1 (lê a chave Erp); confirmação, recusa, retorno e a lista de recusáveis a recebem opcional.
+        services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.PhysicalReturnFiscalGuard>();
+        services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalAdjustmentsCreateService>();
+        services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalAdjustmentsQueryService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageDocumentLockService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.NfeCancellationWarningService>();
         services.AddScoped<SalesInvoicesChangeLogsGetService>();

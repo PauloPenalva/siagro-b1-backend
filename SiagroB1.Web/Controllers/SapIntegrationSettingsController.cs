@@ -107,6 +107,7 @@ public class SapIntegrationSettingsController(
                 FiscalCoverageEnabled = Optional<bool>(parameters, "FiscalCoverageEnabled"),
                 FiscalCoverageStartDate = OptionalDate(parameters, "FiscalCoverageStartDate"),
                 AdvanceBillingEnabled = Optional<bool>(parameters, "AdvanceBillingEnabled"),
+                FiscalAdjustmentsEnabled = Optional<bool>(parameters, "FiscalAdjustmentsEnabled"),
                 CoverageRequireSameItem = Optional<bool>(parameters, "CoverageRequireSameItem"),
                 CoverageToleranceQuantity = OptionalDecimal(parameters, "CoverageToleranceQuantity"),
                 CoverageToleranceAmount = OptionalDecimal(parameters, "CoverageToleranceAmount"),

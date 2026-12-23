@@ -94,12 +94,16 @@ public class SapIntegrationSettingsService(
         var toleranceQuantity = model.CoverageToleranceQuantity ?? row.CoverageToleranceQuantity;
         var toleranceAmount = model.CoverageToleranceAmount ?? row.CoverageToleranceAmount;
         var deadline = model.NfeCancellationDeadlineHours ?? row.NfeCancellationDeadlineHours;
+        var adjustments = model.FiscalAdjustmentsEnabled ?? row.FiscalAdjustmentsEnabled;
 
         if (enabled && startDate is null)
             throw new DefaultException("Informe a data de início da cobertura fiscal.");
 
         if (advance && !enabled)
             throw new DefaultException("A emissão de NF antes da expedição exige a cobertura fiscal ligada.");
+
+        if (adjustments && !enabled)
+            throw new DefaultException("Os ajustes fiscais exigem a cobertura fiscal ligada.");
 
         if (toleranceQuantity < 0 || toleranceAmount < 0)
             throw new DefaultException("A tolerância não pode ser negativa.");
@@ -119,6 +123,7 @@ public class SapIntegrationSettingsService(
         row.FiscalCoverageEnabled = enabled;
         row.FiscalCoverageStartDate = startDate?.Date;
         row.AdvanceBillingEnabled = advance;
+        row.FiscalAdjustmentsEnabled = adjustments;
         row.CoverageToleranceQuantity = decimal.Round(toleranceQuantity, 3, MidpointRounding.ToEven);
         row.CoverageToleranceAmount = decimal.Round(toleranceAmount, 2, MidpointRounding.ToEven);
         row.NfeCancellationDeadlineHours = deadline;
@@ -161,6 +166,7 @@ public class SapIntegrationSettingsService(
         FiscalCoverageEnabled = row.FiscalCoverageEnabled,
         FiscalCoverageStartDate = row.FiscalCoverageStartDate,
         AdvanceBillingEnabled = row.AdvanceBillingEnabled,
+        FiscalAdjustmentsEnabled = row.FiscalAdjustmentsEnabled,
         CoverageRequireSameItem = row.CoverageRequireSameItem,
         CoverageToleranceQuantity = row.CoverageToleranceQuantity,
         CoverageToleranceAmount = row.CoverageToleranceAmount,

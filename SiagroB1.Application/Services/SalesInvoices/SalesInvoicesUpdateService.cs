@@ -31,7 +31,12 @@ public class SalesInvoicesUpdateService(
         // O CT-e é só documento de entrada (spec 2026-10-17): o enum é compartilhado, o documento de saída o recusa.
         if (entity.TaxDocumentKind == TaxDocumentKind.Cte)
             throw new DefaultException("CT-e não é documento de saída.");
-        
+
+        // Complemento e devolução fiscal (GAC-1226 parte A): o cabeçalho nasce da NF citada e não se edita. Pelo tipo
+        // GRAVADO: no PATCH a instância já chega mutada.
+        SalesInvoiceFiscalOnlyLock.EnsureEditable(
+            (SalesInvoiceType?)db.Context.Entry(existingEntity).OriginalValues[nameof(SalesInvoice.InvoiceType)]);
+
         try
         {
             // O "antes" vem do rastreador: no PATCH a entidade chega já mutada (é a mesma
@@ -84,6 +89,7 @@ public class SalesInvoicesUpdateService(
             SalesInvoiceNfeLock.RestoreIssuanceFields(entry);
             SalesInvoiceNfeReturnLock.RestoreHeader(entry);
             SalesInvoiceIcmsComplementLock.RestoreHeader(entry);
+            SalesInvoiceFiscalOnlyLock.RestoreType(entry);
 
             // O vínculo com a liberação (remessa para depósito) só nasce no "Emitir remessa": PUT/PATCH não o move.
             entry.Property(nameof(SalesInvoice.ShipmentReleaseKey)).CurrentValue =

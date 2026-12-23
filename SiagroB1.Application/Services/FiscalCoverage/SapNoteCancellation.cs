@@ -110,7 +110,7 @@ public static class SapNoteCancellation
             .Where(i => i.SapNoteCancelledAt != null
                         && ShipmentLoadsRecalculateInvoicedService.LiveInvoiceStatuses.Contains(i.InvoiceStatus)
                         && (i.ShipmentLoadKey == loadKey
-                            || (i.InvoiceType == SalesInvoiceType.Return && i.ShipmentLoadKey == null
+                            || ((i.InvoiceType == SalesInvoiceType.Return || i.InvoiceType == SalesInvoiceType.FiscalReturn) && i.ShipmentLoadKey == null
                                 && context.SalesInvoices.Any(o => o.Key == i.SalesInvoiceOriginKey && o.ShipmentLoadKey == loadKey))))
             .OrderBy(i => i.SapNoteCancelledAt)
             .Select(i => new DeadNote(i.TaxDocumentNumber, i.InvoiceNumber, i.SapCancelPendingReason))
@@ -143,7 +143,7 @@ public static class SapNoteCancellation
             .Where(i => i.SapDocEntry != null
                         && ShipmentLoadsRecalculateInvoicedService.LiveInvoiceStatuses.Contains(i.InvoiceStatus)
                         && (i.ShipmentLoadKey == loadKey
-                            || (i.InvoiceType == SalesInvoiceType.Return && i.ShipmentLoadKey == null
+                            || ((i.InvoiceType == SalesInvoiceType.Return || i.InvoiceType == SalesInvoiceType.FiscalReturn) && i.ShipmentLoadKey == null
                                 && context.SalesInvoices.Any(o => o.Key == i.SalesInvoiceOriginKey && o.ShipmentLoadKey == loadKey))))
             .Select(i => i.Key)
             .ToListAsync(ct);

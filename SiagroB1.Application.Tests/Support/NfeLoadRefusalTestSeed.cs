@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using SiagroB1.Application.Services;
 using SiagroB1.Application.Services.Accounting.Postings;
+using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.SalesContracts;
 using SiagroB1.Application.Services.SalesInvoices;
@@ -162,7 +163,9 @@ public static class NfeLoadRefusalTestSeed
     public static SalesInvoicesConfirmService ConfirmService(
         IUnitOfWork db, ShipmentLoadRefusalCompleteService? complete = null, string erp = "STANDALONE",
         IAccountingPostingService? accounting = null, ISalesInvoiceErpDraft? erpDraft = null,
-        FinancialDocumentsSalesFirmSyncService? salesFirmSync = null) =>
+        FinancialDocumentsSalesFirmSyncService? salesFirmSync = null,
+        FinancialDocumentsSalesNoContractService? salesNoContract = null,
+        IFiscalAdjustmentLineLock? lineLock = null) =>
         new(db,
             new SalesShipmentReleasesRecalculateShippedService(db.Context),
             new SalesContractsAllocationCreateService(db, new SalesContractsFixedVolumeService(db.Context)),
@@ -175,9 +178,19 @@ public static class NfeLoadRefusalTestSeed
             TaxTestServices.Gate(db, erp),
             complete,
             salesFirmSync: salesFirmSync,
+            salesNoContract: salesNoContract,
             accounting: accounting,
             issuanceGate: erpDraft is null ? null : TaxTestServices.IssuanceGate(db, erp),
-            erpDraft: erpDraft);
+            erpDraft: erpDraft,
+            fiscalReturnGuard: FiscalReturnGuard(db, erp, lineLock));
+
+    /// <summary>
+    /// A guarda da devolução fiscal (GAC-1226 I1), como no container: só age em SAPB1. <paramref name="lineLock"/>: a trava
+    /// da linha (padrão a do SQL Server, que no InMemory não faz nada).
+    /// </summary>
+    public static PhysicalReturnFiscalGuard FiscalReturnGuard(IUnitOfWork db, string erp,
+        IFiscalAdjustmentLineLock? lineLock = null) =>
+        new(db, TaxTestServices.Config(erp), lineLock);
 
     /// <summary>
     /// A recusa com as dependências do deploy: a confirmação das devoluções leva a conclusão da recusa
@@ -189,17 +202,18 @@ public static class NfeLoadRefusalTestSeed
     /// <param name="erpDraft">Esboço no ERP (GAC-1226 §7.1), entregue à recusa e à confirmação, como no container.</param>
     public static ShipmentLoadsRefuseService RefuseService(UnitOfWork db, string erp = "STANDALONE",
         IUnitOfWork? transaction = null, ISalesInvoiceErpDraft? erpDraft = null,
-        FinancialDocumentsSalesFirmSyncService? salesFirmSync = null) =>
+        FinancialDocumentsSalesFirmSyncService? salesFirmSync = null, IFiscalAdjustmentLineLock? lineLock = null) =>
         new(transaction ?? db,
             Create(db, erp),
-            ConfirmService(db, Complete(db), erp, erpDraft: erpDraft, salesFirmSync: salesFirmSync),
+            ConfirmService(db, Complete(db), erp, erpDraft: erpDraft, salesFirmSync: salesFirmSync, lineLock: lineLock),
             Effects(db),
             new ShipmentLoadsMovementLogService(db.Context),
             Warehouses(),
             NullLogger<ShipmentLoadsRefuseService>.Instance,
             new RefusalTaxDocumentRule(TaxTestServices.Gate(db, erp), TaxTestServices.IssuanceGate(db, erp)),
             new SalesInvoiceNfeReturnBuilder(db, NfeTestSeed.Clock, NfeIssueInputAssembler.BrasiliaZone),
-            erpDraft);
+            erpDraft,
+            FiscalReturnGuard(db, erp));
 
     /// <summary>
     /// Devolução marcada para nota ainda Pendente, como o "Devolver" do documento de saída a grava (GAC-1226 §6.3): a

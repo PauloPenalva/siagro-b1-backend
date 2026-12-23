@@ -208,6 +208,42 @@ public class FiscalCoverageSapAmountTests
         Assert.Equal((-2_000m, -3_966.66m, FiscalCoverageKind.Return), (live.Quantity, live.Amount, live.Kind));
     }
 
+    /// <summary>
+    /// O1 (segunda rodada ponta a ponta): complemento ou devolução fiscal emitido SEM rateio não tinha vínculo e ficava fora
+    /// da leitura do SAP; o primeiro "Ratear" usava então o total do Siagro como teto em R$. Documento só fiscal com nota
+    /// no SAP é candidato mesmo sem vínculo.
+    /// </summary>
+    [Theory]
+    [InlineData(SalesInvoiceType.Complement)]
+    [InlineData(SalesInvoiceType.FiscalReturn)]
+    public async Task Fiscal_only_document_without_links_still_gets_the_sap_line_total(SalesInvoiceType type)
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var origin = await seed.InvoiceAsync(40_000m, seed.Contract45, NfeStatus.Authorized, IssuedInSap(310050));
+        var adjustment = seed.NewInvoice(type, 1_000m, NfeStatus.Authorized);
+        adjustment.SalesInvoiceOriginKey = origin.Key;
+        adjustment.IsNfeReturn = type == SalesInvoiceType.FiscalReturn;
+        var line = FiscalCoverageSeed.NewLine(1_000m, Price, seed.Contract45);
+        line.SalesContractKey = null;
+        line.SalesInvoiceItemOriginKey = type == SalesInvoiceType.FiscalReturn ? origin.Items.Single().Key : null;
+        adjustment.AddItem(line);
+        IssuedInSap(7050)(adjustment, line);
+        seed.Db.Context.SalesInvoices.Add(adjustment);
+        await seed.Db.SaveChangesAsync();
+        Assert.DoesNotContain(await seed.LinksAsync(), l => l.SalesInvoiceItemKey == line.Key);
+        // 1.000 × 1,98333333 = 1.983,33 no Siagro; no SAP, 1.983,32 (dentro da tolerância de centavos).
+        if (type == SalesInvoiceType.Complement)
+            SapInvoice(7050, (FiscalCoverageSeed.Product, 1_000m, 1_983.32m));
+        else
+            SapCreditMemo(7050, FiscalCoverageSeed.Product, 1_000m, 1_983.32m);
+
+        await AlignAsync(seed);
+
+        var stored = await seed.NewDb().Context.Set<SalesInvoiceItem>().AsNoTracking().SingleAsync(i => i.Key == line.Key);
+        Assert.Equal(1_983.32m, stored.SapLineTotal);
+        Assert.DoesNotContain(await seed.LinksAsync(), l => l.SalesInvoiceItemKey == line.Key);
+    }
+
     [Fact]
     public async Task Sap_line_that_does_not_match_the_item_is_not_used()
     {

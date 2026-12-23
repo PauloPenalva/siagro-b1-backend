@@ -5,6 +5,9 @@ public enum FiscalCoverageKind
 {
     Invoice = 0,
     Return = 1,
+    Complement = 2,
+    FiscalReturn = 3,
+    AccountingAdjustment = 4,
 }
 
 /// <summary>Quem criou o vínculo: o sistema (sincronização) ou o usuário.</summary>

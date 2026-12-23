@@ -148,7 +148,9 @@ public static class ShipmentLoadDischargeRules
                 throw new DefaultException($"O documento de saída {number} não pertence a esta carga.");
 
             if (invoice.InvoiceType != SalesInvoiceType.Normal)
-                throw new DefaultException($"O documento {number} é de devolução e não recebe descarga.");
+                throw new DefaultException(invoice.InvoiceType.IsFiscalOnly()
+                    ? $"O documento {number} é de ajuste fiscal e não recebe descarga."
+                    : $"O documento {number} é de devolução e não recebe descarga.");
 
             var saved = savedShares is not null && savedShares.TryGetValue(item.Key!.Value, out var share)
                 ? share

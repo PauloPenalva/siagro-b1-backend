@@ -88,6 +88,65 @@ public class SapSalesReturnDraftBuilderTests
             """, draft);
     }
 
+    /// <summary>
+    /// E2E F1 (GAC-1226 parte A): a devolução FÍSICA não manda o texto ao contribuinte (<c>TaxPayerComments</c>) ao SAP —
+    /// o payload segue byte a byte o de antes da correção, com ou sem esse texto, na confirmação e no esboço refeito hoje.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Physical_return_payload_does_not_change_with_the_tax_payer_text(bool rebuiltToday)
+    {
+        var returnInvoice = Return(("P026031", 40m, 2.5m, 70));
+        returnInvoice.TaxPayerComments = "DEVOLUÇÃO REFERENTE A NOTA FISCAL Nº 198051";
+
+        var draft = SapSalesReturnDraftBuilder.BuildBased(returnInvoice, Origin(), Branch(), OneLine, Reference, "CG000001",
+            rebuiltToday ? Today : null, "PR");
+
+        var dates = rebuiltToday
+            ? """ "DocDate":"2026-12-01","TaxDate":"2026-12-01","DocDueDate":"2026-12-01", """
+            : """ "DocDate":"2026-11-30", """;
+        AssertSameJson($$"""
+            {"DocObjectCode":"oCreditNotes","CardCode":"C004587","BPL_IDAssignedToInvoice":3,{{dates}}
+             "SequenceCode":44,
+             "Comments":"SIAGRO A1B2C3D4E5F6 DOC 000002390 CARGA CG000001 Recusa da carga CG000001. Devolução da NF-e 198051 série 1 (doc.saída 000002388). Motivo: umidade",
+             "TaxExtension":{"Incoterms":"1","Carrier":"F004702","Vehicle":"ABC1D23","VehicleState":"PR","NetWeight":300,"GrossWeight":310},
+             "DocumentLines":[{"BaseType":13,"BaseEntry":310026,"BaseLine":0,"Quantity":40,"Usage":70,"WarehouseCode":"02"}]}
+            """, draft);
+    }
+
+    /// <summary>
+    /// E2E F1 (GAC-1226 parte A): o texto da devolução fiscal ("DEVOLUÇÃO SIMBÓLICA REFERENTE A NOTA FISCAL Nº …") vai ao
+    /// SAP no mesmo campo do complemento (<c>ClosingRemarks</c>), na confirmação e no esboço refeito com a data de hoje.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Fiscal_return_sends_its_tax_payer_text_in_the_closing_remarks(bool rebuiltToday)
+    {
+        var returnInvoice = Return(("P026031", 40m, 2.5m, 70));
+        returnInvoice.InvoiceType = SalesInvoiceType.FiscalReturn;
+        returnInvoice.Comments = null;
+        returnInvoice.TaxPayerComments = "DEVOLUÇÃO SIMBÓLICA REFERENTE A NOTA FISCAL Nº 198051";
+
+        var draft = SapSalesReturnDraftBuilder.BuildBased(returnInvoice, Origin(), Branch(), OneLine, Reference, null,
+            rebuiltToday ? Today : null);
+
+        Assert.Equal("DEVOLUÇÃO SIMBÓLICA REFERENTE A NOTA FISCAL Nº 198051", draft.ClosingRemarks);
+        Assert.Equal("DEVOLUÇÃO SIMBÓLICA REFERENTE A NOTA FISCAL Nº 198051",
+            JsonNode.Parse(B1SLayerServiceLayerClient.SerializeDraft(draft))!["ClosingRemarks"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void Fiscal_return_without_tax_payer_text_sends_no_closing_remarks()
+    {
+        var returnInvoice = Return(("P026031", 40m, 2.5m, 70));
+        returnInvoice.InvoiceType = SalesInvoiceType.FiscalReturn;
+        returnInvoice.TaxPayerComments = "  ";
+
+        Assert.Null(SapSalesReturnDraftBuilder.BuildBased(returnInvoice, Origin(), Branch(), OneLine, Reference, null).ClosingRemarks);
+    }
+
     [Fact]
     public void Dated_reference_carries_the_draft_date_and_is_neither_hex_nor_external()
     {

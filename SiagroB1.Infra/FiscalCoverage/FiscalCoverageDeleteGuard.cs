@@ -47,7 +47,8 @@ public static class FiscalCoverageDeleteGuard
         if (itemKeys.Count == 0)
             return false;
         var links = context.Set<FiscalCoverageLink>().AsNoTracking();
-        return await links.AnyAsync(l => itemKeys.Contains(l.SalesInvoiceItemKey))
+        var nullableKeys = itemKeys.Select(k => (Guid?)k).ToList();
+        return await links.AnyAsync(l => nullableKeys.Contains(l.SalesInvoiceItemKey))
                || await links.AnyAsync(l => itemKeys.Contains(l.DeliveryItemKey));
     }
 }

@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Domain.Dtos;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Infra;
@@ -18,7 +19,7 @@ namespace SiagroB1.Application.Services.ShipmentLoads;
 /// oferecê-lo no diálogo só produziria erro na confirmação.
 /// </para>
 /// </remarks>
-public class ShipmentLoadsRefusableDocumentsService(IUnitOfWork db)
+public class ShipmentLoadsRefusableDocumentsService(IUnitOfWork db, PhysicalReturnFiscalGuard? fiscalReturnGuard = null)
 {
     private const decimal Tolerance = 0.001m;
 
@@ -55,6 +56,12 @@ public class ShipmentLoadsRefusableDocumentsService(IUnitOfWork db)
             .Select(g => new { OriginItemKey = g.Key, Quantity = g.Sum(x => x.Quantity) })
             .ToDictionaryAsync(x => x.OriginItemKey, x => x.Quantity);
 
+        // GAC-1226 I1: em SAPB1 a devolução fiscal viva também tira do que se pode recusar — o mesmo teto que a recusa
+        // aceita (PhysicalReturnFiscalGuard). Não entra no "já devolvido", que segue sendo o físico.
+        var fiscallyReturned = fiscalReturnGuard is null
+            ? new Dictionary<Guid, decimal>()
+            : await fiscalReturnGuard.FiscallyReturnedAsync(itemKeys.Select(k => k!.Value).ToList());
+
         var documents = new List<ShipmentLoadRefusableDocumentDto>();
 
         foreach (var invoice in invoices)
@@ -65,7 +72,11 @@ public class ShipmentLoadsRefusableDocumentsService(IUnitOfWork db)
                 .Where(i => i.Key != null)
                 .Sum(i => returnedByOriginItem.GetValueOrDefault(i.Key!.Value));
 
-            var refusable = decimal.Round(quantity - alreadyReturned, 3, MidpointRounding.ToEven);
+            var fiscalReturned = invoice.Items
+                .Where(i => i.Key != null)
+                .Sum(i => fiscallyReturned.GetValueOrDefault(i.Key!.Value));
+
+            var refusable = decimal.Round(quantity - alreadyReturned - fiscalReturned, 3, MidpointRounding.ToEven);
 
             if (refusable <= Tolerance)
                 continue;

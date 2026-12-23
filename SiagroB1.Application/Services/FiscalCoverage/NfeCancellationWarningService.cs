@@ -45,6 +45,10 @@ public class NfeCancellationWarningService(AppDbContext context, IConfiguration 
         var elapsed = authorizedAt is { } at ? clock.GetLocalNow().DateTime - at : (TimeSpan?)null;
         var (shipped, discharged) = await GoodsAsync(invoice);
 
+        // Com dependente vivo o cancelamento é recusado (SalesInvoiceDependents): nenhum rateio será estornado, e o aviso
+        // não pode anunciar o estorno ao lado da recusa (E2E F4). A lista volta quando os dependentes forem cancelados.
+        var dependents = await SalesInvoiceDependents.ListAsync(context, invoice.Key);
+
         return new NfeCancellationWarningDto
         {
             AuthorizedAt = authorizedAt,
@@ -56,8 +60,37 @@ public class NfeCancellationWarningService(AppDbContext context, IConfiguration 
             Text = string.IsNullOrWhiteSpace(settings.NfeCancellationWarningText)
                 ? SapIntegrationSettings.DefaultCancellationWarningText
                 : settings.NfeCancellationWarningText,
-            Dependents = await SalesInvoiceDependents.ListAsync(context, invoice.Key),
+            Dependents = dependents,
+            ReversedAdjustmentLinks = dependents.Count > 0 ? [] : await AdjustmentLinksAsync(invoice.Key),
         };
+    }
+
+    /// <summary>
+    /// Vínculos vigentes de complemento e devolução fiscal sobre as entregas desta NF: o cancelamento da entrega os
+    /// estorna e o saldo volta a ratear (sincronização dos vínculos, Tarefa 8).
+    /// </summary>
+    private async Task<List<NfeCancellationAdjustmentLinkDto>> AdjustmentLinksAsync(Guid invoiceKey)
+    {
+        var rows = await context.FiscalCoverageLinks.AsNoTracking()
+            .Where(l => l.Status != FiscalCoverageStatus.Reversed
+                        && (l.Kind == FiscalCoverageKind.Complement || l.Kind == FiscalCoverageKind.FiscalReturn)
+                        && l.DeliveryItem!.SalesInvoiceKey == invoiceKey)
+            .Select(l => new
+            {
+                l.Kind, l.Quantity, l.Amount,
+                Number = l.SalesInvoiceItem!.SalesInvoice!.InvoiceNumber,
+            })
+            .ToListAsync();
+
+        return rows
+            .OrderBy(r => r.Kind).ThenBy(r => r.Number, StringComparer.Ordinal)
+            .Select(r => new NfeCancellationAdjustmentLinkDto
+            {
+                Document = $"{(r.Kind == FiscalCoverageKind.Complement ? "complemento" : "devolução fiscal")} {r.Number}",
+                Quantity = r.Quantity,
+                Amount = r.Amount,
+            })
+            .ToList();
     }
 
     /// <summary>

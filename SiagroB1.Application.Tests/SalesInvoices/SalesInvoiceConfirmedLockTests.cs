@@ -24,7 +24,10 @@ public class SalesInvoiceConfirmedLockTests
         bool nfeReturn = false)
     {
         var db = TestDb.CreateUnitOfWork();
-        db.Context.Branchs.Add(new Branch { Code = "01", BranchName = "MATRIZ", StateCode = "SP", IssuesNfe = true });
+        db.Context.Branchs.Add(new Branch
+        {
+            Code = "01", BranchName = "MATRIZ", StateCode = "SP", IssuesNfe = true, SapNfSequenceCode = 44, SapWarehouseCode = "02",
+        });
         var invoice = new SalesInvoice
         {
             Key = Guid.NewGuid(), CardCode = "C1", BranchCode = "01", InvoiceStatus = status, InvoiceType = type,
@@ -42,7 +45,8 @@ public class SalesInvoiceConfirmedLockTests
     private static FakeBusinessPartnerService Partners() =>
         new(names: new() { ["C1"] = "CLIENTE", ["C2"] = "OUTRO" }, states: new() { ["C1"] = "SP", ["C2"] = "SP" });
 
-    private static SalesInvoicesTaxApplyService Apply(UnitOfWork db, string erp) => TaxTestServices.Apply(db, Partners(), erp);
+    private static SalesInvoicesTaxApplyService Apply(UnitOfWork db, string erp) =>
+        TaxTestServices.Apply(db, Partners(), erp, withIssuanceGate: erp == "SAPB1");
 
     private static SalesInvoicesUpdateService HeaderUpdate(UnitOfWork db, string erp = "STANDALONE") =>
         new(db, Partners(), Apply(db, erp), TaxTestServices.InactiveFiscalComplement(db), NullLogger<SalesInvoicesUpdateService>.Instance);
@@ -74,6 +78,47 @@ public class SalesInvoiceConfirmedLockTests
     /// GAC-1226 fatia 3: a devolução própria confirmada já movimentou saldo (carga, contrato, venda) e é dela que a NF-e
     /// sai depois — travada como o documento Normal confirmado; o caminho para mudar é estornar.
     /// </summary>
+    /// <summary>
+    /// GAC-1226 parte A: o documento só fiscal confirmado não é editado em modo nenhum (a trava do tipo vem antes da do
+    /// confirmado); o congelamento do confirmado só vale para ele em SAPB1 (<c>IsNfeFlowActiveAsync</c>).
+    /// </summary>
+    [Theory]
+    [InlineData(SalesInvoiceType.Complement, false, "SAPB1")]
+    [InlineData(SalesInvoiceType.FiscalReturn, true, "SAPB1")]
+    [InlineData(SalesInvoiceType.Complement, false, "STANDALONE")]
+    [InlineData(SalesInvoiceType.FiscalReturn, true, "STANDALONE")]
+    public async Task Confirmed_fiscal_only_document_is_not_edited_by_the_real_path(SalesInvoiceType type, bool nfeReturn, string erp)
+    {
+        var (db, invoice) = await SeedAsync(type: type, nfeReturn: nfeReturn);
+        invoice.VolumeSpecies = "SACO";
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => HeaderUpdate(db, erp).ExecuteAsync(invoice.Key, invoice, "tester"));
+        Assert.Equal(SalesInvoiceFiscalOnlyLock.EditMessage, ex.Message);
+
+        var item = await db.Context.SalesInvoicesItems.SingleAsync();
+        item.Quantity = 5m;
+        ex = await Assert.ThrowsAsync<DefaultException>(() => ItemUpdate(db, erp).ExecuteAsync(item.Key!.Value, item, "tester"));
+        Assert.NotNull(ex.Message);
+    }
+
+    [Theory]
+    [InlineData("SAPB1", SalesInvoiceType.Complement, false, true)]
+    [InlineData("SAPB1", SalesInvoiceType.FiscalReturn, true, true)]
+    [InlineData("STANDALONE", SalesInvoiceType.Complement, false, false)]
+    [InlineData("STANDALONE", SalesInvoiceType.FiscalReturn, true, false)]
+    [InlineData("STANDALONE", SalesInvoiceType.Normal, false, true)]
+    [InlineData("STANDALONE", SalesInvoiceType.Return, true, true)]
+    [InlineData("STANDALONE", SalesInvoiceType.IcmsComplement, false, true)]
+    public async Task Nfe_flow_that_freezes_the_confirmed_document_by_mode_and_type(
+        string erp, SalesInvoiceType type, bool nfeReturn, bool expected)
+    {
+        var (db, _) = await SeedAsync();
+        var apply = Apply(db, erp);
+
+        var flow = await apply.IsNfeFlowActiveAsync("01", Guid.NewGuid(), type, TaxDocumentKind.Nfe, nfeReturn);
+
+        Assert.Equal(expected, flow);
+    }
+
     [Fact]
     public async Task Confirmed_own_return_cannot_change_the_volume()
     {

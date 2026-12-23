@@ -35,6 +35,9 @@ public class SalesInvoicesItemsCreateService(
 
         if (invoice is not null)
         {
+            // Complemento e devolução fiscal (GAC-1226 parte A): uma linha, a da criação.
+            SalesInvoiceFiscalOnlyLock.EnsureEditable(invoice.InvoiceType);
+
             if (SalesInvoicesTaxApplyService.IsOwnNfeReturn(invoice))
                 throw new DefaultException(
                     "Na devolução com NF-e, os itens vêm da venda: para devolver outro item, use o Devolver da venda.");

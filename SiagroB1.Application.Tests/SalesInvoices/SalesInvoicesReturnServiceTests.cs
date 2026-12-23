@@ -11,6 +11,7 @@ using SiagroB1.Application.Tests.Support;
 using SiagroB1.Commons.Resources;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
+using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra;
 
@@ -63,7 +64,7 @@ public class SalesInvoicesReturnServiceTests
             TaxTestServices.InactiveFiscalComplement(_db), NullLogger<SalesInvoicesCreateService>.Instance);
     }
 
-    private SalesInvoicesConfirmService ConfirmService() =>
+    private SalesInvoicesConfirmService ConfirmService(string erp = "STANDALONE") =>
         new(_db,
             new SalesShipmentReleasesRecalculateShippedService(_db.Context),
             new SalesContractsAllocationCreateService(
@@ -77,7 +78,8 @@ public class SalesInvoicesReturnServiceTests
             new ShipmentLoadsBalanceHookService(
                 _db.Context, new ShipmentLoadsMovementLogService(_db.Context)),
             new ShipmentLoadsClosureHookService(_db.Context, new ShipmentLoadsChangeLogService(_db.Context)),
-            new FakeStringLocalizer<Resource>());
+            new FakeStringLocalizer<Resource>(),
+            fiscalReturnGuard: NfeLoadRefusalTestSeed.FiscalReturnGuard(_db, erp));
 
     private StorageTransactionsCreateService StorageCreate() =>
         new(_db,
@@ -96,15 +98,16 @@ public class SalesInvoicesReturnServiceTests
             new ShipmentReleaseMovementGuardService(_db.Context),
             NullLogger<StorageTransactionsConfirmedService>.Instance);
 
-    private SalesInvoicesReturnService Service() =>
+    private SalesInvoicesReturnService Service(string erp = "STANDALONE") =>
         new(_db,
             CreateService(),
-            ConfirmService(),
+            ConfirmService(erp),
             StorageCreate(),
             StorageConfirm(),
             new ShipmentReleasesFromReturnService(_db.Context),
             Warehouses(),
-            NullLogger<SalesInvoicesReturnService>.Instance);
+            NullLogger<SalesInvoicesReturnService>.Instance,
+            fiscalReturnGuard: NfeLoadRefusalTestSeed.FiscalReturnGuard(_db, erp));
 
     /// <summary>
     /// Nota legada confirmada, com dois romaneios faturados de 20.000 cada — o formato que a
@@ -1022,5 +1025,84 @@ public class SalesInvoicesReturnServiceTests
             .AsNoTracking()
             .Where(x => x.Origin == ReleaseOrigin.SalesReturn)
             .ToListAsync());
+    }
+
+    // ─── GAC-1226 I1: a devolução fiscal viva tira do que o retorno físico pode levar (só SAPB1) ───
+
+    /// <summary>Devolução fiscal (só fiscal) Confirmada de <paramref name="quantity"/> sobre a linha única da nota.</summary>
+    private async Task SeedFiscalReturnAsync(SalesInvoice origin, decimal quantity, InvoiceStatus status = InvoiceStatus.Confirmed)
+    {
+        var fiscalReturn = new SalesInvoice
+        {
+            Key = Guid.NewGuid(), CardCode = CardCode, CardName = "CLIENTE TESTE", BranchCode = "01",
+            InvoiceNumber = "000009001", TaxDocumentNumber = "000000077", InvoiceStatus = status,
+            InvoiceType = SalesInvoiceType.FiscalReturn, SalesInvoiceOriginKey = origin.Key, IsNfeReturn = true,
+        };
+        fiscalReturn.AddItem(new SalesInvoiceItem
+        {
+            Key = Guid.NewGuid(), ItemCode = "SOJA", ItemName = "SOJA EM GRAOS", UnitOfMeasureCode = "KG",
+            Quantity = quantity, UnitPrice = 90m, SalesInvoiceItemOriginKey = origin.Items.Single().Key,
+        });
+        _db.Context.SalesInvoices.Add(fiscalReturn);
+        await _db.SaveChangesAsync();
+    }
+
+    private Task<int> PhysicalReturnsAsync() =>
+        _db.Context.SalesInvoices.AsNoTracking().CountAsync(x => x.InvoiceType == SalesInvoiceType.Return);
+
+    /// <summary>Linha de 40 t com devolução fiscal de 12 t (30%): voltar 32 t (80%) é recusado, sem gravar nada.</summary>
+    [Fact]
+    public async Task Sapb1_return_beyond_the_live_fiscal_return_is_refused()
+    {
+        var (invoice, r1, r2) = await SeedAsync();
+        await SeedFiscalReturnAsync(invoice, 12_000m);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service("SAPB1").ExecuteAsync(
+            Request(invoice, [r1.Key, r2.Key], RefusalDestination.Warehouse, DestinationWarehouse,
+                quantities: [20_000m, 12_000m]), "tester"));
+
+        Assert.Equal("A NF 12345 tem devolução fiscal 000000077 de 12.000,000 KG: " +
+                     "cancele-a antes de devolver esta quantidade.", e.Message);
+        Assert.Equal(0, await PhysicalReturnsAsync());
+    }
+
+    /// <summary>28 t (70%) cabem no que a devolução fiscal deixou.</summary>
+    [Fact]
+    public async Task Sapb1_return_within_the_live_fiscal_return_is_accepted()
+    {
+        var (invoice, r1, r2) = await SeedAsync();
+        await SeedFiscalReturnAsync(invoice, 12_000m);
+
+        await Service("SAPB1").ExecuteAsync(
+            Request(invoice, [r1.Key, r2.Key], RefusalDestination.Warehouse, DestinationWarehouse,
+                quantities: [20_000m, 8_000m]), "tester");
+
+        Assert.Equal(1, await PhysicalReturnsAsync());
+    }
+
+    /// <summary>Devolução fiscal cancelada não conta: a nota volta inteira.</summary>
+    [Fact]
+    public async Task Sapb1_cancelled_fiscal_return_does_not_limit_the_return()
+    {
+        var (invoice, r1, r2) = await SeedAsync();
+        await SeedFiscalReturnAsync(invoice, 12_000m, InvoiceStatus.Cancelled);
+
+        await Service("SAPB1").ExecuteAsync(Request(invoice, [r1.Key, r2.Key]), "tester");
+
+        Assert.Equal(1, await PhysicalReturnsAsync());
+    }
+
+    /// <summary>STANDALONE: nada muda (a guarda nem consulta), mesmo com uma devolução fiscal semeada.</summary>
+    [Fact]
+    public async Task Standalone_return_ignores_fiscal_returns()
+    {
+        var (invoice, r1, r2) = await SeedAsync();
+        await SeedFiscalReturnAsync(invoice, 12_000m);
+
+        await Service().ExecuteAsync(
+            Request(invoice, [r1.Key, r2.Key], RefusalDestination.Warehouse, DestinationWarehouse,
+                quantities: [20_000m, 12_000m]), "tester");
+
+        Assert.Equal(1, await PhysicalReturnsAsync());
     }
 }

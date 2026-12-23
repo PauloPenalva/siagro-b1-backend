@@ -25,11 +25,15 @@ public class SalesInvoicesCreateService(
     SalesInvoicesFiscalComplementApplier fiscalComplement,
     ILogger<SalesInvoicesCreateService> logger,
     AccountingAssignmentValidator? dimensionValidator = null,
-    AccountingAssignmentDefaultsResolver? dimensionDefaults = null)
+    AccountingAssignmentDefaultsResolver? dimensionDefaults = null,
+    Microsoft.Extensions.Configuration.IConfiguration? configuration = null)
 {
     public async Task ExecuteAsync(
-        SalesInvoice salesInvoice, string userName, CommitMode commitMode = CommitMode.Auto, bool nfeReturn = false)
+        SalesInvoice salesInvoice, string userName, CommitMode commitMode = CommitMode.Auto, bool nfeReturn = false,
+        bool fiscalAdjustment = false)
     {
+        // fiscalAdjustment: entrada interna do FiscalAdjustmentsCreateService (complemento e devolução fiscal); o
+        // controller nunca a passa.
         if (salesInvoice.Items.Count == 0)
             throw new ApplicationException("Items can not be empty.");
 
@@ -41,6 +45,11 @@ public class SalesInvoicesCreateService(
         // que não passa por aqui). Um POST cru criaria um complemento órfão — sem original, sem vínculo nas linhas.
         if (salesInvoice.InvoiceType == SalesInvoiceType.IcmsComplement)
             throw new DefaultException(SalesInvoiceIcmsComplementLock.CreateMessage);
+
+        // Complemento e devolução fiscal (GAC-1226 parte A): só o FiscalAdjustmentsCreateService os cria, com as regras da
+        // NF citada, do teto e do esboço no SAP. O POST cru os recusa, como o complemento de ICMS acima.
+        if (salesInvoice.InvoiceType.IsFiscalOnly() && !fiscalAdjustment)
+            throw new DefaultException(SalesInvoiceFiscalOnlyLock.CreateMessage);
 
         // Frete, seguro, desconto e outras despesas da linha (spec 2026-10-05 §5): recusa antes de qualquer gravação,
         // em toda filial.
@@ -60,8 +69,9 @@ public class SalesInvoicesCreateService(
         SalesInvoiceNfeLock.ResetIssuanceFields(salesInvoice);
 
         // Só o "Devolver" (SalesInvoicesNfeReturnCreateService) marca a devolução com NF-e própria;
-        // o corpo da API nunca — senão um POST tiraria a nota da confirmação direta.
-        salesInvoice.IsNfeReturn = nfeReturn && salesInvoice.InvoiceType == SalesInvoiceType.Return;
+        // o corpo da API nunca — senão um POST tiraria a nota da confirmação direta. A devolução fiscal (GAC-1226 parte A)
+        // nasce marcada pelo caminho dela; o complemento nunca.
+        salesInvoice.IsNfeReturn = nfeReturn && salesInvoice.InvoiceType.IsReturnDocument();
 
         // O tipo só vale para o documento Normal: a devolução própria é NF-e, a do cliente não usa o campo.
         if (salesInvoice.InvoiceType != SalesInvoiceType.Normal)
@@ -85,8 +95,16 @@ public class SalesInvoicesCreateService(
 
         var lineUsages = await usageGuard.ValidateAsync(salesInvoice);
 
-        // Nota de custódia (spec 2026-10-12 §4): só nasce pelo romaneio; grava o papel no cabeçalho.
-        await StorageCustodyGuard.EnsureSalesAsync(db.Context, salesInvoice, salesInvoice.Items.ToList());
+        // Nota de custódia (spec 2026-10-12 §4): só nasce pelo romaneio; grava o papel no cabeçalho. O complemento e a
+        // devolução fiscal (GAC-1226 parte A) não têm romaneio, mesmo com a natureza de custódia herdada da NF citada:
+        // nascem sem papel e sem vínculo de custódia.
+        if (salesInvoice.InvoiceType.IsFiscalOnly())
+        {
+            salesInvoice.CustodyRole = StorageCustodyRole.None;
+            salesInvoice.CustodyStorageTransactionKey = null;
+        }
+        else
+            await StorageCustodyGuard.EnsureSalesAsync(db.Context, salesInvoice, salesInvoice.Items.ToList());
 
         // Documento nascido de romaneio — por CARGA ou pelo caminho legado. A coleção
         // SalesTransactions é vazia no documento de carga (ele chega ao romaneio pela carga),
@@ -107,7 +125,8 @@ public class SalesInvoicesCreateService(
             // resolução de saída abaixo recusaria a natureza.
             if (!salesInvoice.IsNfeReturn)
             {
-                var cfop = await ResolveCfopAsync(salesInvoice, usage, fromShipmentBilling && !taxActive);
+                var cfop = await ResolveCfopAsync(salesInvoice, usage, fromShipmentBilling && !taxActive,
+                    sapDecidesCfop: salesInvoice.InvoiceType.IsFiscalOnly() && ErpMode.IsSapB1(configuration));
 
                 if (cfop != null)
                 {
@@ -138,7 +157,8 @@ public class SalesInvoicesCreateService(
             // Série escolhida (ou a padrão) e número digitado, se a série for manual. O catch
             // abaixo repassa a mensagem, então a recusa em pt-BR chega ao usuário.
             // Devolução gerada pelo sistema (sem número digitado) herda a série da origem, mas só se
-            // ela ainda for automática e ativa; senão cai na série padrão em vez de recusar.
+            // ela ainda for automática e ativa; senão cai na série padrão em vez de recusar. Só a devolução física: o
+            // complemento e a devolução fiscal (GAC-1226 parte A) também citam origem, mas usam a série escolhida.
             if (salesInvoice.InvoiceType == SalesInvoiceType.Return
                 && salesInvoice.SalesInvoiceOriginKey.HasValue
                 && string.IsNullOrWhiteSpace(salesInvoice.InvoiceNumber))
@@ -253,13 +273,24 @@ public class SalesInvoicesCreateService(
     /// na natureza. Aqui elas viram aviso no log e a linha nasce sem CFOP — metadado fiscal em
     /// branco, saldo do contrato intacto.
     /// </summary>
+    /// <param name="sapDecidesCfop">
+    /// Complemento e devolução fiscal em SAPB1 (GAC-1226 follow-up 2, conferência no SAP real de 23/12): a base do cliente
+    /// guarda o CFOP no CÓDIGO DE IMPOSTO, não na utilização (OUSG sem CFOPOIS/CFOPOOS nas utilizações de complemento).
+    /// Só a natureza sem CFOP é tolerada — UF ausente continua erro: a linha nasce sem CFOP, o esboço nunca leva CFOP
+    /// (<c>SapSalesComplementDraftBuilder</c>/<c>SapSalesReturnDraftBuilder</c>) e a resposta do esboço grava o que o
+    /// SAP decidiu (<c>SapSalesInvoiceDraftService.SendAsync</c>), como no faturamento de romaneio.
+    /// </param>
     private async Task<string?> ResolveCfopAsync(
-        SalesInvoice salesInvoice, UsageModel usage, bool fromShipmentBilling)
+        SalesInvoice salesInvoice, UsageModel usage, bool fromShipmentBilling, bool sapDecidesCfop)
     {
         try
         {
-            return await cfopResolve.ResolveAsync(
-                usage.Code, salesInvoice.BranchCode, salesInvoice.CardCode);
+            var cfop = await cfopResolve.ResolveAsync(
+                usage.Code, salesInvoice.BranchCode, salesInvoice.CardCode, allowMissingCfop: sapDecidesCfop);
+            if (cfop is null)
+                logger.LogInformation(
+                    "Ajuste fiscal com a natureza {UsageCode} sem CFOP: o SAP decide pelo código de imposto.", usage.Code);
+            return cfop;
         }
         catch (DefaultException e) when (fromShipmentBilling)
         {

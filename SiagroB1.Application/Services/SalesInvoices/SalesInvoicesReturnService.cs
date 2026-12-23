@@ -1,6 +1,7 @@
 ﻿using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.PurchaseContracts;
 using SiagroB1.Application.Services.SalesContracts;
 using SiagroB1.Application.Services.SalesInvoices.Factories;
@@ -84,7 +85,8 @@ public class SalesInvoicesReturnService(
     ShipmentReleasesFromReturnService returnReleases,
     IWarehouseService warehouseService,
     ILogger<SalesInvoicesReturnService> logger,
-    TaxCalculationGate? gate = null)
+    TaxCalculationGate? gate = null,
+    PhysicalReturnFiscalGuard? fiscalReturnGuard = null)
 {
     private const decimal Tolerance = 0.001m;
 
@@ -141,6 +143,11 @@ public class SalesInvoicesReturnService(
             shipments.Sum(s => s.Quantity), 3, MidpointRounding.ToEven);
 
         var quantities = ResolveItemQuantities(originInvoice, totalQuantity);
+
+        // GAC-1226 I1: a devolução fiscal viva tira da linha o que ela já devolveu na nota (só SAPB1). Recusa antes de
+        // qualquer escrita; a conferência sob a trava da linha é a da confirmação, dentro da transação.
+        if (fiscalReturnGuard is not null)
+            await fiscalReturnGuard.EnsureWithinAsync(quantities.Select(q => new PhysicalReturnLine(q.Key, q.Value)));
 
         var outcomes = shipments.ToDictionary(
             s => s.Shipment.Key,
@@ -359,6 +366,14 @@ public class SalesInvoicesReturnService(
         {
             throw new ApplicationException(
                 $"O documento {invoice.InvoiceNumber} é um complemento de ICMS e não pode ser retornado.");
+        }
+
+        // GAC-1226 parte A (spec 2026-12-21 §2): complemento e devolução fiscal não têm mercadoria; o retorno físico
+        // reverteria romaneio e devolveria saldo ao contrato por eles.
+        if (invoice.InvoiceType.IsFiscalOnly())
+        {
+            throw new ApplicationException(
+                $"O documento {invoice.InvoiceNumber} é de ajuste fiscal e não pode ser retornado.");
         }
 
         // A nota de CARGA tem tela própria de recusa, que sabe mexer no saldo da carga. Aqui ela

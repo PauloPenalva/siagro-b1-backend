@@ -139,13 +139,20 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
             return null;
 
         var kind = KindOf(invoice);
+        var complement = invoice.InvoiceType == SalesInvoiceType.Complement;
 
         // Devolução: só com a venda emitida pelo Siagro no SAP (esboço e nota) há nota de saída onde se basear.
         var origin = kind == SapMarketingDocument.CreditMemo ? await IssuedOriginAsync(invoice) : null;
         if (kind == SapMarketingDocument.CreditMemo && origin is null)
             return null;
 
-        if (kind == SapMarketingDocument.Invoice)
+        // Complemento de valor (GAC-1226 parte A): nota de saída que cita a NF original, que precisa ter nota no SAP.
+        // Nenhuma outra leitura vale aqui: a moeda do contrato não existe (o documento não tem contrato).
+        var cited = complement ? await CitedOriginAsync(invoice) : null;
+
+        if (complement)
+            SapSalesComplementDraftBuilder.EnsureSupported(invoice, cited!);
+        else if (kind == SapMarketingDocument.Invoice)
             SapSalesInvoiceDraftBuilder.EnsureSupported(invoice, await ContractCurrencyAsync(invoice));
 
         // Leituras ANTES da chamada: entre a resposta do SAP e o commit só cabe gravar o esboço no documento.
@@ -160,7 +167,9 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         var draft = kind == SapMarketingDocument.CreditMemo
             ? SapSalesReturnDraftBuilder.BuildBased(invoice, origin!, branch,
                 await OriginLinesAsync(origin!.SapDocEntry!.Value), reference, loadCode, returnDocumentDate, vehicleState)
-            : SapSalesInvoiceDraftBuilder.Build(invoice, branch, vehicleState, reference, loadCode);
+            : complement
+                ? SapSalesComplementDraftBuilder.Build(invoice, cited!, branch, reference, loadCode)
+                : SapSalesInvoiceDraftBuilder.Build(invoice, branch, vehicleState, reference, loadCode);
 
         return new PreparedDraft(draft, reference, kind, returnDocumentDate);
     }
@@ -196,7 +205,9 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
         {
             _created.Remove(invoice.Key);
             var outcome = returnDocumentDate is not null ? "NF-e não transmitida."
-                : kind == SapMarketingDocument.CreditMemo ? "Devolução não confirmada." : "Faturamento não realizado.";
+                : kind == SapMarketingDocument.CreditMemo ? "Devolução não confirmada."
+                : invoice.InvoiceType == SalesInvoiceType.Complement ? "Complemento não emitido."
+                : "Faturamento não realizado.";
             var message = $"O total calculado pelo SAP ({result.DocTotal:C2}) difere do total do documento ({invoice.GrandTotal:C2}). {outcome}";
             await DeleteRefusedDraftAsync(requestKey, result.DocEntry, message);
             throw new DefaultException(message);
@@ -596,6 +607,15 @@ public class SapSalesInvoiceDraftService(IUnitOfWork db, NfeIssuanceGate gate, I
 
         var origin = await db.Context.SalesInvoices.AsNoTracking().FirstOrDefaultAsync(i => i.Key == originKey);
         return origin is { SapDraftEntry: not null, SapDocEntry: not null } ? origin : null;
+    }
+
+    /// <summary>NF citada pelo complemento de valor (a nota original). Sem ela, não há como citar: recusa.</summary>
+    private async Task<SalesInvoice> CitedOriginAsync(SalesInvoice complement)
+    {
+        var origin = complement.SalesInvoiceOriginKey is { } originKey
+            ? await db.Context.SalesInvoices.AsNoTracking().FirstOrDefaultAsync(i => i.Key == originKey)
+            : null;
+        return origin ?? throw new DefaultException("O complemento não tem a NF citada.");
     }
 
     /// <summary>Linhas da nota de saída no SAP (INV1): o <c>BaseLine</c> de cada linha da nota de crédito.</summary>

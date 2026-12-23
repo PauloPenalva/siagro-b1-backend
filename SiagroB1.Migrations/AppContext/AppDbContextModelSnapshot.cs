@@ -2028,6 +2028,12 @@ namespace SiagroB1.Migrations.AppContext
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<string>("AccountingReference")
+                        .HasColumnType("NVARCHAR(100)");
+
+                    b.Property<string>("AdjustmentReason")
+                        .HasColumnType("NVARCHAR(500)");
+
                     b.Property<decimal>("Amount")
                         .HasColumnType("DECIMAL(18,2)");
 
@@ -2068,7 +2074,7 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<Guid>("SalesContractKey")
                         .HasColumnType("uniqueidentifier");
 
-                    b.Property<Guid>("SalesInvoiceItemKey")
+                    b.Property<Guid?>("SalesInvoiceItemKey")
                         .HasColumnType("uniqueidentifier");
 
                     b.Property<Guid?>("ShipmentLoadKey")
@@ -8495,6 +8501,9 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<string>("UsageName")
                         .HasColumnType("VARCHAR(200)");
 
+                    b.Property<bool>("ValueOnly")
+                        .HasColumnType("bit");
+
                     b.HasKey("Key");
 
                     b.HasIndex("ComplementedItemKey");
@@ -8789,6 +8798,9 @@ namespace SiagroB1.Migrations.AppContext
 
                     b.Property<decimal>("CoverageToleranceQuantity")
                         .HasColumnType("DECIMAL(18,3)");
+
+                    b.Property<bool>("FiscalAdjustmentsEnabled")
+                        .HasColumnType("bit");
 
                     b.Property<bool>("FiscalCoverageEnabled")
                         .HasColumnType("bit");
@@ -13087,8 +13099,7 @@ namespace SiagroB1.Migrations.AppContext
                     b.HasOne("SiagroB1.Domain.Entities.SalesInvoiceItem", "SalesInvoiceItem")
                         .WithMany()
                         .HasForeignKey("SalesInvoiceItemKey")
-                        .OnDelete(DeleteBehavior.Restrict)
-                        .IsRequired();
+                        .OnDelete(DeleteBehavior.Restrict);
 
                     b.HasOne("SiagroB1.Domain.Entities.ShipmentLoad", "ShipmentLoad")
                         .WithMany()

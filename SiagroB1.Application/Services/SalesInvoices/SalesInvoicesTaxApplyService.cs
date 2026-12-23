@@ -44,7 +44,10 @@ public class SalesInvoicesTaxApplyService(
     /// </summary>
     public Task<bool> IsNfeFlowActiveAsync(
         string? branchCode, Guid? shipmentLoadKey, SalesInvoiceType type, TaxDocumentKind kind, bool isNfeReturn) =>
-        issuanceGate is null
+        // Documento só fiscal (GAC-1226 parte A) só existe em SAPB1: em STANDALONE nunca congela o confirmado.
+        type.IsFiscalOnly() && issuanceGate is not { IsSapB1: true }
+            ? Task.FromResult(false)
+            : issuanceGate is null
             ? gate.IsActiveAsync(branchCode)
             : issuanceGate.IsActiveForDocumentAsync(branchCode, shipmentLoadKey, type, kind, isNfeReturn);
 

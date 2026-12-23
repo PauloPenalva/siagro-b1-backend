@@ -52,7 +52,7 @@ public static class FiscalCoverageRules
         if (invoice.InvoiceStatus is null or InvoiceStatus.Pending)
             return (CoverageDocumentState.Dead, ConfirmationReversedReason);
 
-        var returnByThirdParty = invoice.InvoiceType == SalesInvoiceType.Return
+        var returnByThirdParty = invoice.InvoiceType.IsReturnDocument()
             && invoice.TaxDocumentIssuedByThirdParty
             && !string.IsNullOrWhiteSpace(invoice.TaxDocumentNumber);
 
@@ -126,6 +126,33 @@ public static class FiscalCoverageRules
             throw new DefaultException(
                 $"O valor informado (R$ {Math.Abs(newAmount).ToString("N2", PtBr)}) não corresponde a " +
                 $"{Math.Abs(newKg).ToString("#,##0.###", PtBr)} kg desta linha. Esperado: R$ {expected.ToString("N2", PtBr)}.");
+    }
+
+    /// <summary>
+    /// Teto do rateio do documento de ajuste fiscal (GAC-1226 §5.2): kg (3 casas) e R$ da linha, em módulo e independentes.
+    /// Linha só de valor não tem kg: (0, valor). <paramref name="kgFactor"/> nulo só vale para linha só de valor.
+    /// </summary>
+    public static (decimal Quantity, decimal Amount) AdjustmentCeiling(SalesInvoiceItem line, decimal? kgFactor)
+    {
+        var amount = Math.Abs(LineAmount(line));
+        if (line.ValueOnly)
+            return (0m, amount);
+        var factor = kgFactor ?? throw new ArgumentException("A linha com quantidade precisa do fator de kg.", nameof(kgFactor));
+        return (Math.Round(Math.Abs(line.Quantity) * factor, 3, MidpointRounding.ToEven), amount);
+    }
+
+    /// <summary>
+    /// Recusa o rateio que passa do teto do documento de ajuste, kg (tolerância 0,001) e R$ (sem tolerância) separados. Os
+    /// vínculos já gravados e os novos entram em módulo: o sinal do documento não muda a conta.
+    /// </summary>
+    public static void EnsureWithinAdjustment(decimal ceilingKg, decimal ceilingAmount, decimal linkedKg, decimal linkedAmount,
+        decimal newKg, decimal newAmount)
+    {
+        var availableKg = Math.Abs(ceilingKg) - Math.Abs(linkedKg);
+        var availableAmount = Math.Abs(ceilingAmount) - Math.Abs(linkedAmount);
+        if (Math.Abs(newKg) - availableKg > QuantityTolerance || Math.Abs(newAmount) > availableAmount)
+            throw new DefaultException(
+                $"O rateio passa do saldo do documento. Disponível: {availableKg.ToString("N3", PtBr)} kg e R$ {availableAmount.ToString("N2", PtBr)}.");
     }
 
     /// <summary>Exige os dois saldos: kg acima de 0,001 ou qualquer centavo a mais recusa. Devolução (negativa) compara em módulo.</summary>

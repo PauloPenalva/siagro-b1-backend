@@ -48,6 +48,9 @@ public class SapIntegrationSettings
     /// <summary>Permite emitir a NF antes da expedição. Exige <see cref="FiscalCoverageEnabled"/>.</summary>
     public bool AdvanceBillingEnabled { get; set; }
 
+    /// <summary>Liga os ajustes fiscais de venda (complemento, devolução fiscal). Exige <see cref="FiscalCoverageEnabled"/>. Só barra criar.</summary>
+    public bool FiscalAdjustmentsEnabled { get; set; }
+
     /// <summary>A NF só cobre entrega do mesmo produto.</summary>
     public bool CoverageRequireSameItem { get; set; } = true;
 

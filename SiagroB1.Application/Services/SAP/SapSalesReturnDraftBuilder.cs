@@ -3,6 +3,7 @@ using System.Text.RegularExpressions;
 using SiagroB1.Application.Services.SalesInvoices;
 using SiagroB1.Domain.Dtos.Sap;
 using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 
 namespace SiagroB1.Application.Services.SAP;
@@ -102,7 +103,7 @@ public static class SapSalesReturnDraftBuilder
             SequenceCode: sequence,
             PaymentGroupCode: null,
             Comments: comments,
-            ClosingRemarks: null,
+            ClosingRemarks: FiscalReturnText(returnInvoice),
             TaxExtension: new SapDraftTaxExtension(
                 SapSalesInvoiceDraftBuilder.Incoterms(returnInvoice.FreightTerms),
                 SapSalesInvoiceDraftBuilder.NullIfBlank(returnInvoice.TruckingCompanyCode),
@@ -184,6 +185,16 @@ public static class SapSalesReturnDraftBuilder
         return returnInvoice.InvoiceDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
                ?? throw new DefaultException("O documento está sem data.");
     }
+
+    /// <summary>
+    /// Texto ao contribuinte da devolução fiscal (GAC-1226 parte A: "DEVOLUÇÃO SIMBÓLICA REFERENTE A NOTA FISCAL Nº …",
+    /// editável) no mesmo campo do complemento (<see cref="SapSalesComplementDraftBuilder"/>), as informações
+    /// complementares da NF-e. A devolução FÍSICA segue sem ele: o payload dela não muda.
+    /// </summary>
+    private static string? FiscalReturnText(SalesInvoice returnInvoice) =>
+        returnInvoice.InvoiceType == SalesInvoiceType.FiscalReturn && !string.IsNullOrWhiteSpace(returnInvoice.TaxPayerComments)
+            ? returnInvoice.TaxPayerComments
+            : null;
 
     private static string Iso(DateOnly date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 

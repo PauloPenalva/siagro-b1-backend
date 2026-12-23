@@ -39,7 +39,8 @@ public class SalesInvoicesConfirmService(
     SiagroB1.Application.Services.Accounting.Postings.IAccountingPostingService? accounting = null,
     SiagroB1.Infra.Context.SapErpDbContext? sapErp = null,
     NfeIssuanceGate? issuanceGate = null,
-    ISalesInvoiceErpDraft? erpDraft = null)
+    ISalesInvoiceErpDraft? erpDraft = null,
+    SiagroB1.Application.Services.FiscalCoverage.PhysicalReturnFiscalGuard? fiscalReturnGuard = null)
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
@@ -177,8 +178,13 @@ public class SalesInvoicesConfirmService(
         // AUTORIZADA dispara. Sem ela o papel fica None, como o de qualquer documento sem custódia.
         var icmsComplement = SalesInvoicesTaxApplyService.IsIcmsComplement(invoice);
 
+        // Complemento e devolução fiscal (GAC-1226 parte A): sem efeito físico nenhum (ramo próprio abaixo).
+        var fiscalOnly = invoice.InvoiceType.IsFiscalOnly();
+
         // Nota de custódia editada pela tela depois de gerada: a confirmação recusa o que deixou de bater com o romaneio.
-        if (!icmsComplement)
+        // O complemento e a devolução fiscal (GAC-1226 parte A) também ficam de fora: a devolução fiscal herda a natureza
+        // da NF citada, que pode ser de custódia, e não tem romaneio — o papel fica None.
+        if (!icmsComplement && !fiscalOnly)
             await StorageCustodyGuard.EnsureSalesAsync(db.Context, invoice, invoice.Items.ToList());
 
         // Devolução marcada para nota (GAC-1226): confirma antes da NF-e, como o documento Normal (spec 2026-10-06 D1).
@@ -250,6 +256,14 @@ public class SalesInvoicesConfirmService(
                 // Complemento de ICMS (spec 2026-10-18 S8): só fiscal — nada de contrato, razão nem liberação. Sem este
                 // ramo cairia no AVULSO, e a guarda da natureza recusaria a confirmação com a NF-e já autorizada.
             }
+            else if (fiscalOnly)
+            {
+                // Complemento e devolução fiscal (GAC-1226 parte A, spec 2026-12-21 §2 e §5.1): só fiscais. Nada de
+                // romaneio, alocação, ajuste fiscal pela natureza, ReturnedQuantity, liberação ou carga — quem devolve
+                // saldo é a conferência de entrega. ANTES do ramo da devolução: a devolução fiscal não é a física. O
+                // esboço no SAP sai no fim, como o do documento de carga.
+                draftsInErp = erpDraft is not null && commitMode == CommitMode.Auto && invoice.SapDocEntry is null;
+            }
             else if (invoice.InvoiceType == SalesInvoiceType.Return)
             {
                 // Devolução marcada para nota em SAPB1 (GAC-1226 fatia 2, spec §7.1): esboço da nota de crédito, pela
@@ -258,6 +272,16 @@ public class SalesInvoicesConfirmService(
                 // dele, e quem o compensa se a transação falhar. STANDALONE nunca chama o ERP.
                 draftsInErp = erpDraft is not null && commitMode == CommitMode.Auto && invoice.IsNfeReturn &&
                               invoice.SapDocEntry is null && issuanceGate is { IsSapB1: true };
+
+                // GAC-1226 I1: a devolução física não passa do que a devolução fiscal viva deixou na linha da NF. Aqui é a
+                // última linha de defesa de toda devolução física (recusa, retorno, "Confirmar" da tela), dentro da
+                // transação: trava a linha da NF como a emissão da devolução fiscal, e só então lê. Só SAPB1.
+                if (fiscalReturnGuard is not null)
+                    await fiscalReturnGuard.EnsureWithinAsync(
+                        invoice.Items.Where(i => i.SalesInvoiceItemOriginKey != null)
+                            .Select(i => new SiagroB1.Application.Services.FiscalCoverage.PhysicalReturnLine(
+                                i.SalesInvoiceItemOriginKey!.Value, i.Quantity)),
+                        excludingReturnKey: invoice.Key, lockLines: true);
 
                 await ProcessReturnInvoiceAsync(
                     invoice,
@@ -374,8 +398,8 @@ public class SalesInvoicesConfirmService(
             // GAC-1171 (melhorias): a SITUAÇÃO da carga muda, mesmo com o saldo igual. Uma nota
             // Normal Pendente impede a Concluída, e o estorno de confirmação não reabre os itens:
             // ao confirmar de novo uma nota já conferida, a carga precisa voltar a Concluída.
-            // O complemento de ICMS não tem efeito em carga (S8).
-            else if (!icmsComplement)
+            // O complemento de ICMS não tem efeito em carga (S8), nem o complemento e a devolução fiscal (GAC-1226).
+            else if (!icmsComplement && !fiscalOnly)
             {
                 await loadClosureHook.ApplyAsync(invoice, userName);
 

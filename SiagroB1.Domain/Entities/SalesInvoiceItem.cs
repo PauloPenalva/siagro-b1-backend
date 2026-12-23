@@ -51,6 +51,9 @@ public class SalesInvoiceItem : INfeTaxedLine, IAccountingAssignment
     [Column(TypeName = "DECIMAL(18,2)")]
     public decimal? SapLineTotal { get; set; }
 
+    /// <summary>Linha só de valor (complemento): sem quantidade física, o valor vai no preço (GAC-1226).</summary>
+    public bool ValueOnly { get; set; }
+
     // --- Frete, seguro, desconto e outras despesas da linha (spec 2026-10-05, D1). Padrão 0 em toda filial (R1). ---
 
     /// <summary>Frete cobrado na linha (<c>det/prod/vFrete</c>).</summary>

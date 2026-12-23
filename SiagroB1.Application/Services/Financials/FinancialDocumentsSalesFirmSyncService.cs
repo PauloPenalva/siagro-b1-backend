@@ -154,8 +154,14 @@ public class FinancialDocumentsSalesFirmSyncService(
         // de ICMS (spec 2026-10-18 S8) nunca gera título, nem com contrato e natureza que gera financeiro na linha.
         if (invoice.InvoiceType == SalesInvoiceType.IcmsComplement ||
             invoice.InvoiceStatus is not (InvoiceStatus.Confirmed or InvoiceStatus.Returned) ||
-            invoice.CustodyRole != StorageCustodyRole.None || invoice.ShipmentReleaseKey != null ||
-            line.SalesContractKey is null)
+            invoice.CustodyRole != StorageCustodyRole.None || invoice.ShipmentReleaseKey != null)
+            return new Desired([], DocumentUndoneReason);
+
+        // GAC-1226 parte A (spec 2026-12-21 §7): a devolução fiscal não tem contrato nem ledger próprios.
+        if (invoice.InvoiceType == SalesInvoiceType.FiscalReturn)
+            return await FiscalReturnDesiredAsync(line);
+
+        if (line.SalesContractKey is null)
             return new Desired([], DocumentUndoneReason);
 
         // G4: "gera financeiro" da natureza (SAPB1 conta como gera).
@@ -164,6 +170,39 @@ public class FinancialDocumentsSalesFirmSyncService(
 
         var volumes = await LedgerVolumesAsync(line.Key!.Value);
         return new Desired(Distribute(line.GrandTotal, line.SalesContractKey.Value, volumes), ReallocatedReason);
+    }
+
+    /// <summary>
+    /// Devolução fiscal própria (GAC-1226 parte A, spec 2026-12-21 §7): o título de devolução é do DOCUMENTO, com o valor
+    /// da linha dela, repartido pelos contratos do ledger da LINHA DE ORIGEM (<c>SalesInvoiceItemOriginKey</c>), nas
+    /// proporções do volume líquido dela — a devolução fiscal não grava alocação. A compensação com o firme da origem é a
+    /// da devolução de sempre (<see cref="ApplyAsync"/>, regra 9). Origem sem ledger ou sem firme ativo: sem título, sem
+    /// erro. Os vínculos de ajuste (rateio) não entram aqui: criar, estornar ou mover vínculo não mexe em título.
+    /// </summary>
+    private async Task<Desired> FiscalReturnDesiredAsync(SalesInvoiceItem line)
+    {
+        if (line.SalesInvoiceItemOriginKey is not { } originKey)
+            return new Desired([], DocumentUndoneReason);
+
+        if (!await firmSync.CreatesFinancialDocumentAsync(line.UsageCode))
+            return new Desired([], PurchaseFirmPayableRules.NatureWithoutFinancialReason);
+
+        var context = db.Context;
+        var hasFirm = await context.FinancialDocuments.AsNoTracking()
+            .AnyAsync(d => d.OriginType == FinancialDocumentOrigin.SalesInvoice && d.OriginKey == originKey &&
+                           d.Nature == FinancialDocumentNature.Firm && d.Status != FinancialDocumentStatus.Canceled);
+        if (!hasFirm)
+            return new Desired([], DocumentUndoneReason);
+
+        var volumes = await LedgerVolumesAsync(originKey);
+        if (volumes.Sum(v => v.Volume) <= 0m)
+            return new Desired([], DocumentUndoneReason);
+
+        var originContractKey = await context.SalesInvoicesItems.AsNoTracking()
+            .Where(i => i.Key == originKey)
+            .Select(i => i.SalesContractKey)
+            .FirstOrDefaultAsync();
+        return new Desired(Distribute(line.GrandTotal, originContractKey ?? Guid.Empty, volumes), ReallocatedReason);
     }
 
     /// <summary>Σ do ledger por contrato: o gravado (rastreado) menos o Deleted, mais o Added ainda não gravado.</summary>
@@ -220,10 +259,49 @@ public class FinancialDocumentsSalesFirmSyncService(
                 : $"O título {title.Code} do documento de saída {invoiceNumber} já está composto no título {provisionalCode}: desfaça a composição antes de cancelar ou estornar o documento.");
         }
 
-        if (title.SettledAmount - exemptSettled != 0m)
-            throw new DefaultException(trigger == SalesFirmSyncTrigger.Reallocation
+        if (title.SettledAmount - exemptSettled == 0m)
+            return;
+
+        // I5 (revisão final GAC-1226): quando o que prende o firme é só a compensação automática de uma devolução fiscal,
+        // "estorne-a" não existe — o caminho é cancelar a devolução fiscal, que desfaz a compensação. Realocar continua
+        // recusado do mesmo jeito; só a mensagem muda.
+        if (trigger == SalesFirmSyncTrigger.Reallocation &&
+            await FiscalReturnNettingAsync(title.Key) is { Amount: var nettedByFiscalReturn, Documents: var documents } &&
+            nettedByFiscalReturn != 0m && title.SettledAmount - exemptSettled - nettedByFiscalReturn == 0m)
+            throw new DefaultException(
+                $"O título {title.Code} da linha realocada não pode mudar porque a entrega tem a devolução fiscal " +
+                $"{string.Join(", ", documents)} compensada no título: cancele a devolução fiscal antes de realocar.");
+
+        throw new DefaultException(trigger == SalesFirmSyncTrigger.Reallocation
                 ? $"O título {title.Code} da linha realocada já tem baixa por dação ou encontro de contas: estorne-a antes de realocar."
                 : $"O título {title.Code} do documento de saída {invoiceNumber} já tem baixa por dação ou encontro de contas: estorne-a antes de cancelar ou estornar o documento.");
+    }
+
+    /// <summary>
+    /// Valor vivo do firme compensado com títulos de devolução de devoluções FISCAIS não canceladas, e o número delas
+    /// (nota do SAP; sem ela, o número interno).
+    /// </summary>
+    private async Task<(decimal Amount, List<string> Documents)> FiscalReturnNettingAsync(Guid firmKey)
+    {
+        var context = db.Context;
+        var nettings = await context.FinancialSettlements.AsNoTracking()
+            .Where(s => s.FinancialDocumentKey == firmKey && s.Origin == FinancialSettlementOrigin.Netting &&
+                        s.RelatedDocumentKey != null &&
+                        !context.FinancialSettlements.Any(r => r.ReversedSettlementKey == s.Key))
+            .Join(context.FinancialDocuments.AsNoTracking()
+                    .Where(d => d.Nature == FinancialDocumentNature.SalesReturn &&
+                                d.OriginType == FinancialDocumentOrigin.SalesInvoice && d.SalesInvoiceKey != null),
+                s => s.RelatedDocumentKey!.Value, d => d.Key,
+                (s, d) => new { s.Amount, InvoiceKey = d.SalesInvoiceKey!.Value })
+            .Join(context.SalesInvoices.AsNoTracking()
+                    .Where(i => i.InvoiceType == SalesInvoiceType.FiscalReturn && i.InvoiceStatus != InvoiceStatus.Cancelled),
+                n => n.InvoiceKey, i => i.Key,
+                (n, i) => new { n.Amount, i.TaxDocumentNumber, i.InvoiceNumber })
+            .ToListAsync();
+
+        return (nettings.Sum(n => n.Amount),
+            nettings.Select(n => string.IsNullOrWhiteSpace(n.TaxDocumentNumber) ? n.InvoiceNumber ?? "" : n.TaxDocumentNumber)
+                .Distinct().OrderBy(n => n, StringComparer.Ordinal).ToList());
     }
 
     private async Task ApplyAsync(LinePlan plan, string userName)
@@ -259,7 +337,7 @@ public class FinancialDocumentsSalesFirmSyncService(
             .Where(c => missing.Contains(c.Key))
             .Select(c => new { c.Key, c.Code })
             .ToDictionaryAsync(c => c.Key, c => c.Code);
-        var nature = invoice.InvoiceType == SalesInvoiceType.Return
+        var nature = invoice.InvoiceType.IsReturnDocument()
             ? FinancialDocumentNature.SalesReturn
             : FinancialDocumentNature.Firm;
         var issueDate = (invoice.InvoiceDate ?? DateTime.Today).Date;

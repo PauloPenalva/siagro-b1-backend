@@ -145,6 +145,10 @@ public class SapSalesReturnTaxDocumentService(IUnitOfWork db, ISapServiceLayerCl
 
     private static void EnsureState(SalesInvoice invoice)
     {
+        // GAC-1226 I3: a devolução fiscal sai pela nota do SAP (esboço baseado); a nota do cliente é da parte B.
+        if (invoice.InvoiceType == SalesInvoiceType.FiscalReturn)
+            throw new DefaultException(SalesReturnInformTaxDocumentService.FiscalReturnMessage);
+
         if (invoice.InvoiceStatus != InvoiceStatus.Confirmed)
             throw new DefaultException(SalesReturnInformTaxDocumentService.NotConfirmedMessage);
 

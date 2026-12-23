@@ -45,6 +45,10 @@ public class SalesInvoicesItemsUpdateService(
             .Where(x => x.Key == storedInvoiceKey)
             .Select(x => (SalesInvoiceType?)x.InvoiceType)
             .FirstOrDefaultAsync();
+
+        // Complemento e devolução fiscal (GAC-1226 parte A): a linha não se edita, nem pela conferência de entrega.
+        SalesInvoiceFiscalOnlyLock.EnsureEditable(storedInvoiceType);
+
         if (storedInvoiceType == SalesInvoiceType.IcmsComplement)
         {
             var parent = await db.Context.SalesInvoices.FirstAsync(x => x.Key == storedInvoiceKey);

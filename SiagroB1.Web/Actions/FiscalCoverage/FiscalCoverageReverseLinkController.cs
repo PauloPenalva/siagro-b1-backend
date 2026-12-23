@@ -6,7 +6,7 @@ using SiagroB1.Domain.Exceptions;
 
 namespace SiagroB1.Web.Actions.FiscalCoverage;
 
-/// <summary>"Estornar vínculo" da cobertura fiscal (GAC-1226 §5.4): exige FISCAL_COVERAGE_MANAGE ou o papel ADMIN.</summary>
+/// <summary>"Estornar vínculo" da cobertura fiscal (GAC-1226 §5.4): exige FISCAL_COVERAGE_MANAGE ou ADMIN (vínculo de ajuste fiscal: FISCAL_ADJUSTMENT_MANAGE ou ADMIN).</summary>
 public class FiscalCoverageReverseLinkController(
     FiscalCoverageReverseLinkService service,
     FiscalCoverageSummaryService coverage) : ODataController
@@ -15,7 +15,18 @@ public class FiscalCoverageReverseLinkController(
     public async Task<IActionResult> PostAsync([FromBody] ODataActionParameters? parameters)
     {
         var userName = User.Identity?.Name ?? string.Empty;
-        if (!await coverage.CanManageAsync(userName))
+        // A permissão depende do tipo do vínculo: o de complemento e devolução fiscal exige FISCAL_ADJUSTMENT_MANAGE; os
+        // demais seguem FISCAL_COVERAGE_MANAGE. Sem chave válida vale a regra do projeto 1 (e a resposta é 400).
+        var linkKey = FiscalCoverageActionParameters.Guid(parameters, "Key");
+        if (linkKey is { } k)
+        {
+            var (allowed, adjustment) = await coverage.AuthorizeReverseAsync(k, userName);
+            if (!allowed)
+                return StatusCode(StatusCodes.Status403Forbidden, adjustment
+                    ? FiscalCoverageActionParameters.AdjustmentsForbiddenMessage
+                    : FiscalCoverageActionParameters.ForbiddenMessage);
+        }
+        else if (!await coverage.CanManageAsync(userName))
             return StatusCode(StatusCodes.Status403Forbidden, FiscalCoverageActionParameters.ForbiddenMessage);
 
         // Edm ausente deixa os parâmetros nulos; o motivo pode vir nulo e o serviço recusa com a mensagem dele.

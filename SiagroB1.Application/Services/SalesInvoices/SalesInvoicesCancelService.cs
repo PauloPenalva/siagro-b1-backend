@@ -122,8 +122,9 @@ public class SalesInvoicesCancelService(
         }
         else if (sapCancelledCreditMemo is { } creditMemo)
         {
-            // Só a devolução marcada cuja nota adotada é exatamente a nota de crédito cancelada no SAP.
-            if (existingInvoice.InvoiceType != SalesInvoiceType.Return || !existingInvoice.IsNfeReturn
+            // Só a devolução marcada cuja nota adotada é exatamente a nota de crédito cancelada no SAP — a física ou a
+            // fiscal (GAC-1226 parte A).
+            if (!existingInvoice.InvoiceType.IsReturnDocument() || !existingInvoice.IsNfeReturn
                 || existingInvoice.SapDraftEntry is null || existingInvoice.SapDocEntry != creditMemo)
                 throw new DefaultException(NotSapCancelledCreditMemoMessage);
 
@@ -312,8 +313,10 @@ public class SalesInvoicesCancelService(
 
             // Saldo da carga. Vale para os DOIS tipos: cancelar uma nota normal devolve saldo,
             // cancelar uma devolução volta a consumi-lo — o gancho deriva o sinal do delta. O complemento
-            // de ICMS não tem efeito em carga (spec 2026-10-18 S8): nada a desfazer, nem movimento a gravar.
-            if (!SalesInvoicesTaxApplyService.IsIcmsComplement(existingInvoice))
+            // de ICMS não tem efeito em carga (spec 2026-10-18 S8): nada a desfazer, nem movimento a gravar. Nem o
+            // complemento e a devolução fiscal (GAC-1226 parte A, spec 2026-12-21 §2).
+            if (!SalesInvoicesTaxApplyService.IsIcmsComplement(existingInvoice)
+                && !existingInvoice.InvoiceType.IsFiscalOnly())
             {
                 await loadHook.ApplyAsync(
                     existingInvoice,
@@ -406,8 +409,8 @@ public class SalesInvoicesCancelService(
 
         // Decisão do usuário (01/12/2026, rodada residual 2): o firme da venda, a outra ponta da compensação automática,
         // não pode estar composto nem ter baixa real — recusa aqui, no ensaio de todo caminho (antes de SEFAZ/TaxPlus/SAP)
-        // e de novo no passo final.
-        if (invoice.InvoiceType == SalesInvoiceType.Return &&
+        // e de novo no passo final. Vale também para a devolução fiscal (GAC-1226 parte A), que compensa do mesmo jeito.
+        if (invoice.InvoiceType.IsReturnDocument() &&
             await SalesReturnAutoNetting.FirmBlockerAsync(db.Context, invoice.Key) is { } blocker)
             throw new DefaultException(blocker.ProvisionalCode is { } provisional
                 ? $"O título {blocker.FirmCode} da venda está composto no título {provisional}: desfaça a composição antes de cancelar a devolução {invoice.InvoiceNumber}."
@@ -451,7 +454,8 @@ public class SalesInvoicesCancelService(
     /// </summary>
     private async Task UndoReturnAutoNettingAsync(SalesInvoice invoice, string userName)
     {
-        if (invoice.InvoiceType != SalesInvoiceType.Return)
+        // A devolução fiscal (GAC-1226 parte A) compensa o firme da origem como a física: o cancelamento desfaz igual.
+        if (!invoice.InvoiceType.IsReturnDocument())
             return;
 
         var reverse = new FinancialDocumentsReverseSettlementService(db, accounting);

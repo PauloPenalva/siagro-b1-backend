@@ -17,7 +17,8 @@ public class FiscalCoverageLink
     public Guid Key { get; set; }
 
     /// <summary>Linha da NF que cobre.</summary>
-    public Guid SalesInvoiceItemKey { get; set; }
+    /// <summary>Nula só no ajuste contábil, que não tem linha de NF.</summary>
+    public Guid? SalesInvoiceItemKey { get; set; }
     public SalesInvoiceItem? SalesInvoiceItem { get; set; }
 
     public Guid SalesContractKey { get; set; }
@@ -60,4 +61,12 @@ public class FiscalCoverageLink
 
     /// <summary>Vínculo que este substitui (refazer após estorno).</summary>
     public Guid? ReplacesLinkKey { get; set; }
+
+    /// <summary>Motivo do ajuste (complemento, devolução fiscal ou ajuste contábil).</summary>
+    [Column(TypeName = "NVARCHAR(500)")]
+    public string? AdjustmentReason { get; set; }
+
+    /// <summary>Referência contábil do ajuste contábil.</summary>
+    [Column(TypeName = "NVARCHAR(100)")]
+    public string? AccountingReference { get; set; }
 }

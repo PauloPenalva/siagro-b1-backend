@@ -68,6 +68,22 @@ public class FiscalCoverageSummaryDto
 
     /// <summary>Só no escopo do documento: saldo de cada linha para o "Vincular saldo" (§5.4). Vazio nos outros.</summary>
     public List<FiscalCoverageLineBalanceDto> LineBalances { get; set; } = [];
+
+    /// <summary>
+    /// O escopo é um documento só fiscal (complemento ou devolução fiscal, GAC-1226): ele não entrega nada, só cobre
+    /// entregas. Falso nos escopos de carga e contrato.
+    /// </summary>
+    public bool IsAdjustment { get; set; }
+
+    /// <summary>"Complement" ou "FiscalReturn" quando <see cref="IsAdjustment"/>; nulo nos demais.</summary>
+    public string? AdjustmentKind { get; set; }
+
+    /// <summary>
+    /// Parte do <see cref="FiscalQuantity"/> e do <see cref="FiscalAmount"/> que vem de documentos de ajuste vigentes
+    /// (complemento +, devolução fiscal −). O <see cref="InvoicedQuantity"/> e o <see cref="InvoicedAmount"/> não os somam.
+    /// </summary>
+    public decimal AdjustmentQuantity { get; set; }
+    public decimal AdjustmentAmount { get; set; }
 }
 
 /// <summary>
@@ -83,6 +99,16 @@ public class FiscalCoverageLineBalanceDto
     public decimal LineAmount { get; set; }
     public decimal LinkedQuantity { get; set; }
     public decimal LinkedAmount { get; set; }
+
+    /// <summary>
+    /// Só em documento de ajuste: kg e R$ ainda a ratear, em módulo e nunca negativos (teto da linha menos os vínculos
+    /// pendentes e ativos, a mesma conta do rateio). Documento cancelado ou com a confirmação estornada: 0.
+    /// </summary>
+    public decimal RemainingQuantity { get; set; }
+    public decimal RemainingAmount { get; set; }
+
+    /// <summary>Linha só de valor: kg da linha, vinculado e a ratear são sempre 0.</summary>
+    public bool ValueOnly { get; set; }
 }
 
 /// <summary>Vínculo de cobertura como a tela mostra. Situações em texto (nome do enum).</summary>
@@ -100,6 +126,9 @@ public class FiscalCoverageLinkDto
     public string ContractCode { get; set; } = string.Empty;
     public string LoadCode { get; set; } = string.Empty;
     public string Kind { get; set; } = string.Empty;
+
+    /// <summary>O vínculo é de documento de ajuste (Kind Complement ou FiscalReturn).</summary>
+    public bool IsAdjustment { get; set; }
     public string Origin { get; set; } = string.Empty;
     public string Status { get; set; } = string.Empty;
     public string NfeStatus { get; set; } = string.Empty;
@@ -126,6 +155,10 @@ public class FiscalCoverageDeliveryDto
     public CoverageAssessment Assessment { get; set; }
     public decimal FiscalQuantity { get; set; }
     public decimal FiscalAmount { get; set; }
+
+    /// <summary>Parte do Fiscal que vem de documentos de ajuste vigentes (complemento +, devolução fiscal −).</summary>
+    public decimal AdjustmentQuantity { get; set; }
+    public decimal AdjustmentAmount { get; set; }
 
     /// <summary>Nulo sem apuração.</summary>
     public decimal? RealQuantity { get; set; }
@@ -163,6 +196,12 @@ public class FiscalCoverageOptionsDto
 
     /// <summary>Pode estornar e vincular à mão: FISCAL_COVERAGE_MANAGE ou papel ADMIN.</summary>
     public bool CanManage { get; set; }
+
+    /// <summary>Ajustes fiscais de venda ligados (chave da configuração SAP).</summary>
+    public bool AdjustmentsEnabled { get; set; }
+
+    /// <summary>Pode ratear depois e estornar ajustes: FISCAL_ADJUSTMENT_MANAGE ou papel ADMIN.</summary>
+    public bool CanManageAdjustments { get; set; }
 }
 
 /// <summary>
@@ -190,4 +229,23 @@ public class NfeCancellationWarningDto
 
     /// <summary>Documentos que impedem o cancelamento, já descritos ("devolução 000123 (Confirmada)").</summary>
     public List<string> Dependents { get; set; } = [];
+
+    /// <summary>
+    /// Vínculos de complemento e devolução fiscal vigentes sobre as entregas desta NF: o cancelamento os estorna (o saldo
+    /// volta a ratear). Só informativo, não impede o cancelamento.
+    /// </summary>
+    public List<NfeCancellationAdjustmentLinkDto> ReversedAdjustmentLinks { get; set; } = [];
+}
+
+/// <summary>Vínculo de ajuste fiscal que o cancelamento da NF estorna (GAC-1226 parte A, RG10).</summary>
+public class NfeCancellationAdjustmentLinkDto
+{
+    /// <summary>"complemento 000123" ou "devolução fiscal 000124", pelo número do documento do ajuste.</summary>
+    public string Document { get; set; } = string.Empty;
+
+    /// <summary>Kg do vínculo, com sinal.</summary>
+    public decimal Quantity { get; set; }
+
+    /// <summary>R$ do vínculo, com sinal.</summary>
+    public decimal Amount { get; set; }
 }

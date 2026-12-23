@@ -38,6 +38,7 @@ public class FiscalCoverageRulesTests
         new object[] { "devolvida autorizada", Inv(i => i.InvoiceStatus = InvoiceStatus.Returned), CoverageDocumentState.Active, null! },
         new object[] { "chave verificada", Inv(i => { i.NfeStatus = NfeStatus.None; i.FiscalKeyVerifiedAt = DateTime.Now; }), CoverageDocumentState.Active, null! },
         new object[] { "devolução de terceiro com número", Inv(i => { i.NfeStatus = NfeStatus.None; i.InvoiceType = SalesInvoiceType.Return; i.TaxDocumentIssuedByThirdParty = true; i.TaxDocumentNumber = "123"; }), CoverageDocumentState.Active, null! },
+        new object[] { "devolução fiscal de terceiro com número", Inv(i => { i.NfeStatus = NfeStatus.None; i.InvoiceType = SalesInvoiceType.FiscalReturn; i.TaxDocumentIssuedByThirdParty = true; i.TaxDocumentNumber = "123"; }), CoverageDocumentState.Active, null! },
         new object[] { "devolução de terceiro sem número", Inv(i => { i.NfeStatus = NfeStatus.None; i.InvoiceType = SalesInvoiceType.Return; i.TaxDocumentIssuedByThirdParty = true; }), CoverageDocumentState.Pending, null! },
         new object[] { "processando", Inv(i => i.NfeStatus = NfeStatus.Processing), CoverageDocumentState.Pending, null! },
         new object[] { "rejeitada", Inv(i => i.NfeStatus = NfeStatus.Rejected), CoverageDocumentState.Pending, null! },

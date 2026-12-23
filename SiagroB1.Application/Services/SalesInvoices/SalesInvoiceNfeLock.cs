@@ -123,14 +123,15 @@ public static class SalesInvoiceNfeLock
     /// Confirmado já baixou o contrato e é dele que a NF-e sai — até a transmissão, o que vai para o XML só muda
     /// estornando a confirmação. A devolução marcada para nota (GAC-1226, <paramref name="storedNfeReturn"/>) também:
     /// confirmada, ela já movimentou carga, contrato e a quantidade devolvida da venda, e a nota sai dela depois — editar
-    /// descasaria os saldos. A devolução sem marca segue editável como sempre.
+    /// descasaria os saldos. A devolução sem marca segue editável como sempre. Documento só fiscal (GAC-1226 parte A) também congela: o complemento e a devolução fiscal marcada já têm o esboço no SAP quando confirmados.
     /// <paramref name="gateActive"/> é a regra da filial gravada: false na MH Agro e, em SAPB1, nas filiais desligadas do
     /// envio da nota ao SAP (GAC-1226 parte B), que seguem editando o confirmado como antes; true nas filiais ligadas.
     /// </summary>
     public static bool IsConfirmedFrozen(
         InvoiceStatus? storedStatus, SalesInvoiceType storedType, bool gateActive, bool storedNfeReturn) =>
         gateActive && storedStatus == InvoiceStatus.Confirmed &&
-        (storedType == SalesInvoiceType.Normal || (storedType == SalesInvoiceType.Return && storedNfeReturn));
+        (storedType is SalesInvoiceType.Normal or SalesInvoiceType.Complement
+         || (storedType.IsReturnDocument() && storedNfeReturn));
 
     /// <summary>Chamado DEPOIS do SetValues: compara o gravado com o que chegou.</summary>
     /// <param name="confirmedFrozen">Ver <see cref="IsConfirmedFrozen"/>.</param>
