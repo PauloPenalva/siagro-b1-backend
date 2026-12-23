@@ -122,6 +122,79 @@ public class SapSalesReturnTaxDocumentService(IUnitOfWork db, ISapServiceLayerCl
         await StoreAsync(returnInvoice, converted.RequestKey, draftEntry, converted.Found, userName);
     }
 
+    public const string CustomerReturnAlreadyHasNoteMessage = "A devolução do cliente já tem nota no SAP.";
+
+    /// <summary>
+    /// Devolução do cliente (GAC-1226 parte B): lança a nota do cliente como nota de crédito externa, SEM esboço baseado
+    /// (a devolução fiscal do cliente não tem esboço do Siagro nem, às vezes, venda de origem emitida por ele): cria o
+    /// externo e o efetiva na hora. <b>Não abre, confirma nem desfaz transação e não toma a trava de emissão</b>: o
+    /// documento só existe na transação de quem chama, que a desfaz e chama <see cref="CompensateNewAsync"/> se falhar.
+    /// Os pedidos ao SAP seguem pelo <see cref="SapDocumentRequestLog"/> (conexão própria: sobrevivem ao desfazer e
+    /// alimentam a limpeza de órfãos). Os <c>SaveChanges</c> daqui (ponteiro do esboço, nota) participam da transação do
+    /// chamador. Recusa do SAP ao esboço sobe como está: nada é recriado.
+    /// </summary>
+    public async Task RegisterNewAsync(SalesInvoice returnInvoice, SalesInvoice? origin, InformTaxDocumentRequest request,
+        string userName)
+    {
+        if (options.WriteBlockReason is { } blocked)
+            throw new DefaultException(blocked);
+
+        if (returnInvoice.SapDraftEntry is not null || returnInvoice.SapDocEntry is not null)
+            throw new DefaultException(CustomerReturnAlreadyHasNoteMessage);
+
+        if (returnInvoice.Items.Count == 0)
+            await db.Context.Entry(returnInvoice).Collection(i => i.Items).LoadAsync();
+        var branch = await db.Context.Branchs.AsNoTracking().FirstAsync(b => b.Code == returnInvoice.BranchCode);
+        var reference = SapDocumentRequestLog.NewExternalReference();
+        var draft = SapSalesReturnDraftBuilder.BuildExternal(returnInvoice, origin, branch, request, reference,
+            SapSalesInvoiceIssueService.BrasiliaToday(clock));
+
+        var draftEntry = await CreateExternalDraftAsync(returnInvoice, draft, reference, userName, restoreBased: false);
+        var converted = await InformTextAsync(() => issue.ConvertDraftAsync(returnInvoice, draftEntry, reference, userName));
+        await StoreAsync(returnInvoice, converted.RequestKey, draftEntry, converted.Found, userName);
+    }
+
+    /// <summary>
+    /// Desfaz no SAP o que <see cref="RegisterNewAsync"/> deixou, pelo que o documento em memória guarda (a gravação do
+    /// banco é desfeita por quem chama): nota efetivada é cancelada; esboço aberto é apagado. Melhor esforço: nunca lança.
+    /// </summary>
+    public async Task CompensateNewAsync(SalesInvoice returnInvoice, string userName)
+    {
+        try
+        {
+            if (returnInvoice.SapDocEntry is { } docEntry)
+            {
+                try
+                {
+                    await sap.CancelDocumentAsync(SapMarketingDocument.CreditMemo, docEntry);
+                }
+                catch (Exception e)
+                {
+                    logger.LogError(e,
+                        "Nota de crédito {DocEntry} da devolução do cliente {Key} ficou no SAP sem documento no Siagro: cancele-a no SAP.",
+                        docEntry, returnInvoice.Key);
+                }
+            }
+            else if (returnInvoice.SapDraftEntry is { } draftEntry)
+            {
+                try
+                {
+                    await sap.DeleteDraftAsync(draftEntry);
+                }
+                catch (Exception e)
+                {
+                    logger.LogError(e,
+                        "Esboço {DraftEntry} da nota de crédito da devolução do cliente {Key} ficou no SAP sem documento no Siagro: apague-o no SAP.",
+                        draftEntry, returnInvoice.Key);
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            logger.LogError(e, "Falha ao desfazer no SAP a nota da devolução do cliente {Key}.", returnInvoice.Key);
+        }
+    }
+
     /// <summary>A troca de esboço comum ao "Transmitir" (<see cref="SapSalesReturnDraftSwap"/>), com os textos do "Informar".</summary>
     private SapSalesReturnDraftSwap Swap() =>
         new(db, sap, log, issue, basedDraft, clock, logger,
@@ -233,7 +306,7 @@ public class SapSalesReturnTaxDocumentService(IUnitOfWork db, ISapServiceLayerCl
     /// recriado (o externo ainda pode aparecer: dois esboços vivos), e a próxima tentativa o procura antes de criar.
     /// </summary>
     private async Task<int> CreateExternalDraftAsync(SalesInvoice invoice, SapDraftRequest draft, string reference,
-        string userName)
+        string userName, bool restoreBased = true)
     {
         var requestKey = await log.OpenAsync(invoice.Key, SapRequestOperation.CreateDraft, reference, userName,
             SapRequestDocumentType.SalesReturn);
@@ -252,6 +325,9 @@ public class SapSalesReturnTaxDocumentService(IUnitOfWork db, ISapServiceLayerCl
         catch (Exception e)
         {
             await CloseQuietlyAsync(requestKey, SapRequestStatus.Failed, error: e.Message);
+            // Devolução do cliente: não houve esboço baseado a restaurar.
+            if (!restoreBased)
+                throw;
             var restored = await RestoreBasedDraftAsync(invoice, userName);
             if (restored || e is not DefaultException)
                 throw;
@@ -259,6 +335,14 @@ public class SapSalesReturnTaxDocumentService(IUnitOfWork db, ISapServiceLayerCl
         }
 
         invoice.SapDraftEntry = created.DocEntry;
+        if (!restoreBased)
+        {
+            // Como a parte A (SapSalesInvoiceDraftService): o CFOP que o SAP decidiu volta para a linha, na mesma ordem.
+            var items = invoice.Items.ToList();
+            for (var i = 0; i < Math.Min(items.Count, created.DocumentLines.Count); i++)
+                if (!string.IsNullOrWhiteSpace(created.DocumentLines[i].CFOPCode))
+                    items[i].Cfop = created.DocumentLines[i].CFOPCode;
+        }
         await db.SaveChangesAsync();
         // Estrito: é por esta linha que a efetivação e as próximas tentativas acham a referência do esboço.
         await log.CloseAsync(requestKey, SapRequestStatus.Succeeded, draftEntry: created.DocEntry);

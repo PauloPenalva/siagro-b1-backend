@@ -92,8 +92,10 @@ public static class ServiceCollectionExtensions
         services.AddScoped<Application.Services.SAP.SapSalesInvoiceIssueService>();
         services.AddScoped<Application.Services.Nfe.ISalesInvoiceNfeIssuer>(sp =>
             sp.GetRequiredService<Application.Services.SAP.SapSalesInvoiceIssueService>());
-        services.AddScoped<Application.Services.SalesInvoices.ISalesReturnErpTaxDocument,
-            Application.Services.SAP.SapSalesReturnTaxDocumentService>();
+        // Concreta + interface na MESMA instância do escopo: a devolução do cliente usa RegisterNewAsync/CompensateNewAsync.
+        services.AddScoped<Application.Services.SAP.SapSalesReturnTaxDocumentService>();
+        services.AddScoped<Application.Services.SalesInvoices.ISalesReturnErpTaxDocument>(sp =>
+            sp.GetRequiredService<Application.Services.SAP.SapSalesReturnTaxDocumentService>());
         return services;
     }
 

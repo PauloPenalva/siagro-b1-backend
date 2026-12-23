@@ -308,4 +308,36 @@ public class SapSalesReturnDraftBuilderTests
         Assert.Equal("A devolução do documento 000002388 tem linha sem produto.", based.Message);
         Assert.Equal(based.Message, external.Message);
     }
+
+    [Fact]
+    public void External_without_origin_has_no_dev_ref_text_and_keeps_the_rest_of_the_payload()
+    {
+        var key = "29261111222333000181550070001982381123456780";
+        var taxDocument = new InformTaxDocumentRequest(Guid.NewGuid(), "000198238", "007", key, new DateTime(2026, 11, 28));
+
+        var draft = SapSalesReturnDraftBuilder.BuildExternal(
+            Return(("P026031", 10m, 2.5m, 70)), null, Branch(), taxDocument, Reference, Today);
+
+        AssertSameJson($$"""
+            {"DocObjectCode":"oCreditNotes","CardCode":"C004587","BPL_IDAssignedToInvoice":3,"DocDate":"2026-12-01",
+             "TaxDate":"2026-11-28","SequenceCode":-2,"SequenceSerial":198238,"SeriesString":"7","SequenceModel":"39",
+             "U_ChaveAcesso":"{{key}}","Comments":"SIAGRO A1B2C3D4E5F6 DOC 000002390",
+             "DocumentLines":[{"ItemCode":"P026031","Quantity":10,"UnitPrice":2.5,"Usage":70,"WarehouseCode":"02"}]}
+            """, draft);
+        Assert.DoesNotContain("DEV REF NF", draft.Comments);
+    }
+
+    [Fact]
+    public void External_without_origin_names_the_document_itself_when_a_line_has_no_usage_or_item()
+    {
+        var taxDocument = new InformTaxDocumentRequest(Guid.NewGuid(), "1", "1", new string('1', 44), new DateTime(2026, 11, 28));
+
+        var usage = Assert.Throws<DefaultException>(() => SapSalesReturnDraftBuilder.BuildExternal(
+            Return(("P026031", 10m, 2.5m, null)), null, Branch(), taxDocument, Reference, Today));
+        var item = Assert.Throws<DefaultException>(() => SapSalesReturnDraftBuilder.BuildExternal(
+            Return((" ", 10m, 2.5m, 70)), null, Branch(), taxDocument, Reference, Today));
+
+        Assert.StartsWith("A devolução do documento 000002390 não tem natureza de operação", usage.Message);
+        Assert.Equal("A devolução do documento 000002390 tem linha sem produto.", item.Message);
+    }
 }
