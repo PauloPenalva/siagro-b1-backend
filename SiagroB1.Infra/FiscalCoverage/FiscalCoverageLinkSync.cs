@@ -20,8 +20,8 @@ namespace SiagroB1.Infra.FiscalCoverage;
 /// vínculos <c>Invoice</c> vigentes da entrega nos contratos que perderam volume e os recria nas novas proporções
 /// (<see cref="Move"/>).</item>
 /// <item>Ajuste contábil (sem linha de NF, parte B): segue a entrega. Entrega cancelada ou com a confirmação estornada →
-/// estornado com <see cref="FiscalCoverageRules.DeliveryCancelledReason"/>; par entrega+contrato que perdeu volume na
-/// realocação → estornado com <see cref="FiscalCoverageRules.DeliveryReallocatedReason"/>, sem recriar. Gravar a NF de novo
+/// estornado com <see cref="FiscalCoverageRules.DeliveryCancelledReason"/>; par entrega+contrato que perdeu ou ganhou volume
+/// na realocação → estornado com <see cref="FiscalCoverageRules.DeliveryReallocatedReason"/>, sem recriar. Gravar a NF de novo
 /// não o toca.</item>
 /// </list>
 /// A leitura mescla banco e change tracker (valores correntes, linhas adicionadas e apagadas), para valer no meio de
@@ -364,11 +364,13 @@ public static class FiscalCoverageLinkSync
             if (losers.Count == 0 || gainers.Count == 0)
                 continue;
 
-            // Ajuste contábil (parte B): vale pelo par entrega+contrato que apurou. O par que perdeu volume é estornado e
-            // não se recria (a apuração mudou); o par intocado fica.
+            // Ajuste contábil (parte B): vale pelo par entrega+contrato que apurou. O par que perdeu OU ganhou volume tem a
+            // apuração mudada (o saldo dele se desloca, inclusive por vínculos fora da proporção): estornado, não se recria.
+            // Só o par cujo volume não mudou fica.
+            var changed = losers.Keys.Concat(gainers.Select(g => g.Contract)).ToHashSet();
             foreach (var adjustment in accountingAdjustments.Where(l => l.DeliveryItemKey == deliveryKey
                                                                          && l.Status != FiscalCoverageStatus.Reversed
-                                                                         && losers.ContainsKey(l.SalesContractKey)))
+                                                                         && changed.Contains(l.SalesContractKey)))
                 Reverse(context, adjustment, now, userName, FiscalCoverageRules.DeliveryReallocatedReason);
 
             var live = deliveryLinks.Where(l => l.DeliveryItemKey == deliveryKey && l.Status != FiscalCoverageStatus.Reversed).ToList();

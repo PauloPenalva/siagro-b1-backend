@@ -17,7 +17,7 @@ public static class FiscalCoverageRules
     public const string WithoutTaxDocumentReason = "Documento sem NF";
     public const string KeyChangedReason = "Chave da NF alterada";
     public const string DeliveryCancelledReason = "Entrega cancelada";
-    /// <summary>Ajuste contábil cujo par entrega+contrato perdeu volume numa realocação (GAC-1226 parte B): não se recria.</summary>
+    /// <summary>Ajuste contábil cujo par entrega+contrato perdeu ou ganhou volume numa realocação (GAC-1226 parte B): não se recria.</summary>
     public const string DeliveryReallocatedReason = "Entrega realocada";
     public const string SapAmountReason = "Valor ajustado ao da nota do SAP";
 

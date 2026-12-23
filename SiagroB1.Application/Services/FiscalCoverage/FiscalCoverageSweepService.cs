@@ -45,7 +45,9 @@ public class FiscalCoverageSweepService(AppDbContext context)
             .ToListAsync(ct);
         // Entregas de documento que deixou de estar confirmado com vínculo vigente de outra NF (FiscalCoverageLinkSync.IsUndelivered).
         keys.AddRange(await context.FiscalCoverageLinks.AsNoTracking()
-            .Where(l => l.Status != FiscalCoverageStatus.Reversed && l.Kind == FiscalCoverageKind.Invoice)
+            // Também o ajuste contábil vigente (sem linha de NF; só pela entrega): o vínculo da própria NF pode já estar estornado.
+            .Where(l => (l.Status != FiscalCoverageStatus.Reversed && l.Kind == FiscalCoverageKind.Invoice)
+                        || (l.Status == FiscalCoverageStatus.Active && l.Kind == FiscalCoverageKind.AccountingAdjustment))
             .Select(l => l.DeliveryItem!.SalesInvoice!)
             .Where(i => i.InvoiceType == SalesInvoiceType.Normal
                         && (i.InvoiceStatus == null || i.InvoiceStatus == InvoiceStatus.Pending || i.InvoiceStatus == InvoiceStatus.Cancelled))
