@@ -21,7 +21,7 @@ public class FiscalAccountingAdjustmentsCreateServiceTests
 
     private static Guid ItemOf(SalesInvoice invoice) => invoice.Items.Single().Key!.Value;
 
-    private static async Task<(FiscalCoverageSeed Seed, SalesInvoice Delivery)> ScenarioAsync(
+    internal static async Task<(FiscalCoverageSeed Seed, SalesInvoice Delivery)> ScenarioAsync(
         SalesInvoiceDeliveryStatus status = SalesInvoiceDeliveryStatus.Closed, decimal delivered = 39_500m)
     {
         var seed = await FiscalCoverageSeed.CreateAsync();
@@ -37,7 +37,7 @@ public class FiscalAccountingAdjustmentsCreateServiceTests
         return (seed, delivery);
     }
 
-    private static FiscalAccountingAdjustmentsCreateService Service(FiscalCoverageSeed seed, string erp = "SAPB1")
+    internal static FiscalAccountingAdjustmentsCreateService Service(FiscalCoverageSeed seed, string erp = "SAPB1")
     {
         var db = seed.NewDb();
         var summary = new FiscalCoverageSummaryService(db.Context, new SalesContractsFixedVolumeService(db.Context),
@@ -53,7 +53,7 @@ public class FiscalAccountingAdjustmentsCreateServiceTests
             TestConfiguration.Erp("SAPB1"), new FakeUserPermissions(granted));
     }
 
-    private static FiscalAccountingAdjustmentRequest Request(FiscalCoverageSeed seed, SalesInvoice delivery, decimal kg = -500m,
+    internal static FiscalAccountingAdjustmentRequest Request(FiscalCoverageSeed seed, SalesInvoice delivery, decimal kg = -500m,
         decimal amount = -450m, string? reason = "Quebra aceita", string? reference = "LC 4512") =>
         new(ItemOf(delivery), seed.Contract45.Key, kg, amount, reason, reference);
 

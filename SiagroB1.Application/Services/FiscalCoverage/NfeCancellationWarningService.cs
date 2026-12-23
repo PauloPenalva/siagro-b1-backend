@@ -67,7 +67,8 @@ public class NfeCancellationWarningService(AppDbContext context, IConfiguration 
 
     /// <summary>
     /// Vínculos vigentes de complemento e devolução fiscal sobre as entregas desta NF: o cancelamento da entrega os
-    /// estorna e o saldo volta a ratear (sincronização dos vínculos, Tarefa 8).
+    /// estorna e o saldo volta a ratear (sincronização dos vínculos, Tarefa 8). Depois deles, os ajustes contábeis vigentes
+    /// das mesmas entregas, que o cancelamento também estorna (parte B).
     /// </summary>
     private async Task<List<NfeCancellationAdjustmentLinkDto>> AdjustmentLinksAsync(Guid invoiceKey)
     {
@@ -82,7 +83,7 @@ public class NfeCancellationWarningService(AppDbContext context, IConfiguration 
             })
             .ToListAsync();
 
-        return rows
+        var result = rows
             .OrderBy(r => r.Kind).ThenBy(r => r.Number, StringComparer.Ordinal)
             .Select(r => new NfeCancellationAdjustmentLinkDto
             {
@@ -91,6 +92,24 @@ public class NfeCancellationWarningService(AppDbContext context, IConfiguration 
                 Amount = r.Amount,
             })
             .ToList();
+
+        // Ajuste contábil (parte B): sem linha de NF; o cancelamento da entrega o estorna com "Entrega cancelada".
+        var accounting = await context.FiscalCoverageLinks.AsNoTracking()
+            .Where(l => l.Kind == FiscalCoverageKind.AccountingAdjustment
+                        && l.Status == FiscalCoverageStatus.Active
+                        && l.DeliveryItem!.SalesInvoiceKey == invoiceKey)
+            .Select(l => new { l.AccountingReference, l.Quantity, l.Amount, l.CreatedAt })
+            .ToListAsync();
+
+        result.AddRange(accounting
+            .OrderBy(r => r.AccountingReference, StringComparer.Ordinal).ThenBy(r => r.CreatedAt)
+            .Select(r => new NfeCancellationAdjustmentLinkDto
+            {
+                Document = $"ajuste contábil {r.AccountingReference}",
+                Quantity = r.Quantity,
+                Amount = r.Amount,
+            }));
+        return result;
     }
 
     /// <summary>

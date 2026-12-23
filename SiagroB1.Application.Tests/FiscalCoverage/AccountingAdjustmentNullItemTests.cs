@@ -303,14 +303,17 @@ public class AccountingAdjustmentNullItemTests
         Assert.Equal(before.Select(l => (l.Key, l.Status)), after.Select(l => (l.Key, l.Status)));
         await AssertAdjustmentUntouchedAsync(seed, adjustment!.Value);
 
-        // Documento da entrega cancelado: o vínculo da própria NF é estornado, o ajuste fica (seguir a entrega é da tarefa 10).
+        // Documento da entrega cancelado: o vínculo da própria NF é estornado e o ajuste segue a entrega (tarefa 10):
+        // estornado pelo sistema com "Entrega cancelada", sem mexer em kg/R$ (AccountingAdjustmentLinkSyncTests).
         var cancel = seed.NewDb();
         (await cancel.Context.SalesInvoices.SingleAsync(i => i.Key == delivery.Key)).InvoiceStatus = InvoiceStatus.Cancelled;
         await cancel.SaveChangesAsync();
 
         var links = await seed.LinksAsync();
         Assert.Equal(FiscalCoverageStatus.Reversed, Assert.Single(links, l => l.SalesInvoiceItemKey == ItemOf(delivery)).Status);
-        await AssertAdjustmentUntouchedAsync(seed, adjustment.Value);
+        var reversed = await AdjustmentLinkAsync(seed, adjustment.Value);
+        Assert.Equal((FiscalCoverageStatus.Reversed, FiscalCoverageRules.DeliveryCancelledReason, false, 500m, 450m),
+            (reversed.Status, reversed.ReversalReason, reversed.ReversedManually, reversed.Quantity, reversed.Amount));
     }
 
     // ---------------------------------------------------------------- trava de exclusão

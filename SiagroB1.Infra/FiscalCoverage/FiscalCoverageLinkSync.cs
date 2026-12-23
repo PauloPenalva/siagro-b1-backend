@@ -19,6 +19,10 @@ namespace SiagroB1.Infra.FiscalCoverage;
 /// <item>Entrega movida de contrato (linhas com <c>ReallocationGroupKey</c> criadas ou apagadas nesta gravação): estorna os
 /// vínculos <c>Invoice</c> vigentes da entrega nos contratos que perderam volume e os recria nas novas proporções
 /// (<see cref="Move"/>).</item>
+/// <item>Ajuste contábil (sem linha de NF, parte B): segue a entrega. Entrega cancelada ou com a confirmação estornada →
+/// estornado com <see cref="FiscalCoverageRules.DeliveryCancelledReason"/>; par entrega+contrato que perdeu volume na
+/// realocação → estornado com <see cref="FiscalCoverageRules.DeliveryReallocatedReason"/>, sem recriar. Gravar a NF de novo
+/// não o toca.</item>
 /// </list>
 /// A leitura mescla banco e change tracker (valores correntes, linhas adicionadas e apagadas), para valer no meio de
 /// qualquer gravação. Consultas só por chave.
@@ -159,6 +163,10 @@ public static class FiscalCoverageLinkSync
 
         var own = items.ToHashSet();
         foreach (var link in LoadDeliveryLinks(context, items).Where(l => l.SalesInvoiceItemKey is { } itemKey && !own.Contains(itemKey)))
+            Reverse(context, link, now, userName, FiscalCoverageRules.DeliveryCancelledReason);
+
+        // Ajuste contábil (parte B): sem linha de NF, segue a entrega que ajusta.
+        foreach (var link in LoadAccountingAdjustments(context, items))
             Reverse(context, link, now, userName, FiscalCoverageRules.DeliveryCancelledReason);
     }
 
@@ -329,6 +337,7 @@ public static class FiscalCoverageLinkSync
             .ToList();
         var after = LoadAllocations(context, deliveryKeys);
         var deliveryLinks = LoadDeliveryLinks(context, deliveryKeys);
+        var accountingAdjustments = LoadAccountingAdjustments(context, deliveryKeys);
 
         foreach (var deliveryKey in deliveryKeys.Distinct())
         {
@@ -354,6 +363,13 @@ public static class FiscalCoverageLinkSync
             }
             if (losers.Count == 0 || gainers.Count == 0)
                 continue;
+
+            // Ajuste contábil (parte B): vale pelo par entrega+contrato que apurou. O par que perdeu volume é estornado e
+            // não se recria (a apuração mudou); o par intocado fica.
+            foreach (var adjustment in accountingAdjustments.Where(l => l.DeliveryItemKey == deliveryKey
+                                                                         && l.Status != FiscalCoverageStatus.Reversed
+                                                                         && losers.ContainsKey(l.SalesContractKey)))
+                Reverse(context, adjustment, now, userName, FiscalCoverageRules.DeliveryReallocatedReason);
 
             var live = deliveryLinks.Where(l => l.DeliveryItemKey == deliveryKey && l.Status != FiscalCoverageStatus.Reversed).ToList();
             var reversing = live.Where(l => losers.ContainsKey(l.SalesContractKey)).ToList();
@@ -580,6 +596,28 @@ public static class FiscalCoverageLinkSync
         foreach (var entry in context.ChangeTracker.Entries<FiscalCoverageLink>())
             if (entry.State == EntityState.Added && deliveryKeys.Contains(entry.Entity.DeliveryItemKey)
                 && entry.Entity.Kind is FiscalCoverageKind.Invoice or FiscalCoverageKind.Complement or FiscalCoverageKind.FiscalReturn
+                && known.Add(entry.Entity.Key))
+                links.Add(entry.Entity);
+
+        return links.Where(l => l.Status != FiscalCoverageStatus.Reversed).ToList();
+    }
+
+    /// <summary>
+    /// Ajustes contábeis vigentes das entregas (GAC-1226 parte B, §5.3): só pelo tipo e pela entrega, sem navegar para a linha
+    /// de NF (não há). Rastreados + os adicionados nesta gravação; o filtro de situação é refeito sobre os valores correntes.
+    /// </summary>
+    private static List<FiscalCoverageLink> LoadAccountingAdjustments(DbContext context, List<Guid> deliveryKeys)
+    {
+        var links = context.Set<FiscalCoverageLink>()
+            .Where(l => deliveryKeys.Contains(l.DeliveryItemKey)
+                        && l.Kind == FiscalCoverageKind.AccountingAdjustment
+                        && l.Status != FiscalCoverageStatus.Reversed)
+            .ToList();
+
+        var known = links.Select(l => l.Key).ToHashSet();
+        foreach (var entry in context.ChangeTracker.Entries<FiscalCoverageLink>())
+            if (entry.State == EntityState.Added && deliveryKeys.Contains(entry.Entity.DeliveryItemKey)
+                && entry.Entity.Kind == FiscalCoverageKind.AccountingAdjustment
                 && known.Add(entry.Entity.Key))
                 links.Add(entry.Entity);
 
