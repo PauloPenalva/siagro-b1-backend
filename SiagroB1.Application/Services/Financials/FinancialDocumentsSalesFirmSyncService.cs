@@ -259,10 +259,49 @@ public class FinancialDocumentsSalesFirmSyncService(
                 : $"O título {title.Code} do documento de saída {invoiceNumber} já está composto no título {provisionalCode}: desfaça a composição antes de cancelar ou estornar o documento.");
         }
 
-        if (title.SettledAmount - exemptSettled != 0m)
-            throw new DefaultException(trigger == SalesFirmSyncTrigger.Reallocation
+        if (title.SettledAmount - exemptSettled == 0m)
+            return;
+
+        // I5 (revisão final GAC-1226): quando o que prende o firme é só a compensação automática de uma devolução fiscal,
+        // "estorne-a" não existe — o caminho é cancelar a devolução fiscal, que desfaz a compensação. Realocar continua
+        // recusado do mesmo jeito; só a mensagem muda.
+        if (trigger == SalesFirmSyncTrigger.Reallocation &&
+            await FiscalReturnNettingAsync(title.Key) is { Amount: var nettedByFiscalReturn, Documents: var documents } &&
+            nettedByFiscalReturn != 0m && title.SettledAmount - exemptSettled - nettedByFiscalReturn == 0m)
+            throw new DefaultException(
+                $"O título {title.Code} da linha realocada não pode mudar porque a entrega tem a devolução fiscal " +
+                $"{string.Join(", ", documents)} compensada no título: cancele a devolução fiscal antes de realocar.");
+
+        throw new DefaultException(trigger == SalesFirmSyncTrigger.Reallocation
                 ? $"O título {title.Code} da linha realocada já tem baixa por dação ou encontro de contas: estorne-a antes de realocar."
                 : $"O título {title.Code} do documento de saída {invoiceNumber} já tem baixa por dação ou encontro de contas: estorne-a antes de cancelar ou estornar o documento.");
+    }
+
+    /// <summary>
+    /// Valor vivo do firme compensado com títulos de devolução de devoluções FISCAIS não canceladas, e o número delas
+    /// (nota do SAP; sem ela, o número interno).
+    /// </summary>
+    private async Task<(decimal Amount, List<string> Documents)> FiscalReturnNettingAsync(Guid firmKey)
+    {
+        var context = db.Context;
+        var nettings = await context.FinancialSettlements.AsNoTracking()
+            .Where(s => s.FinancialDocumentKey == firmKey && s.Origin == FinancialSettlementOrigin.Netting &&
+                        s.RelatedDocumentKey != null &&
+                        !context.FinancialSettlements.Any(r => r.ReversedSettlementKey == s.Key))
+            .Join(context.FinancialDocuments.AsNoTracking()
+                    .Where(d => d.Nature == FinancialDocumentNature.SalesReturn &&
+                                d.OriginType == FinancialDocumentOrigin.SalesInvoice && d.SalesInvoiceKey != null),
+                s => s.RelatedDocumentKey!.Value, d => d.Key,
+                (s, d) => new { s.Amount, InvoiceKey = d.SalesInvoiceKey!.Value })
+            .Join(context.SalesInvoices.AsNoTracking()
+                    .Where(i => i.InvoiceType == SalesInvoiceType.FiscalReturn && i.InvoiceStatus != InvoiceStatus.Cancelled),
+                n => n.InvoiceKey, i => i.Key,
+                (n, i) => new { n.Amount, i.TaxDocumentNumber, i.InvoiceNumber })
+            .ToListAsync();
+
+        return (nettings.Sum(n => n.Amount),
+            nettings.Select(n => string.IsNullOrWhiteSpace(n.TaxDocumentNumber) ? n.InvoiceNumber ?? "" : n.TaxDocumentNumber)
+                .Distinct().OrderBy(n => n, StringComparer.Ordinal).ToList());
     }
 
     private async Task ApplyAsync(LinePlan plan, string userName)

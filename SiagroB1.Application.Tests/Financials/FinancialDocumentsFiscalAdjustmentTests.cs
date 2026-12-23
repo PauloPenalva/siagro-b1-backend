@@ -317,4 +317,84 @@ public class FinancialDocumentsFiscalAdjustmentTests
         Assert.Equal(0m, (await s.Seed.ReloadAsync(firm.Key)).SettledAmount);
         Assert.Equal(FinancialDocumentStatus.Canceled, (await s.Seed.ReloadAsync(refund.Key)).Status);
     }
+
+    // ---------------------------------------------------------------- realocação da entrega (I5 da revisão final)
+
+    private static async Task ReallocateAsync(Scenario s, decimal volume)
+    {
+        await s.Seed.AllocateAsync(s.OriginLine, s.Seed.Contract, -volume, SalesContractAllocationOrigin.Reallocation);
+        await s.Seed.AllocateAsync(s.OriginLine, s.Second, volume, SalesContractAllocationOrigin.Reallocation);
+        s.Seed.Context.ChangeTracker.Clear();
+    }
+
+    private static async Task SettleManuallyAsync(Scenario s, FinancialDocument firm, decimal amount)
+    {
+        s.Seed.Context.FinancialSettlements.Add(new FinancialSettlement
+        {
+            Key = Guid.NewGuid(), FinancialDocumentKey = firm.Key, SettlementDate = DateTime.Today, Amount = amount,
+            Origin = FinancialSettlementOrigin.Manual, CreatedAt = DateTime.Now, CreatedBy = "ana",
+        });
+        await s.Seed.Context.SaveChangesAsync();
+        await FinancialDocumentsRecalculateBalanceService.RecalculateAsync(s.Seed.Context, firm.Key);
+        await s.Seed.Context.SaveChangesAsync();
+        s.Seed.Context.ChangeTracker.Clear();
+    }
+
+    private static Task<DefaultException> ReallocationRefusedAsync(Scenario s) =>
+        Assert.ThrowsAsync<DefaultException>(() =>
+            s.Seed.Sync().EnqueueSyncAsync([s.OriginLine.Key!.Value], "ana", SalesFirmSyncTrigger.Reallocation));
+
+    /// <summary>
+    /// A compensação automática da devolução fiscal prende o firme da entrega: realocar entre contratos é recusado (não
+    /// muda), mas a mensagem diz o que fazer — cancelar a devolução fiscal, que desfaz a compensação. Não há "estornar".
+    /// </summary>
+    [Fact]
+    public async Task Reallocation_blocked_by_the_fiscal_return_netting_names_the_fiscal_return()
+    {
+        var s = await OriginAsync();
+        var (invoice, _) = await ConfirmedFiscalReturnAsync(s);
+        var tracked = await s.Seed.Context.SalesInvoices.SingleAsync(i => i.Key == invoice.Key);
+        tracked.TaxDocumentNumber = "7002";
+        await s.Seed.Context.SaveChangesAsync();
+        await ReallocateAsync(s, 10m);
+        var firms = await FirmsAsync(s);
+
+        var e = await ReallocationRefusedAsync(s);
+
+        Assert.Contains(e.Message, firms.Select(f =>
+            $"O título {f.Code} da linha realocada não pode mudar porque a entrega tem a devolução fiscal 7002 " +
+            "compensada no título: cancele a devolução fiscal antes de realocar."));
+    }
+
+    /// <summary>Com outra baixa além da compensação da devolução fiscal, cancelar a devolução não basta: a mensagem de sempre.</summary>
+    [Fact]
+    public async Task Reallocation_blocked_by_another_settlement_besides_the_fiscal_return_keeps_the_old_message()
+    {
+        var s = await OriginAsync();
+        await ConfirmedFiscalReturnAsync(s);
+        foreach (var firm in await FirmsAsync(s))
+            await SettleManuallyAsync(s, firm, 1_000m);
+        await ReallocateAsync(s, 10m);
+        var firms = await FirmsAsync(s);
+
+        var e = await ReallocationRefusedAsync(s);
+
+        Assert.Contains(e.Message, firms.Select(f =>
+            $"O título {f.Code} da linha realocada já tem baixa por dação ou encontro de contas: estorne-a antes de realocar."));
+    }
+
+    [Fact]
+    public async Task Reallocation_blocked_by_a_settlement_without_fiscal_return_keeps_the_old_message()
+    {
+        var s = await OriginAsync();
+        foreach (var firm in await FirmsAsync(s))
+            await SettleManuallyAsync(s, firm, 1_000m);
+        await ReallocateAsync(s, 10m);
+        var firms = await FirmsAsync(s);
+
+        var e = await ReallocationRefusedAsync(s);
+
+        Assert.Contains(e.Message, firms.Select(f =>
+            $"O título {f.Code} da linha realocada já tem baixa por dação ou encontro de contas: estorne-a antes de realocar."));
+    }
 }
