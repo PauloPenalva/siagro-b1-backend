@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.PurchaseInvoices;
+using SiagroB1.Application.Services.SalesContracts;
 using SiagroB1.Application.Services.SalesInvoices;
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Tests.Sap;
@@ -387,6 +388,42 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
 
         Assert.Equal("A linha informada não é da NF 9876.",
             await RefusedAsync(Cited() with { OriginItemKey = other.Items.Single().Key }));
+    }
+
+    /// <summary>Pela ação OData: o que falta chega ao serviço, que responde 400 com a mensagem dele (tarefa 11, correção 1).</summary>
+    [Theory]
+    [InlineData(null, 1, "Informe o produto.")]
+    [InlineData("SOJA", null, "Informe a utilização.")]
+    public async Task Action_passes_missing_item_or_usage_to_the_service_which_answers_its_own_message(string? itemCode, int? usage, string message)
+    {
+        await SeedAsync();
+        var coverage = new FiscalCoverageSummaryService(_db.Context, new SalesContractsFixedVolumeService(_db.Context),
+            TaxTestServices.Config("SAPB1"), new FakeUserPermissions(SiagroB1.Application.Interfaces.PermissionCodes.FiscalAdjustmentManage));
+        var controller = new SiagroB1.Web.Actions.FiscalCoverage.FiscalAdjustmentsRegisterCustomerReturnController(Service(), coverage)
+        {
+            ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext
+            {
+                HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext
+                {
+                    User = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity(
+                        [new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.Name, User)], "test")),
+                },
+            },
+        };
+        var parameters = new Microsoft.AspNetCore.OData.Formatter.ODataActionParameters
+        {
+            ["CardCode"] = SapDraftBillingScenario.CardCode, ["BranchCode"] = "01", ["AccessKey"] = Key(), ["Number"] = "1234",
+            ["Series"] = "001", ["IssueDate"] = "2026-12-18", ["Quantity"] = 1_000d, ["Amount"] = 90_000d,
+        };
+        if (itemCode is not null)
+            parameters["ItemCode"] = itemCode;
+        if (usage is { } u)
+            parameters["UsageCode"] = u;
+
+        var result = await controller.PostAsync(parameters);
+
+        var bad = Assert.IsType<Microsoft.AspNetCore.OData.Results.BadRequestODataResult>(result);
+        Assert.Equal(message, bad.Error.Message);
     }
 
     [Fact]

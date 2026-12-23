@@ -255,7 +255,7 @@ public class FiscalCoverageSummaryService(
     /// STANDALONE ou com a cobertura desligada.
     /// </summary>
     internal async Task<List<FiscalCoverageDeliveryDto>> SearchAdjustmentDeliveriesAsync(string cardCode, string? itemCode,
-        DeliverySearchFilter filter, int limit, bool onlyFinalWithBalance = false)
+        DeliverySearchFilter filter, int limit, bool onlyFinalWithBalance = false, int maxPages = MaxBalancePages)
     {
         if (await CoverageAsync() is not { } coverage)
             return [];
@@ -297,13 +297,18 @@ public class FiscalCoverageSummaryService(
             .ToHashSet();
 
         // Sem o filtro de saldo basta uma página. Com ele, o saldo só se sabe depois do resumo: varre páginas (as mais recentes
-        // primeiro) até juntar `limit` entregas ou acabar as linhas, no máximo MaxBalancePages páginas.
+        // primeiro) até juntar `limit` entregas ou acabar as linhas, no máximo `maxPages` páginas. Parar no teto com a última
+        // página cheia e menos de `limit` achadas pode esconder entrega antiga com saldo: recusa, nunca corta em silêncio.
         var result = new List<FiscalCoverageDeliveryDto>();
-        for (var page = 0; page < (onlyFinalWithBalance ? MaxBalancePages : 1) && result.Count < limit; page++)
+        var endOfData = false;
+        for (var page = 0; page < (onlyFinalWithBalance ? maxPages : 1) && result.Count < limit; page++)
         {
             var ordered = await orderedLines.Skip(page * limit).Take(limit).ToListAsync();
             if (ordered.Count == 0)
+            {
+                endOfData = true;
                 break;
+            }
 
             // Só o par entrega × contrato com volume no ledger da própria entrega: é o que o rateio aceita.
             var withVolume = (await context.SalesContractsAllocations.AsNoTracking()
@@ -324,9 +329,15 @@ public class FiscalCoverageSummaryService(
                 .Where(d => !onlyFinalWithBalance || HasFinalBalance(d))
                 .OrderBy(d => rank[d.DeliveryItemKey]).ThenBy(d => d.ContractCode, StringComparer.Ordinal));
             if (ordered.Count < limit)
+            {
+                endOfData = true;
                 break;
+            }
         }
 
+        if (onlyFinalWithBalance && !endOfData && result.Count < limit)
+            throw new DefaultException(
+                "Há entregas definitivas demais deste cliente para listar: informe o produto ou o número do contrato para refinar a busca.");
         return result.Take(limit).ToList();
     }
 

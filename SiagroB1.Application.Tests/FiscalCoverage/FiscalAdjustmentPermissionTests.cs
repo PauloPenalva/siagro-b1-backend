@@ -8,6 +8,7 @@ using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.SalesContracts;
 using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Constants;
+using SiagroB1.Domain.Dtos;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Web.Actions.FiscalCoverage;
@@ -274,7 +275,10 @@ public class FiscalAdjustmentPermissionTests
         await Assert.ThrowsAsync<NullReferenceException>(() =>
             WithUser(new FiscalAdjustmentsRegisterCustomerReturnController(null!, Coverage(seed, PermissionCodes.FiscalAdjustmentManage)))
                 .PostAsync(parameters));
-        var (allocations, error) = FiscalCoverageActionParameters.Allocations(parameters);
+        // O leitor é internal em Web (sem InternalsVisibleTo, sem precedente): lido por reflexão, como outros testes do projeto fazem.
+        var reader = typeof(FiscalAdjustmentsCreateController).Assembly
+            .GetType("SiagroB1.Web.Actions.FiscalCoverage.FiscalCoverageActionParameters")!.GetMethod("Allocations")!;
+        var (allocations, error) = ((List<FiscalAdjustmentAllocation> Allocations, string? Error))reader.Invoke(null, [parameters])!;
         Assert.Null(error);
         Assert.Equal((-300m, -270m), (allocations.Single().Quantity, allocations.Single().Amount));
     }
@@ -323,7 +327,7 @@ public class FiscalAdjustmentPermissionTests
             ["DeliveryItemKey"] = Guid.NewGuid(), ["SalesContractKey"] = seed.Contract45.Key, ["Quantity"] = -500d, ["Amount"] = -450d,
             ["Reason"] = "x", ["AccountingReference"] = "y",
         });
-        Assert.True(Status(unknown) is 400 or 404);
+        Assert.Equal(404, Status(unknown));
     }
 
     [Fact]

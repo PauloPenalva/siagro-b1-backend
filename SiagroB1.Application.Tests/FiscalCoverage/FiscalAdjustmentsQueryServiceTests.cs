@@ -564,4 +564,88 @@ public class FiscalAdjustmentsQueryServiceTests
 
         Assert.Empty(await Query(seed).SearchDeliveriesAsync(ByCustomer(onlyFinalWithBalance: true)));
     }
+
+    [Fact]
+    public async Task Search_without_any_path_answers_the_new_message()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+
+        var error = await Assert.ThrowsAsync<DefaultException>(() => Query(seed).SearchDeliveriesAsync(Search()));
+        Assert.Equal("Informe o documento de ajuste, a linha da NF citada ou o cliente.", error.Message);
+        Assert.Equal(error.Message,
+            (await Assert.ThrowsAsync<DefaultException>(() => Query(seed).SearchDeliveriesAsync(ByCustomer("  ")))).Message);
+    }
+
+    // ------------------------------------- OnlyFinalWithBalance em várias páginas (correção 1 da tarefa 11)
+
+    private const string TooManyMessage =
+        "Há entregas definitivas demais deste cliente para listar: informe o produto ou o número do contrato para refinar a busca.";
+
+    private static readonly FiscalCoverageSummaryService.DeliverySearchFilter NoSearchFilter = new(null, null, null, null, null);
+
+    /// <summary>Três entregas definitivas SEM saldo (mais recentes) e uma mais antiga COM saldo: a antiga fica na 2ª página (limite 2).</summary>
+    private static async Task<SalesInvoice> BalancedThenOldWithBalanceAsync(FiscalCoverageSeed seed)
+    {
+        for (var i = 0; i < 3; i++)
+            await DeliveryAsync(seed, configure: (inv, _) => inv.InvoiceDate = FiscalCoverageSeed.InvoiceDate.AddDays(5));
+        var old = await DeliveryAsync(seed, configure: (inv, _) => inv.InvoiceDate = FiscalCoverageSeed.InvoiceDate);
+        await SetDeliveryAsync(seed, old, 9_500m, SalesInvoiceDeliveryStatus.Closed);
+        return old;
+    }
+
+    [Fact]
+    public async Task Only_final_with_balance_finds_an_old_delivery_behind_more_than_a_page_of_balanced_ones()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var old = await BalancedThenOldWithBalanceAsync(seed);
+
+        // Limite 2: a antiga está na página 1; a página 2 vazia marca o fim dos dados (sem erro).
+        var rows = await Summary(seed).SearchAdjustmentDeliveriesAsync(FiscalCoverageSeed.Customer, null, NoSearchFilter, 2,
+            onlyFinalWithBalance: true, maxPages: 3);
+
+        Assert.Equal([ItemOf(old)], rows.Select(r => r.DeliveryItemKey));
+    }
+
+    [Fact]
+    public async Task Only_final_with_balance_refuses_when_the_page_cap_is_reached_with_fewer_than_the_limit_found()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        await BalancedThenOldWithBalanceAsync(seed);
+
+        // 4 linhas, limite 2, 2 páginas: as duas vêm cheias, a leitura para no teto e só 1 (< 2) foi achada: pode haver mais.
+        var error = await Assert.ThrowsAsync<DefaultException>(() => Summary(seed).SearchAdjustmentDeliveriesAsync(
+            FiscalCoverageSeed.Customer, null, NoSearchFilter, 2, onlyFinalWithBalance: true, maxPages: 2));
+        Assert.Equal(TooManyMessage, error.Message);
+        // Nenhuma achada e teto de 1 página: também recusa.
+        await Assert.ThrowsAsync<DefaultException>(() => Summary(seed).SearchAdjustmentDeliveriesAsync(
+            FiscalCoverageSeed.Customer, null, NoSearchFilter, 2, onlyFinalWithBalance: true, maxPages: 1));
+    }
+
+    [Fact]
+    public async Task Only_final_with_balance_returns_what_it_found_when_the_limit_is_filled_at_the_cap()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        for (var i = 0; i < 4; i++)
+        {
+            var d = await DeliveryAsync(seed);
+            await SetDeliveryAsync(seed, d, 9_500m, SalesInvoiceDeliveryStatus.Closed);
+        }
+
+        var rows = await Summary(seed).SearchAdjustmentDeliveriesAsync(FiscalCoverageSeed.Customer, null, NoSearchFilter, 2,
+            onlyFinalWithBalance: true, maxPages: 1);
+
+        Assert.Equal(2, rows.Count);
+    }
+
+    [Fact]
+    public async Task Without_the_balance_filter_the_page_cap_never_refuses()
+    {
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        await BalancedThenOldWithBalanceAsync(seed);
+
+        var rows = await Summary(seed).SearchAdjustmentDeliveriesAsync(FiscalCoverageSeed.Customer, null, NoSearchFilter, 2,
+            onlyFinalWithBalance: false, maxPages: 1);
+
+        Assert.Equal(2, rows.Count);
+    }
 }
