@@ -305,7 +305,7 @@ public sealed partial class SapSalesReturnTaxDocumentServiceTests : IDisposable
 
         var e = await Assert.ThrowsAsync<DefaultException>(() => TaxDocument().RegisterAsync(stored, Request(ret.Key), "tester"));
 
-        Assert.Equal("A devolução fiscal sai pela nota do SAP; devolução emitida pelo cliente ainda não é atendida.", e.Message);
+        Assert.Equal("A devolução fiscal própria sai pela nota do SAP; a devolução emitida pelo cliente se registra em Ajustes fiscais de venda → Registrar devolução do cliente.", e.Message);
         Assert.Empty(_sap.DeletedDrafts);
         Assert.Empty(_sap.ConvertedDrafts);
         Assert.Single(_sap.CreatedDrafts); // só o baseado da recusa

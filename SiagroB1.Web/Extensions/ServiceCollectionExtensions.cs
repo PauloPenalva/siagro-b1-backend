@@ -166,6 +166,7 @@ public static class ServiceCollectionExtensions
         // "Informar Nota Fiscal" da devolução (GAC-1226 §6.4): nos dois modos; o registro no ERP (ISalesReturnErpTaxDocument)
         // é do modo — nulo no STANDALONE, nota de crédito no SAP (AddSapSalesReturnTaxDocument).
         services.AddScoped<Application.Services.SalesInvoices.SalesReturnInformTaxDocumentService>();
+        services.AddScoped<Application.Services.SalesInvoices.CustomerTaxDocumentChecks>();
 
         // websocket da balança rodoviária
         // Janela de 3 s com no mínimo 5 amostras; sem leitura por 2 s a balança é dada como offline.

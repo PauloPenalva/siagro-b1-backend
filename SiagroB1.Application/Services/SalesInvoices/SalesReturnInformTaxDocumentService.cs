@@ -25,6 +25,7 @@ public class SalesReturnInformTaxDocumentService(
     NfeNumberReservationService? emissionLock = null)
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
+    private readonly CustomerTaxDocumentChecks _checks = new(db, partners, clock);
 
     public const string NotTrackedMessage = "Este documento não é uma devolução com nota a informar.";
     public const string NotConfirmedMessage = "Confirme a devolução antes de informar a nota.";
@@ -39,7 +40,7 @@ public class SalesReturnInformTaxDocumentService(
     /// parte B; até lá o "Informar" a recusa — senão apagaria o esboço baseado e lançaria uma nota de crédito externa.
     /// </summary>
     public const string FiscalReturnMessage =
-        "A devolução fiscal sai pela nota do SAP; devolução emitida pelo cliente ainda não é atendida.";
+        "A devolução fiscal própria sai pela nota do SAP; a devolução emitida pelo cliente se registra em Ajustes fiscais de venda → Registrar devolução do cliente.";
     public const string KeyLengthMessage = "A chave de acesso deve ter 44 dígitos.";
     public const string CheckDigitMessage = "Chave de acesso inválida: dígito verificador não confere.";
     public const string ModelMessage = "A chave de acesso não é de uma NF-e (modelo 55).";
@@ -74,35 +75,19 @@ public class SalesReturnInformTaxDocumentService(
 
         EnsureCanInform(invoice);
 
-        // Espaços e pontos da chave colada da tela do SEFAZ não contam; qualquer outro caractere não é dígito.
-        var typed = new string((request.AccessKey ?? string.Empty).Where(c => !char.IsWhiteSpace(c) && c != '.').ToArray());
-        if (typed.Length != NfeAccessKey.Length || !typed.All(char.IsAsciiDigit))
-            throw new DefaultException(KeyLengthMessage);
-        var accessKey = typed;
-        if (!NfeAccessKey.HasValidCheckDigit(accessKey))
-            throw new DefaultException(CheckDigitMessage);
-        if (NfeAccessKey.Model(accessKey) != "55")
-            throw new DefaultException(ModelMessage);
-
-        var number = DigitsValue(request.Number, 9, NumberLengthMessage);
-        var series = DigitsValue(request.Series, 3, SeriesLengthMessage);
-        if (number != NfeAccessKey.Number(accessKey) || series != NfeAccessKey.Series(accessKey))
-            throw new DefaultException(NumberSeriesMessage);
-
-        await EnsureIssuerIsCustomerAsync(invoice, accessKey);
-        await EnsureIssueDateAsync(invoice, request.IssueDate);
-        await EnsureKeyNotUsedAsync(invoice, accessKey);
+        var originDate = await OriginDateAsync(invoice);
+        var checkedDocument = await _checks.EnsureAsync(new CustomerTaxDocument(invoice.CardCode, request.AccessKey,
+            request.Number, request.Series, request.IssueDate, originDate, IssueDateMessageFor(originDate), invoice.Key));
+        var accessKey = checkedDocument.AccessKey;
 
         // A devolução entra no estoque fiscal na data de emissão da nota: mês fechado recusa.
         if (await _periodGuard.SalesMovesStockAsync(invoice.Key))
             await _periodGuard.EnsureOpenIfDatedAsync(invoice.BranchCode, request.IssueDate);
 
-        // Gravados no formato da NF-e própria (número com 9 dígitos, série sem zeros à esquerda): listas, relatórios e
-        // buscas não divergem entre a nota emitida e a informada (revisão final A-M1).
         var normalized = request with
         {
-            Number = number.ToString("D9", System.Globalization.CultureInfo.InvariantCulture),
-            Series = series.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            Number = checkedDocument.Number,
+            Series = checkedDocument.Series,
             AccessKey = accessKey,
         };
 
@@ -210,74 +195,16 @@ public class SalesReturnInformTaxDocumentService(
             throw new DefaultException(ReservedNumberMessage);
     }
 
-    /// <summary>
-    /// Número/série digitados: só dígitos (senão não conferem com a chave); zeros à esquerda não contam e o que sobra
-    /// tem no máximo <paramref name="maxDigits"/> dígitos.
-    /// </summary>
-    private static int DigitsValue(string? typed, int maxDigits, string tooLongMessage)
-    {
-        var text = typed?.Trim() ?? string.Empty;
-        if (text.Length == 0 || !text.All(char.IsAsciiDigit))
-            throw new DefaultException(NumberSeriesMessage);
-
-        var significant = text.TrimStart('0');
-        if (significant.Length > maxDigits)
-            throw new DefaultException(tooLongMessage);
-        return significant.Length == 0 ? 0 : int.Parse(significant, System.Globalization.CultureInfo.InvariantCulture);
-    }
-
-    /// <summary>
-    /// CNPJ emitente (posições 7-20) igual ao do cliente. O cadastro vem de <see cref="IBusinessPartnerService"/>, que
-    /// serve os dois modos (tabela local ou banco do SAP). Sem CNPJ no cadastro (CPF, vazio, estrangeiro): não confere.
-    /// </summary>
-    private async Task EnsureIssuerIsCustomerAsync(SalesInvoice invoice, string accessKey)
-    {
-        if (string.IsNullOrWhiteSpace(invoice.CardCode)) return;
-
-        var partner = await partners.GetByIdAsync(invoice.CardCode);
-        var taxId = new string((partner?.TaxId ?? string.Empty).Where(char.IsAsciiDigit).ToArray());
-        if (taxId.Length != 14) return;
-
-        if (taxId != NfeAccessKey.IssuerTaxId(accessKey))
-            throw new DefaultException(IssuerMessage);
-    }
-
-    /// <summary>
-    /// Data de emissão entre a data da nota de origem (a venda devolvida) e hoje, em Brasília. A recusa diz a regra
-    /// (rodada residual R6), com a data da origem quando há origem.
-    /// </summary>
-    private async Task EnsureIssueDateAsync(SalesInvoice invoice, DateTime issueDate)
-    {
-        var now = (clock ?? TimeProvider.System).GetUtcNow();
-        var today = TimeZoneInfo.ConvertTime(now, NfeIssueInputAssembler.BrasiliaZone).Date;
-
-        DateTime? originDate = invoice.SalesInvoiceOriginKey is { } originKey
+    /// <summary>Data da nota de origem (a venda devolvida), quando há origem.</summary>
+    private async Task<DateTime?> OriginDateAsync(SalesInvoice invoice) =>
+        invoice.SalesInvoiceOriginKey is { } originKey
             ? await db.Context.SalesInvoices.AsNoTracking()
                 .Where(i => i.Key == originKey).Select(i => i.InvoiceDate).FirstOrDefaultAsync()
             : null;
-
-        if (issueDate.Date > today || (originDate is { } sale && issueDate.Date < sale.Date))
-            throw new DefaultException(IssueDateMessageFor(originDate));
-    }
 
     /// <summary>Texto da recusa da data de emissão, pela regra que vale para o documento.</summary>
     public static string IssueDateMessageFor(DateTime? originDate) => originDate is { } sale
         ? string.Create(System.Globalization.CultureInfo.InvariantCulture,
             $"A data de emissão não pode ser anterior à data da nota de origem ({sale:dd/MM/yyyy}) nem posterior a hoje.")
         : "A data de emissão não pode ser posterior a hoje.";
-
-    private async Task EnsureKeyNotUsedAsync(SalesInvoice invoice, string accessKey)
-    {
-        var sale = await db.Context.SalesInvoices.AsNoTracking()
-            .Where(i => i.ChaveNFe == accessKey && i.Key != invoice.Key && i.InvoiceStatus != InvoiceStatus.Cancelled)
-            .Select(i => new { i.InvoiceNumber }).FirstOrDefaultAsync();
-        if (sale is not null)
-            throw new DefaultException($"Esta chave de acesso já está em outro documento ({sale.InvoiceNumber}).");
-
-        var purchase = await db.Context.PurchaseInvoices.AsNoTracking()
-            .Where(i => i.ChaveNFe == accessKey && i.InvoiceStatus != InvoiceStatus.Cancelled)
-            .Select(i => new { i.InvoiceNumber }).FirstOrDefaultAsync();
-        if (purchase is not null)
-            throw new DefaultException($"Esta chave de acesso já está em outro documento ({purchase.InvoiceNumber}).");
-    }
 }
