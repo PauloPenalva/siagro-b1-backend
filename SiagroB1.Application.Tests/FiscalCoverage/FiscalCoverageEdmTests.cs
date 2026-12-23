@@ -46,9 +46,10 @@ public class FiscalCoverageEdmTests
         Assert.Equal(
             new[]
             {
+                "AccountingAdjustmentAmount", "AccountingAdjustmentQuantity",
                 "AdjustmentAmount", "AdjustmentKind", "AdjustmentQuantity", "Assessment", "AuthorizedCount", "BalanceAmount", "BalanceQuantity", "CheckedQuantity", "Deliveries",
                 "DischargedQuantity", "Enabled", "FiscalAmount", "FiscalQuantity", "HasOlderDeliveries", "InvoiceExcessQuantity",
-                "InvoicedAmount", "InvoicedQuantity", "IsAdjustment", "LineBalances", "Links", "MissingPrice", "PendingCount", "RealAmount", "RealQuantity",
+                "InvoicedAmount", "InvoicedQuantity", "IsAdjustment", "IssuedByCustomer", "LineBalances", "Links", "MissingPrice", "PendingCount", "RealAmount", "RealQuantity",
                 "ShippedQuantity", "StartDate", "UnassessedAmount", "UnassessedCount", "UnassessedQuantity", "UnitWarning",
                 "WithinTolerance",
             },
@@ -142,7 +143,7 @@ public class FiscalCoverageEdmTests
         var row = (IEdmComplexType)list.ReturnType.AsCollection().ElementType().Definition;
         Assert.Equal("FiscalAdjustmentRowDto", row.Name);
         Assert.Equal(
-            ["Amount", "CardCode", "CardName", "InvoiceDate", "InvoiceNumber", "InvoiceStatus", "Key", "LoadCode", "NfeStatus",
+            ["Amount", "CardCode", "CardName", "InvoiceDate", "InvoiceNumber", "InvoiceStatus", "IssuedByCustomer", "Key", "LoadCode", "NfeStatus",
              "OriginInvoiceNumber", "OriginTaxDocumentNumber", "Quantity", "RemainingAmount", "RemainingQuantity", "TaxDocumentNumber", "Type", "ValueOnly"],
             row.StructuralProperties().Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal));
 

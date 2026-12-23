@@ -59,4 +59,7 @@ public class FiscalAdjustmentRowDto
 
     /// <summary>Documento só de valor (linha sem kg): o rateio não tem kg.</summary>
     public bool ValueOnly { get; set; }
+
+    /// <summary>Devolução do cliente: devolução fiscal com NF emitida pelo cliente (GAC-1226 parte B).</summary>
+    public bool IssuedByCustomer { get; set; }
 }

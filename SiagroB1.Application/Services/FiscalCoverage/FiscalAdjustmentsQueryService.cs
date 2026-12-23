@@ -52,6 +52,9 @@ public class FiscalAdjustmentsQueryService(AppDbContext context, IConfiguration 
         public bool WithoutTaxDocument { get; init; }
         public TaxDocumentKind TaxDocumentKind { get; init; }
         public bool TaxDocumentIssuedByThirdParty { get; init; }
+
+        /// <summary>Devolução do cliente (devolução fiscal com NF do cliente), comparada na projeção pelas duas colunas.</summary>
+        public bool IssuedByCustomer { get; init; }
     }
 
     public async Task<List<FiscalAdjustmentRowDto>> ListAsync(FiscalAdjustmentListFilter filter)
@@ -116,6 +119,7 @@ public class FiscalAdjustmentsQueryService(AppDbContext context, IConfiguration 
                 SapNoteCancelledAt = i.SapNoteCancelledAt, FiscalKeyVerifiedAt = i.FiscalKeyVerifiedAt,
                 WithoutTaxDocument = i.WithoutTaxDocument, TaxDocumentKind = i.TaxDocumentKind,
                 TaxDocumentIssuedByThirdParty = i.TaxDocumentIssuedByThirdParty,
+                IssuedByCustomer = i.InvoiceType == SalesInvoiceType.FiscalReturn && i.TaxDocumentIssuedByThirdParty,
             })
             .ToListAsync();
 
@@ -184,7 +188,8 @@ public class FiscalAdjustmentsQueryService(AppDbContext context, IConfiguration 
                 if (dead)
                     continue;
                 var (linkedQuantity, linkedAmount) = linked.GetValueOrDefault(l.Key);
-                var (rq, ra) = FiscalCoverageSummaryService.Remaining(line, factor, linkedQuantity, linkedAmount);
+                var (rq, ra) = FiscalCoverageSummaryService.Remaining(line, factor, linkedQuantity, linkedAmount,
+                    signed: d.IssuedByCustomer);
                 remainingQuantity += rq;
                 remainingAmount += ra;
             }
@@ -208,6 +213,7 @@ public class FiscalAdjustmentsQueryService(AppDbContext context, IConfiguration 
                 RemainingQuantity = remainingQuantity,
                 RemainingAmount = remainingAmount,
                 ValueOnly = valueOnly,
+                IssuedByCustomer = d.IssuedByCustomer,
             });
         }
 

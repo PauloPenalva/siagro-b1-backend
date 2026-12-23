@@ -229,8 +229,84 @@ public class FiscalAdjustmentSummaryTests
         var invoice = await Summary(seed).ForInvoiceAsync(delivery.Key);
 
         Assert.Equal(10_000m, load.FiscalQuantity);
-        Assert.Single(load.Links);
-        Assert.Single(contract.Links);
+        // Parte B (tarefa 8): o ajuste contábil passou a aparecer na lista de vínculos, ao lado do da NF.
+        Assert.Equal(2, load.Links.Count);
+        Assert.Equal(2, contract.Links.Count);
+        Assert.Single(load.Links, l => l.Kind == "AccountingAdjustment");
         Assert.Single(invoice.LineBalances);
+    }
+
+    /// <summary>Devolução do cliente gravada à mão: NF do cliente com número e chave; linha de 10.000 kg e R$ 9.000,00.</summary>
+    private static async Task<SalesInvoice> CustomerReturnAsync(FiscalCoverageSeed seed, SalesInvoice origin)
+    {
+        var invoice = seed.NewInvoice(SalesInvoiceType.FiscalReturn, 10_000m);
+        invoice.SalesInvoiceOriginKey = origin.Key;
+        invoice.IsNfeReturn = true;
+        invoice.TaxDocumentIssuedByThirdParty = true;
+        invoice.TaxDocumentNumber = "123456";
+        invoice.ChangeAccessKey(new string('1', 44));
+        var item = FiscalCoverageSeed.NewLine(10_000m, 0.9m, seed.Contract45);
+        item.SalesContractKey = null;
+        invoice.AddItem(item);
+        seed.Db.Context.SalesInvoices.Add(invoice);
+        await seed.Db.SaveChangesAsync();
+        return invoice;
+    }
+
+    private static async Task<FiscalAdjustmentRowDto> ListRowAsync(FiscalCoverageSeed seed, SalesInvoice document)
+    {
+        var db = seed.NewDb();
+        var query = new FiscalAdjustmentsQueryService(db.Context, Erp(),
+            new FiscalCoverageSummaryService(db.Context, new SalesContractsFixedVolumeService(db.Context), Erp(), new FakeUserPermissions()));
+        return Assert.Single(await query.ListAsync(new FiscalAdjustmentListFilter(null, null, null, null, false, null, null)),
+            r => r.Key == document.Key);
+    }
+
+    [Fact]
+    public async Task Customer_return_remaining_is_line_minus_abs_signed_sum()
+    {
+        // Sinais mistos fechando com a NF: −15.000 + 5.000 = −10.000 kg (a linha toda) → nada a ratear.
+        var seed = await FiscalCoverageSeed.CreateAsync();
+        var a = await ClosedDeliveryAsync(seed);
+        var b = await seed.InvoiceAsync(10_000m, seed.Contract46, NfeStatus.Authorized);
+        var document = await CustomerReturnAsync(seed, a);
+        await Links(seed).AddAsync(document.Key,
+        [
+            new FiscalAdjustmentAllocation(ItemOf(a), seed.Contract45.Key, -15_000m, -13_500m),
+            new FiscalAdjustmentAllocation(ItemOf(b), seed.Contract46.Key, 5_000m, 4_500m),
+        ], User);
+
+        var summary = await Summary(seed).ForInvoiceAsync(document.Key);
+
+        Assert.True(summary.IssuedByCustomer);
+        Assert.Equal("FiscalReturn", summary.AdjustmentKind);
+        var line = Assert.Single(summary.LineBalances);
+        Assert.Equal((-10_000m, -9_000m), (line.LinkedQuantity, line.LinkedAmount));
+        Assert.Equal((0m, 0m), (line.RemainingQuantity, line.RemainingAmount));
+        // Somados com o sinal gravado: o negativo reduz o Fiscal da entrega, o positivo aumenta.
+        var rowA = Assert.Single(summary.Deliveries, d => d.DeliveryItemKey == ItemOf(a));
+        var rowB = Assert.Single(summary.Deliveries, d => d.DeliveryItemKey == ItemOf(b));
+        Assert.Equal((-5_000m, 6_500m), (rowA.FiscalQuantity, rowA.FiscalAmount));
+        Assert.Equal((15_000m, 25_500m), (rowB.FiscalQuantity, rowB.FiscalAmount));
+        var row = await ListRowAsync(seed, document);
+        Assert.True(row.IssuedByCustomer);
+        Assert.Equal((0m, 0m), (row.RemainingQuantity, row.RemainingAmount));
+
+        // Só −4.000 kg / −R$ 3.600,00: a ratear 6.000 kg / R$ 5.400,00.
+        var other = await FiscalCoverageSeed.CreateAsync();
+        var delivery = await ClosedDeliveryAsync(other);
+        var partial = await CustomerReturnAsync(other, delivery);
+        await Links(other).AddAsync(partial.Key, [new FiscalAdjustmentAllocation(ItemOf(delivery), other.Contract45.Key, -4_000m, -3_600m)], User);
+
+        var partialLine = Assert.Single((await Summary(other).ForInvoiceAsync(partial.Key)).LineBalances);
+        Assert.Equal((6_000m, 5_400m), (partialLine.RemainingQuantity, partialLine.RemainingAmount));
+        var partialRow = await ListRowAsync(other, partial);
+        Assert.True(partialRow.IssuedByCustomer);
+        Assert.Equal((6_000m, 5_400m), (partialRow.RemainingQuantity, partialRow.RemainingAmount));
+
+        // Devolução fiscal própria e complemento: não são do cliente.
+        var own = await AdjustmentAsync(other, SalesInvoiceType.FiscalReturn, delivery, 2_000m, 1_000m, valueOnly: false);
+        Assert.False((await Summary(other).ForInvoiceAsync(own.Key)).IssuedByCustomer);
+        Assert.False((await ListRowAsync(other, own)).IssuedByCustomer);
     }
 }
