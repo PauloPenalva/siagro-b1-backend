@@ -24,6 +24,17 @@ negócio passaram**. Foram achados **5 defeitos**:
 
 **A conferência na base SAP de teste real não foi feita**: espera a autorização do usuário (seção própria abaixo).
 
+**Situação depois das ondas de correção** (backend `58d3d94a`, frontend `948be8c`; detalhes em "Reconferência das
+correções (rodada final)", no fim):
+
+| # | Situação |
+|---|---|
+| D-1 | corrigido e reconferido pelo contrato e pela carga; pela tela avulsa o diálogo não abre (R-1) |
+| D-2 | corrigido e reconferido |
+| D-3 | corrigido e reconferido |
+| D-4 | corrigido e reconferido |
+| D-5 | **ainda falha**: a correção impede os dois diálogos novos de abrir (R-1, bloqueia uso) |
+
 | Medida | Resultado |
 |---|---|
 | Build da solução (`dotnet build SiagroB1.sln`) | 0 erros, 504 avisos (parte A: 501; os 3 novos estão abaixo) |
@@ -466,3 +477,281 @@ Só nas cópias `*_GAC1226FC` ficaram:
 - os vínculos criados pela recuperação enquanto o início da cobertura estava em 01/05.
 
 Reaproveitar essas cópias exige considerar esses dados.
+
+## Reconferência das correções (rodada final)
+
+Data: 23/12/2026. Medido em backend `58d3d94a` e frontend `948be8c` (branch `feature/gac-1226-fiscal-adjustments-part-b`
+nos dois, HEADs conferidos antes de começar). Mesmo ambiente da verificação acima: mesmas cópias locais, `fake_sap3.py`
+em `127.0.0.1:50850`, Web `:50810` (`Yokotobi-Development`, `Erp=SAPB1`), Gateway `:50820`, `ui5 serve` `:50880`. Strings
+de conexão e `SAPB1__*` por variável de ambiente; as conexões da Web foram conferidas em `sys.dm_exec_sessions` (só as
+cópias `*_GAC1226FC`). Nenhuma requisição saiu do localhost.
+
+**Resultado: uma regressão bloqueante (R-1).** A correção do D-5 colocou um `HBox` dentro de `Form` com `ColumnLayout`
+nos dois diálogos novos, e o UI5 recusa renderizar: "Registrar devolução do cliente", "Ajuste contábil" pela tela
+avulsa e "Ratear" de uma devolução do cliente não abrem mais. O resto das correções passou.
+
+### Suítes
+
+| Suíte | Resultado |
+|---|---|
+| `dotnet test SiagroB1.Application.Tests` (com build) | 12.107 / 12.107 (3 min 04 s), build 0 erros |
+| `yarn ts-typecheck` | sem erros |
+| `yarn lint` | sem erros ("expression bindings ok") |
+| QUnit (unidade) | 1.116 / 1.117; a falha é a conhecida `PaymentReleaseExportHelpers - linha do Excel ▶ cabeçalhos dos departamentos na ordem da lista` |
+
+### Itens
+
+| Item | Resultado |
+|---|---|
+| D-2/F-1 — "Vínculos vigentes" em 1280/1440/1600/1920 × menu aberto/fechado, com e sem ajuste | **passou** |
+| D-2/F-1 — estornar um ajuste contábil em 1440 px com o menu aberto | **passou** |
+| D-1/F-2 — dica nova; acima do saldo pede confirmação; "Não" mantém o diálogo e não grava; "Sim" grava | **passou** (modo par: contrato e carga) |
+| D-1/F-2 — sinal oposto só no R$; igual ao saldo sem pergunta; duplo clique = 1 confirmação e 1 vínculo | **passou** (modo par) |
+| D-1/F-2 — pela tela avulsa (modo busca) | **falhou**: o diálogo não abre (R-1) |
+| D-5/F-3 — os quatro campos com botão X | **falhou**: os diálogos não abrem (R-1) |
+| D-3/F-5 — lista "Ajustes contábeis" do contrato com a NF como link | **passou** |
+| F-4 — nota do Saldo da carga com ajuste; carga sem ajuste | **passou** |
+| F-6 — contrato e carga sem permissão / com a chave desligada | **passou** |
+| F-6 — value help de cliente do ajuste com inativo | **não feito**: o diálogo não abre no modo busca (R-1) e o stub não tem cliente inativo |
+| F-7 — linha em SC | **não feito**: depende do diálogo da devolução do cliente (R-1), e a cópia não tem NF em unidade ≠ KG |
+| D-4 — S5 de novo | **passou** |
+| D-4 — devolução física com nota do cliente informada, cancelada pelo SAP | **não feito** no navegador (sem o cenário pronto); coberto pelo teste `SapInvoiceSyncSalesReturnTests.Customer_note_credit_memo_cancelled_in_sap_clears_the_informed_note_and_cancels_the_return`, verde na suíte |
+| M-1 — busca por cliente com produto, "mesmo produto" desligado | **passou** |
+| M-2 — busca por cliente sem permissão → 403; por documento/linha → resultados | **passou** (API pelo Gateway com a sessão do usuário) |
+| Sondagem de concorrência (chaves diferentes, esboço lento) | informação, veja abaixo |
+| S1 | **passou pela API**; pela tela não dá (R-1) |
+| S2 | **passou pela API**; pela tela não dá (R-1) |
+| S6 | **passou** pela seção da carga e pela linha do contrato; pela tela avulsa não dá (R-1) |
+| S8 | **passou** ("Novo complemento" pelo diálogo da parte A) |
+| S9 | **passou** |
+| Console e rede | só o R-1 e ruído conhecido, veja abaixo |
+
+**D-2/F-1** — documentos 000000701 (entrega 186378, com ajuste contábil) e 000002442 (NF 198241, sem ajuste). Medido
+pela largura real da tabela, no navegador:
+
+| Janela | Menu | Tabela | Colunas em pop-in (com ajuste) | Sem ajuste |
+|---|---|---|---|---|
+| 1280 | aberto | 960 px | Carga, Tipo, Origem, Criado, Lançamento contábil | Carga, Tipo, Origem, Criado |
+| 1280 | fechado | 1.152 px | Origem, Criado, Lançamento contábil | Origem, Criado |
+| 1440 | aberto | 1.120 px | Origem, Criado, Lançamento contábil | Origem, Criado |
+| 1440 | fechado | 1.312 px | Origem, Criado, Lançamento contábil | Origem, Criado |
+| 1600 | aberto | 1.280 px | Origem, Criado, Lançamento contábil | Origem, Criado |
+| 1600 | fechado | 1.440 px | Lançamento contábil | nenhuma (10 colunas, como a parte A) |
+| 1920 | aberto | 1.568 px | Lançamento contábil | nenhuma |
+| 1920 | fechado | 1.760 px | nenhuma (11 colunas) | nenhuma |
+
+- Em todas as 16 combinações, "Estornar vínculo" fica dentro da tela e recebe o clique (`elementFromPoint` cai no botão).
+- Nenhuma coluna com 0 px, e a linha tem 41 a 58 px (antes, 538 px).
+- O pop-in lê como rótulo + valor em bloco, por exemplo: "Origem: Manual / Criado: e2epb em 23/12/2026 17:24 /
+  Lançamento contábil: E2E parte B S6: quebra definitiva aceita / Ref.: LC-E2E-S6b".
+- Sem ajuste, a coluna "Lançamento contábil" não existe. Em 1600 com o menu fechado e em 1920 a tabela tem as 10
+  colunas da parte A, como em `pb-12`. Abaixo disso, Origem e Criado descem para a linha.
+- Com o usuário sem permissão de ajustes, o documento com ajuste mostra a coluna, sem botão de estorno.
+- Estorno em 1440 com o menu aberto: botão em x=1252–1367 → diálogo → "Vínculo estornado."; o vínculo passa à tabela dos
+  estornados com o motivo digitado.
+- Capturas: `f1-adj-*`, `f1-normal-*`, `f1-reverse-dialog-1440-menu`, `f1-after-reverse-1440-menu`, `f1-noadj-doc-701`.
+
+**D-1/F-2** (contrato 00000341, botão de linha; e carga CG000026):
+
+- A dica diz "Proposta: o saldo do par, com o sinal. Se kg ou R$ passarem do saldo ou tiverem o sinal oposto, o Siagro
+  pede confirmação."
+- kg 40.000 contra saldo 37.440: "kg: 40.000 kg passa do saldo de 37.440 kg. Gravar mesmo assim?". "Não": o diálogo
+  continua aberto e nenhuma linha nova em `FISCAL_COVERAGE_LINKS`.
+- R$ −80.808,00 com kg igual ao saldo: "R$: R$ -80.808,00 tem o sinal oposto ao do saldo (R$ 80.808,00)." Só o R$.
+- Duplo clique em Gravar, mais um terceiro clique, com 40.000 kg: uma confirmação só. "Sim" → "Ajuste contábil
+  gravado." e um vínculo só (`34597BE2`).
+- Entrega 186149, igual ao saldo (47.880 / R$ 103.341,00): gravou sem pergunta e o saldo foi a 0.
+- Pela carga, saldo negativo (−83.600 / R$ −40.491,00): gravou sem pergunta. Mesmo sinal do saldo.
+
+**D-3/F-5** — no contrato 00000341, a 1ª coluna da lista é "NF", com "186378" como link, e abre o documento
+000000701. Os ajustes estornados (`F7AA5829`, `52E3AC8B`, `467B3215`) não aparecem. Depois de estornar o único vigente,
+a lista some (`visible=false`, 0 itens), e o quadro perde a linha "Ajustes contábeis". Com dois ajustes novos, a
+lista volta com as duas NFs. Quadro: Real 242.160 − Fiscal (−10) − Ajustes 87.880 = Saldo 154.290; em R$, 522.662 + 20
+− 184.149 = 338.533.
+
+**F-4** — carga CG000026:
+
+- Antes de refazer o ajuste: Saldo −83.600 e a nota "Quebra: 83.600 kg."
+- Depois do ajuste pelo botão da linha: aparece a linha "Ajustes contábeis −83.600 / R$ −40.491,00", Saldo 0, e a nota
+  continua "Quebra: 83.600 kg.", que é a divergência de antes do ajuste.
+- Cargas sem ajuste (T15-M3, CG000027) não têm nota nem linha de ajuste. A fórmula com ajuste 0 é a de antes.
+- Capturas: `f4-load-CG000026-board`, `s6-f4-load-board-after`, `f4-load-no-adjustment`.
+
+**F-6**
+
+- Usuário sem a permissão de ajustes, só com `FISCAL_COVERAGE_MANAGE`: a tabela Entregas do contrato tem 8 colunas, e a
+  coluna do botão fica oculta. Com a chave desligada, o mesmo acontece para o usuário com permissão.
+- Carga sem ajuste vigente: "Vínculos" sem Motivo/Referência. Com ajuste vigente, as duas colunas aparecem.
+- Capturas: `f6-noadj-contract-deliveries`, `f6-load-CG000026-links`.
+
+**D-4** (S5 repetido)
+
+1. Duas devoluções do cliente registradas pela API: 000002537 (NF 900111, sem citar) e 000002538 (NF 900112, citando
+   a NF 5161, rateada −100 kg / R$ −220,83).
+2. As notas de crédito 9121 e 9122 foram canceladas no SAP de mentira, e "Sincronizar agora" rodou.
+3. Os dois documentos passaram a Cancelado e **mantêm** número (000900111/000900112), série 1, chave, data 23/12/2026,
+   a marca de emitido pelo cliente, utilização e CFOP 1201.
+4. A lista mostra os dois como "Devolução do cliente … Cancelada", e a 000002538 com a NF citada 000005161.
+5. O vínculo passou a Estornado ("NF cancelada"). Os títulos FN000378 e FN000379 foram cancelados, e a compensação do
+   firme FN000246 foi desfeita (liquidado 220,83 → 0, situação Aberto).
+6. Documento cancelado aberto: sem botão Cancelar. `SalesInvoicesCancel` e `SalesInvoicesCancelNfe` respondem 400
+   "Documento já está cancelado."
+7. A mesma NF do cliente (900111, mesma chave) registrou de novo: documento 000002539, nota de crédito 9125.
+8. O filtro do value help da NF citada (`InvoiceType eq 'Normal' and InvoiceStatus eq 'Confirmed' …`, rodado pela API)
+   não traz 2537/2538. O diálogo em si não abre (R-1).
+9. Guarda da recusa física da carga T15-L7 (NF 5161, 30.000 kg): com 2526 e 2538 canceladas, o recusável é 30.000. Uma
+   devolução do cliente nova citando a 5161 com 50 kg (000002540) baixa para 29.950. A cancelada não conta.
+
+**M-1** — busca por cliente C004702, que tem 4 produtos, com "mesmo produto" desligado durante o teste:
+
+- com P000802: 84 entregas, todas P000802, conferido por SQL nas chaves devolvidas;
+- com P013510: 6 entregas, todas P013510;
+- sem produto: 200 entregas (teto da busca sem "só definitivas").
+
+**M-2** — pelo Gateway, com a sessão do usuário sem permissão:
+
+- só com `CardCode`, com ou sem produto: 403, valor "Você não tem permissão para ajustes fiscais.";
+- `Key` de uma devolução do cliente: 200 (61 entregas);
+- `OriginItemKey` da linha da NF 5161: 200 (61 entregas);
+- sem caminho algum: 400 "Informe o documento de ajuste, a linha da NF citada ou o cliente.";
+- o mesmo usuário não vê os 4 botões da tela de ajustes.
+
+O diálogo da parte A da página da carga não foi aberto com esse usuário: a conferência ficou na API.
+
+**S8** — "Novo complemento" pelo diálogo da parte A:
+
+- C004587, NF 198301, utilização 70, só valor, R$ 50: documento 000002549, esboço 7576, título FN000390;
+- o diálogo da parte A abre normalmente;
+- precisou do mesmo seed do stub (CRD1 e CFOP de saída da 70), desfeito.
+
+**S9** — chave desligada, página recarregada:
+
+- a tela de ajustes mostra só Iniciar/Limpar/Ajustar filtros;
+- `FiscalAdjustmentsRegisterCustomerReturn` e `FiscalAccountingAdjustmentsCreate`, com corpo completo, respondem 400
+  "Os ajustes fiscais não estão ligados.";
+- no contrato, a lista e o quadro de ajustes continuam e a coluna do botão some.
+
+Observação: com corpo incompleto, a validação do controller vem antes da chave ("Data de emissão inválida.", "Informe
+a entrega.").
+
+### Defeitos novos e remanescentes
+
+| # | Gravidade | Defeito |
+|---|---|---|
+| R-1 | **bloqueia uso** (regressão da correção do D-5) | "Registrar devolução do cliente", "Ajuste contábil" pela tela avulsa e "Ratear" de devolução do cliente não abrem |
+| R-2 | menor, anterior à parte B | Tabela "Saldo da NF" do documento cortada em janela estreita; "Vincular saldo" fora da tela |
+
+#### R-1 — os diálogos novos não abrem
+
+**Reprodução**
+
+1. Recarregar a página de "Ajustes fiscais de venda" (chave ligada, usuário ADMIN).
+2. Clicar em "Ajuste contábil" ou em "Registrar devolução do cliente". Ou, na lista, clicar na ação "Ratear" da linha de
+   uma devolução do cliente (000002534).
+
+**Evidência**
+
+- Nenhum diálogo abre e nada avisa o usuário.
+- O console registra `Uncaught (in promise) Error: Element sap.m.HBox#__hbox1 is not a valid Form content! Only use
+  valid content in Element sap.ui.layout.form.ColumnLayout#__layout1`. A pilha termina em
+  `AccountingAdjustmentDialog.js:174` (`open`) e em `CustomerReturnDialog.js:196` (`open`).
+- Pelo contrato e pela carga (modo par), o "Ajuste contábil" abre, porque o `Form` da busca está invisível e não é
+  renderizado.
+- Capturas: `r1-fresh-load-no-dialogs`, `r1-customer-return-button-no-dialog`; console em `pb2-console-errors.txt`.
+
+**Consequências**
+
+- Não há como registrar uma devolução do cliente pela tela, nem ratear uma já registrada.
+- O ajuste contábil só sai pelos botões de linha do contrato e da carga.
+- D-5/F-3, o modo busca do F-2, o cliente inativo do F-6 e o F-7 ficam sem conferência no navegador.
+
+**Causa provável**
+
+- `webapp/view/salesFiscalAdjustments/fragments/CustomerReturnDialog.fragment.xml:100` e `:222` (commit `948be8c`).
+- `webapp/view/salesFiscalAdjustments/fragments/AccountingAdjustmentDialog.fragment.xml:51` e `:76` (commit `f73802d`).
+- O `HBox` (Input + botão X) foi posto em `<f:fields>` de um `FormElement` de `Form` com `ColumnLayout`. O layout só
+  aceita conteúdo de formulário válido, e o `HBox` não é.
+- Os testes não pegam: não há teste que abra esses diálogos.
+
+#### R-2 — "Saldo da NF" cortada em janela estreita
+
+**Reprodução**: documento 000000701 ou 000002442, aba Cobertura fiscal, janela de 1280 px (menu aberto ou fechado) ou
+de 1440 px com o menu aberto.
+
+**Evidência**
+
+- O contêiner do ObjectPage tem `scrollWidth` 1.320–1.336 px para `clientWidth` 1.024–1.216 px.
+- Em 1280 com o menu aberto, a tabela vai até x=1561, e o botão "Vincular saldo" fica em x=1425–1528, fora da tela.
+- Captura `f1-adj-1280-menu-saldo-da-nf`.
+
+**Causa provável**: `webapp/view/salesInvoices/fragments/SalesInvoiceFiscalCoverage.fragment.xml:59-66`. As colunas de
+largura fixa somam 80rem, sem pop-in. É a tabela da parte A, sem mudança nesta branch; o relatório da correção já a
+apontava.
+
+### Observações
+
+- Em 1920 com o menu aberto, "Lançamento contábil" vai para o pop-in, embora a tabela (1.568 px) caiba nas 97rem
+  (1.552 px). O degrau de 1600 px é um pouco alto. Cosmético.
+- O detalhe da devolução do cliente mostra "Tipo: Devolução fiscal", e a lista mostra "Devolução do cliente".
+- `HEAD /odata/` responde 405 ao abrir o app. O 401 só aparece antes do login. É ruído do modelo OData pelo proxy de
+  desenvolvimento.
+
+### Sondagem de concorrência (para decisão)
+
+Duas "registrar devolução do cliente" com chaves **diferentes**, do mesmo cliente, a segunda 300 ms depois da
+primeira, com o esboço do SAP de mentira atrasado.
+
+**Esboço com 5 s**
+
+- A 1ª gravou em 5.390 ms.
+- A 2ª **esperou e gravou**, em 10.172 ms. O log do SAP de mentira mostra o esboço dela começando só depois que a 1ª
+  efetivou (18:31:54,27 contra 54,19).
+
+**Esboço com 20 s**
+
+- A 1ª gravou em 20.365 ms; a 2ª em 40.384 ms, também com sucesso.
+- Com três ao mesmo tempo: 20.414 ms, 40.529 ms e 40.225 ms, as três com sucesso. Depois da 1ª, a 2ª e a 3ª correram
+  juntas.
+
+**O que segura a 2ª**
+
+- Não é a trava da chave (`sp_getapplock` é por chave).
+- É a conferência de chave já usada, que fica em `LCK_M_S` sobre a linha que a 1ª inseriu em `SALES_INVOICES`
+  (`SELECT TOP(1) … WHERE ChaveNFe = @accessKey AND InvoiceStatus <> 2`). A transação da 1ª fica aberta durante a
+  chamada ao SAP, e a cópia está sem RCSI, como a produção.
+- O usuário só vê a espera. Não houve 500 nem mensagem.
+- Com o esboço acima de 30 s, quem estoura é a própria chamada ao SAP: a 1ª respondeu em 30.090 ms 400 "O SAP não
+  confirmou o lançamento da nota de crédito da devolução do cliente. Nada foi gravado no Siagro: confira no SAP se a
+  nota de crédito existe antes de registrar de novo."
+- Nesse caso o número 000002543 ficou sem documento, e o esboço pode sobrar no SAP.
+- Não houve espera por trava acima do tempo de comando de 30 s, porque a chamada ao SAP estoura antes.
+
+### Processos, sementes e resíduos
+
+- **Processos**, todos iniciados nesta rodada e parados por PID (lista em `pb-e2e2\pids.txt`):
+  - `ui5 serve` do QUnit 79260, porta 50881;
+  - SAP de mentira 69876 (pai 70632);
+  - Web 76852 (pai 76000);
+  - Gateway 80076 (pai 15312);
+  - `ui5 serve` 75832.
+
+  Portas 50810, 50820, 50850, 50880 e 50881 livres no fim, e navegador fechado.
+- **Sementes**, todas desfeitas e conferidas por SQL:
+  - no stub: colunas `ORIN.U_ChaveAcesso`/`TaxDate` e `OWHS.DropShip` (removidas), CFOPs de entrada da 9/70 (de volta a
+    5101/6101), CFOP de saída da 70 (de volta a nulo), CRD1 do C004587 (apagado);
+  - no app: `FiscalCoverageStartDate` voltou a 01/12/2026, a chave "Ajustes fiscais" voltou a desligada e
+    `CoverageRequireSameItem` voltou a ligado;
+  - no banco comum: usuários `e2epb` (ADMIN) e `e2enoadj`, mais papel e perfil `E2E_NOADJ` (só
+    `FISCAL_COVERAGE_MANAGE`), todos apagados (0 linhas, nenhuma sessão órfã).
+- **Resíduos novos**, só nas cópias `*_GAC1226FC`:
+  - documentos 000002537–000002549 (2537 e 2538 cancelados; 2543 é número sem documento);
+  - títulos FN000378–FN000390;
+  - notas de crédito 9121–9133 no stub (9121/9122 canceladas);
+  - ajustes contábeis `34597BE2` (186378, 40.000 kg) e o da 186149 (47.880 kg);
+  - o ajuste da carga CG000026 refeito: `68A161C9` estornado e um novo no lugar;
+  - `C3BF74B3` estornado.
+- **Material**: `C:\Users\Penalva\AppData\Local\Temp\claude\s\907668927193\scratchpad\pb-e2e2\`, pasta temporária:
+  - `checklist.md`, `pids.txt`;
+  - saídas `a-app.txt`, `a-tsc.txt`, `a-lint.txt`, `a-qunit.txt`;
+  - `shots\` (capturas, `pb2-console-errors.txt`, `pb2-network.txt`);
+  - `fakes\requests.log`.
