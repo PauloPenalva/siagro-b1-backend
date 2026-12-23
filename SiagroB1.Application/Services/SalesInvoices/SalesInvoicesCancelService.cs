@@ -246,7 +246,10 @@ public class SalesInvoicesCancelService(
 
             // A nota do cliente informada era a nota de crédito cancelada no SAP: sai junto, depois das conferências (mês
             // fechado pela data dela) e do estorno do lançamento feito com ela.
-            if (sapCancelledCreditMemo is not null && existingInvoice.TaxDocumentIssuedByThirdParty)
+            // Exceção (GAC-1226 parte B): a devolução do cliente é só fiscal e NASCEU com a nota do cliente — a nota fica no
+            // documento cancelado, que segue mostrando de qual NF do cliente era (o cancelamento não a desfaz).
+            if (sapCancelledCreditMemo is not null && existingInvoice.TaxDocumentIssuedByThirdParty
+                && !(existingInvoice.InvoiceType == SalesInvoiceType.FiscalReturn))
             {
                 existingInvoice.TaxDocumentNumber = null;
                 existingInvoice.TaxDocumentSeries = null;

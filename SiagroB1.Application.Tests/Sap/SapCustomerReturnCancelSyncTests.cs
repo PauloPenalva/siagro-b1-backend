@@ -347,6 +347,7 @@ public sealed class SapCustomerReturnCancelSyncTests : IDisposable
         await SeedAsync();
         var before = await SnapshotAsync();
         var key = await CustomerReturnAsync(cited: false);
+        var customerNote = await StoredAsync(key);
         Assert.Equal(before, await SnapshotAsync());
         var title = Assert.Single(await TitlesAsync(key));
         Assert.Equal((FinancialDocumentNature.SalesReturn, FinancialDocumentOrigin.SalesInvoiceNoContract),
@@ -357,7 +358,7 @@ public sealed class SapCustomerReturnCancelSyncTests : IDisposable
         await RoundAsync(fiscal);
 
         var saved = await StoredAsync(key);
-        AssertCancelledAndCleared(saved);
+        AssertCancelledKeepingCustomerNote(saved, customerNote);
         Assert.Empty(fiscal.Asked);
         Assert.Equal(FinancialDocumentStatus.Canceled, Assert.Single(await TitlesAsync(key)).Status);
         var links = await LinksAsync(key);
@@ -375,6 +376,7 @@ public sealed class SapCustomerReturnCancelSyncTests : IDisposable
         await _s.Db.SaveChangesAsync();
         var before = await SnapshotAsync();
         var key = await CustomerReturnAsync(cited: true);
+        var customerNote = await StoredAsync(key);
         var nettedFirm = Assert.Single(await TitlesAsync(_origin.Key));
         Assert.Equal(90_000m, nettedFirm.SettledAmount);
         await CancelCreditMemoInSapAsync();
@@ -382,7 +384,7 @@ public sealed class SapCustomerReturnCancelSyncTests : IDisposable
         await RoundAsync();
 
         var saved = await StoredAsync(key);
-        AssertCancelledAndCleared(saved);
+        AssertCancelledKeepingCustomerNote(saved, customerNote);
         var returnTitles = await TitlesAsync(key);
         Assert.NotEmpty(returnTitles);
         Assert.All(returnTitles, t => Assert.Equal(FinancialDocumentStatus.Canceled, t.Status));
@@ -395,16 +397,50 @@ public sealed class SapCustomerReturnCancelSyncTests : IDisposable
         Assert.Equal(before, await SnapshotAsync());
     }
 
-    private static void AssertCancelledAndCleared(SalesInvoice saved)
+    /// <summary>Cancelada, com a NF do cliente intacta (D-4): o documento segue dizendo de qual NF era.</summary>
+    private static void AssertCancelledKeepingCustomerNote(SalesInvoice saved, SalesInvoice before)
     {
         Assert.Equal(InvoiceStatus.Cancelled, saved.InvoiceStatus);
-        Assert.Null(saved.TaxDocumentNumber);
-        Assert.Null(saved.TaxDocumentSeries);
-        Assert.Null(saved.ChaveNFe);
-        Assert.Null(saved.TaxDocumentIssueDate);
-        Assert.False(saved.TaxDocumentIssuedByThirdParty);
+        Assert.Equal(before.TaxDocumentNumber, saved.TaxDocumentNumber);
+        Assert.Equal(before.TaxDocumentSeries, saved.TaxDocumentSeries);
+        Assert.Equal(before.ChaveNFe, saved.ChaveNFe);
+        Assert.Equal(before.TaxDocumentIssueDate, saved.TaxDocumentIssueDate);
+        Assert.True(saved.TaxDocumentIssuedByThirdParty);
         Assert.False(saved.SapCancelPending);
         Assert.Null(saved.SapCancelPendingReason);
+    }
+
+    [Fact]
+    public async Task Sync_cancel_of_customer_return_keeps_the_customer_note()
+    {
+        await SeedAsync();
+        var key = await CustomerReturnAsync(cited: false);
+        var before = await StoredAsync(key);
+        Assert.True(before.TaxDocumentIssuedByThirdParty);
+        Assert.False(string.IsNullOrEmpty(before.ChaveNFe));
+        Assert.NotNull(before.TaxDocumentNumber);
+        Assert.NotNull(before.TaxDocumentSeries);
+        Assert.NotNull(before.TaxDocumentIssueDate);
+        await CancelCreditMemoInSapAsync();
+
+        await RoundAsync();
+
+        AssertCancelledKeepingCustomerNote(await StoredAsync(key), before);
+    }
+
+    [Fact]
+    public async Task Same_customer_note_can_be_registered_again_after_the_cancel()
+    {
+        await SeedAsync();
+        var key = await CustomerReturnAsync(cited: false);
+        await CancelCreditMemoInSapAsync();
+        await RoundAsync();
+        var cancelled = await StoredAsync(key);
+        Assert.Equal(InvoiceStatus.Cancelled, cancelled.InvoiceStatus);
+        Assert.False(string.IsNullOrEmpty(cancelled.ChaveNFe));
+
+        var checks = new CustomerTaxDocumentChecks(TestDb.CreateUnitOfWork(_s.DatabaseName), Partners(), new BrasiliaClock());
+        await checks.EnsureAccessKeyNotUsedAsync(cancelled.ChaveNFe!);
     }
 
     // ------------------------------------------------------------------ "Cancelar" do Siagro e do TaxPlus
