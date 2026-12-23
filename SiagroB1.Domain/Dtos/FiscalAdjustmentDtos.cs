@@ -21,6 +21,18 @@ public sealed record FiscalAdjustmentCreateRequest(
     Guid? ShipmentLoadKey, IReadOnlyList<FiscalAdjustmentAllocation> Allocations);
 
 /// <summary>
+/// Pedido de registro da devolução do cliente (GAC-1226 parte B, spec §5.1): a NF que o CLIENTE emitiu (chave, número, série,
+/// data de emissão), com NF nossa citada opcional. Com ela, produto, unidade e utilização vêm da linha citada
+/// (<see cref="ItemCode"/> e <see cref="UsageCode"/> são ignorados); sem ela, o operador escolhe os dois e a quantidade é em
+/// KG. <see cref="Amount"/> é o valor da NF do cliente. <see cref="Allocations"/> chegam com o efeito no Fiscal (negativo
+/// reduz) e são gravados como vieram; vazio = ratear depois.
+/// </summary>
+public sealed record CustomerReturnCreateRequest(
+    string CardCode, string BranchCode, string AccessKey, string Number, string Series, DateTime IssueDate,
+    Guid? OriginInvoiceKey, Guid? OriginItemKey, string? ItemCode, int? UsageCode,
+    decimal Quantity, decimal Amount, string? TaxPayerComments, IReadOnlyList<FiscalAdjustmentAllocation> Allocations);
+
+/// <summary>
 /// Linha da lista "Ajustes fiscais de venda" (GAC-1226 §9). Tipo e situações em texto (nome do enum). Kg e R$ em módulo, do
 /// documento (teto do rateio); o saldo a ratear é o mesmo do <c>LineBalances</c> do resumo do documento (0 se cancelado).
 /// </summary>

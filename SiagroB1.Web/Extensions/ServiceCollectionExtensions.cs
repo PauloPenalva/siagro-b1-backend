@@ -696,6 +696,24 @@ public static class ServiceCollectionExtensions
         // em SAPB1 (lê a chave Erp); confirmação, recusa, retorno e a lista de recusáveis a recebem opcional.
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.PhysicalReturnFiscalGuard>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalAdjustmentsCreateService>();
+        // GAC-1226 parte B: registrar a devolução do cliente. Registrado nos dois modos; a nota de crédito externa
+        // (SapSalesReturnTaxDocumentService) só existe em SAPB1 e vem por GetService: no STANDALONE chega nula e a regra 1
+        // recusa ("Os ajustes fiscais não estão ligados.").
+        services.AddScoped(sp => new SiagroB1.Application.Services.FiscalCoverage.FiscalCustomerReturnCreateService(
+            sp.GetRequiredService<SiagroB1.Infra.IUnitOfWork>(),
+            sp.GetRequiredService<IConfiguration>(),
+            sp.GetRequiredService<SalesInvoicesCreateService>(),
+            sp.GetRequiredService<SalesInvoicesConfirmService>(),
+            sp.GetRequiredService<SiagroB1.Application.Services.FiscalCoverage.FiscalAdjustmentLinksService>(),
+            sp.GetRequiredService<IUsage>(),
+            sp.GetRequiredService<IItemService>(),
+            sp.GetRequiredService<IBusinessPartnerService>(),
+            sp.GetRequiredService<Application.Services.SalesInvoices.CustomerTaxDocumentChecks>(),
+            sp.GetRequiredService<NfeIssuanceGate>(),
+            sp.GetRequiredService<TimeProvider>(),
+            sp.GetRequiredService<ILogger<SiagroB1.Application.Services.FiscalCoverage.FiscalCustomerReturnCreateService>>(),
+            sp.GetRequiredService<SiagroB1.Application.Services.FiscalCoverage.IFiscalAdjustmentLineLock>(),
+            sp.GetService<Application.Services.SAP.SapSalesReturnTaxDocumentService>()));
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalAdjustmentsQueryService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageDocumentLockService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.NfeCancellationWarningService>();
