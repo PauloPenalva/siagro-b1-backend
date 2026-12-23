@@ -9,8 +9,9 @@ using SiagroB1.Domain.Exceptions;
 namespace SiagroB1.Web.Actions.FiscalCoverage;
 
 /// <summary>
-/// "Emitir complemento / devolução fiscal" (GAC-1226 §5.1, §9). Pela carga (<c>ShipmentLoadKey</c>) basta estar autenticado;
-/// sem carga (tela avulsa) exige FISCAL_ADJUSTMENT_MANAGE ou ADMIN. Kg e R$ chegam como double e o rateio, em coleções
+/// "Emitir complemento / devolução fiscal" (GAC-1226 §5.1, §9). Pela carga (<c>ShipmentLoadKey</c>) basta estar autenticado,
+/// mas aí só se rateiam entregas da própria carga (I2 da revisão final: o serviço responde 403 para entrega de fora); sem
+/// carga (tela avulsa) exige FISCAL_ADJUSTMENT_MANAGE ou ADMIN. Kg e R$ chegam como double e o rateio, em coleções
 /// paralelas. Devolve a chave do documento criado.
 /// </summary>
 public class FiscalAdjustmentsCreateController(
@@ -22,7 +23,8 @@ public class FiscalAdjustmentsCreateController(
     {
         var userName = User.Identity?.Name ?? string.Empty;
         var loadKey = FiscalCoverageActionParameters.Guid(parameters, "ShipmentLoadKey");
-        if (!await coverage.CanCreateAdjustmentAsync(userName, loadKey is not null))
+        var canManage = await coverage.CanManageAdjustmentsAsync(userName);
+        if (!canManage && loadKey is null)
             return StatusCode(StatusCodes.Status403Forbidden, FiscalCoverageActionParameters.AdjustmentsForbiddenMessage);
 
         if (!Enum.TryParse<SalesInvoiceType>(FiscalCoverageActionParameters.Text(parameters, "Type"), true, out var type)
@@ -50,7 +52,11 @@ public class FiscalAdjustmentsCreateController(
 
         try
         {
-            return Ok(await service.ExecuteAsync(request, userName));
+            return Ok(await service.ExecuteAsync(request, userName, canManage));
+        }
+        catch (ForbiddenException e)
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, e.Message);
         }
         catch (NotFoundException e)
         {

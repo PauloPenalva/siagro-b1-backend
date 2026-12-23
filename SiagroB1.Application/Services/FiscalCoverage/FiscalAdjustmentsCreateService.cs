@@ -59,8 +59,13 @@ public class FiscalAdjustmentsCreateService(
     public const string LineRequiredMessage = "Informe a linha da NF.";
     public const string PaymentConditionRequiredMessage = "Informe a condição de pagamento.";
     public const string DraftMissingMessage = "O esboço do ajuste fiscal não foi criado no SAP: ajuste fiscal não emitido.";
+    public const string ForbiddenMessage = "Você não tem permissão para ajustes fiscais.";
 
-    public async Task<Guid> ExecuteAsync(FiscalAdjustmentCreateRequest request, string userName)
+    /// <param name="canManage">
+    /// Quem chama tem FISCAL_ADJUSTMENT_MANAGE ou ADMIN (o mesmo teste da lista). Sem ele (I2 da revisão final), só pela
+    /// carga e só rateando entregas DESTA carga: a tela avulsa, que rateia qualquer entrega do cliente, é da permissão.
+    /// </param>
+    public async Task<Guid> ExecuteAsync(FiscalAdjustmentCreateRequest request, string userName, bool canManage = true)
     {
         // Regra 1: SAPB1, cobertura ligada e "Ajustes fiscais" ligado. A chave só barra CRIAR (§9).
         await EnsureEnabledAsync();
@@ -85,6 +90,9 @@ public class FiscalAdjustmentsCreateService(
         // Regra 5: a carga, quando vem, é a da NF citada.
         if (request.ShipmentLoadKey is { } loadKey && loadKey != origin.ShipmentLoadKey)
             throw new DefaultException($"A NF {number} não é desta carga.");
+
+        // I2: rateio pedido — sem entrega repetida e, sem a permissão, só entregas da carga.
+        await EnsureAllocationsAsync(request, canManage);
 
         // Regras 6 a 8: o documento montado.
         var invoice = fiscalReturn
@@ -157,6 +165,47 @@ public class FiscalAdjustmentsCreateService(
         }
 
         return invoice.Key;
+    }
+
+    /// <summary>
+    /// A mesma entrega e contrato duas vezes no pedido é recusada (o rateio de antes somava calado). Sem a permissão de
+    /// ajustes fiscais, toda entrega rateada precisa ser da carga informada (a carga gravada na NF da entrega, a mesma que
+    /// o vínculo grava): o caminho da carga não pede permissão, então não pode alcançar entregas de outras cargas.
+    /// Antes da transação e de qualquer conversa com o SAP.
+    /// </summary>
+    private async Task EnsureAllocationsAsync(FiscalAdjustmentCreateRequest request, bool canManage)
+    {
+        var repeated = request.Allocations
+            .GroupBy(a => (a.DeliveryItemKey, a.SalesContractKey))
+            .FirstOrDefault(g => g.Count() > 1);
+        if (repeated is not null)
+        {
+            var delivery = await db.Context.SalesInvoicesItems.AsNoTracking()
+                .Where(i => i.Key == repeated.Key.DeliveryItemKey)
+                .Select(i => new { i.SalesInvoice!.TaxDocumentNumber, i.SalesInvoice.InvoiceNumber })
+                .FirstOrDefaultAsync();
+            var name = delivery is null
+                ? repeated.Key.DeliveryItemKey.ToString()
+                : string.IsNullOrWhiteSpace(delivery.TaxDocumentNumber) ? delivery.InvoiceNumber : delivery.TaxDocumentNumber;
+            throw new DefaultException($"A entrega {name} aparece mais de uma vez no rateio.");
+        }
+
+        if (canManage)
+            return;
+
+        if (request.ShipmentLoadKey is not { } loadKey)
+            throw new ForbiddenException(ForbiddenMessage);
+
+        var keys = request.Allocations.Select(a => (Guid?)a.DeliveryItemKey).Distinct().ToList();
+        if (keys.Count == 0)
+            return;
+        var loads = await db.Context.SalesInvoicesItems.AsNoTracking()
+            .Where(i => keys.Contains(i.Key))
+            .Select(i => i.SalesInvoice!.ShipmentLoadKey)
+            .ToListAsync();
+        // Entrega que não existe também é recusada: sem a permissão, nada fora da carga é lido nem respondido.
+        if (loads.Count != keys.Count || loads.Any(l => l != loadKey))
+            throw new ForbiddenException(ForbiddenMessage);
     }
 
     private async Task EnsureEnabledAsync()

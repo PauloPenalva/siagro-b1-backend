@@ -394,6 +394,146 @@ public sealed class FiscalAdjustmentsCreateServiceTests : IDisposable
         Assert.Equal(_s.Load.Key, (await StoredAsync(key)).ShipmentLoadKey);
     }
 
+    // ------------------------------------------------------------------ I2: pela carga, sem a permissão, só entregas da carga
+
+    /// <summary>Outra venda do mesmo cliente e contrato, fora da carga do cenário: uma entrega que a tela avulsa alcança.</summary>
+    private async Task<Guid> DeliveryOutsideTheLoadAsync()
+    {
+        var other = await OriginAsync("9877", o => o.ShipmentLoadKey = null);
+        return other.Items.Single().Key!.Value;
+    }
+
+    private const string ForbiddenMessage = "Você não tem permissão para ajustes fiscais.";
+
+    [Fact]
+    public async Task Without_the_permission_an_allocation_outside_the_load_is_forbidden()
+    {
+        await SeedAsync();
+        var outside = await DeliveryOutsideTheLoadAsync();
+        var before = await CountsAsync();
+
+        var e = await Assert.ThrowsAsync<ForbiddenException>(() => Service().ExecuteAsync(
+            Complement() with
+            {
+                ShipmentLoadKey = _s.Load.Key,
+                Allocations = [Allocation(0m, 500m), new FiscalAdjustmentAllocation(outside, _s.Contract.Key, 0m, 500m)],
+            }, User, canManage: false));
+
+        Assert.Equal(ForbiddenMessage, e.Message);
+        Assert.Null(Transaction!.Steps.FirstOrDefault());
+        Assert.Empty(_s.Sap.CreatedDrafts);
+        Assert.Equal(before, await CountsAsync());
+    }
+
+    [Fact]
+    public async Task Without_the_permission_an_allocation_on_the_load_is_emitted()
+    {
+        await SeedAsync();
+        NextDraft(1_000m);
+
+        var key = await Service().ExecuteAsync(
+            Complement() with { ShipmentLoadKey = _s.Load.Key, Allocations = [Allocation(0m, 1_000m)] }, User,
+            canManage: false);
+
+        Assert.Equal(InvoiceStatus.Confirmed, (await StoredAsync(key)).InvoiceStatus);
+        AssertProtocol("Commit");
+    }
+
+    [Fact]
+    public async Task Without_the_permission_and_without_a_load_creation_is_forbidden()
+    {
+        await SeedAsync();
+
+        var e = await Assert.ThrowsAsync<ForbiddenException>(() =>
+            Service().ExecuteAsync(Complement(), User, canManage: false));
+
+        Assert.Equal(ForbiddenMessage, e.Message);
+    }
+
+    [Fact]
+    public async Task With_the_permission_an_allocation_outside_the_load_is_emitted()
+    {
+        await SeedAsync();
+        var outside = await DeliveryOutsideTheLoadAsync();
+        NextDraft(1_000m);
+
+        var key = await Service().ExecuteAsync(Complement() with
+        {
+            ShipmentLoadKey = _s.Load.Key,
+            Allocations = [new FiscalAdjustmentAllocation(outside, _s.Contract.Key, 0m, 1_000m)],
+        }, User);
+
+        Assert.Equal(InvoiceStatus.Confirmed, (await StoredAsync(key)).InvoiceStatus);
+    }
+
+    [Fact]
+    public async Task The_same_delivery_and_contract_twice_is_refused()
+    {
+        await SeedAsync();
+
+        Assert.Equal("A entrega 9876 aparece mais de uma vez no rateio.", await RefusedAsync(Complement() with
+        {
+            Allocations = [Allocation(0m, 500m), Allocation(0m, 500m)],
+        }));
+    }
+
+    private sealed class Perms(params string[] granted) : SiagroB1.Application.Interfaces.IUserPermissions
+    {
+        public Task<bool> HasAsync(string username, string permissionCode) => Task.FromResult(granted.Contains(permissionCode));
+        public Task<List<string>> GetAsync(string username) => Task.FromResult(granted.ToList());
+        public Task<bool> HasRoleAsync(string username, string roleCode) => Task.FromResult(granted.Contains("ROLE:" + roleCode));
+    }
+
+    /// <summary>
+    /// Pelo controller (a requisição como chega da API, com o serviço real): sem a permissão, a entrega fora da carga é 403
+    /// com a mensagem, e nada é gravado; com a permissão, ou ADMIN, a mesma requisição emite.
+    /// </summary>
+    [Theory]
+    [InlineData(new string[0], 403)]
+    [InlineData(new[] { SiagroB1.Application.Interfaces.PermissionCodes.FiscalAdjustmentManage }, 200)]
+    [InlineData(new[] { "ROLE:" + SiagroB1.Domain.Constants.Roles.Admin }, 200)]
+    public async Task Controller_answers_403_for_an_allocation_outside_the_load_without_the_permission(string[] granted, int status)
+    {
+        await SeedAsync();
+        var outside = await DeliveryOutsideTheLoadAsync();
+        NextDraft(1_000m);
+        var before = await CountsAsync();
+        var coverage = new FiscalCoverageSummaryService(_db.Context,
+            new SiagroB1.Application.Services.SalesContracts.SalesContractsFixedVolumeService(_db.Context),
+            TaxTestServices.Config("SAPB1"), new Perms(granted));
+        var controller = new SiagroB1.Web.Actions.FiscalCoverage.FiscalAdjustmentsCreateController(Service(), coverage)
+        {
+            ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext
+            {
+                HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext
+                {
+                    User = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity(
+                        [new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.Name, User)], "test")),
+                },
+            },
+        };
+
+        var result = await controller.PostAsync(new Microsoft.AspNetCore.OData.Formatter.ODataActionParameters
+        {
+            ["Type"] = "Complement", ["OriginInvoiceKey"] = _origin.Key, ["UsageCode"] = _complementUsage,
+            ["Amount"] = 1_000d, ["ShipmentLoadKey"] = _s.Load.Key,
+            ["DeliveryItemKeys"] = new List<Guid> { outside }, ["SalesContractKeys"] = new List<Guid> { _s.Contract.Key },
+            ["Quantities"] = new List<double> { 0d }, ["Amounts"] = new List<double> { 1_000d },
+        });
+
+        var actual = result switch
+        {
+            Microsoft.AspNetCore.Mvc.ObjectResult o => o.StatusCode ?? 200,
+            _ => throw new InvalidOperationException(result.GetType().Name),
+        };
+        Assert.Equal(status, actual);
+        if (status == 403)
+        {
+            Assert.Equal(ForbiddenMessage, ((Microsoft.AspNetCore.Mvc.ObjectResult)result).Value);
+            Assert.Equal(before, await CountsAsync());
+        }
+    }
+
     // ------------------------------------------------------------------ regra 6: complemento
 
     [Fact]
