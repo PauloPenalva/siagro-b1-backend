@@ -28,7 +28,7 @@ Totais, cada um com o commit em que foi medido:
 |---|---|---|
 | Build da solução (`dotnet build SiagroB1.sln`) | 0 erros (501 avisos já existentes) | `a910a317` (HEAD) |
 | `SiagroB1.Application.Tests` | 11.872 / 11.872 | `a910a317` (HEAD) |
-| `SiagroB1.Fiscal.Tests` | 456 / 456 | `a35d64ec`, **dois commits antes do HEAD**; não foi rodado de novo em `a910a317` (o relatório diz que nada do Fiscal mudou; isso não foi reconferido) |
+| `SiagroB1.Fiscal.Tests` | 456 / 456 | `a910a317` (rodado de novo em 23/12, com este documento já commitado; a suíte da aplicação também foi repetida: 11.872 / 11.872) |
 | Frontend `ts-typecheck` e `lint` | 0 e 0 | `18ece25` (HEAD) |
 | Frontend QUnit (unit) | 1.074 / 1.075 | `18ece25` (HEAD) |
 
@@ -41,8 +41,8 @@ conhecida do projeto e não foi tratado aqui.
 Medidas anteriores, para o histórico: backend `d1abfa4d` 11.784 e 456 (passo 1 da tarefa); `6cc75674` 11.809;
 `e45d458b` 11.818; `d26460b3` 11.826; `a35d64ec` 11.865 e 456. Frontend `a05d15b` 1.046/1.047; `ada3ca9` 1.060/1.061.
 
-A reconferência (revisão restrita) de `a910a317`, o último commit, foi despachada junto com este documento e seu
-resultado **não está registrado** no ledger.
+A reconferência (revisão restrita) de `a910a317`, o último commit, terminou depois da primeira versão deste
+documento: aprovada, sem achado crítico nem importante. Foi só leitura de código; o revisor não rodou testes.
 
 ## Ambiente
 
@@ -273,7 +273,7 @@ de uma NF antecipada, cancelamento de cada um), cancelar tudo o que criar, e olh
 - **Frontend novo contra backend antigo** (ordem de deploy violada): a revisão espera que "Integração SAP → Salvar"
   falhe com 400 por parâmetro desconhecido; não foi verificado.
 - **Revisões finais**: os revisores não rodaram build nem testes (os totais são do ledger); não avaliaram desempenho em
-  volume de produção; a revisão restrita de `a910a317` não tem resultado registrado.
+  volume de produção; a revisão restrita de `a910a317` foi só leitura (aprovada).
 - **Frontend sem teste automatizado**: o estado do diálogo entre aberturas (seed, `Proposing`, tokens), a ligação
   `onLoadInvoicesChange` → botão e a obsolescência de `refreshCitedInvoice` ao trocar de documento depressa.
 - **Acessibilidade**: nome acessível nos inputs de rateio, `valueState` no campo errado (a validação é por caixa de
