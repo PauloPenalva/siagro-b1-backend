@@ -252,6 +252,104 @@ public class PurchaseCoverageInterceptorTests
         Assert.Equal(30_000m, ReadFirm(seed, firm.Key).NetAmount);
     }
 
+    // ---------- linha do produtor: base dos vínculos da contranota (revisão, rodada 1) ----------
+
+    /// <summary>NF do produtor (30.000 kg) com contranota e um vínculo de 10.000 kg na linha da contranota.</summary>
+    private static async Task<(PurchaseCoverageSeed Seed, PurchaseInvoice Producer, PurchaseInvoiceItem ProducerLine)>
+        ProducerWithCounterNoteLinkAsync(FiscalCoverageStatus status)
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (producer, producerLine) = await seed.AddProducerInvoiceAsync();
+        var (_, noteLine) = await seed.AddCounterNoteAsync(producer, producerLine);
+        var tx = await seed.AddTransactionAsync(seed.Contract1, 10_000m);
+        await seed.AddLinkAsync(noteLine, seed.Contract1, 10_000m, 20_000m, tx, status);
+        seed.Db.Context.ChangeTracker.Clear();
+        return (seed, producer, producerLine);
+    }
+
+    public static TheoryData<string> ProducerEdits => ["quantity", "unit", "product", "type", "issuer"];
+
+    private static async Task<string> EditProducerAsync(UnitOfWork db, PurchaseInvoice producer, PurchaseInvoiceItem producerLine,
+        string edit)
+    {
+        switch (edit)
+        {
+            case "quantity": (await LineIn(db, producerLine.Key)).Quantity = 9_999m; return QuantityMessage(10_000m);
+            case "unit": (await LineIn(db, producerLine.Key)).UnitOfMeasureCode = "TON"; return QuantityMessage(10_000m);
+            case "product": (await LineIn(db, producerLine.Key)).ItemCode = "MILHO"; return ProductMessage;
+            case "type": (await InvoiceIn(db, producer.Key)).InvoiceType = PurchaseInvoiceType.Return; return HeaderMessage;
+            default: (await InvoiceIn(db, producer.Key)).CardCode = "F0002"; return HeaderMessage;
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(ProducerEdits))]
+    public async Task Producer_edit_with_live_counter_note_links_is_refused(string edit)
+    {
+        var (seed, producer, producerLine) = await ProducerWithCounterNoteLinkAsync(FiscalCoverageStatus.Active);
+
+        var db = seed.NewDb();
+        var expected = await EditProducerAsync(db, producer, producerLine, edit);
+
+        Assert.Equal(expected, (await Assert.ThrowsAsync<DefaultException>(() => db.SaveChangesAsync())).Message);
+    }
+
+    [Theory]
+    [MemberData(nameof(ProducerEdits))]
+    public async Task Producer_edit_with_only_reversed_counter_note_links_passes(string edit)
+    {
+        var (seed, producer, producerLine) = await ProducerWithCounterNoteLinkAsync(FiscalCoverageStatus.Reversed);
+
+        var db = seed.NewDb();
+        await EditProducerAsync(db, producer, producerLine, edit);
+
+        await db.SaveChangesAsync();
+    }
+
+    /// <summary>Linha base sem fator de kg (complemento removido depois do vínculo): recusa em vez de deixar o firme velho.</summary>
+    [Fact]
+    public async Task Value_change_on_a_base_line_without_kg_factor_is_refused()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, line) = await seed.AddThirdPartyInvoiceAsync(quantity: 30m, unit: "TON");
+        var tx = await seed.AddTransactionAsync(seed.Contract1, 10_000m);
+        await seed.AddLinkAsync(line, seed.Contract1, 10_000m, 20_000m, tx);
+
+        var db = seed.NewDb();
+        (await LineIn(db, line.Key)).UnitPrice = 3m;
+
+        Assert.Equal(QuantityMessage(10_000m), (await Assert.ThrowsAsync<DefaultException>(() => db.SaveChangesAsync())).Message);
+    }
+
+    // ---------- marca de conciliado do romaneio (revisão, rodada 1) ----------
+
+    [Fact]
+    public async Task Cancelling_the_document_clears_the_reconciled_stamp_of_its_deliveries_only()
+    {
+        var (seed, invoice, line, tx) = await ScenarioAsync();
+        await seed.AddLinkAsync(line, seed.Contract1, 10_000m, 20_000m, tx);
+        var otherTx = await seed.AddTransactionAsync(seed.Contract1, 5_000m);
+        var (_, otherLine) = await seed.AddThirdPartyInvoiceAsync();
+        await seed.AddLinkAsync(otherLine, seed.Contract1, 5_000m, 10_000m, otherTx);
+        foreach (var t in new[] { tx, otherTx })
+        {
+            t.FiscalReconciledAt = new DateTime(2026, 12, 20);
+            t.FiscalReconciledBy = "ana";
+        }
+        await seed.Db.SaveChangesAsync();
+        seed.Db.Context.ChangeTracker.Clear();
+
+        var db = seed.NewDb();
+        (await InvoiceIn(db, invoice.Key)).InvoiceStatus = InvoiceStatus.Cancelled;
+        await db.SaveChangesAsync();
+
+        await using var fresh = seed.FreshContext();
+        var cleared = await fresh.StorageTransactions.AsNoTracking().SingleAsync(t => t.Key == tx.Key);
+        Assert.Equal((null, null), (cleared.FiscalReconciledAt, cleared.FiscalReconciledBy));
+        var kept = await fresh.StorageTransactions.AsNoTracking().SingleAsync(t => t.Key == otherTx.Key);
+        Assert.Equal(((DateTime?)new DateTime(2026, 12, 20), "ana"), (kept.FiscalReconciledAt, kept.FiscalReconciledBy));
+    }
+
     // ---------- cancelamento: estorna, não apaga ----------
 
     [Fact]
@@ -342,6 +440,38 @@ public class PurchaseCoverageInterceptorTests
         Assert.Equal((FiscalCoverageStatus.Reversed, FiscalCoverageRules.ConfirmationReversedReason, "bia", false),
             (reversed.Status, reversed.ReversalReason, reversed.ReversedBy, reversed.ReversedManually));
         Assert.Equal(FinancialDocumentStatus.Canceled, ReadFirm(seed, firm.Key).Status);
+    }
+
+    [Fact]
+    public async Task Reversing_the_confirmation_with_a_composed_firm_is_refused()
+    {
+        var (seed, invoice, line, tx) = await ScenarioAsync();
+        var (link, firm) = await LinkWithFirmAsync(seed, line, tx);
+        await ComposeAsync(seed, firm);
+
+        var db = seed.NewDb();
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            FinancialDocumentTestServices.PurchaseReverse(db).ExecuteAsync(invoice.Key, "bia"));
+
+        Assert.Equal(PurchaseFirmPayableRules.ComposedRefusal(firm.Code, "FN-PROV-1"), e.Message);
+        Assert.Equal(FiscalCoverageStatus.Active, (await ReadLinkAsync(seed, link.Key)).Status);
+        Assert.Equal(FinancialDocumentStatus.Open, ReadFirm(seed, firm.Key).Status);
+    }
+
+    [Fact]
+    public async Task Cancelling_the_delivery_with_a_composed_firm_is_refused()
+    {
+        var (seed, _, line, tx) = await ScenarioAsync();
+        var (link, firm) = await LinkWithFirmAsync(seed, line, tx);
+        await ComposeAsync(seed, firm);
+
+        var db = seed.NewDb();
+        (await db.Context.StorageTransactions.SingleAsync(t => t.Key == tx.Key)).TransactionStatus = StorageTransactionsStatus.Cancelled;
+        var e = await Assert.ThrowsAsync<DefaultException>(() => db.SaveChangesAsync());
+
+        Assert.Equal(PurchaseFirmPayableRules.ComposedRefusal(firm.Code, "FN-PROV-1"), e.Message);
+        Assert.Equal(FiscalCoverageStatus.Active, (await ReadLinkAsync(seed, link.Key)).Status);
+        Assert.Equal(FinancialDocumentStatus.Open, ReadFirm(seed, firm.Key).Status);
     }
 
     // ---------- contranota cancelada no SAP ----------

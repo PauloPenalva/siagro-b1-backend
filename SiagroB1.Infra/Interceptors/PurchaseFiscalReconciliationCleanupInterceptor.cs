@@ -27,6 +27,14 @@ namespace SiagroB1.Infra.Interceptors;
 /// "gera financeiro" e conta como gera (D10). O interceptor não enxerga IUsage: lê USAGES direto, que é o que o
 /// UsageService do STANDALONE lê.
 /// As consultas são poucas e por chave; uma implementação síncrona atende os dois caminhos do SaveChanges.
+/// <para>
+/// GAC-1226 A1: com a cobertura fiscal de compra ligada (SAPB1, <see cref="PurchaseCoverageSettings"/>, lida uma vez por
+/// gravação relevante), as regras acima olham os vínculos de compra (FISCAL_COVERAGE_LINKS) e a conciliação antiga não é
+/// tocada: vínculo nunca é apagado — NF cancelada/excluída, romaneio cancelado e confirmação estornada ESTORNAM os vivos
+/// (firme solto cancelado antes, composto recusa; a confirmação manual do romaneio é limpa); linha excluída com qualquer
+/// vínculo recusa; troca de contrato da linha passa; a linha do produtor responde pelos vínculos da contranota. Ver
+/// <c>ApplyCoverage</c>. Desligada (e sempre no STANDALONE), o caminho acima segue igual.
+/// </para>
 /// </summary>
 public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = true) : SaveChangesInterceptor
 {
@@ -144,7 +152,16 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
         links.RemoveRange(doomed);
 
         var touched = doomed.Select(l => l.StorageTransactionKey).Where(k => !cancelledTransactions.Contains(k)).Distinct().ToList();
-        foreach (var tx in context.Set<StorageTransaction>().Where(t => touched.Contains(t.Key) && t.FiscalReconciledAt != null).ToList())
+        ClearReconciledStamps(context, touched);
+    }
+
+    /// <summary>Limpa a confirmação manual da conciliação (FiscalReconciledAt/By) dos romaneios dados que a têm.</summary>
+    private static void ClearReconciledStamps(DbContext context, List<Guid> transactionKeys)
+    {
+        if (transactionKeys.Count == 0)
+            return;
+
+        foreach (var tx in context.Set<StorageTransaction>().Where(t => transactionKeys.Contains(t.Key) && t.FiscalReconciledAt != null).ToList())
         {
             tx.FiscalReconciledAt = null;
             tx.FiscalReconciledBy = null;
@@ -235,12 +252,21 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
         foreach (var firm in PurchaseFirmPayableRules.ActiveFirmsOf(context, reversals.Keys.ToList()))
             PurchaseFirmPayableRules.EnsureLoose(context, firm);
 
+        foreach (var group in reversals.Values.GroupBy(r => r.User))
+            PurchaseFirmPayableRules.CancelLooseFirms(context, group.Select(r => r.Link.Key).ToList(), group.Key);
+
         var now = DateTime.Now;
         foreach (var (link, reason, user) in reversals.Values)
-        {
-            PurchaseFirmPayableRules.CancelLooseFirms(context, [link.Key], user);
             PurchaseCoverageRules.Reverse(link, now, user, reason, manually: false);
-        }
+
+        // Como no caminho antigo: o romaneio que perdeu cobertura perde a confirmação manual da conciliação; o que está
+        // sendo cancelado nesta gravação fica como está.
+        ClearReconciledStamps(context, reversals.Values
+            .Select(r => r.Link.StorageTransactionKey)
+            .OfType<Guid>()
+            .Where(k => !cancelledTransactions.Contains(k))
+            .Distinct()
+            .ToList());
     }
 
     /// <summary>Linha excluída com qualquer vínculo de compra, em qualquer situação: recusa.</summary>
@@ -305,22 +331,18 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
         return result;
     }
 
-    /// <summary>Kg e chaves dos vínculos vivos da linha, sem os que saem nesta gravação.</summary>
-    private static List<(Guid Key, decimal Quantity, Guid? StorageTransactionKey)> LiveLinksOfLine(
-        DbContext context, Guid lineKey, HashSet<Guid> leaving) =>
-        PurchaseCoverageRules.Live(context).AsNoTracking()
-            .Where(l => l.PurchaseInvoiceItemKey == lineKey)
-            .Select(l => new { l.Key, l.Quantity, l.StorageTransactionKey })
-            .ToList()
-            .Where(l => !leaving.Contains(l.Key))
-            .Select(l => (l.Key, l.Quantity, l.StorageTransactionKey))
-            .ToList();
+    private static string CoverageQuantityRefusal(decimal linkedKg) =>
+        $"A linha da NF tem {linkedKg:N3} KG vinculados; estorne vínculos antes de reduzir a quantidade ou trocar a unidade.";
 
-    /// <summary>R1: tipo ou emitente trocado com vínculo vivo em alguma linha do documento.</summary>
+    /// <summary>
+    /// R1: tipo ou emitente trocado com vínculo vivo numa linha do documento ou, sendo ele a NF do produtor, numa linha de
+    /// contranota que aponta para uma linha dele (a base do firme desses vínculos é o produtor).
+    /// </summary>
     private static void EnsureHeaderEditKeepsCoverage(DbContext context, Guid invoiceKey, HashSet<Guid> leaving)
     {
         var linked = PurchaseCoverageRules.Live(context).AsNoTracking()
-            .Where(l => l.PurchaseInvoiceItem!.PurchaseInvoiceKey == invoiceKey)
+            .Where(l => l.PurchaseInvoiceItem!.PurchaseInvoiceKey == invoiceKey ||
+                        l.PurchaseInvoiceItem.ProducerInvoiceItem!.PurchaseInvoiceKey == invoiceKey)
             .Select(l => l.Key)
             .ToList()
             .Any(k => !leaving.Contains(k));
@@ -329,46 +351,45 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
                 "Documento com vínculo de cobertura fiscal: estorne os vínculos antes de alterar o tipo ou o emitente.");
     }
 
-    /// <summary>R2/R3: produto trocado, quantidade abaixo do vinculado ou unidade sem fator com vínculo vivo.</summary>
+    /// <summary>
+    /// R2/R3: produto trocado, quantidade abaixo do vinculado ou unidade sem fator com vínculo vivo na linha ou, sendo ela
+    /// a linha do produtor, nas linhas de contranota que apontam para ela. Mesma ordem do caminho antigo.
+    /// </summary>
     private static void EnsureLineEditKeepsCoverage(DbContext context, EntityEntry<PurchaseInvoiceItem> entry, HashSet<Guid> leaving)
     {
-        var quantity = entry.Property(x => x.Quantity);
-        var item = entry.Property(x => x.ItemCode);
-        var unit = entry.Property(x => x.UnitOfMeasureCode);
-        if (!quantity.IsModified && !item.IsModified && !unit.IsModified)
+        if (!LineShapeModified(entry))
             return;
 
-        var live = LiveLinksOfLine(context, entry.Entity.Key!.Value, leaving);
+        var key = entry.Entity.Key!.Value;
+        var live = PurchaseCoverageRules.Live(context).AsNoTracking()
+            .Where(l => l.PurchaseInvoiceItemKey == key || l.PurchaseInvoiceItem!.ProducerInvoiceItemKey == key)
+            .Select(l => new { l.Key, l.Quantity })
+            .ToList()
+            .Where(l => !leaving.Contains(l.Key))
+            .ToList();
         if (live.Count == 0)
             return;
 
-        if (item.IsModified && !string.Equals(item.OriginalValue, item.CurrentValue, StringComparison.OrdinalIgnoreCase))
+        if (ProductChanged(entry))
             throw new DefaultException(
                 "A linha da NF tem vínculo de cobertura fiscal; estorne os vínculos antes de trocar o produto.");
 
         var linked = live.Sum(l => l.Quantity);
-        var complement = context.Set<ItemComplement>().AsNoTracking().FirstOrDefault(c => c.ItemCode == entry.Entity.ItemCode);
-        var factor = R.KgFactor(entry.Entity.UnitOfMeasureCode, complement);
-        if (factor is null || entry.Entity.Quantity * factor.Value < linked)
-            throw new DefaultException(
-                $"A linha da NF tem {linked:N3} KG vinculados; estorne vínculos antes de reduzir a quantidade ou trocar a unidade.");
+        if (!CoversKg(KgFactorOf(context, entry.Entity), entry.Entity, linked))
+            throw new DefaultException(CoverageQuantityRefusal(linked));
     }
 
     /// <summary>
     /// R5/R6: natureza ou valor da linha alterados. A linha é a BASE do firme dos vínculos dela (se não for contranota) e
     /// dos vínculos das linhas de contranota que apontam para ela (ProducerInvoiceItemKey, Tarefa 5). Natureza sem
     /// financeiro cancela o firme solto; valor recalcula o solto com log; não-solto recusa. Troca de contrato não recusa.
+    /// Base sem fator de kg (ex.: complemento removido depois do vínculo) recusa com a mensagem da R3: o firme não fica velho.
     /// </summary>
     private void SyncCoverageFirmsWithLineEdit(DbContext context, EntityEntry<PurchaseInvoiceItem> entry, HashSet<Guid> leaving)
     {
-        var usage = entry.Property(x => x.UsageCode);
-        var usageChanged = usage.IsModified && usage.OriginalValue != usage.CurrentValue;
-
-        var original = (PurchaseInvoiceItem)entry.OriginalValues.ToObject();
+        var usageChanged = UsageChanged(entry);
         var line = entry.Entity;
-        var valueChanged = original.GrandTotal != line.GrandTotal || original.FunruralValue != line.FunruralValue ||
-                           original.Quantity != line.Quantity ||
-                           !string.Equals(original.UnitOfMeasureCode, line.UnitOfMeasureCode, StringComparison.Ordinal);
+        var valueChanged = ValueChanged(entry);
 
         if (!usageChanged && !valueChanged)
             return;
@@ -383,29 +404,84 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
             .Select(l => new { l.Key, l.Quantity })
             .ToList()
             .Where(l => !leaving.Contains(l.Key))
+            .Select(l => (l.Key, l.Quantity))
             .ToList();
         if (based.Count == 0)
             return;
 
         var userName = UserOf(context, line.PurchaseInvoiceKey);
 
-        if (usageChanged && !CreatesFinancialDocument(context, line.UsageCode))
-        {
-            PurchaseFirmPayableRules.CancelLooseFirms(
-                context, based.Select(l => l.Key).ToList(), userName, PurchaseFirmPayableRules.NatureWithoutFinancialReason);
+        if (CancelFirmsWhenNatureStopsFinancial(context, line, usageChanged, based.Select(l => l.Key).ToList(), userName))
             return;
-        }
 
         if (!valueChanged)
             return;
 
-        var complement = context.Set<ItemComplement>().AsNoTracking().FirstOrDefault(c => c.ItemCode == line.ItemCode);
-        var factor = R.KgFactor(line.UnitOfMeasureCode, complement);
-        if (factor is null)
-            return; // Os vínculos da própria linha já foram recusados (R3); só a base de contranota chega aqui sem fator.
+        var factor = KgFactorOf(context, line)
+                     ?? throw new DefaultException(CoverageQuantityRefusal(based.Sum(l => l.Quantity)));
+        RecalculateFirms(context, line, factor, based, userName);
+    }
 
-        var lineKg = line.Quantity * factor.Value;
-        foreach (var link in based)
+    // ---------- blocos comuns aos dois caminhos (chave ligada e desligada) ----------
+
+    /// <summary>Quantidade, produto ou unidade marcados como alterados: o gatilho das travas de linha.</summary>
+    private static bool LineShapeModified(EntityEntry<PurchaseInvoiceItem> entry) =>
+        entry.Property(x => x.Quantity).IsModified || entry.Property(x => x.ItemCode).IsModified ||
+        entry.Property(x => x.UnitOfMeasureCode).IsModified;
+
+    private static bool ProductChanged(EntityEntry<PurchaseInvoiceItem> entry)
+    {
+        var item = entry.Property(x => x.ItemCode);
+        return item.IsModified && !string.Equals(item.OriginalValue, item.CurrentValue, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Fator de kg da unidade da linha pelo complemento do produto; null quando não há conversão.</summary>
+    private static decimal? KgFactorOf(DbContext context, PurchaseInvoiceItem line)
+    {
+        var complement = context.Set<ItemComplement>().AsNoTracking().FirstOrDefault(c => c.ItemCode == line.ItemCode);
+        return R.KgFactor(line.UnitOfMeasureCode, complement);
+    }
+
+    /// <summary>A linha, em kg, ainda cobre o vinculado (unidade sem fator nunca cobre).</summary>
+    private static bool CoversKg(decimal? factor, PurchaseInvoiceItem line, decimal linkedKg) =>
+        factor is { } f && line.Quantity * f >= linkedKg;
+
+    private static bool UsageChanged(EntityEntry<PurchaseInvoiceItem> entry)
+    {
+        var usage = entry.Property(x => x.UsageCode);
+        return usage.IsModified && usage.OriginalValue != usage.CurrentValue;
+    }
+
+    /// <summary>
+    /// Valor que move o firme: total, Funrural, quantidade ou unidade. GrandTotal e FunruralValue são derivados (sem
+    /// coluna): compara os da cópia com os valores originais.
+    /// </summary>
+    private static bool ValueChanged(EntityEntry<PurchaseInvoiceItem> entry)
+    {
+        var original = (PurchaseInvoiceItem)entry.OriginalValues.ToObject();
+        var line = entry.Entity;
+        return original.GrandTotal != line.GrandTotal || original.FunruralValue != line.FunruralValue ||
+               original.Quantity != line.Quantity ||
+               !string.Equals(original.UnitOfMeasureCode, line.UnitOfMeasureCode, StringComparison.Ordinal);
+    }
+
+    /// <summary>Natureza trocada que deixa de gerar financeiro: cancela o firme solto dos vínculos (não-solto recusa).</summary>
+    private bool CancelFirmsWhenNatureStopsFinancial(
+        DbContext context, PurchaseInvoiceItem line, bool usageChanged, List<Guid> linkKeys, string userName)
+    {
+        if (!usageChanged || CreatesFinancialDocument(context, line.UsageCode))
+            return false;
+
+        PurchaseFirmPayableRules.CancelLooseFirms(context, linkKeys, userName, PurchaseFirmPayableRules.NatureWithoutFinancialReason);
+        return true;
+    }
+
+    /// <summary>Regra 4/6: recalcula o firme solto de cada vínculo sobre a linha base (log no NetAmount; não-solto recusa).</summary>
+    private static void RecalculateFirms(DbContext context, PurchaseInvoiceItem line, decimal factor,
+        IEnumerable<(Guid Key, decimal Quantity)> links, string userName)
+    {
+        var lineKg = line.Quantity * factor;
+        foreach (var link in links)
         foreach (var firm in PurchaseFirmPayableRules.ActiveFirmsOf(context, [link.Key]))
         {
             var amount = PurchaseFirmPayableRules.Amount(link.Quantity, lineKg, line.GrandTotal, line.FunruralValue);
@@ -458,16 +534,10 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
         HashSet<Guid> removedLinks, HashSet<Guid> cancelledTransactions)
     {
         var contract = entry.Property(x => x.PurchaseContractKey);
-        var usage = entry.Property(x => x.UsageCode);
         var contractChanged = contract.IsModified && contract.OriginalValue != contract.CurrentValue;
-        var usageChanged = usage.IsModified && usage.OriginalValue != usage.CurrentValue;
-
-        // GrandTotal e FunruralValue são derivados (sem coluna): compara os da cópia com os valores originais.
-        var original = (PurchaseInvoiceItem)entry.OriginalValues.ToObject();
+        var usageChanged = UsageChanged(entry);
         var line = entry.Entity;
-        var valueChanged = original.GrandTotal != line.GrandTotal || original.FunruralValue != line.FunruralValue ||
-                           original.Quantity != line.Quantity ||
-                           !string.Equals(original.UnitOfMeasureCode, line.UnitOfMeasureCode, StringComparison.Ordinal);
+        var valueChanged = ValueChanged(entry);
 
         if (!contractChanged && !usageChanged && !valueChanged)
             return;
@@ -487,28 +557,17 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
 
         var userName = UserOf(context, line.PurchaseInvoiceKey);
 
-        if (usageChanged && !CreatesFinancialDocument(context, line.UsageCode))
-        {
-            PurchaseFirmPayableRules.CancelLooseFirms(
-                context, active.Select(l => l.Key).ToList(), userName, PurchaseFirmPayableRules.NatureWithoutFinancialReason);
+        if (CancelFirmsWhenNatureStopsFinancial(context, line, usageChanged, active.Select(l => l.Key).ToList(), userName))
             return;
-        }
 
         if (!valueChanged)
             return;
 
-        var complement = context.Set<ItemComplement>().AsNoTracking().FirstOrDefault(c => c.ItemCode == line.ItemCode);
-        var factor = R.KgFactor(line.UnitOfMeasureCode, complement);
+        var factor = KgFactorOf(context, line);
         if (factor is null)
             return; // Só sem vínculo ativo chega aqui sem fator: EnsureLineEditKeepsLinks recusa a UM sem conversão.
 
-        var lineKg = line.Quantity * factor.Value;
-        foreach (var link in active)
-        foreach (var firm in PurchaseFirmPayableRules.ActiveFirmsOf(context, [link.Key]))
-        {
-            var amount = PurchaseFirmPayableRules.Amount(link.Quantity, lineKg, line.GrandTotal, line.FunruralValue);
-            PurchaseFirmPayableRules.RecalculateLooseFirm(context, firm, amount, userName);
-        }
+        RecalculateFirms(context, line, factor.Value, active.Select(l => (l.Key, l.Quantity)), userName);
     }
 
     /// <summary>D10: "gera financeiro" da natureza; SAPB1 conta como gera; linha sem natureza não gera.</summary>
@@ -537,10 +596,7 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
 
     private static void EnsureLineEditKeepsLinks(DbContext context, DbSet<PurchaseFiscalReconciliation> links, EntityEntry<PurchaseInvoiceItem> entry)
     {
-        var quantity = entry.Property(x => x.Quantity);
-        var item = entry.Property(x => x.ItemCode);
-        var unit = entry.Property(x => x.UnitOfMeasureCode);
-        if (!quantity.IsModified && !item.IsModified && !unit.IsModified)
+        if (!LineShapeModified(entry))
             return;
 
         var key = entry.Entity.Key!.Value;
@@ -550,13 +606,11 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
         if (linked == 0)
             return;
 
-        if (item.IsModified && !string.Equals(item.OriginalValue, item.CurrentValue, StringComparison.OrdinalIgnoreCase))
+        if (ProductChanged(entry))
             throw new DefaultException(
                 "A linha da NF está vinculada a romaneios na Conciliação Fiscal de Compras; desvincule antes de trocar o produto.");
 
-        var complement = context.Set<ItemComplement>().AsNoTracking().FirstOrDefault(c => c.ItemCode == entry.Entity.ItemCode);
-        var factor = R.KgFactor(entry.Entity.UnitOfMeasureCode, complement);
-        if (factor is null || entry.Entity.Quantity * factor.Value < linked)
+        if (!CoversKg(KgFactorOf(context, entry.Entity), entry.Entity, linked))
             throw new DefaultException(
                 $"A linha da NF tem {linked:N3} KG vinculados a romaneios; desvincule na Conciliação Fiscal de Compras antes de reduzir a quantidade ou trocar a unidade.");
     }
