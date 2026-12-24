@@ -809,6 +809,27 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
         AssertProtocol("Commit");
     }
 
+    /// <summary>S-3 da conferência real: o texto fiscal digitado chega ao SAP (ClosingRemarks), aparado como é gravado.</summary>
+    [Fact]
+    public async Task Tax_payer_text_goes_to_the_credit_memo()
+    {
+        await SeedAsync();
+
+        await Service().ExecuteAsync(Uncited() with { TaxPayerComments = "  Devolução por avaria  " }, User);
+
+        Assert.Equal("Devolução por avaria", Assert.Single(_s.Sap.CreatedDrafts).ClosingRemarks);
+    }
+
+    [Fact]
+    public async Task Blank_text_sends_no_closing_remarks()
+    {
+        await SeedAsync();
+
+        await Service().ExecuteAsync(Uncited() with { TaxPayerComments = "   " }, User);
+
+        Assert.Null(Assert.Single(_s.Sap.CreatedDrafts).ClosingRemarks);
+    }
+
     [Fact]
     public async Task Blank_text_is_stored_as_null()
     {

@@ -155,7 +155,9 @@ public static class SapSalesReturnDraftBuilder
             SequenceCode: ExternalSequenceCode,
             PaymentGroupCode: null,
             Comments: comments,
-            ClosingRemarks: null,
+            // Texto fiscal da devolução do cliente (FiscalReturn), no mesmo campo e pela mesma regra da devolução fiscal
+            // própria (S-3 da conferência real: a ORIN saía com Footer NULL). A devolução física segue sem ele.
+            ClosingRemarks: FiscalReturnText(returnInvoice),
             TaxExtension: null,
             DocumentLines: lines,
             TaxDate: taxDocument.IssueDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
@@ -191,7 +193,8 @@ public static class SapSalesReturnDraftBuilder
     /// <summary>
     /// Texto ao contribuinte da devolução fiscal (GAC-1226 parte A: "DEVOLUÇÃO SIMBÓLICA REFERENTE A NOTA FISCAL Nº …",
     /// editável) no mesmo campo do complemento (<see cref="SapSalesComplementDraftBuilder"/>), as informações
-    /// complementares da NF-e. A devolução FÍSICA segue sem ele: o payload dela não muda.
+    /// complementares da NF-e. A devolução FÍSICA segue sem ele: o payload dela não muda. Vale para os dois esboços: o
+    /// baseado (devolução fiscal própria) e o externo (devolução do cliente, parte B).
     /// </summary>
     private static string? FiscalReturnText(SalesInvoice returnInvoice) =>
         returnInvoice.InvoiceType == SalesInvoiceType.FiscalReturn && !string.IsNullOrWhiteSpace(returnInvoice.TaxPayerComments)
