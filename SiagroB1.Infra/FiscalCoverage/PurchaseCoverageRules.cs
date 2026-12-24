@@ -1,0 +1,60 @@
+using Microsoft.EntityFrameworkCore;
+using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
+using SiagroB1.Infra.Queries;
+
+namespace SiagroB1.Infra.FiscalCoverage;
+
+/// <summary>Regras puras do vínculo de cobertura fiscal da compra (GAC-1226 A1): situação da NF, kg e R$ da linha, estorno.</summary>
+public static class PurchaseCoverageRules
+{
+    public const string RemovedInReconciliationReason = "Removido na conciliação";
+    public const string DistributedReason = "Distribuído nas entregas";
+
+    /// <summary>Usuário gravado nos vínculos que a conversão da conciliação antiga cria.</summary>
+    public const string ConversionUser = "conversão";
+
+    /// <summary>
+    /// Situação da NF de compra para a cobertura: confirmada (ou devolvida) = Active; pendente = Pending; cancelada no
+    /// Siagro ou NF-e cancelada, denegada ou inutilizada = Dead "NF cancelada". Nunca devolve None: a compra não tem data de corte.
+    /// </summary>
+    public static (CoverageDocumentState State, string? Reason) StateOf(PurchaseInvoice invoice)
+    {
+        if (invoice.InvoiceStatus == InvoiceStatus.Cancelled
+            || invoice.NfeStatus is NfeStatus.Cancelled or NfeStatus.Denied or NfeStatus.Voided)
+            return (CoverageDocumentState.Dead, FiscalCoverageRules.CancelledReason);
+
+        return invoice.InvoiceStatus == InvoiceStatus.Pending
+            ? (CoverageDocumentState.Pending, null)
+            : (CoverageDocumentState.Active, null);
+    }
+
+    /// <summary>R$ da linha: o total dela, sem frete, seguro nem Funrural.</summary>
+    public static decimal LineAmount(PurchaseInvoiceItem line) => line.Total;
+
+    /// <summary>Kg da linha (3 casas, ToEven); null quando a unidade não tem fator para kg.</summary>
+    public static decimal? LineKg(PurchaseInvoiceItem line, ItemComplement? complement) =>
+        PurchaseFiscalReconciliationRules.KgFactor(line.UnitOfMeasureCode, complement) is { } factor
+            ? Math.Round(line.Quantity * factor, 3, MidpointRounding.ToEven)
+            : null;
+
+    /// <summary>
+    /// Vínculos de compra vigentes (não estornados). Só LINQ traduzível: serve de base para consultas que vão ao SQL.
+    /// </summary>
+    public static IQueryable<FiscalCoverageLink> Live(DbContext context) =>
+        context.Set<FiscalCoverageLink>()
+            .Where(l => l.Side == FiscalCoverageSide.Purchase && l.Status != FiscalCoverageStatus.Reversed);
+
+    /// <summary>Estorna o vínculo: nunca se apaga nem se edita. <paramref name="manually"/> impede a sincronização de recriá-lo.</summary>
+    public static void Reverse(FiscalCoverageLink link, DateTime now, string userName, string reason, bool manually)
+    {
+        link.Status = FiscalCoverageStatus.Reversed;
+        link.ReversedAt = now;
+        link.ReversedBy = userName;
+        link.ReversalReason = reason;
+        link.ReversedManually = manually;
+    }
+
+    public static string SwapRefusal(string transactionCode, string taxDocument, string contractCode) =>
+        $"O romaneio {transactionCode} tem a NF {taxDocument} vinculada ao contrato {contractCode}. Estorne o vínculo de cobertura antes de trocar.";
+}
