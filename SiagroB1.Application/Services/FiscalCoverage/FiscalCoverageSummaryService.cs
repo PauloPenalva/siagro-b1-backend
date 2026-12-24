@@ -23,6 +23,8 @@ namespace SiagroB1.Application.Services.FiscalCoverage;
 /// R$ = esse volume × preço confirmado do contrato que recebeu a entrega.</item>
 /// <item><b>Fiscal</b>: vínculos <c>Active</c> cuja NF não está morta nem "Sem NF" (segunda defesa contra vínculo que a
 /// varredura ainda não estornou).</item>
+/// <item><b>Ajuste contábil</b> (parte B, §5.3): vínculo sem NF, <c>Active</c>, numa soma própria; Saldo = Real − Fiscal −
+/// ajuste contábil. O Fiscal e o faturado não o somam.</item>
 /// <item>Entrega sem apuração fica fora dos dois lados do Saldo; entrega de documento anterior ao início fica fora de tudo.</item>
 /// </list>
 /// Em STANDALONE nada é consultado; com a cobertura desligada, só a configuração. Número fixo de consultas por chamada,
@@ -137,7 +139,7 @@ public class FiscalCoverageSummaryService(
         fromLoad || await CanManageAdjustmentsAsync(userName);
 
     /// <summary>
-    /// Estornar vínculo: de complemento ou devolução fiscal exige FISCAL_ADJUSTMENT_MANAGE; os demais (e vínculo
+    /// Estornar vínculo: de complemento, devolução fiscal ou ajuste contábil exige FISCAL_ADJUSTMENT_MANAGE; os demais (e vínculo
     /// inexistente, que o serviço recusa com 404) seguem FISCAL_COVERAGE_MANAGE como no projeto 1.
     /// </summary>
     public async Task<bool> CanReverseLinkAsync(Guid linkKey, string userName) =>
@@ -150,7 +152,7 @@ public class FiscalCoverageSummaryService(
             .Where(l => l.Key == linkKey)
             .Select(l => (FiscalCoverageKind?)l.Kind)
             .FirstOrDefaultAsync();
-        var adjustment = kind is FiscalCoverageKind.Complement or FiscalCoverageKind.FiscalReturn;
+        var adjustment = kind is FiscalCoverageKind.Complement or FiscalCoverageKind.FiscalReturn or FiscalCoverageKind.AccountingAdjustment;
         return (adjustment ? await CanManageAdjustmentsAsync(userName) : await CanManageAsync(userName), adjustment);
     }
 
@@ -241,13 +243,21 @@ public class FiscalCoverageSummaryService(
     internal sealed record DeliverySearchFilter(Guid? SalesContractKey, string? CustomerContractNumber, string? InvoiceNumber,
         string? TaxDocumentNumber, string? LoadCode);
 
+    /// <summary>Páginas (de <c>limit</c> linhas) que <c>OnlyFinalWithBalance</c> varre à procura de entrega definitiva com saldo.</summary>
+    private const int MaxBalancePages = 10;
+
     /// <summary>
-    /// Entregas que um documento de ajuste do cliente e produto dados pode ratear, por contrato, com Real, Fiscal e Saldo —
-    /// as mesmas aceitas por <see cref="FiscalCoverageManualGuard.EnsureDeliveryAsync"/>. Mais recentes primeiro, até
-    /// <paramref name="limit"/> entregas. Vazia em STANDALONE ou com a cobertura desligada.
+    /// Entregas que um documento de ajuste do cliente (e produto) dados pode ratear, por contrato, com Real, Fiscal e Saldo —
+    /// as mesmas aceitas por <see cref="FiscalCoverageManualGuard.EnsureDeliveryAsync"/>. <paramref name="itemCode"/> nulo =
+    /// qualquer produto do cliente (devolução do cliente sem NF citada). <paramref name="onlyFinalWithBalance"/> deixa só as
+    /// entregas definitivas (<c>Closed</c>) com saldo (kg acima da tolerância de 0,001 ou R$ ≠ 0, já líquido do ajuste
+    /// contábil): o ajuste contábil só serve a elas. Mais recentes primeiro, até <paramref name="limit"/> entregas. Vazia em
+    /// STANDALONE ou com a cobertura desligada. <paramref name="alwaysFilterByItem"/>: aplica <paramref name="itemCode"/> também com
+    /// "mesmo produto" desligado (a busca por cliente).
     /// </summary>
-    internal async Task<List<FiscalCoverageDeliveryDto>> SearchAdjustmentDeliveriesAsync(string cardCode, string itemCode,
-        DeliverySearchFilter filter, int limit)
+    internal async Task<List<FiscalCoverageDeliveryDto>> SearchAdjustmentDeliveriesAsync(string cardCode, string? itemCode,
+        DeliverySearchFilter filter, int limit, bool onlyFinalWithBalance = false, int maxPages = MaxBalancePages,
+        bool alwaysFilterByItem = false)
     {
         if (await CoverageAsync() is not { } coverage)
             return [];
@@ -265,8 +275,11 @@ public class FiscalCoverageSummaryService(
         var lines = candidates.SelectMany(d => d.Items)
             .Where(i => !context.SalesContractsAllocations.Any(a => a.SalesInvoiceItemKey == i.Key!.Value
                                                                     && a.Origin == SalesContractAllocationOrigin.FiscalAdjustment));
-        if (coverage.RequireSameItem)
+        // Busca por cliente: o produto informado vale mesmo com "mesmo produto" desligado (alwaysFilterByItem).
+        if ((coverage.RequireSameItem || alwaysFilterByItem) && itemCode is not null)
             lines = lines.Where(i => i.ItemCode == itemCode);
+        if (onlyFinalWithBalance)
+            lines = lines.Where(i => i.DeliveryStatus == SalesInvoiceDeliveryStatus.Closed); // Final = Closed (AssessmentOf)
         if (filter.SalesContractKey is { } contractKey)
             lines = lines.Where(i => context.SalesContractsAllocations.Any(a => a.SalesInvoiceItemKey == i.Key!.Value
                                                                                && a.SalesContractKey == contractKey));
@@ -277,40 +290,65 @@ public class FiscalCoverageSummaryService(
                                                                                && a.SalesContract!.Complement!.Contains(text)));
         }
 
-        var ordered = (await lines
-                .OrderByDescending(i => i.SalesInvoice!.InvoiceDate).ThenByDescending(i => i.SalesInvoice!.InvoiceNumber).ThenBy(i => i.Key)
-                .Select(i => i.Key!.Value)
-                .Take(limit)
-                .ToListAsync());
-        if (ordered.Count == 0)
-            return [];
-
-        // Só o par entrega × contrato com volume no ledger da própria entrega: é o que o rateio aceita.
-        var withVolume = (await context.SalesContractsAllocations.AsNoTracking()
-                .Where(a => ordered.Contains(a.SalesInvoiceItemKey))
-                .GroupBy(a => new { a.SalesInvoiceItemKey, a.SalesContractKey })
-                .Where(g => g.Sum(a => a.Volume) > 0m)
-                .Select(g => new { g.Key.SalesInvoiceItemKey, g.Key.SalesContractKey })
-                .ToListAsync())
-            .Select(p => (p.SalesInvoiceItemKey, p.SalesContractKey))
-            .ToHashSet();
-
-        var summary = await SummarizeAsync(coverage, ordered, contractKey: null, coveringInvoiceKey: null, load: null);
-        var rank = ordered.Select((key, index) => (key, index)).ToDictionary(p => p.key, p => p.index);
+        var orderedLines = lines
+            .OrderByDescending(i => i.SalesInvoice!.InvoiceDate).ThenByDescending(i => i.SalesInvoice!.InvoiceNumber).ThenBy(i => i.Key)
+            .Select(i => i.Key!.Value);
         var customerText = filter.CustomerContractNumber?.Trim();
         var contractComplements = string.IsNullOrWhiteSpace(customerText)
             ? null
             : (await context.SalesContracts.AsNoTracking().Where(c => c.Complement!.Contains(customerText)).Select(c => c.Key).ToListAsync())
             .ToHashSet();
 
-        return summary.Deliveries
-            .Where(d => withVolume.Contains((d.DeliveryItemKey, d.SalesContractKey)))
-            .Where(d => filter.SalesContractKey is null || d.SalesContractKey == filter.SalesContractKey)
-            .Where(d => contractComplements is null || contractComplements.Contains(d.SalesContractKey))
-            .OrderBy(d => rank[d.DeliveryItemKey]).ThenBy(d => d.ContractCode, StringComparer.Ordinal)
-            .Take(limit)
-            .ToList();
+        // Sem o filtro de saldo basta uma página. Com ele, o saldo só se sabe depois do resumo: varre páginas (as mais recentes
+        // primeiro) até juntar `limit` entregas ou acabar as linhas, no máximo `maxPages` páginas. Parar no teto com a última
+        // página cheia e menos de `limit` achadas pode esconder entrega antiga com saldo: recusa, nunca corta em silêncio.
+        var result = new List<FiscalCoverageDeliveryDto>();
+        var endOfData = false;
+        for (var page = 0; page < (onlyFinalWithBalance ? maxPages : 1) && result.Count < limit; page++)
+        {
+            var ordered = await orderedLines.Skip(page * limit).Take(limit).ToListAsync();
+            if (ordered.Count == 0)
+            {
+                endOfData = true;
+                break;
+            }
+
+            // Só o par entrega × contrato com volume no ledger da própria entrega: é o que o rateio aceita.
+            var withVolume = (await context.SalesContractsAllocations.AsNoTracking()
+                    .Where(a => ordered.Contains(a.SalesInvoiceItemKey))
+                    .GroupBy(a => new { a.SalesInvoiceItemKey, a.SalesContractKey })
+                    .Where(g => g.Sum(a => a.Volume) > 0m)
+                    .Select(g => new { g.Key.SalesInvoiceItemKey, g.Key.SalesContractKey })
+                    .ToListAsync())
+                .Select(p => (p.SalesInvoiceItemKey, p.SalesContractKey))
+                .ToHashSet();
+
+            var summary = await SummarizeAsync(coverage, ordered, contractKey: null, coveringInvoiceKey: null, load: null);
+            var rank = ordered.Select((key, index) => (key, index)).ToDictionary(p => p.key, p => p.index);
+            result.AddRange(summary.Deliveries
+                .Where(d => withVolume.Contains((d.DeliveryItemKey, d.SalesContractKey)))
+                .Where(d => filter.SalesContractKey is null || d.SalesContractKey == filter.SalesContractKey)
+                .Where(d => contractComplements is null || contractComplements.Contains(d.SalesContractKey))
+                .Where(d => !onlyFinalWithBalance || HasFinalBalance(d))
+                .OrderBy(d => rank[d.DeliveryItemKey]).ThenBy(d => d.ContractCode, StringComparer.Ordinal));
+            if (ordered.Count < limit)
+            {
+                endOfData = true;
+                break;
+            }
+        }
+
+        if (onlyFinalWithBalance && !endOfData && result.Count < limit)
+            throw new DefaultException(
+                "Há entregas definitivas demais deste cliente para listar: informe o produto ou o número do contrato para refinar a busca.");
+        return result.Take(limit).ToList();
     }
+
+    /// <summary>Entrega definitiva com saldo: kg acima da tolerância ou R$ diferente de zero (saldo já líquido do ajuste contábil).</summary>
+    private static bool HasFinalBalance(FiscalCoverageDeliveryDto delivery) =>
+        delivery.Assessment == CoverageAssessment.Final
+        && ((delivery.BalanceQuantity is { } kg && Math.Abs(kg) > FiscalCoverageRules.QuantityTolerance)
+            || (delivery.BalanceAmount is { } amount && amount != 0m));
 
     public async Task<FiscalCoverageSummaryDto> ForLoadAsync(Guid loadKey)
     {
@@ -348,6 +386,20 @@ public class FiscalCoverageSummaryService(
 
         // O expedido é da carga, não do contrato: fica 0 aqui (§9 mostra no contrato só Real, Fiscal e Saldo).
         return await SummarizeAsync(coverage, deliveryKeys, contractKey, coveringInvoiceKey: null, load: null);
+    }
+
+    /// <summary>
+    /// A linha do resumo do par entrega × contrato (Real, Fiscal, ajuste contábil, Saldo e apuração), pela mesma conta das
+    /// linhas da carga e do contrato. Nula em STANDALONE, com a cobertura desligada, com a entrega fora da cobertura
+    /// (anterior ao início, documento só fiscal, nota avulsa) ou quando o par não existe.
+    /// </summary>
+    internal async Task<FiscalCoverageDeliveryDto?> PairAsync(Guid deliveryItemKey, Guid salesContractKey)
+    {
+        if (await CoverageAsync() is not { } coverage)
+            return null;
+
+        var summary = await SummarizeAsync(coverage, [deliveryItemKey], salesContractKey, coveringInvoiceKey: null, load: null);
+        return summary.Deliveries.FirstOrDefault(d => d.DeliveryItemKey == deliveryItemKey && d.SalesContractKey == salesContractKey);
     }
 
     public async Task<FiscalCoverageSummaryDto> ForInvoiceAsync(Guid invoiceKey)
@@ -394,18 +446,21 @@ public class FiscalCoverageSummaryService(
         };
         summary.IsAdjustment = isAdjustment;
         summary.AdjustmentKind = isAdjustment ? invoice.InvoiceType.ToString() : null;
+        summary.IssuedByCustomer = FiscalCoverageRules.IsCustomerReturn(document);
         // Documento morto (cancelado ou confirmação estornada) não tem nada a ratear.
         var dead = FiscalCoverageRules.ReversesLinks(FiscalCoverageRules.StateOf(document, coverage.StartDate));
-        summary.LineBalances = await LineBalancesAsync(invoiceKey, invoice.InvoiceType, dead);
+        summary.LineBalances = await LineBalancesAsync(invoiceKey, invoice.InvoiceType, dead, summary.IssuedByCustomer);
         return summary;
     }
 
     /// <summary>
     /// Saldo de cada linha do documento para o "Vincular saldo": kg e R$ da linha e o vinculado (vínculos não estornados),
     /// a mesma conta que <see cref="FiscalCoverageRules.EnsureWithinLine"/> faz na criação. Devolução, negativa. Linha sem
-    /// fator de kg (a confirmação já recusa): kg da linha 0, sem saldo a vincular.
+    /// fator de kg (a confirmação já recusa): kg da linha 0, sem saldo a vincular. Devolução do cliente
+    /// (<paramref name="customerReturn"/>): vínculos com sinais mistos, a ratear pela soma com sinal.
     /// </summary>
-    private async Task<List<FiscalCoverageLineBalanceDto>> LineBalancesAsync(Guid invoiceKey, SalesInvoiceType type, bool dead)
+    private async Task<List<FiscalCoverageLineBalanceDto>> LineBalancesAsync(Guid invoiceKey, SalesInvoiceType type, bool dead,
+        bool customerReturn)
     {
         var lines = await context.SalesInvoicesItems.AsNoTracking()
             .Where(i => i.SalesInvoiceKey == invoiceKey)
@@ -445,7 +500,7 @@ public class FiscalCoverageSummaryService(
                     ItemCode = l.ItemCode, UnitOfMeasureCode = l.UnitOfMeasureCode, Quantity = l.Quantity, UnitPrice = l.UnitPrice,
                     SapLineTotal = l.SapLineTotal, ValueOnly = l.ValueOnly,
                 };
-                (remainingKg, remainingAmount) = Remaining(line, factor, quantity, amount);
+                (remainingKg, remainingAmount) = Remaining(line, factor, quantity, amount, signed: customerReturn);
             }
 
             return new FiscalCoverageLineBalanceDto
@@ -471,11 +526,29 @@ public class FiscalCoverageSummaryService(
     /// telas darem o mesmo saldo. Sem fator de kg (e não só de valor): kg 0 e o R$ da linha.
     /// </summary>
     internal static (decimal Quantity, decimal Amount) Remaining(SalesInvoiceItem line, decimal? kgFactor, decimal linkedQuantity,
-        decimal linkedAmount)
+        decimal linkedAmount) =>
+        Remaining(line, kgFactor, linkedQuantity, linkedAmount, signed: false);
+
+    /// <summary>
+    /// Como a de cima, escolhendo a conta pelo tipo do documento:
+    /// <list type="bullet">
+    /// <item><paramref name="signed"/> = false (complemento e devolução fiscal própria, vínculos de sinal único): teto − |soma
+    /// dos vinculados|, nunca negativo — a conta da parte A, inalterada.</item>
+    /// <item><paramref name="signed"/> = true (devolução do cliente, §5.2): a soma COM SINAL dos vínculos vigentes precisa
+    /// fechar em −teto (o rateio aceita a soma final em [−teto, 0]), então falta max(0, teto + soma). Igual a teto − |soma|
+    /// com a soma ≤ 0; com a soma positiva (ex.: o sistema estornou o −15.000 e sobrou o +5.000 numa linha de 10.000) falta
+    /// 15.000, não 5.000.</item>
+    /// </list>
+    /// Kg e R$ independentes, cada um com o seu arredondamento.
+    /// </summary>
+    internal static (decimal Quantity, decimal Amount) Remaining(SalesInvoiceItem line, decimal? kgFactor, decimal linkedQuantity,
+        decimal linkedAmount, bool signed)
     {
         var (ceilingKg, ceilingAmount) = line.ValueOnly || kgFactor is not null
             ? FiscalCoverageRules.AdjustmentCeiling(line, kgFactor)
             : (0m, Math.Abs(FiscalCoverageRules.LineAmount(line)));
+        if (signed)
+            return (Kg(Math.Max(0m, ceilingKg + linkedQuantity)), Money(Math.Max(0m, ceilingAmount + linkedAmount)));
         return (Kg(Math.Max(0m, ceilingKg - Math.Abs(linkedQuantity))), Money(Math.Max(0m, ceilingAmount - Math.Abs(linkedAmount))));
     }
 
@@ -525,6 +598,7 @@ public class FiscalCoverageSummaryService(
         var deliveries = await DeliveriesAsync(deliveryKeys);
         var allocations = await AllocationsAsync(deliveryKeys, contractKey);
         var links = await LinksAsync(deliveryKeys, contractKey);
+        var accounting = await AccountingAdjustmentsAsync(deliveryKeys, contractKey);
 
         // Documento anterior ao início: fora de tudo, mesmo com vínculo (mesma regra de FiscalCoverageRules.StateOf).
         var older = deliveries.Values
@@ -534,6 +608,9 @@ public class FiscalCoverageSummaryService(
         summary.HasOlderDeliveries = older.Count > 0;
         allocations.RemoveAll(a => older.Contains(a.DeliveryKey) || !deliveries.ContainsKey(a.DeliveryKey));
         links.RemoveAll(l => older.Contains(l.Link.DeliveryItemKey) || !deliveries.ContainsKey(l.Link.DeliveryItemKey));
+        accounting.RemoveAll(l => older.Contains(l.Link.DeliveryItemKey) || !deliveries.ContainsKey(l.Link.DeliveryItemKey));
+        // Ajuste contábil (§5.3): só o Active conta; o estornado fica só no histórico da lista.
+        var activeAccounting = accounting.Where(l => l.Link.Status == FiscalCoverageStatus.Active).ToList();
 
         var prices = await fixedVolume.ConfirmedUnitPricesAsync(allocations.Select(a => a.ContractKey).Distinct().ToList());
         var factors = await KgFactorsAsync(allocations.Select(a => (a.ItemCode, a.UnitOfMeasureCode))
@@ -546,15 +623,17 @@ public class FiscalCoverageSummaryService(
 
         var contractCodes = allocations.Select(a => (a.ContractKey, a.ContractCode))
             .Concat(links.Select(l => (ContractKey: l.Link.SalesContractKey, l.ContractCode)))
+            .Concat(accounting.Select(l => (ContractKey: l.Link.SalesContractKey, l.ContractCode)))
             .GroupBy(c => c.ContractKey)
             .ToDictionary(g => g.Key, g => g.First().ContractCode ?? string.Empty);
 
-        // Linha da entrega num contrato: a que tem volume líquido no ledger ou vínculo vigente.
+        // Linha da entrega num contrato: a que tem volume líquido no ledger, vínculo vigente ou ajuste contábil ativo.
         var pairs = allocations.GroupBy(a => (a.DeliveryKey, a.ContractKey))
             .Where(g => g.Sum(a => a.Volume) != 0m)
             .Select(g => g.Key)
             .Union(links.Where(l => l.Link.Status != FiscalCoverageStatus.Reversed)
                 .Select(l => (DeliveryKey: l.Link.DeliveryItemKey, ContractKey: l.Link.SalesContractKey)))
+            .Union(activeAccounting.Select(l => (DeliveryKey: l.Link.DeliveryItemKey, ContractKey: l.Link.SalesContractKey)))
             .ToList();
 
         var rows = new List<(FiscalCoverageDeliveryDto Dto, DeliveryRow Delivery, bool MissingKg)>();
@@ -564,6 +643,8 @@ public class FiscalCoverageSummaryService(
             var delivery = deliveries[deliveryKey];
             var assessment = AssessmentOf(delivery);
             var pairFiscal = fiscal.Where(l => l.Link.DeliveryItemKey == deliveryKey && l.Link.SalesContractKey == rowContractKey).ToList();
+            var pairAccounting = activeAccounting
+                .Where(l => l.Link.DeliveryItemKey == deliveryKey && l.Link.SalesContractKey == rowContractKey).ToList();
 
             var dto = new FiscalCoverageDeliveryDto
             {
@@ -580,6 +661,8 @@ public class FiscalCoverageSummaryService(
                 FiscalAmount = pairFiscal.Sum(l => l.Link.Amount),
                 AdjustmentQuantity = pairFiscal.Where(l => IsAdjustmentKind(l.Link.Kind)).Sum(l => l.Link.Quantity),
                 AdjustmentAmount = pairFiscal.Where(l => IsAdjustmentKind(l.Link.Kind)).Sum(l => l.Link.Amount),
+                AccountingAdjustmentQuantity = pairAccounting.Sum(l => l.Link.Quantity),
+                AccountingAdjustmentAmount = pairAccounting.Sum(l => l.Link.Amount),
             };
 
             var missingKg = false;
@@ -602,11 +685,11 @@ public class FiscalCoverageSummaryService(
                 if (!missingKg)
                 {
                     dto.RealQuantity = Kg(kg);
-                    dto.BalanceQuantity = Kg(kg - dto.FiscalQuantity);
+                    dto.BalanceQuantity = Kg(kg - dto.FiscalQuantity - dto.AccountingAdjustmentQuantity);
                     if (prices.GetValueOrDefault(rowContractKey) is { } price)
                     {
                         dto.RealAmount = Money(units * price);
-                        dto.BalanceAmount = Money(dto.RealAmount.Value - dto.FiscalAmount);
+                        dto.BalanceAmount = Money(dto.RealAmount.Value - dto.FiscalAmount - dto.AccountingAdjustmentAmount);
                     }
                 }
             }
@@ -649,15 +732,17 @@ public class FiscalCoverageSummaryService(
             summary.FiscalAmount = assessed.Sum(r => r.Dto.FiscalAmount);
             summary.AdjustmentQuantity = assessed.Sum(r => r.Dto.AdjustmentQuantity);
             summary.AdjustmentAmount = assessed.Sum(r => r.Dto.AdjustmentAmount);
+            summary.AccountingAdjustmentQuantity = assessed.Sum(r => r.Dto.AccountingAdjustmentQuantity);
+            summary.AccountingAdjustmentAmount = assessed.Sum(r => r.Dto.AccountingAdjustmentAmount);
             summary.MissingPrice = assessed.Any(r => !r.MissingKg && r.Dto.RealAmount is null);
             if (assessed.All(r => !r.MissingKg))
             {
                 summary.RealQuantity = Kg(assessed.Sum(r => r.Dto.RealQuantity!.Value));
-                summary.BalanceQuantity = Kg(summary.RealQuantity.Value - summary.FiscalQuantity);
+                summary.BalanceQuantity = Kg(summary.RealQuantity.Value - summary.FiscalQuantity - summary.AccountingAdjustmentQuantity);
                 if (!summary.MissingPrice)
                 {
                     summary.RealAmount = Money(assessed.Sum(r => r.Dto.RealAmount!.Value));
-                    summary.BalanceAmount = Money(summary.RealAmount.Value - summary.FiscalAmount);
+                    summary.BalanceAmount = Money(summary.RealAmount.Value - summary.FiscalAmount - summary.AccountingAdjustmentAmount);
                 }
             }
 
@@ -680,8 +765,11 @@ public class FiscalCoverageSummaryService(
             .OrderBy(d => d.InvoiceNumber, StringComparer.Ordinal)
             .ThenBy(d => d.ContractCode, StringComparer.Ordinal)
             .ToList();
+        // No documento, os ajustes contábeis listados são os das entregas do próprio documento (não têm linha de NF).
         summary.Links = links
             .Where(l => coveringInvoiceKey is null || l.InvoiceKey == coveringInvoiceKey)
+            .Concat(accounting.Where(l => coveringInvoiceKey is null
+                                          || deliveries[l.Link.DeliveryItemKey].InvoiceKey == coveringInvoiceKey))
             .OrderBy(l => l.Link.CreatedAt)
             .Select(ToDto)
             .ToList();
@@ -835,6 +923,22 @@ public class FiscalCoverageSummaryService(
             .ToListAsync();
     }
 
+    /// <summary>
+    /// Ajustes contábeis (§5.3) das entregas, de todas as situações (o estornado vai para o histórico da lista; os totais só
+    /// somam o Active). Consulta própria, sem navegar para linha ou documento: o vínculo não tem NF.
+    /// </summary>
+    private async Task<List<LinkRow>> AccountingAdjustmentsAsync(List<Guid> deliveryKeys, Guid? contractKey)
+    {
+        var links = context.FiscalCoverageLinks.AsNoTracking()
+            .Where(l => deliveryKeys.Contains(l.DeliveryItemKey) && l.Kind == FiscalCoverageKind.AccountingAdjustment);
+        if (contractKey is { } key)
+            links = links.Where(l => l.SalesContractKey == key);
+
+        return await links
+            .Select(l => new LinkRow { Link = l, ContractCode = l.SalesContract!.Code, LoadCode = l.ShipmentLoad!.Code })
+            .ToListAsync();
+    }
+
     /// <summary>Fator de kg por produto e unidade (<see cref="PurchaseFiscalReconciliationRules.KgFactor"/>); nulo sem fator.</summary>
     private Task<Dictionary<(string ItemCode, string Unit), decimal?>> KgFactorsAsync(IEnumerable<(string ItemCode, string Unit)> lines) =>
         KgFactorsAsync(context, lines);
@@ -863,32 +967,39 @@ public class FiscalCoverageSummaryService(
         TaxDocumentNumber = l.TaxDocumentNumber,
     };
 
-    private static FiscalCoverageLinkDto ToDto(LinkRow row) => new()
+    private static FiscalCoverageLinkDto ToDto(LinkRow row)
     {
-        Key = row.Link.Key,
-        SalesInvoiceKey = row.InvoiceKey,
-        SalesInvoiceItemKey = row.Link.SalesInvoiceItemKey ?? Guid.Empty,
-        DeliveryItemKey = row.Link.DeliveryItemKey,
-        SalesContractKey = row.Link.SalesContractKey,
-        ShipmentLoadKey = row.Link.ShipmentLoadKey,
-        InvoiceNumber = row.InvoiceNumber ?? string.Empty,
-        TaxDocumentNumber = row.TaxDocumentNumber ?? string.Empty,
-        AccessKey = row.AccessKey ?? string.Empty,
-        ContractCode = row.ContractCode ?? string.Empty,
-        LoadCode = row.LoadCode ?? string.Empty,
-        Kind = row.Link.Kind.ToString(),
-        IsAdjustment = IsAdjustmentKind(row.Link.Kind),
-        Origin = row.Link.Origin.ToString(),
-        Status = row.Link.Status.ToString(),
-        NfeStatus = row.NfeStatus.ToString(),
-        Quantity = row.Link.Quantity,
-        Amount = row.Link.Amount,
-        CreatedAt = row.Link.CreatedAt,
-        CreatedBy = row.Link.CreatedBy,
-        ReversedAt = row.Link.ReversedAt,
-        ReversedBy = row.Link.ReversedBy,
-        ReversalReason = row.Link.ReversalReason,
-    };
+        var accounting = row.Link.Kind == FiscalCoverageKind.AccountingAdjustment;
+        return new FiscalCoverageLinkDto
+        {
+            Key = row.Link.Key,
+            SalesInvoiceKey = row.InvoiceKey,
+            SalesInvoiceItemKey = row.Link.SalesInvoiceItemKey ?? Guid.Empty,
+            DeliveryItemKey = row.Link.DeliveryItemKey,
+            SalesContractKey = row.Link.SalesContractKey,
+            ShipmentLoadKey = row.Link.ShipmentLoadKey,
+            InvoiceNumber = row.InvoiceNumber ?? string.Empty,
+            TaxDocumentNumber = row.TaxDocumentNumber ?? string.Empty,
+            AccessKey = row.AccessKey ?? string.Empty,
+            ContractCode = row.ContractCode ?? string.Empty,
+            LoadCode = row.LoadCode ?? string.Empty,
+            Kind = row.Link.Kind.ToString(),
+            IsAdjustment = accounting || IsAdjustmentKind(row.Link.Kind),
+            Origin = row.Link.Origin.ToString(),
+            Status = row.Link.Status.ToString(),
+            // Ajuste contábil não tem NF: chaves do documento Guid.Empty (InvoiceKey e linha nulos), número, chave e NF-e vazios.
+            NfeStatus = accounting ? string.Empty : row.NfeStatus.ToString(),
+            Quantity = row.Link.Quantity,
+            Amount = row.Link.Amount,
+            CreatedAt = row.Link.CreatedAt,
+            CreatedBy = row.Link.CreatedBy,
+            ReversedAt = row.Link.ReversedAt,
+            ReversedBy = row.Link.ReversedBy,
+            ReversalReason = row.Link.ReversalReason,
+            AdjustmentReason = row.Link.AdjustmentReason,
+            AccountingReference = row.Link.AccountingReference,
+        };
+    }
 
     internal static decimal Kg(decimal value) => decimal.Round(value, 3, MidpointRounding.ToEven);
 

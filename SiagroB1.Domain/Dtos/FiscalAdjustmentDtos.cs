@@ -4,7 +4,8 @@ namespace SiagroB1.Domain.Dtos;
 
 /// <summary>
 /// Rateio de um documento de ajuste fiscal (complemento ou devolução fiscal) numa entrega e contrato (GAC-1226 §5.2).
-/// Kg e R$ informados positivos e independentes; o sinal do documento é aplicado na gravação.
+/// Kg e R$ informados positivos e independentes; o sinal do documento é aplicado na gravação. Na devolução do cliente
+/// (NF emitida pelo cliente) chegam com o efeito no Fiscal (negativo reduz, positivo aumenta) e são gravados como vieram.
 /// </summary>
 public sealed record FiscalAdjustmentAllocation(Guid DeliveryItemKey, Guid SalesContractKey, decimal Quantity, decimal Amount);
 
@@ -18,6 +19,18 @@ public sealed record FiscalAdjustmentCreateRequest(
     SalesInvoiceType Type, Guid OriginInvoiceKey, Guid? OriginItemKey, int? UsageCode,
     decimal Quantity, decimal Amount, int? PaymentConditionCode, string? TaxPayerComments,
     Guid? ShipmentLoadKey, IReadOnlyList<FiscalAdjustmentAllocation> Allocations);
+
+/// <summary>
+/// Pedido de registro da devolução do cliente (GAC-1226 parte B, spec §5.1): a NF que o CLIENTE emitiu (chave, número, série,
+/// data de emissão), com NF nossa citada opcional. Com ela, produto, unidade e utilização vêm da linha citada
+/// (<see cref="ItemCode"/> e <see cref="UsageCode"/> são ignorados); sem ela, o operador escolhe os dois e a quantidade é em
+/// KG. <see cref="Amount"/> é o valor da NF do cliente. <see cref="Allocations"/> chegam com o efeito no Fiscal (negativo
+/// reduz) e são gravados como vieram; vazio = ratear depois.
+/// </summary>
+public sealed record CustomerReturnCreateRequest(
+    string CardCode, string BranchCode, string AccessKey, string Number, string Series, DateTime IssueDate,
+    Guid? OriginInvoiceKey, Guid? OriginItemKey, string? ItemCode, int? UsageCode,
+    decimal Quantity, decimal Amount, string? TaxPayerComments, IReadOnlyList<FiscalAdjustmentAllocation> Allocations);
 
 /// <summary>
 /// Linha da lista "Ajustes fiscais de venda" (GAC-1226 §9). Tipo e situações em texto (nome do enum). Kg e R$ em módulo, do
@@ -46,4 +59,15 @@ public class FiscalAdjustmentRowDto
 
     /// <summary>Documento só de valor (linha sem kg): o rateio não tem kg.</summary>
     public bool ValueOnly { get; set; }
+
+    /// <summary>Devolução do cliente: devolução fiscal com NF emitida pelo cliente (GAC-1226 parte B).</summary>
+    public bool IssuedByCustomer { get; set; }
 }
+
+/// <summary>
+/// Pedido de ajuste contábil (GAC-1226 parte B, §5.3): fecha sem NF a divergência definitiva (entrega <c>Closed</c> com
+/// Real ≠ Fiscal) de uma entrega num contrato. Kg e R$ gravados como vieram, na convenção do Saldo (Real − Fiscal − ajuste):
+/// para zerar saldo −500 kg / −R$ 450,00 informa-se −500 / −450,00.
+/// </summary>
+public sealed record FiscalAccountingAdjustmentRequest(Guid DeliveryItemKey, Guid SalesContractKey,
+    decimal Quantity, decimal Amount, string? Reason, string? AccountingReference);

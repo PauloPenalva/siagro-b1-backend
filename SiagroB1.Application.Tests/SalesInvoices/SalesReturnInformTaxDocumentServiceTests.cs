@@ -106,7 +106,7 @@ public class SalesReturnInformTaxDocumentServiceTests
         await s.SeedAsync(r => r.InvoiceType = SalesInvoiceType.FiscalReturn);
 
         await AssertRefusedAsync(s, s.Request(),
-            "A devolução fiscal sai pela nota do SAP; devolução emitida pelo cliente ainda não é atendida.");
+            "A devolução fiscal própria sai pela nota do SAP; a devolução emitida pelo cliente se registra em Ajustes fiscais de venda → Registrar devolução do cliente.");
     }
 
     [Fact]

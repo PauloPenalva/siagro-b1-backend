@@ -98,7 +98,7 @@ public class FiscalCoverageBackfillService(AppDbContext context, ILogger<FiscalC
                         && i.TaxDocumentKind != TaxDocumentKind.Other)
             .Where(i =>
                 // Nunca teve vínculo e tem entrega no contrato (sem alocação, o Apply não teria o que criar).
-                (!links.Any(l => l.SalesInvoiceItem!.SalesInvoiceKey == i.Key)
+                (!links.Any(l => l.SalesInvoiceItemKey != null && l.SalesInvoiceItem!.SalesInvoiceKey == i.Key)
                  && i.Items.Any(it => allocations.Any(a => a.SalesInvoiceItemKey == it.Key
                                                            && a.Origin != SalesContractAllocationOrigin.FiscalAdjustment)))
                 // Vínculo Pending com a NF já valendo (a NF foi autorizada ou conferida com a cobertura desligada).
@@ -106,7 +106,8 @@ public class FiscalCoverageBackfillService(AppDbContext context, ILogger<FiscalC
                      || i.FiscalKeyVerifiedAt != null
                      || (i.InvoiceType == SalesInvoiceType.Return && i.TaxDocumentIssuedByThirdParty
                          && i.TaxDocumentNumber != null && i.TaxDocumentNumber.Trim() != ""))
-                    && links.Any(l => l.Status == FiscalCoverageStatus.Pending && l.SalesInvoiceItem!.SalesInvoiceKey == i.Key)))
+                    && links.Any(l => l.Status == FiscalCoverageStatus.Pending && l.SalesInvoiceItemKey != null
+                                                     && l.SalesInvoiceItem!.SalesInvoiceKey == i.Key)))
             .OrderBy(i => i.InvoiceDate)
             .Select(i => i.Key);
     }

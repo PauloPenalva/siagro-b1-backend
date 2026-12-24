@@ -5,6 +5,8 @@ using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra.Context;
+using SiagroB1.Infra.FiscalCoverage;
+using SiagroB1.Infra.Queries;
 
 namespace SiagroB1.Application.Services.FiscalCoverage;
 
@@ -42,12 +44,59 @@ public class FiscalCoverageReverseLinkService(AppDbContext context, IConfigurati
         if (link.Status == FiscalCoverageStatus.Reversed)
             throw new DefaultException("Este vínculo já foi estornado.");
 
+        await EnsureCustomerReturnStaysWithinNoteAsync(link);
+
         link.Status = FiscalCoverageStatus.Reversed;
         link.ReversedAt = DateTime.Now;
         link.ReversedBy = userName;
         link.ReversalReason = text;
         link.ReversedManually = true;
         await context.SaveChangesAsync();
+    }
+
+    /// <summary>
+    /// Vínculo de devolução do cliente (GAC-1226 parte B): recusa o estorno que TIRA a soma com sinal dos vínculos da linha de
+    /// [−teto, 0] (kg com a tolerância de 0,001); com a soma já fora, passa. Só o estorno manual passa por aqui; o do sistema (NF cancelada) não.
+    /// Chamar com as travas tomadas.
+    /// </summary>
+    private async Task EnsureCustomerReturnStaysWithinNoteAsync(FiscalCoverageLink link)
+    {
+        if (link.Kind != FiscalCoverageKind.FiscalReturn || link.SalesInvoiceItemKey == null)
+            return;
+
+        var line = await context.SalesInvoicesItems.AsNoTracking().FirstOrDefaultAsync(i => i.Key == link.SalesInvoiceItemKey);
+        var note = line?.SalesInvoiceKey == null
+            ? null
+            : await context.SalesInvoices.AsNoTracking().FirstOrDefaultAsync(i => i.Key == line.SalesInvoiceKey);
+        if (line == null || note == null || !FiscalCoverageRules.IsCustomerReturn(note))
+            return;
+
+        decimal? factor = null;
+        if (!line.ValueOnly)
+        {
+            var complement = await context.ItemComplements.AsNoTracking().FirstOrDefaultAsync(c => c.ItemCode == line.ItemCode);
+            factor = PurchaseFiscalReconciliationRules.KgFactor(line.UnitOfMeasureCode, complement)
+                     ?? throw new DefaultException(FiscalCoverageRules.MissingKgFactorMessage(line.ItemCode, line.UnitOfMeasureCode));
+        }
+
+        var (ceilingKg, ceilingAmount) = FiscalCoverageRules.AdjustmentCeiling(line, factor);
+        var current = await context.FiscalCoverageLinks.AsNoTracking()
+            .Where(l => l.SalesInvoiceItemKey == line.Key && l.Status != FiscalCoverageStatus.Reversed)
+            .Select(l => new { l.Key, l.Quantity, l.Amount })
+            .ToListAsync();
+        var currentKg = current.Sum(l => l.Quantity);
+        var currentAmount = current.Sum(l => l.Amount);
+        var thisLink = current.FirstOrDefault(l => l.Key == link.Key);
+        var withoutKg = currentKg - (thisLink?.Quantity ?? 0m);
+        var withoutAmount = currentAmount - (thisLink?.Amount ?? 0m);
+
+        // Só recusa o estorno que TIRA a soma da NF: dentro hoje (kg e R$) e fora sem o vínculo (kg ou R$). Com a soma já fora
+        // (ex.: o sistema estornou o vínculo do outro sinal), o estorno manual passa.
+        var insideNow = FiscalCoverageRules.IsWithinSignedAdjustment(ceilingKg, ceilingAmount, currentKg, currentAmount, 0m, 0m);
+        var insideWithout = FiscalCoverageRules.IsWithinSignedAdjustment(ceilingKg, ceilingAmount, withoutKg, withoutAmount, 0m, 0m);
+        if (insideNow && !insideWithout)
+            throw new DefaultException(
+                "Estornar este vínculo deixaria o rateio da devolução do cliente fora da NF: estorne antes os vínculos do outro sinal.");
     }
 
     /// <summary>O vínculo como está no banco agora: o já rastreado pela requisição é recarregado, não confiado.</summary>

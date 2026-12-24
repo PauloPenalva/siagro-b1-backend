@@ -95,11 +95,11 @@ public class FiscalAdjustmentsCreateService(
                          .Include(i => i.Items)
                          .FirstOrDefaultAsync(i => i.Key == request.OriginInvoiceKey)
                      ?? throw new NotFoundException("NF citada não encontrada.");
-        var number = NoteNumber(origin);
-        EnsureCitedNote(origin, number, fiscalReturn);
+        var number = FiscalAdjustmentDocumentRules.NoteNumber(origin);
+        FiscalAdjustmentDocumentRules.EnsureCitedNote(origin, number, fiscalReturn);
 
         // Regra 4: a linha de origem.
-        var originLine = OriginLine(origin, request.OriginItemKey, number);
+        var originLine = FiscalAdjustmentDocumentRules.OriginLine(origin, request.OriginItemKey, number);
 
         // Regra 5: a carga, quando vem, é a da NF citada.
         if (request.ShipmentLoadKey is { } loadKey && loadKey != origin.ShipmentLoadKey)
@@ -130,7 +130,7 @@ public class FiscalAdjustmentsCreateService(
             if (fiscalReturn)
             {
                 await _lineLock.LockAsync(originLine.Key!.Value);
-                await EnsureWithinOriginLineAsync(originLine, invoice.Items.Single().Quantity);
+                await FiscalAdjustmentDocumentRules.EnsureWithinOriginLineAsync(db.Context, originLine, invoice.Items.Single().Quantity);
             }
 
             await create.ExecuteAsync(invoice, userName, CommitMode.Deferred, nfeReturn: fiscalReturn, fiscalAdjustment: true);
@@ -189,20 +189,7 @@ public class FiscalAdjustmentsCreateService(
     /// </summary>
     private async Task EnsureAllocationsAsync(FiscalAdjustmentCreateRequest request, bool canManage)
     {
-        var repeated = request.Allocations
-            .GroupBy(a => (a.DeliveryItemKey, a.SalesContractKey))
-            .FirstOrDefault(g => g.Count() > 1);
-        if (repeated is not null)
-        {
-            var delivery = await db.Context.SalesInvoicesItems.AsNoTracking()
-                .Where(i => i.Key == repeated.Key.DeliveryItemKey)
-                .Select(i => new { i.SalesInvoice!.TaxDocumentNumber, i.SalesInvoice.InvoiceNumber })
-                .FirstOrDefaultAsync();
-            var name = delivery is null
-                ? repeated.Key.DeliveryItemKey.ToString()
-                : string.IsNullOrWhiteSpace(delivery.TaxDocumentNumber) ? delivery.InvoiceNumber : delivery.TaxDocumentNumber;
-            throw new DefaultException($"A entrega {name} aparece mais de uma vez no rateio.");
-        }
+        await FiscalAdjustmentDocumentRules.EnsureNoRepeatedDeliveryAsync(db.Context, request.Allocations);
 
         if (canManage)
             return;
@@ -235,35 +222,6 @@ public class FiscalAdjustmentsCreateService(
             throw new DefaultException(DisabledMessage);
     }
 
-    private static void EnsureCitedNote(SalesInvoice origin, string number, bool fiscalReturn)
-    {
-        if (origin.InvoiceType != SalesInvoiceType.Normal)
-            throw new DefaultException($"A NF {number} não é uma nota de venda normal.");
-
-        // Viva: o que a cobertura não mata. Antes do início da cobertura (None) ainda vale como NF citada.
-        var (state, reason) = FiscalCoverageRules.StateOf(origin, DateTime.MinValue);
-        if (state == CoverageDocumentState.Dead)
-            throw new DefaultException(reason == FiscalCoverageRules.ConfirmationReversedReason
-                ? $"A NF {number} não está confirmada."
-                : $"A NF {number} está cancelada ou com a confirmação estornada.");
-
-        if (fiscalReturn && (origin.SapDraftEntry is null || origin.SapDocEntry is null))
-            throw new DefaultException(
-                $"A NF {number} não foi emitida pelo Siagro: a devolução fiscal própria precisa de nota emitida por ele.");
-
-        if (origin.SapDocEntry is null)
-            throw new DefaultException($"A NF {number} não tem nota no SAP.");
-    }
-
-    private static SalesInvoiceItem OriginLine(SalesInvoice origin, Guid? originItemKey, string number)
-    {
-        if (originItemKey is { } key)
-            return origin.Items.FirstOrDefault(i => i.Key == key)
-                   ?? throw new DefaultException($"A linha informada não é da NF {number}.");
-
-        return origin.Items.Count == 1 ? origin.Items.Single() : throw new DefaultException(LineRequiredMessage);
-    }
-
     /// <summary>Regra 6: utilização escolhida (existente no SAP), valor, quantidade (zero = só de valor) e condição.</summary>
     private async Task<SalesInvoice> ComplementAsync(FiscalAdjustmentCreateRequest request, SalesInvoice origin,
         SalesInvoiceItem originLine, string number)
@@ -274,8 +232,8 @@ public class FiscalAdjustmentsCreateService(
             throw new DefaultException($"A utilização {usageCode} não existe no SAP.");
 
         // M5: nada de arredondar em silêncio — o documento sairia com outro valor/quantidade do que foi pedido.
-        var amount = Scaled(request.Amount, 2, AmountScaleMessage);
-        var quantity = Scaled(request.Quantity, 3, QuantityScaleMessage);
+        var amount = FiscalAdjustmentDocumentRules.Scaled(request.Amount, 2, AmountScaleMessage);
+        var quantity = FiscalAdjustmentDocumentRules.Scaled(request.Quantity, 3, QuantityScaleMessage);
         if (amount <= 0m)
             throw new DefaultException("Informe o valor do complemento.");
         if (quantity < 0m)
@@ -285,7 +243,7 @@ public class FiscalAdjustmentsCreateService(
                                ?? throw new DefaultException(PaymentConditionRequiredMessage);
 
         var valueOnly = quantity == 0m;
-        var line = NewLine(originLine, valueOnly ? 1m : quantity, valueOnly ? amount : UnitPrice(amount, quantity), usageCode);
+        var line = NewLine(originLine, valueOnly ? 1m : quantity, valueOnly ? amount : FiscalAdjustmentDocumentRules.UnitPrice(amount, quantity), usageCode);
         line.ValueOnly = valueOnly;
 
         var invoice = NewDocument(request, origin, SalesInvoiceType.Complement,
@@ -295,53 +253,16 @@ public class FiscalAdjustmentsCreateService(
         return invoice;
     }
 
-    /// <summary>O valor com no máximo <paramref name="decimals"/> casas; zeros à direita além delas não contam.</summary>
-    private static decimal Scaled(decimal value, int decimals, string message) =>
-        decimal.Round(value, decimals) == value ? value : throw new DefaultException(message);
-
-    /// <summary>Casas do preço unitário no SAP (conferido na base real do cliente, 23/12/2026).</summary>
-    private const int SapPriceDecimals = 6;
-
-    /// <summary>
-    /// Preço = valor ÷ quantidade, nas 6 casas que o SAP guarda (follow-up 3, decisão do usuário sobre o I4/D-C). Antes eram
-    /// as 8 da coluna, e o SAP refazia o total com 6: R$ 1.000,00 em 30.000 kg virava 0,033333 × 30.000 = R$ 999,99 na nota,
-    /// enquanto o documento e o título ficavam em R$ 1.000,00 (passava pela tolerância do esboço). Agora, se quantidade ×
-    /// preço de 6 casas não reproduz o valor pedido, recusa já na montagem — antes de numerar e de chamar o SAP —: nota e
-    /// título saem sempre pelo mesmo valor. O complemento só de valor não passa por aqui.
-    /// <para>
-    /// Follow-up 3b: o produto que termina em meio centavo (1.500,04 / 15.000 → 0,100003 → 1.500,045) dá um valor meio para o
-    /// par e outro meio para longe do zero, e como o SAP arredonda esse empate não foi conferido. Só fecha quando os DOIS
-    /// arredondamentos dão o valor pedido; a mensagem mostra o que não é o pedido. O <c>Total</c> do documento não muda.
-    /// </para>
-    /// </summary>
-    private static decimal UnitPrice(decimal amount, decimal quantity)
-    {
-        var price = decimal.Round(amount / quantity, SapPriceDecimals, MidpointRounding.ToEven);
-        var product = quantity * price;
-        var toEven = decimal.Round(product, 2, MidpointRounding.ToEven);
-        var awayFromZero = decimal.Round(product, 2, MidpointRounding.AwayFromZero);
-        if (toEven != amount || awayFromZero != amount)
-        {
-            var total = toEven != amount ? toEven : awayFromZero;
-            throw new DefaultException(
-                $"O valor R$ {amount.ToString("N2", PtBr)} não fecha com a quantidade {quantity.ToString("N3", PtBr)}: " +
-                $"com preço de 6 casas a nota sairia por R$ {total.ToString("N2", PtBr)}. " +
-                "Ajuste o valor ou emita um complemento só de valor.");
-        }
-
-        return price;
-    }
-
     /// <summary>Regra 7: quantidade até o que resta da linha; preço e utilização da linha; o valor do pedido não vale.</summary>
     private async Task<SalesInvoice> FiscalReturnAsync(FiscalAdjustmentCreateRequest request, SalesInvoice origin,
         SalesInvoiceItem originLine, string number)
     {
-        var quantity = Scaled(request.Quantity, 3, QuantityScaleMessage);
+        var quantity = FiscalAdjustmentDocumentRules.Scaled(request.Quantity, 3, QuantityScaleMessage);
         if (quantity <= 0m)
             throw new DefaultException("Informe a quantidade a devolver.");
 
         // Recusa cedo, sem abrir transação; a conferência que vale é a de dentro da transação, depois da trava.
-        await EnsureWithinOriginLineAsync(originLine, quantity);
+        await FiscalAdjustmentDocumentRules.EnsureWithinOriginLineAsync(db.Context, originLine, quantity);
 
         var invoice = NewDocument(request, origin, SalesInvoiceType.FiscalReturn,
             $"DEVOLUÇÃO SIMBÓLICA REFERENTE A NOTA FISCAL Nº {number}");
@@ -355,23 +276,6 @@ public class FiscalAdjustmentsCreateService(
 
         invoice.AddItem(NewLine(originLine, quantity, originLine.UnitPrice, originLine.UsageCode));
         return invoice;
-    }
-
-    /// <summary>
-    /// Teto: a linha menos as devoluções não canceladas dela, físicas e fiscais. Dentro da transação de emissão, só depois
-    /// da trava da linha (<see cref="IFiscalAdjustmentLineLock"/>); fora dela, é só a recusa antecipada.
-    /// </summary>
-    private async Task EnsureWithinOriginLineAsync(SalesInvoiceItem originLine, decimal quantity)
-    {
-        var returned = await db.Context.SalesInvoicesItems.AsNoTracking()
-            .Where(x => x.SalesInvoiceItemOriginKey == originLine.Key)
-            // O mesmo "viva" da guarda da devolução física (I1): os dois tetos da linha não divergem.
-            .Where(PhysicalReturnFiscalGuard.IsLiveReturn)
-            .SumAsync(x => (decimal?)x.Quantity) ?? 0m;
-        var remaining = Math.Max(0m, originLine.Quantity - returned);
-        if (quantity > remaining + FiscalCoverageRules.QuantityTolerance)
-            throw new DefaultException(
-                $"A devolução passa do que resta da NF: {remaining.ToString("N3", PtBr)} {originLine.UnitOfMeasureCode}.");
     }
 
     /// <summary>Regra 8: cabeçalho tirado da NF citada; hoje em Brasília; NF-e; texto informado ou o padrão.</summary>
@@ -403,8 +307,4 @@ public class FiscalAdjustmentsCreateService(
         SalesInvoiceItemOriginKey = originLine.Key,
         SalesContractKey = null,
     };
-
-    /// <summary>A NF pelo número fiscal; sem ele, o número do documento.</summary>
-    private static string NoteNumber(SalesInvoice invoice) =>
-        string.IsNullOrWhiteSpace(invoice.TaxDocumentNumber) ? invoice.InvoiceNumber ?? string.Empty : invoice.TaxDocumentNumber;
 }

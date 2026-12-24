@@ -17,6 +17,8 @@ public static class FiscalCoverageRules
     public const string WithoutTaxDocumentReason = "Documento sem NF";
     public const string KeyChangedReason = "Chave da NF alterada";
     public const string DeliveryCancelledReason = "Entrega cancelada";
+    /// <summary>Ajuste contábil cujo par entrega+contrato perdeu ou ganhou volume numa realocação (GAC-1226 parte B): não se recria.</summary>
+    public const string DeliveryReallocatedReason = "Entrega realocada";
     public const string SapAmountReason = "Valor ajustado ao da nota do SAP";
 
     private static readonly CultureInfo PtBr = CultureInfo.GetCultureInfo("pt-BR");
@@ -153,6 +155,38 @@ public static class FiscalCoverageRules
         if (Math.Abs(newKg) - availableKg > QuantityTolerance || Math.Abs(newAmount) > availableAmount)
             throw new DefaultException(
                 $"O rateio passa do saldo do documento. Disponível: {availableKg.ToString("N3", PtBr)} kg e R$ {availableAmount.ToString("N2", PtBr)}.");
+    }
+
+    /// <summary>
+    /// Devolução do cliente (GAC-1226 parte B): devolução fiscal cuja NF foi emitida pelo cliente. Só em memória: a propriedade
+    /// não é usada em consulta LINQ.
+    /// </summary>
+    public static bool IsCustomerReturn(SalesInvoice invoice) =>
+        invoice.InvoiceType == SalesInvoiceType.FiscalReturn && invoice.TaxDocumentIssuedByThirdParty;
+
+    /// <summary>
+    /// A soma COM SINAL dos vínculos da linha da devolução do cliente cabe na NF: kg em [−teto − 0,001, +0,001] e R$ em
+    /// [−teto, 0] (kg e R$ independentes; só o kg tem tolerância). O teto vem em módulo.
+    /// </summary>
+    public static bool IsWithinSignedAdjustment(decimal ceilingKg, decimal ceilingAmount, decimal linkedKg, decimal linkedAmount,
+        decimal newKg, decimal newAmount)
+    {
+        var kg = linkedKg + newKg;
+        var amount = linkedAmount + newAmount;
+        return kg >= -Math.Abs(ceilingKg) - QuantityTolerance && kg <= QuantityTolerance
+               && amount >= -Math.Abs(ceilingAmount) && amount <= 0m;
+    }
+
+    /// <summary>Recusa o rateio da devolução do cliente cuja soma com sinal sai de <see cref="IsWithinSignedAdjustment"/>.</summary>
+    public static void EnsureWithinSignedAdjustment(decimal ceilingKg, decimal ceilingAmount, decimal linkedKg, decimal linkedAmount,
+        decimal newKg, decimal newAmount)
+    {
+        if (IsWithinSignedAdjustment(ceilingKg, ceilingAmount, linkedKg, linkedAmount, newKg, newAmount))
+            return;
+        throw new DefaultException(
+            $"O rateio da devolução do cliente precisa somar entre \u2212{Math.Abs(ceilingKg).ToString("N3", PtBr)} kg e zero " +
+            $"e entre \u2212R$ {Math.Abs(ceilingAmount).ToString("N2", PtBr)} e zero. " +
+            $"Com este rateio: {(linkedKg + newKg).ToString("N3", PtBr)} kg e R$ {(linkedAmount + newAmount).ToString("N2", PtBr)}.");
     }
 
     /// <summary>Exige os dois saldos: kg acima de 0,001 ou qualquer centavo a mais recusa. Devolução (negativa) compara em módulo.</summary>

@@ -583,6 +583,32 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             .IsUnique()
             .HasFilter($"[ChaveNFe] IS NOT NULL AND [InvoiceStatus] <> {(int)InvoiceStatus.Cancelled}");
 
+        // Busca pela chave da NF-e no documento de saída (GAC-1226 parte B, I-1). Sem ele, a conferência de chave já usada
+        // (CustomerTaxDocumentChecks) varria SALES_INVOICES e, sem RCSI, esperava atrás da linha ainda não gravada de outra
+        // devolução enquanto o SAP respondia — duas devoluções de chaves diferentes viravam fila. NÃO é único: bancos antigos
+        // guardam a mesma chave em mais de um documento (cancelado/devolvido/legado) e o índice único derrubaria a migration
+        // no deploy; a unicidade continua nas conferências do serviço. Filtrado só por IS NOT NULL (metade das linhas não
+        // tem chave) — o SQL Server usa este filtro com a chave parametrizada; status no filtro não casaria, porque a
+        // consulta aceita InvoiceStatus IS NULL. Filtro exige QUOTED_IDENTIFIER ON em SQL cru (a tabela já tinha outros).
+        modelBuilder.Entity<SalesInvoice>()
+            .HasIndex(x => x.ChaveNFe)
+            .HasFilter("[ChaveNFe] IS NOT NULL");
+
+        // Mesmo motivo, mesma transação: a criação do documento confere se o número gerado está livre
+        // (SalesInvoicesCreateService, AnyAsync por InvoiceNumber) e, sem índice, também varria a tabela e esperava a outra
+        // devolução — só o índice da chave deixava a fila no lugar. NÃO é único: a numeração aceita número digitado e bancos
+        // antigos podem ter repetidos; a unicidade continua na própria conferência.
+        modelBuilder.Entity<SalesInvoice>()
+            .HasIndex(x => x.InvoiceNumber);
+
+        // Mesmo motivo, mesma transação (S-1 da conferência real no SAP de teste): a devolução do cliente relê se o número e
+        // a série da nota já estão em outro documento do MESMO cliente (CustomerTaxDocumentChecks.EnsureCustomerNumberNotUsedAsync).
+        // Sem índice, varria a tabela e esperava atrás da linha não gravada de outra devolução (medido: 3 s, erro 1222).
+        // Número, série e cliente na chave: o número sozinho casa com as NF-e próprias de mesmo número. NÃO é único (a
+        // devolução cancelada guarda o número; nota nossa e nota do cliente podem ter o mesmo número) nem filtrado.
+        modelBuilder.Entity<SalesInvoice>()
+            .HasIndex(x => new { x.TaxDocumentNumber, x.TaxDocumentSeries, x.CardCode });
+
         // Uma nota de entrada do SAP (OPCH), um Documento de Entrada vivo (GAC-1226 fatia 3). Filtrado porque cancelar o
         // documento LIBERA o DocEntry. É a última proteção contra duas notas no Siagro apontando a mesma OPCH: o SAP aceita
         // número repetido do fornecedor e efetiva de novo um esboço já efetivado.

@@ -78,6 +78,8 @@ public static class ServiceCollectionExtensions
         services.AddScoped<IPaymentConditionLookup, Application.Services.SAP.SapPaymentConditionLookup>();
         // GAC-1226 cobertura fiscal: valor da nota do SAP nos vínculos (lê INV1/RIN1 pelo SapErpDbContext, só em SAPB1).
         services.AddScoped<Application.Services.FiscalCoverage.FiscalCoverageSapAmountService>();
+        // GAC-1226 parte B (S-4): unidade de venda do item (OITM.SalUnitMsr) para a devolução do cliente só aceitar KG.
+        services.AddScoped<Application.Services.SAP.SapItemSalesUnitReader>();
 
         return services;
     }
@@ -92,8 +94,10 @@ public static class ServiceCollectionExtensions
         services.AddScoped<Application.Services.SAP.SapSalesInvoiceIssueService>();
         services.AddScoped<Application.Services.Nfe.ISalesInvoiceNfeIssuer>(sp =>
             sp.GetRequiredService<Application.Services.SAP.SapSalesInvoiceIssueService>());
-        services.AddScoped<Application.Services.SalesInvoices.ISalesReturnErpTaxDocument,
-            Application.Services.SAP.SapSalesReturnTaxDocumentService>();
+        // Concreta + interface na MESMA instância do escopo: a devolução do cliente usa RegisterNewAsync/CompensateNewAsync.
+        services.AddScoped<Application.Services.SAP.SapSalesReturnTaxDocumentService>();
+        services.AddScoped<Application.Services.SalesInvoices.ISalesReturnErpTaxDocument>(sp =>
+            sp.GetRequiredService<Application.Services.SAP.SapSalesReturnTaxDocumentService>());
         return services;
     }
 
@@ -166,6 +170,7 @@ public static class ServiceCollectionExtensions
         // "Informar Nota Fiscal" da devolução (GAC-1226 §6.4): nos dois modos; o registro no ERP (ISalesReturnErpTaxDocument)
         // é do modo — nulo no STANDALONE, nota de crédito no SAP (AddSapSalesReturnTaxDocument).
         services.AddScoped<Application.Services.SalesInvoices.SalesReturnInformTaxDocumentService>();
+        services.AddScoped<Application.Services.SalesInvoices.CustomerTaxDocumentChecks>();
 
         // websocket da balança rodoviária
         // Janela de 3 s com no mínimo 5 amostras; sem leitura por 2 s a balança é dada como offline.
@@ -684,6 +689,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageSummaryService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageReverseLinkService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageCreateLinkService>();
+        services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalAccountingAdjustmentsCreateService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalAdjustmentLinksService>();
         // GAC-1226 parte A: emitir complemento/devolução fiscal. Recusa fora do SAPB1 pela chave; as dependências
         // (IUsage, ISalesInvoiceErpDraft) existem nos dois modos.
@@ -693,6 +699,25 @@ public static class ServiceCollectionExtensions
         // em SAPB1 (lê a chave Erp); confirmação, recusa, retorno e a lista de recusáveis a recebem opcional.
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.PhysicalReturnFiscalGuard>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalAdjustmentsCreateService>();
+        // GAC-1226 parte B: registrar a devolução do cliente. Registrado nos dois modos; a nota de crédito externa
+        // (SapSalesReturnTaxDocumentService) só existe em SAPB1 e vem por GetService: no STANDALONE chega nula e a regra 1
+        // recusa ("Os ajustes fiscais não estão ligados.").
+        services.AddScoped(sp => new SiagroB1.Application.Services.FiscalCoverage.FiscalCustomerReturnCreateService(
+            sp.GetRequiredService<SiagroB1.Infra.IUnitOfWork>(),
+            sp.GetRequiredService<IConfiguration>(),
+            sp.GetRequiredService<SalesInvoicesCreateService>(),
+            sp.GetRequiredService<SalesInvoicesConfirmService>(),
+            sp.GetRequiredService<SiagroB1.Application.Services.FiscalCoverage.FiscalAdjustmentLinksService>(),
+            sp.GetRequiredService<IUsage>(),
+            sp.GetRequiredService<IItemService>(),
+            sp.GetRequiredService<IBusinessPartnerService>(),
+            sp.GetRequiredService<Application.Services.SalesInvoices.CustomerTaxDocumentChecks>(),
+            sp.GetRequiredService<NfeIssuanceGate>(),
+            sp.GetRequiredService<TimeProvider>(),
+            sp.GetRequiredService<ILogger<SiagroB1.Application.Services.FiscalCoverage.FiscalCustomerReturnCreateService>>(),
+            sp.GetRequiredService<SiagroB1.Application.Services.FiscalCoverage.IFiscalAdjustmentLineLock>(),
+            sp.GetService<Application.Services.SAP.SapSalesReturnTaxDocumentService>(),
+            sp.GetService<Application.Services.SAP.SapItemSalesUnitReader>()));
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalAdjustmentsQueryService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageDocumentLockService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.NfeCancellationWarningService>();

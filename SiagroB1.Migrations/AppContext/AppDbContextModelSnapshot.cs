@@ -8143,9 +8143,14 @@ namespace SiagroB1.Migrations.AppContext
 
                     b.HasIndex("BranchCode");
 
+                    b.HasIndex("ChaveNFe")
+                        .HasFilter("[ChaveNFe] IS NOT NULL");
+
                     b.HasIndex("CustodyStorageTransactionKey");
 
                     b.HasIndex("DocNumberKey");
+
+                    b.HasIndex("InvoiceNumber");
 
                     b.HasIndex("RefusalStorageTransactionKey");
 
@@ -8158,6 +8163,8 @@ namespace SiagroB1.Migrations.AppContext
                     b.HasIndex("ShipmentReleaseKey");
 
                     b.HasIndex("StorageInvoiceKey");
+
+                    b.HasIndex("TaxDocumentNumber", "TaxDocumentSeries", "CardCode");
 
                     b.HasIndex(new[] { "SapDocEntry" }, "IX_SALES_INVOICES_SapDocEntry")
                         .IsUnique()

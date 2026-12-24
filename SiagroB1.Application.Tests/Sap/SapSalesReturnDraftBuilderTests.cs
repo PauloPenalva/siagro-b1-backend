@@ -261,6 +261,77 @@ public class SapSalesReturnDraftBuilderTests
             """, draft);
     }
 
+    /// <summary>Devolução do cliente (parte B): <c>FiscalReturn</c> com a nota emitida pelo cliente, sem NF citada.</summary>
+    private static SalesInvoice CustomerReturn(string? taxPayerText)
+    {
+        var invoice = Return(("P026031", 10m, 2.5m, 70));
+        invoice.InvoiceType = SalesInvoiceType.FiscalReturn;
+        invoice.TaxDocumentIssuedByThirdParty = true;
+        invoice.Comments = null;
+        invoice.TaxPayerComments = taxPayerText;
+        return invoice;
+    }
+
+    private const string CustomerKey = "29261111222333000181550070001982381123456780";
+
+    private static SapDraftRequest CustomerDraft(string? taxPayerText) => SapSalesReturnDraftBuilder.BuildExternal(
+        CustomerReturn(taxPayerText), null, Branch(),
+        new InformTaxDocumentRequest(Guid.NewGuid(), "000198238", "007", CustomerKey, new DateTime(2026, 11, 28)),
+        Reference, Today);
+
+    /// <summary>
+    /// S-3 da conferência real no SAP de teste: o "Texto fiscal" digitado em "Registrar devolução do cliente" ficava no
+    /// Siagro e a ORIN saía com <c>Footer</c> NULL. Vai no mesmo campo e pela mesma regra da devolução fiscal própria e do
+    /// complemento (<c>ClosingRemarks</c>, o texto como gravado).
+    /// </summary>
+    [Fact]
+    public void Customer_return_sends_its_tax_payer_text_in_the_closing_remarks()
+    {
+        AssertSameJson($$"""
+            {"DocObjectCode":"oCreditNotes","CardCode":"C004587","BPL_IDAssignedToInvoice":3,"DocDate":"2026-12-01",
+             "TaxDate":"2026-11-28","SequenceCode":-2,"SequenceSerial":198238,"SeriesString":"7","SequenceModel":"39",
+             "U_ChaveAcesso":"{{CustomerKey}}","Comments":"SIAGRO A1B2C3D4E5F6 DOC 000002390",
+             "ClosingRemarks":"Devolução por avaria\nconforme NF do cliente",
+             "DocumentLines":[{"ItemCode":"P026031","Quantity":10,"UnitPrice":2.5,"Usage":70,"WarehouseCode":"02"}]}
+            """, CustomerDraft("Devolução por avaria\nconforme NF do cliente"));
+    }
+
+    /// <summary>Sem texto: o pedido é o mesmo de antes da correção, sem <c>ClosingRemarks</c>.</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void Customer_return_without_tax_payer_text_keeps_the_request_unchanged(string? taxPayerText)
+    {
+        Assert.Equal(
+            "{\"DocObjectCode\":\"oCreditNotes\",\"CardCode\":\"C004587\",\"BPL_IDAssignedToInvoice\":3,\"DocDate\":\"2026-12-01\"," +
+            "\"SequenceCode\":-2,\"Comments\":\"SIAGRO A1B2C3D4E5F6 DOC 000002390\",\"DocumentLines\":[{\"ItemCode\":\"P026031\"," +
+            "\"Quantity\":10,\"UnitPrice\":2.5,\"WarehouseCode\":\"02\",\"Usage\":70}],\"TaxDate\":\"2026-11-28\"," +
+            "\"SequenceSerial\":198238,\"SeriesString\":\"7\",\"SequenceModel\":\"39\",\"U_ChaveAcesso\":\"" + CustomerKey + "\"}",
+            B1SLayerServiceLayerClient.SerializeDraft(CustomerDraft(taxPayerText)));
+    }
+
+    /// <summary>
+    /// O "Informar Nota Fiscal" da devolução FÍSICA (tipo <c>Return</c>) monta o mesmo esboço externo: com texto ao
+    /// contribuinte no documento, o pedido segue o de antes (nada de <c>ClosingRemarks</c>).
+    /// </summary>
+    [Fact]
+    public void Physical_return_external_payload_does_not_change_with_the_tax_payer_text()
+    {
+        var returnInvoice = Return(("P026031", 10m, 2.5m, 70));
+        returnInvoice.TaxPayerComments = "DEVOLUÇÃO REFERENTE A NOTA FISCAL Nº 198051";
+        var taxDocument = new InformTaxDocumentRequest(Guid.NewGuid(), "000198238", "007", CustomerKey, new DateTime(2026, 11, 28));
+
+        var draft = SapSalesReturnDraftBuilder.BuildExternal(returnInvoice, Origin(), Branch(), taxDocument, Reference, Today);
+
+        AssertSameJson($$"""
+            {"DocObjectCode":"oCreditNotes","CardCode":"C004587","BPL_IDAssignedToInvoice":3,"DocDate":"2026-12-01",
+             "TaxDate":"2026-11-28","SequenceCode":-2,"SequenceSerial":198238,"SeriesString":"7","SequenceModel":"39",
+             "U_ChaveAcesso":"{{CustomerKey}}","Comments":"SIAGRO A1B2C3D4E5F6 DOC 000002390 DEV REF NF 198051.",
+             "DocumentLines":[{"ItemCode":"P026031","Quantity":10,"UnitPrice":2.5,"Usage":70,"WarehouseCode":"02"}]}
+            """, draft);
+    }
+
     [Fact]
     public void External_series_zero_stays_zero()
     {
@@ -307,5 +378,37 @@ public class SapSalesReturnDraftBuilderTests
 
         Assert.Equal("A devolução do documento 000002388 tem linha sem produto.", based.Message);
         Assert.Equal(based.Message, external.Message);
+    }
+
+    [Fact]
+    public void External_without_origin_has_no_dev_ref_text_and_keeps_the_rest_of_the_payload()
+    {
+        var key = "29261111222333000181550070001982381123456780";
+        var taxDocument = new InformTaxDocumentRequest(Guid.NewGuid(), "000198238", "007", key, new DateTime(2026, 11, 28));
+
+        var draft = SapSalesReturnDraftBuilder.BuildExternal(
+            Return(("P026031", 10m, 2.5m, 70)), null, Branch(), taxDocument, Reference, Today);
+
+        AssertSameJson($$"""
+            {"DocObjectCode":"oCreditNotes","CardCode":"C004587","BPL_IDAssignedToInvoice":3,"DocDate":"2026-12-01",
+             "TaxDate":"2026-11-28","SequenceCode":-2,"SequenceSerial":198238,"SeriesString":"7","SequenceModel":"39",
+             "U_ChaveAcesso":"{{key}}","Comments":"SIAGRO A1B2C3D4E5F6 DOC 000002390",
+             "DocumentLines":[{"ItemCode":"P026031","Quantity":10,"UnitPrice":2.5,"Usage":70,"WarehouseCode":"02"}]}
+            """, draft);
+        Assert.DoesNotContain("DEV REF NF", draft.Comments);
+    }
+
+    [Fact]
+    public void External_without_origin_names_the_document_itself_when_a_line_has_no_usage_or_item()
+    {
+        var taxDocument = new InformTaxDocumentRequest(Guid.NewGuid(), "1", "1", new string('1', 44), new DateTime(2026, 11, 28));
+
+        var usage = Assert.Throws<DefaultException>(() => SapSalesReturnDraftBuilder.BuildExternal(
+            Return(("P026031", 10m, 2.5m, null)), null, Branch(), taxDocument, Reference, Today));
+        var item = Assert.Throws<DefaultException>(() => SapSalesReturnDraftBuilder.BuildExternal(
+            Return((" ", 10m, 2.5m, 70)), null, Branch(), taxDocument, Reference, Today));
+
+        Assert.StartsWith("A devolução do documento 000002390 não tem natureza de operação", usage.Message);
+        Assert.Equal("A devolução do documento 000002390 tem linha sem produto.", item.Message);
     }
 }

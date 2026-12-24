@@ -84,6 +84,16 @@ public class FiscalCoverageSummaryDto
     /// </summary>
     public decimal AdjustmentQuantity { get; set; }
     public decimal AdjustmentAmount { get; set; }
+
+    /// <summary>
+    /// Ajustes contábeis (GAC-1226 parte B, §5.3) <c>Active</c> das entregas apuradas, com sinal. Fora do Fiscal e do
+    /// faturado: <see cref="BalanceQuantity"/> = Real − Fiscal − ajuste contábil.
+    /// </summary>
+    public decimal AccountingAdjustmentQuantity { get; set; }
+    public decimal AccountingAdjustmentAmount { get; set; }
+
+    /// <summary>Só no escopo do documento: é devolução do cliente (devolução fiscal com NF emitida pelo cliente).</summary>
+    public bool IssuedByCustomer { get; set; }
 }
 
 /// <summary>
@@ -127,7 +137,10 @@ public class FiscalCoverageLinkDto
     public string LoadCode { get; set; } = string.Empty;
     public string Kind { get; set; } = string.Empty;
 
-    /// <summary>O vínculo é de documento de ajuste (Kind Complement ou FiscalReturn).</summary>
+    /// <summary>
+    /// O vínculo é de ajuste: documento de ajuste (Kind Complement ou FiscalReturn) ou ajuste contábil (Kind
+    /// AccountingAdjustment, sem documento: chaves do documento <see cref="Guid.Empty"/>, número e chave vazios).
+    /// </summary>
     public bool IsAdjustment { get; set; }
     public string Origin { get; set; } = string.Empty;
     public string Status { get; set; } = string.Empty;
@@ -139,6 +152,10 @@ public class FiscalCoverageLinkDto
     public DateTime? ReversedAt { get; set; }
     public string? ReversedBy { get; set; }
     public string? ReversalReason { get; set; }
+
+    /// <summary>Só no ajuste contábil: motivo e referência do lançamento contábil no SAP.</summary>
+    public string? AdjustmentReason { get; set; }
+    public string? AccountingReference { get; set; }
 }
 
 /// <summary>Entrega (linha do documento de saída) num contrato: Real, Fiscal e Saldo dela.</summary>
@@ -159,6 +176,10 @@ public class FiscalCoverageDeliveryDto
     /// <summary>Parte do Fiscal que vem de documentos de ajuste vigentes (complemento +, devolução fiscal −).</summary>
     public decimal AdjustmentQuantity { get; set; }
     public decimal AdjustmentAmount { get; set; }
+
+    /// <summary>Ajustes contábeis <c>Active</c> do par entrega × contrato, com sinal: Saldo = Real − Fiscal − ajuste contábil.</summary>
+    public decimal AccountingAdjustmentQuantity { get; set; }
+    public decimal AccountingAdjustmentAmount { get; set; }
 
     /// <summary>Nulo sem apuração.</summary>
     public decimal? RealQuantity { get; set; }

@@ -226,6 +226,10 @@ public class PhysicalReturnFiscalGuardTests
     private sealed class FailingLineLock(Func<Exception> failure) : IFiscalAdjustmentLineLock
     {
         public Task LockAsync(Guid salesInvoiceItemKey, CancellationToken ct = default) => throw failure();
+        public Task LockAccessKeyAsync(string accessKey, CancellationToken ct = default) => Task.CompletedTask;
+
+        public Task LockCustomerNumberAsync(string cardCode, string number, string series, CancellationToken ct = default) =>
+            Task.CompletedTask;
     }
 
     private static Microsoft.Data.SqlClient.SqlException Sql(int number) =>

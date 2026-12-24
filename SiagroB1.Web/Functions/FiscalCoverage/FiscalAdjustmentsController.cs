@@ -46,6 +46,14 @@ public class FiscalAdjustmentsController(FiscalAdjustmentsQueryService service, 
     [HttpPost("odata/FiscalAdjustmentsSearchDeliveries")]
     public async Task<IActionResult> SearchDeliveriesAsync([FromBody] ODataActionParameters? parameters)
     {
+        // Pelo documento (Key) ou pela linha da NF citada (OriginItemKey) basta estar autenticado (parte A). Só pelo cliente
+        // (parte B) exige FISCAL_ADJUSTMENT_MANAGE ou ADMIN; sem caminho algum o serviço responde 400, com ou sem permissão.
+        if (FiscalCoverageActionParameters.Guid(parameters, "Key") is null
+            && FiscalCoverageActionParameters.Guid(parameters, "OriginItemKey") is null
+            && !string.IsNullOrWhiteSpace(FiscalCoverageActionParameters.Text(parameters, "CardCode"))
+            && !await coverage.CanManageAdjustmentsAsync(User.Identity?.Name ?? string.Empty))
+            return StatusCode(StatusCodes.Status403Forbidden, FiscalCoverageActionParameters.AdjustmentsForbiddenMessage);
+
         try
         {
             return Ok(await service.SearchDeliveriesAsync(new FiscalAdjustmentDeliverySearch(
@@ -55,7 +63,10 @@ public class FiscalAdjustmentsController(FiscalAdjustmentsQueryService service, 
                 FiscalCoverageActionParameters.Text(parameters, "CustomerContractNumber"),
                 FiscalCoverageActionParameters.Text(parameters, "InvoiceNumber"),
                 FiscalCoverageActionParameters.Text(parameters, "TaxDocumentNumber"),
-                FiscalCoverageActionParameters.Text(parameters, "LoadCode"))));
+                FiscalCoverageActionParameters.Text(parameters, "LoadCode"),
+                FiscalCoverageActionParameters.Text(parameters, "CardCode"),
+                FiscalCoverageActionParameters.Text(parameters, "ItemCode"),
+                FiscalCoverageActionParameters.Bool(parameters, "OnlyFinalWithBalance"))));
         }
         catch (NotFoundException e)
         {

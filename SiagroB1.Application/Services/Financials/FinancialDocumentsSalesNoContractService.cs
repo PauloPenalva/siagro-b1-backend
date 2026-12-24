@@ -7,6 +7,7 @@ using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
+using SiagroB1.Infra.FiscalCoverage;
 using R = SiagroB1.Infra.Queries.PurchaseFiscalReconciliationRules;
 
 namespace SiagroB1.Application.Services.Financials;
@@ -22,7 +23,9 @@ namespace SiagroB1.Application.Services.Financials;
 /// Em SAPB1 a condição é do SAP (GroupNum da OCTG): uma parcela só, na data do documento (GAC-1226, 22/12). O complemento
 /// de valor (GAC-1226 parte A) também gera título aqui.
 ///
-/// ENQUEUE-ONLY: quem chama grava. Devolução fica de fora (sem regra de compensação para título sem contrato).
+/// ENQUEUE-ONLY: quem chama grava. Devolução fica de fora (sem regra de compensação para título sem contrato), exceto a
+/// devolução do cliente SEM nota nossa citada (GAC-1226 parte B): UM título de devolução do próprio documento, sem contrato e
+/// sem compensação (<see cref="IsCustomerReturnWithoutCitedNote"/>). Com nota citada, segue a devolução fiscal da parte A.
 /// </summary>
 public class FinancialDocumentsSalesNoContractService(
     IUnitOfWork db,
@@ -59,6 +62,7 @@ public class FinancialDocumentsSalesNoContractService(
             ? await PaymentInstallmentPlanner.PlanAsync(context, invoice.PaymentConditionCode, amount, issueDate)
             : [(1, issueDate, amount)];
         var taxDocument = R.TaxDocument(invoice.TaxDocumentNumber, invoice.TaxDocumentSeries, invoice.InvoiceNumber);
+        var nature = IsCustomerReturnWithoutCitedNote(invoice) ? FinancialDocumentNature.SalesReturn : FinancialDocumentNature.Firm;
         var now = DateTime.Now;
 
         foreach (var (number, dueDate, value) in installments)
@@ -74,7 +78,7 @@ public class FinancialDocumentsSalesNoContractService(
                 DocNumberKey = assignment.DocNumberKey,
                 BranchCode = invoice.BranchCode,
                 Direction = FinancialDirection.Receivable,
-                Nature = FinancialDocumentNature.Firm,
+                Nature = nature,
                 Status = FinancialDocumentStatus.Open,
                 CardCode = invoice.CardCode,
                 CardName = invoice.CardName,
@@ -103,11 +107,20 @@ public class FinancialDocumentsSalesNoContractService(
     /// O complemento de valor (GAC-1226 parte A, spec 2026-12-21 §7) entra: o título é do documento, sem contrato.
     /// </summary>
     internal static bool Applies(SalesInvoice invoice, DateTime? cutover) =>
-        invoice.InvoiceType is SalesInvoiceType.Normal or SalesInvoiceType.Complement &&
+        (invoice.InvoiceType is SalesInvoiceType.Normal or SalesInvoiceType.Complement ||
+         IsCustomerReturnWithoutCitedNote(invoice)) &&
         invoice.InvoiceStatus == InvoiceStatus.Confirmed &&
         invoice.CustodyRole == StorageCustodyRole.None &&
         invoice.ShipmentReleaseKey == null &&
         (cutover is not { } date || (invoice.InvoiceDate ?? DateTime.Today).Date >= date);
+
+    /// <summary>
+    /// Devolução do cliente (fiscal, NF emitida por ele) sem nenhuma linha citando nota nossa (GAC-1226 parte B). Lê
+    /// <c>Items</c>: o chamador precisa tê-los carregados (a confirmação carrega).
+    /// </summary>
+    internal static bool IsCustomerReturnWithoutCitedNote(SalesInvoice invoice) =>
+        FiscalCoverageRules.IsCustomerReturn(invoice) && invoice.Items.Count > 0 &&
+        invoice.Items.All(l => l.SalesInvoiceItemOriginKey is null);
 
     private DateTime? Cutover()
     {

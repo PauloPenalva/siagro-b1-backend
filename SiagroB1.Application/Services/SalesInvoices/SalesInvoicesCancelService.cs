@@ -38,6 +38,10 @@ public class SalesInvoicesCancelService(
 
     public const string InformedNoteMessage = "Remova a nota informada antes de cancelar a devolução.";
 
+    /// <summary>GAC-1226 parte B: a devolução do cliente (fiscal, com a NF do cliente) se cancela no SAP, não aqui.</summary>
+    public const string CustomerReturnCancelMessage =
+        "A devolução do cliente se cancela no SAP: cancele a nota de crédito lá e o Siagro acompanha pela sincronização.";
+
     public Task ExecuteAsync(Guid key, string userName) => CancelAsync(key, userName, afterNfe: false);
 
     /// <summary>Fase 2 do cancelamento da NF-e: a SEFAZ já cancelou; a trava da NF-e não se aplica.</summary>
@@ -88,6 +92,9 @@ public class SalesInvoicesCancelService(
         var invoice = await db.Context.SalesInvoices.AsNoTracking().FirstOrDefaultAsync(x => x.Key == key)
                       ?? throw new NotFoundException("Documento de saída não encontrado.");
 
+        // A devolução do cliente só se cancela no SAP, também pelo cancelamento do TaxPlus (que a recusa antes).
+        EnsureNotCustomerReturn(invoice);
+
         // GAC-1226 parte B: nota emitida pelo Siagro que já existe no SAP não se cancela pelo Siagro (nem a NF-e) — a
         // não ser pelo cancelamento pelo TaxPlus.
         if (!sapIssuedCancellation)
@@ -133,6 +140,10 @@ public class SalesInvoicesCancelService(
         }
         else
         {
+            // GAC-1226 parte B: a devolução do cliente (fiscal, com a NF do cliente) se cancela no SAP; o texto próprio vem
+            // antes da trava genérica da nota no SAP. A devolução física com a nota informada segue com o texto de antes.
+            EnsureNotCustomerReturn(existingInvoice);
+
             // GAC-1226 parte B: com a nota já criada no SAP, só a sincronização (afterNfe) cancela o documento.
             SalesInvoiceNfeLock.EnsureNoSapIssuedInvoice(existingInvoice);
             SalesInvoiceNfeLock.EnsureCancellable(existingInvoice);
@@ -235,7 +246,10 @@ public class SalesInvoicesCancelService(
 
             // A nota do cliente informada era a nota de crédito cancelada no SAP: sai junto, depois das conferências (mês
             // fechado pela data dela) e do estorno do lançamento feito com ela.
-            if (sapCancelledCreditMemo is not null && existingInvoice.TaxDocumentIssuedByThirdParty)
+            // Exceção (GAC-1226 parte B): a devolução do cliente é só fiscal e NASCEU com a nota do cliente — a nota fica no
+            // documento cancelado, que segue mostrando de qual NF do cliente era (o cancelamento não a desfaz).
+            if (sapCancelledCreditMemo is not null && existingInvoice.TaxDocumentIssuedByThirdParty
+                && !(existingInvoice.InvoiceType == SalesInvoiceType.FiscalReturn))
             {
                 existingInvoice.TaxDocumentNumber = null;
                 existingInvoice.TaxDocumentSeries = null;
@@ -389,6 +403,19 @@ public class SalesInvoicesCancelService(
             throw new ApplicationException(e.Message);
         }
         
+    }
+
+    /// <summary>A devolução do cliente: <c>FiscalReturn</c> marcada para nota com a NF emitida pelo cliente.</summary>
+    private static void EnsureNotCustomerReturn(SalesInvoice invoice)
+    {
+        // A devolução do cliente cancelada mantém o flag de terceiro (D-4): o já cancelado responde antes.
+        if (invoice.InvoiceStatus == InvoiceStatus.Cancelled && invoice.InvoiceType == SalesInvoiceType.FiscalReturn
+            && invoice.IsNfeReturn && invoice.TaxDocumentIssuedByThirdParty)
+            throw new DefaultException("Documento já está cancelado.");
+
+        if (invoice.InvoiceType == SalesInvoiceType.FiscalReturn && invoice.IsNfeReturn
+            && invoice.TaxDocumentIssuedByThirdParty)
+            throw new DefaultException(CustomerReturnCancelMessage);
     }
 
     private async Task EnsureBusinessRulesAsync(SalesInvoice invoice)

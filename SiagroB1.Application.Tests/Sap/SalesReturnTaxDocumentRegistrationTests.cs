@@ -30,7 +30,9 @@ public class SalesReturnTaxDocumentRegistrationTests
     {
         var services = new ServiceCollection().AddSapServices().AddSapSalesReturnTaxDocument().AddApplicationServices();
 
-        Assert.Equal(typeof(SapSalesReturnTaxDocumentService), Last<ISalesReturnErpTaxDocument>(services));
+        // Classe concreta (RegisterNewAsync/CompensateNewAsync da devolução do cliente) e a interface, pela fábrica, na mesma instância do escopo.
+        Assert.Equal(typeof(SapSalesReturnTaxDocumentService), Last<SapSalesReturnTaxDocumentService>(services));
+        Assert.Contains(services, d => d.ServiceType == typeof(ISalesReturnErpTaxDocument) && d.ImplementationFactory is not null);
         Assert.DoesNotContain(services, d => d.ImplementationType == typeof(NullSalesReturnErpTaxDocument));
         // A controller do "Informar"/"Remover" resolve o serviço também em SAPB1.
         Assert.Contains(services, d => d.ServiceType == typeof(SalesReturnInformTaxDocumentService));

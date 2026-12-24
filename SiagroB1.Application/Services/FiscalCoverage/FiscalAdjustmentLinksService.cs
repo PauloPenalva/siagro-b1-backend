@@ -42,7 +42,9 @@ public class FiscalAdjustmentLinksService(AppDbContext context, IConfiguration c
         string userName, CommitMode commitMode = CommitMode.Auto)
     {
         var settings = await FiscalCoverageManualGuard.SettingsAsync(context, configuration);
-        var requested = Normalize(allocations);
+        // Devolução do cliente (parte B): só escolhe a normalização e as entregas a travar; a decisão vale depois da trava.
+        var preCustomerReturn = await IsCustomerReturnNowAsync(salesInvoiceKey);
+        var requested = preCustomerReturn ? NormalizeSigned(allocations) : Normalize(allocations);
 
         var preDocument = await InvoiceAsync(salesInvoiceKey);
         EnsureAdjustmentType(preDocument);
@@ -56,6 +58,9 @@ public class FiscalAdjustmentLinksService(AppDbContext context, IConfiguration c
         // Daqui em diante, só o banco depois da trava.
         var document = await InvoiceAsync(salesInvoiceKey);
         EnsureAdjustmentType(document);
+        var customerReturn = FiscalCoverageRules.IsCustomerReturn(document);
+        if (customerReturn != preCustomerReturn)
+            throw new DefaultException(FiscalCoverageManualGuard.ConcurrencyConflictMessage);
         var state = StateOrRefuse(document, settings);
         var line = await SingleLineAsync(document);
 
@@ -87,12 +92,19 @@ public class FiscalAdjustmentLinksService(AppDbContext context, IConfiguration c
             .Where(l => l.SalesInvoiceItemKey == line.Key && l.Status != FiscalCoverageStatus.Reversed)
             .Select(l => new { l.Quantity, l.Amount })
             .ToListAsync();
-        FiscalCoverageRules.EnsureWithinAdjustment(ceilingKg, ceilingAmount,
-            linked.Sum(l => l.Quantity), linked.Sum(l => l.Amount),
-            requested.Sum(r => r.Quantity), requested.Sum(r => r.Amount));
+        if (customerReturn)
+            // Soma COM SINAL dos vínculos da linha (os da própria linha: ajuste contábil, sem item, não entra).
+            FiscalCoverageRules.EnsureWithinSignedAdjustment(ceilingKg, ceilingAmount,
+                linked.Sum(l => l.Quantity), linked.Sum(l => l.Amount),
+                requested.Sum(r => r.Quantity), requested.Sum(r => r.Amount));
+        else
+            FiscalCoverageRules.EnsureWithinAdjustment(ceilingKg, ceilingAmount,
+                linked.Sum(l => l.Quantity), linked.Sum(l => l.Amount),
+                requested.Sum(r => r.Quantity), requested.Sum(r => r.Amount));
 
         var fiscalReturn = document.InvoiceType == SalesInvoiceType.FiscalReturn;
-        var sign = fiscalReturn ? -1m : 1m;
+        // Devolução do cliente: kg e R$ já chegam com o efeito no Fiscal e são gravados como vieram.
+        var sign = customerReturn ? 1m : fiscalReturn ? -1m : 1m;
         var now = DateTime.Now;
         var created = new List<Guid>();
         foreach (var r in requested)
@@ -156,6 +168,37 @@ public class FiscalAdjustmentLinksService(AppDbContext context, IConfiguration c
                 ? throw new DefaultException("Informe kg ou valor maior que zero em cada entrega.")
                 : a)
             .ToList();
+    }
+
+    /// <summary>
+    /// Como <see cref="Normalize"/>, para a devolução do cliente: negativo e positivo são aceitos (efeito no Fiscal); recusa só a
+    /// entrega com kg e valor zerados depois de somar o que repete entrega e contrato.
+    /// </summary>
+    private static List<FiscalAdjustmentAllocation> NormalizeSigned(IReadOnlyList<FiscalAdjustmentAllocation> allocations)
+    {
+        if (allocations.Count == 0)
+            throw new DefaultException("Informe ao menos uma entrega para ratear.");
+
+        return allocations
+            .Select(a => a with
+            {
+                Quantity = decimal.Round(a.Quantity, 3, MidpointRounding.ToEven),
+                Amount = decimal.Round(a.Amount, 2, MidpointRounding.ToEven),
+            })
+            .GroupBy(a => (a.DeliveryItemKey, a.SalesContractKey))
+            .Select(g => new FiscalAdjustmentAllocation(g.Key.DeliveryItemKey, g.Key.SalesContractKey,
+                g.Sum(a => a.Quantity), g.Sum(a => a.Amount)))
+            .Select(a => a.Quantity == 0m && a.Amount == 0m
+                ? throw new DefaultException("Informe kg ou valor diferente de zero em cada entrega.")
+                : a)
+            .ToList();
+    }
+
+    /// <summary>Leitura antes da trava, só para escolher a normalização; documento inexistente é falso (a recusa vem depois).</summary>
+    private async Task<bool> IsCustomerReturnNowAsync(Guid key)
+    {
+        var invoice = await context.SalesInvoices.AsNoTracking().FirstOrDefaultAsync(i => i.Key == key);
+        return invoice != null && FiscalCoverageRules.IsCustomerReturn(invoice);
     }
 
     private static void EnsureAdjustmentType(SalesInvoice document)

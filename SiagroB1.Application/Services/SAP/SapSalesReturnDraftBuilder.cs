@@ -79,7 +79,7 @@ public static class SapSalesReturnDraftBuilder
         var lines = new List<SapDraftLine>();
         foreach (var item in returnInvoice.Items)
         {
-            var usage = Usage(item, origin);
+            var usage = Usage(item, origin, returnInvoice);
             var matches = originLines.Where(l => string.Equals(l.ItemCode, item.ItemCode, StringComparison.Ordinal)).ToList();
 
             if (matches.Count == 0)
@@ -122,7 +122,9 @@ public static class SapSalesReturnDraftBuilder
     /// </summary>
     /// <param name="postingDate">Data do lançamento no SAP (<c>DocDate</c>): hoje (revisão final D1). A data de emissão
     /// da nota do cliente vai no <c>TaxDate</c> — como no exemplo real do SAP, as duas datas diferem.</param>
-    public static SapDraftRequest BuildExternal(SalesInvoice returnInvoice, SalesInvoice origin, Branch branch,
+    /// <param name="origin">Venda que a nota do cliente devolve; nula na devolução do cliente sem NF de origem no Siagro
+    /// (o texto não cita a NF e as recusas nomeiam o próprio documento).</param>
+    public static SapDraftRequest BuildExternal(SalesInvoice returnInvoice, SalesInvoice? origin, Branch branch,
         InformTaxDocumentRequest taxDocument, string reference, DateOnly postingDate)
     {
         var (branchId, warehouse) = EnsureBranch(branch);
@@ -139,11 +141,11 @@ public static class SapSalesReturnDraftBuilder
         if (series.Length == 0) series = "0";
 
         var lines = returnInvoice.Items
-            .Select(item => SapDraftLine.Priced(item.ItemCode!, item.Quantity, item.UnitPrice, warehouse, Usage(item, origin)))
+            .Select(item => SapDraftLine.Priced(item.ItemCode!, item.Quantity, item.UnitPrice, warehouse, Usage(item, origin, returnInvoice)))
             .ToList();
 
-        var comments = Cut(
-            $"{SapSalesInvoiceDraftBuilder.Comments(reference, returnInvoice.InvoiceNumber, null)} DEV REF NF {OriginNoteText(origin)}.");
+        var baseComments = SapSalesInvoiceDraftBuilder.Comments(reference, returnInvoice.InvoiceNumber, null);
+        var comments = Cut(origin is null ? baseComments : $"{baseComments} DEV REF NF {OriginNoteText(origin)}.");
 
         return new SapDraftRequest(
             DocObjectCode: CreditNotes,
@@ -153,7 +155,9 @@ public static class SapSalesReturnDraftBuilder
             SequenceCode: ExternalSequenceCode,
             PaymentGroupCode: null,
             Comments: comments,
-            ClosingRemarks: null,
+            // Texto fiscal da devolução do cliente (FiscalReturn), no mesmo campo e pela mesma regra da devolução fiscal
+            // própria (S-3 da conferência real: a ORIN saía com Footer NULL). A devolução física segue sem ele.
+            ClosingRemarks: FiscalReturnText(returnInvoice),
             TaxExtension: null,
             DocumentLines: lines,
             TaxDate: taxDocument.IssueDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
@@ -174,13 +178,13 @@ public static class SapSalesReturnDraftBuilder
         return (branchId, branch.SapWarehouseCode);
     }
 
-    private static string CheckedDocDate(SalesInvoice returnInvoice, SalesInvoice origin)
+    private static string CheckedDocDate(SalesInvoice returnInvoice, SalesInvoice? origin)
     {
         if (returnInvoice.Items.Count == 0)
             throw new DefaultException($"A devolução {returnInvoice.InvoiceNumber} não tem itens.");
 
         if (returnInvoice.Items.Any(i => string.IsNullOrWhiteSpace(i.ItemCode)))
-            throw new DefaultException(string.Format(MissingItemMessage, origin.InvoiceNumber));
+            throw new DefaultException(string.Format(MissingItemMessage, (origin ?? returnInvoice).InvoiceNumber));
 
         return returnInvoice.InvoiceDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
                ?? throw new DefaultException("O documento está sem data.");
@@ -189,7 +193,8 @@ public static class SapSalesReturnDraftBuilder
     /// <summary>
     /// Texto ao contribuinte da devolução fiscal (GAC-1226 parte A: "DEVOLUÇÃO SIMBÓLICA REFERENTE A NOTA FISCAL Nº …",
     /// editável) no mesmo campo do complemento (<see cref="SapSalesComplementDraftBuilder"/>), as informações
-    /// complementares da NF-e. A devolução FÍSICA segue sem ele: o payload dela não muda.
+    /// complementares da NF-e. A devolução FÍSICA segue sem ele: o payload dela não muda. Vale para os dois esboços: o
+    /// baseado (devolução fiscal própria) e o externo (devolução do cliente, parte B).
     /// </summary>
     private static string? FiscalReturnText(SalesInvoice returnInvoice) =>
         returnInvoice.InvoiceType == SalesInvoiceType.FiscalReturn && !string.IsNullOrWhiteSpace(returnInvoice.TaxPayerComments)
@@ -198,8 +203,8 @@ public static class SapSalesReturnDraftBuilder
 
     private static string Iso(DateOnly date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
-    private static int Usage(SalesInvoiceItem item, SalesInvoice origin) =>
-        item.UsageCode ?? throw new DefaultException(string.Format(MissingUsageMessage, origin.InvoiceNumber));
+    private static int Usage(SalesInvoiceItem item, SalesInvoice? origin, SalesInvoice returnInvoice) =>
+        item.UsageCode ?? throw new DefaultException(string.Format(MissingUsageMessage, (origin ?? returnInvoice).InvoiceNumber));
 
     /// <summary>Número da nota de saída como o SAP o mostra (sem zeros à esquerda); sem número, o DocEntry.</summary>
     private static string OriginNoteText(SalesInvoice origin)

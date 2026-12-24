@@ -142,6 +142,35 @@ public class NfeCancellationWarningServiceTests
         await Assert.ThrowsAsync<NotFoundException>(() => Service(seed).GetAsync(Guid.NewGuid()));
     }
 
+    /// <summary>
+    /// GAC-1226 parte B, tarefa 10: o ajuste contábil vigente da entrega desta NF entra na lista do que será estornado — e o
+    /// cancelamento de fato o estorna. O ajuste estornado antes não aparece.
+    /// </summary>
+    [Fact]
+    public async Task Warning_lists_the_accounting_adjustments_of_the_delivery()
+    {
+        var (seed, delivery) = await FiscalAccountingAdjustmentsCreateServiceTests.ScenarioAsync();
+        var service = FiscalAccountingAdjustmentsCreateServiceTests.Service(seed);
+        await service.ExecuteAsync(FiscalAccountingAdjustmentsCreateServiceTests.Request(seed, delivery, -300m, -270m), "maria");
+        var undone = await FiscalAccountingAdjustmentsCreateServiceTests.Service(seed).ExecuteAsync(
+            FiscalAccountingAdjustmentsCreateServiceTests.Request(seed, delivery, -200m, -180m, reference: "LC 9999"), "maria");
+        await new FiscalCoverageReverseLinkService(seed.NewDb().Context, TestConfiguration.Erp("SAPB1"),
+            new FakeNfeNumberReservationService { NonReentrant = true }).ExecuteAsync(undone, "Lançamento errado", "maria");
+
+        var warning = await Service(seed).GetAsync(delivery.Key);
+
+        Assert.Empty(warning.Dependents);
+        Assert.Equal([("ajuste contábil LC 4512", -300m, -270m)],
+            warning.ReversedAdjustmentLinks.Select(l => (l.Document, l.Quantity, l.Amount)).ToArray());
+
+        // O aviso confere com o cancelamento: a NF-e cancelada e o documento cancelado estornam o ajuste.
+        await ChangeAsync(seed, c => c.Set<SalesInvoice>().Single(i => i.Key == delivery.Key).NfeStatus = NfeStatus.Cancelled);
+        await SiagroB1.Application.Tests.SalesInvoices.SalesInvoicesCancelServiceTests.Service(seed.NewDb())
+            .CancelAfterNfeAsync(delivery.Key, "tester");
+        Assert.All((await seed.LinksAsync()).Where(l => l.Kind == FiscalCoverageKind.AccountingAdjustment),
+            l => Assert.Equal(FiscalCoverageStatus.Reversed, l.Status));
+    }
+
     [Fact]
     public async Task Warning_never_blocks()
     {
