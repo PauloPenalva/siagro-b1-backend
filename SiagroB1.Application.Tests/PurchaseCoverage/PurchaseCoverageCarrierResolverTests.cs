@@ -97,6 +97,16 @@ public class PurchaseCoverageCarrierResolverTests
     }
 
     [Fact]
+    public async Task Pending_own_document_that_is_not_a_counter_note_carries_itself()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (invoice, _) = await seed.AddThirdPartyInvoiceAsync(status: InvoiceStatus.Pending);
+        invoice.IssuerType = DocumentIssuerType.Own;
+
+        Assert.Equal(PurchaseCoverageCarrierKind.Self, (await Resolver(seed, producer: false).ResolveAsync(invoice)).Kind);
+    }
+
+    [Fact]
     public async Task Value_complement_is_refused()
     {
         var seed = await PurchaseCoverageSeed.CreateAsync();

@@ -241,21 +241,11 @@ public class PurchaseFiscalReconciliationService(IUnitOfWork db, FinancialDocume
             : throw new DefaultException(
                 $"Cadastre o fator da unidade {line.Unit} no Complemento do Produto {line.ItemCode} para vincular a NF {line.TaxDocument}.");
 
-    private static bool IsChangeReturn(StorageTransaction tx) =>
-        tx.TransactionType == StorageTransactionType.PurchaseReturn && tx.PurchaseTransactionChangeKey != null;
+    private static bool IsChangeReturn(StorageTransaction tx) => R.IsChangeReturn(tx);
 
     private static void EnsurePair(LineData line, StorageTransaction tx, ILookup<Guid, Guid> contractsByTransaction)
     {
-        if (line.InvoiceStatus == InvoiceStatus.Cancelled)
-            throw new DefaultException($"O documento de entrada {line.TaxDocument} está cancelado e não pode ser conciliado.");
-
-        if (line.InvoiceType == PurchaseInvoiceType.ValueComplement)
-            throw new DefaultException(
-                $"O documento {line.TaxDocument} é complemento de valor: não se concilia com romaneio; o título nasce na confirmação.");
-
-        if (line.InvoiceType == PurchaseInvoiceType.IcmsComplement)
-            throw new DefaultException(
-                $"O documento {line.TaxDocument} é complemento de ICMS: não se concilia com romaneio.");
+        R.EnsureDocumentLinkable(line.InvoiceStatus, line.InvoiceType, line.TaxDocument);
 
         if (line.IssuerType == DocumentIssuerType.Own && line.InvoiceStatus != InvoiceStatus.Confirmed)
             throw new DefaultException(
@@ -264,27 +254,9 @@ public class PurchaseFiscalReconciliationService(IUnitOfWork db, FinancialDocume
         if (line.IsCounterNote)
             throw new DefaultException($"A NF {line.TaxDocument} é contra-nota: vincule a escrituração da NF do produtor.");
 
-        if (line.IsCustodyNote)
-            throw new DefaultException($"A NF {line.TaxDocument} é nota de custódia de armazenagem, não NF de venda do fornecedor.");
+        R.EnsureNotCustodyNote(line.IsCustodyNote, line.TaxDocument);
 
-        if (!R.IsLinkable(tx.TransactionType))
-            throw new DefaultException(
-                $"O romaneio {tx.Code} não é romaneio de compra (Compra, Dev.Compra, Compl.Qtd., Quebra ou Sobra Descarga).");
-
-        if (tx.TransactionStatus == StorageTransactionsStatus.Cancelled)
-            throw new DefaultException($"O romaneio {tx.Code} está cancelado.");
-
-        if (IsChangeReturn(tx))
-            throw new DefaultException("Estorno de troca de fornecedor/armazém não recebe nota fiscal.");
-
-        if (!R.SenseMatches(line.InvoiceType, tx.TransactionType))
-            throw new DefaultException(
-                "NF de devolução só se vincula a Dev.Compra ou Quebra Descarga; NF normal, a Compra, Compl.Qtd. ou Sobra Descarga " +
-                $"(NF {line.TaxDocument} × romaneio {tx.Code}).");
-
-        if (!string.Equals(line.ItemCode, tx.ItemCode, StringComparison.OrdinalIgnoreCase))
-            throw new DefaultException(
-                $"O produto da NF {line.TaxDocument} ({line.ItemCode}) difere do produto do romaneio {tx.Code} ({tx.ItemCode}).");
+        R.EnsureTransactionLinkable(tx, line.InvoiceType, line.TaxDocument, line.ItemCode);
 
         if (line.ContractKey is { } contractKey && !contractsByTransaction[tx.Key].Contains(contractKey))
             throw new DefaultException(

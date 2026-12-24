@@ -73,24 +73,7 @@ internal static class PurchaseCoverageLinkRules
         var tx = await context.StorageTransactions.AsNoTracking().FirstOrDefaultAsync(t => t.Key == transactionKey)
                  ?? throw new DefaultException("Romaneio não encontrado.");
 
-        if (!PurchaseFiscalReconciliationRules.IsLinkable(tx.TransactionType))
-            throw new DefaultException(
-                $"O romaneio {tx.Code} não é romaneio de compra (Compra, Dev.Compra, Compl.Qtd., Quebra ou Sobra Descarga).");
-
-        if (tx.TransactionStatus == StorageTransactionsStatus.Cancelled)
-            throw new DefaultException($"O romaneio {tx.Code} está cancelado.");
-
-        if (tx.TransactionType == StorageTransactionType.PurchaseReturn && tx.PurchaseTransactionChangeKey != null)
-            throw new DefaultException("Estorno de troca de fornecedor/armazém não recebe nota fiscal.");
-
-        if (!PurchaseFiscalReconciliationRules.SenseMatches(invoice.InvoiceType, tx.TransactionType))
-            throw new DefaultException(
-                "NF de devolução só se vincula a Dev.Compra ou Quebra Descarga; NF normal, a Compra, Compl.Qtd. ou Sobra Descarga " +
-                $"(NF {doc} × romaneio {tx.Code}).");
-
-        if (!string.Equals(line.ItemCode, tx.ItemCode, StringComparison.OrdinalIgnoreCase))
-            throw new DefaultException(
-                $"O produto da NF {doc} ({line.ItemCode}) difere do produto do romaneio {tx.Code} ({tx.ItemCode}).");
+        PurchaseFiscalReconciliationRules.EnsureTransactionLinkable(tx, invoice.InvoiceType, doc, line.ItemCode);
 
         var contractKey = contract.Key;
         if (!await context.PurchaseContractsAllocations.AsNoTracking()

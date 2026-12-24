@@ -58,7 +58,7 @@ internal sealed class PurchaseCoverageSeed
         PurchaseInvoiceType type = PurchaseInvoiceType.Normal, string itemCode = Product, string cardCode = Supplier) =>
         _base.AddInvoiceAsync(quantity, unit, type, cardCode, status: status, itemCode: itemCode);
 
-    /// <summary>NF do produtor (escrituração): o resolvedor só a trata como tal com a regra do produtor verdadeira.</summary>
+    /// <summary>NF comum de terceiro: só a regra do produtor falsada no resolvedor a faz valer como NF de produtor.</summary>
     public Task<(PurchaseInvoice Invoice, PurchaseInvoiceItem Line)> AddProducerInvoiceAsync(decimal quantity = 30_000m) =>
         _base.AddInvoiceAsync(quantity);
 

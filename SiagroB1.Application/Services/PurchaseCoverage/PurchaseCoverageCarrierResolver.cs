@@ -24,18 +24,8 @@ public class PurchaseCoverageCarrierResolver(IUnitOfWork db, SapRuralProducerNot
     {
         var doc = PurchaseFiscalReconciliationRules.TaxDocument(invoice.TaxDocumentNumber, invoice.TaxDocumentSeries, invoice.InvoiceNumber);
 
-        if (invoice.InvoiceStatus == InvoiceStatus.Cancelled)
-            throw new DefaultException($"O documento de entrada {doc} está cancelado e não pode ser conciliado.");
-
-        if (invoice.InvoiceType == PurchaseInvoiceType.ValueComplement)
-            throw new DefaultException(
-                $"O documento {doc} é complemento de valor: não se concilia com romaneio; o título nasce na confirmação.");
-
-        if (invoice.InvoiceType == PurchaseInvoiceType.IcmsComplement)
-            throw new DefaultException($"O documento {doc} é complemento de ICMS: não se concilia com romaneio.");
-
-        if (invoice.CustodyStorageTransactionKey != null)
-            throw new DefaultException($"A NF {doc} é nota de custódia de armazenagem, não NF de venda do fornecedor.");
+        PurchaseFiscalReconciliationRules.EnsureDocumentLinkable(invoice.InvoiceStatus, invoice.InvoiceType, doc);
+        PurchaseFiscalReconciliationRules.EnsureNotCustodyNote(invoice.CustodyStorageTransactionKey != null, doc);
 
         // A contranota é documento próprio, com linhas próprias: carrega a si mesma.
         if (invoice.ProducerInvoiceKey != null || ruralProducers is null || !await ruralProducers.StaysInSiagroAsync(invoice))

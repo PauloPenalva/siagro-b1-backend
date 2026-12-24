@@ -1,5 +1,6 @@
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
+using SiagroB1.Domain.Exceptions;
 
 namespace SiagroB1.Infra.Queries;
 
@@ -68,6 +69,58 @@ public static class PurchaseFiscalReconciliationRules
             return complement.CommercialFactor;
 
         return null;
+    }
+
+    /// <summary>Estorno de troca de fornecedor/armazém: devolução de compra gerada pela troca. Não recebe nota fiscal.</summary>
+    public static bool IsChangeReturn(StorageTransaction tx) =>
+        tx.TransactionType == StorageTransactionType.PurchaseReturn && tx.PurchaseTransactionChangeKey != null;
+
+    /// <summary>Recusas do documento que nunca se concilia: cancelado e complementos de valor e de ICMS. Textos e ordem da conciliação.</summary>
+    public static void EnsureDocumentLinkable(InvoiceStatus status, PurchaseInvoiceType invoiceType, string taxDocument)
+    {
+        if (status == InvoiceStatus.Cancelled)
+            throw new DefaultException($"O documento de entrada {taxDocument} está cancelado e não pode ser conciliado.");
+
+        if (invoiceType == PurchaseInvoiceType.ValueComplement)
+            throw new DefaultException(
+                $"O documento {taxDocument} é complemento de valor: não se concilia com romaneio; o título nasce na confirmação.");
+
+        if (invoiceType == PurchaseInvoiceType.IcmsComplement)
+            throw new DefaultException(
+                $"O documento {taxDocument} é complemento de ICMS: não se concilia com romaneio.");
+    }
+
+    /// <summary>Nota de custódia de armazenagem não é NF de venda do fornecedor: não se concilia.</summary>
+    public static void EnsureNotCustodyNote(bool isCustodyNote, string taxDocument)
+    {
+        if (isCustodyNote)
+            throw new DefaultException($"A NF {taxDocument} é nota de custódia de armazenagem, não NF de venda do fornecedor.");
+    }
+
+    /// <summary>
+    /// Recusas do romaneio frente à NF, na ordem da conciliação: tipo, cancelado, estorno de troca, sentido e produto.
+    /// Não consulta banco; a alocação no contrato fica com quem chama.
+    /// </summary>
+    public static void EnsureTransactionLinkable(StorageTransaction tx, PurchaseInvoiceType invoiceType, string taxDocument, string? itemCode)
+    {
+        if (!IsLinkable(tx.TransactionType))
+            throw new DefaultException(
+                $"O romaneio {tx.Code} não é romaneio de compra (Compra, Dev.Compra, Compl.Qtd., Quebra ou Sobra Descarga).");
+
+        if (tx.TransactionStatus == StorageTransactionsStatus.Cancelled)
+            throw new DefaultException($"O romaneio {tx.Code} está cancelado.");
+
+        if (IsChangeReturn(tx))
+            throw new DefaultException("Estorno de troca de fornecedor/armazém não recebe nota fiscal.");
+
+        if (!SenseMatches(invoiceType, tx.TransactionType))
+            throw new DefaultException(
+                "NF de devolução só se vincula a Dev.Compra ou Quebra Descarga; NF normal, a Compra, Compl.Qtd. ou Sobra Descarga " +
+                $"(NF {taxDocument} × romaneio {tx.Code}).");
+
+        if (!string.Equals(itemCode, tx.ItemCode, StringComparison.OrdinalIgnoreCase))
+            throw new DefaultException(
+                $"O produto da NF {taxDocument} ({itemCode}) difere do produto do romaneio {tx.Code} ({tx.ItemCode}).");
     }
 
     public static FiscalReconciliationStatus Status(decimal physical, decimal fiscal, bool hasLinks, bool confirmed)
