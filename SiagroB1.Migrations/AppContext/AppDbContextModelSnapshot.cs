@@ -8164,6 +8164,8 @@ namespace SiagroB1.Migrations.AppContext
 
                     b.HasIndex("StorageInvoiceKey");
 
+                    b.HasIndex("TaxDocumentNumber", "TaxDocumentSeries", "CardCode");
+
                     b.HasIndex(new[] { "SapDocEntry" }, "IX_SALES_INVOICES_SapDocEntry")
                         .IsUnique()
                         .HasFilter("[SapDocEntry] IS NOT NULL AND [InvoiceStatus] <> 2 AND [InvoiceStatus] <> 3 AND [IsNfeReturn] = 0");

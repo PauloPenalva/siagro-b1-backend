@@ -137,6 +137,8 @@ public class FiscalCustomerReturnCreateService(
                 : string.Create(CultureInfo.InvariantCulture,
                     $"A data de emissão não pode ser anterior ao início da cobertura fiscal ({settings.StartDate:dd/MM/yyyy}) nem posterior a hoje."),
             IgnoreInvoiceKey: null));
+        // Mesmo número e série do mesmo cliente com outra chave: o SAP aceita (S-1), então a recusa é daqui.
+        await taxDocumentChecks.EnsureCustomerNumberNotUsedAsync(request.CardCode, checkedDocument);
 
         // Regra 8: a filial lança a nota de crédito pelo Siagro (o mesmo portão da devolução fiscal própria).
         if (!await issuanceGate.IsActiveForDocumentAsync(request.BranchCode, null, SalesInvoiceType.FiscalReturn,
@@ -169,6 +171,7 @@ public class FiscalCustomerReturnCreateService(
 
             // A chave relida depois da trava: a segunda registração da mesma nota enxerga a primeira.
             await taxDocumentChecks.EnsureAccessKeyNotUsedAsync(checkedDocument.AccessKey);
+            await taxDocumentChecks.EnsureCustomerNumberNotUsedAsync(request.CardCode, checkedDocument);
 
             await create.ExecuteAsync(invoice, userName, CommitMode.Deferred, nfeReturn: true, fiscalAdjustment: true);
 

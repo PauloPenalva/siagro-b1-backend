@@ -106,6 +106,29 @@ public class CustomerTaxDocumentChecks(IUnitOfWork db, IBusinessPartnerService p
     /// cliente refazê-la dentro da transação, depois da trava da chave (GAC-1226 parte B). <paramref name="ignoreInvoiceKey"/>
     /// é o documento que recebe a nota.
     /// </summary>
+    /// <summary>
+    /// Número e série da nota do cliente não estão em outro documento vivo do MESMO cliente com nota emitida por ele
+    /// (<c>TaxDocumentIssuedByThirdParty</c>). Só a devolução do cliente chama (S-1 da conferência real no SAP de teste: o
+    /// SAP aceita a segunda nota de crédito com o mesmo número e outra chave); o "Informar Nota Fiscal" não muda.
+    /// <paramref name="document"/> já vem no formato gravado (<see cref="EnsureAsync"/>: número com 9 dígitos, série sem
+    /// zeros à esquerda), então zeros à esquerda digitados não escapam e a comparação é exata (busca pelo índice
+    /// IX_SALES_INVOICES_TaxDocumentNumber_TaxDocumentSeries_CardCode, sem varrer a tabela dentro da transação). Cancelado não conta: a devolução
+    /// cancelada pela sincronização guarda o número.
+    /// </summary>
+    public async Task EnsureCustomerNumberNotUsedAsync(string cardCode, CheckedCustomerTaxDocument document)
+    {
+        var number = document.Number;
+        var series = document.Series;
+        var other = await db.Context.SalesInvoices.AsNoTracking()
+            .Where(i => i.TaxDocumentNumber == number && i.TaxDocumentSeries == series && i.CardCode == cardCode
+                        && i.TaxDocumentIssuedByThirdParty && i.InvoiceStatus != InvoiceStatus.Cancelled)
+            .Select(i => new { i.InvoiceNumber }).FirstOrDefaultAsync();
+        if (other is not null)
+            throw new DefaultException(
+                $"Já existe uma nota do cliente com o número {number} e a série {series} registrada no documento " +
+                $"{other.InvoiceNumber}. Confira o número informado.");
+    }
+
     public async Task EnsureAccessKeyNotUsedAsync(string accessKey, Guid? ignoreInvoiceKey = null)
     {
         var sale = await db.Context.SalesInvoices.AsNoTracking()

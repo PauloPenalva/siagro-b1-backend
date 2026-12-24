@@ -601,6 +601,14 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         modelBuilder.Entity<SalesInvoice>()
             .HasIndex(x => x.InvoiceNumber);
 
+        // Mesmo motivo, mesma transação (S-1 da conferência real no SAP de teste): a devolução do cliente relê se o número e
+        // a série da nota já estão em outro documento do MESMO cliente (CustomerTaxDocumentChecks.EnsureCustomerNumberNotUsedAsync).
+        // Sem índice, varria a tabela e esperava atrás da linha não gravada de outra devolução (medido: 3 s, erro 1222).
+        // Número, série e cliente na chave: o número sozinho casa com as NF-e próprias de mesmo número. NÃO é único (a
+        // devolução cancelada guarda o número; nota nossa e nota do cliente podem ter o mesmo número) nem filtrado.
+        modelBuilder.Entity<SalesInvoice>()
+            .HasIndex(x => new { x.TaxDocumentNumber, x.TaxDocumentSeries, x.CardCode });
+
         // Uma nota de entrada do SAP (OPCH), um Documento de Entrada vivo (GAC-1226 fatia 3). Filtrado porque cancelar o
         // documento LIBERA o DocEntry. É a última proteção contra duas notas no Siagro apontando a mesma OPCH: o SAP aceita
         // número repetido do fornecedor e efetiva de novo um esboço já efetivado.

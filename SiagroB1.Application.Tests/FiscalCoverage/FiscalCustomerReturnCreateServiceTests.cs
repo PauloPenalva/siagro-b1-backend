@@ -652,6 +652,82 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
         Assert.Equal(("000001234", "1"), ((await StoredAsync(key)).TaxDocumentNumber, (await StoredAsync(key)).TaxDocumentSeries));
     }
 
+    /// <summary>
+    /// Devolução do cliente já registrada (nota emitida pelo cliente) com a NF 1234 série 1 e OUTRA chave (outro código
+    /// numérico): a conferência real no SAP de teste (S-1) mostrou que o SAP aceita a segunda nota de crédito.
+    /// </summary>
+    private async Task CustomerReturnWithTheSameNumberAsync(string cardCode = SapDraftBillingScenario.CardCode,
+        InvoiceStatus status = InvoiceStatus.Confirmed, bool byCustomer = true)
+    {
+        var other = _s.Invoice(cardCode);
+        other.InvoiceNumber = "000005556";
+        other.InvoiceType = SalesInvoiceType.FiscalReturn;
+        other.IsNfeReturn = true;
+        other.InvoiceStatus = status;
+        other.TaxDocumentNumber = "000001234";
+        other.TaxDocumentSeries = "1";
+        other.TaxDocumentIssuedByThirdParty = byCustomer;
+        other.ChaveNFe = Key()[..35] + "87654321" + "0";
+        _s.Db.Context.SalesInvoices.Add(other);
+        await _s.Db.SaveChangesAsync();
+    }
+
+    private const string SameNumberMessage =
+        "Já existe uma nota do cliente com o número 000001234 e a série 1 registrada no documento 000005556. " +
+        "Confira o número informado.";
+
+    [Fact]
+    public async Task Same_number_and_series_of_the_same_customer_with_another_key_is_refused()
+    {
+        await SeedAsync();
+        await CustomerReturnWithTheSameNumberAsync();
+
+        Assert.Equal(SameNumberMessage, await RefusedAsync(Uncited()));
+        Assert.Null(Transaction!.Steps.FirstOrDefault());
+    }
+
+    [Fact]
+    public async Task Leading_zeros_do_not_defeat_the_same_number_check()
+    {
+        await SeedAsync();
+        await CustomerReturnWithTheSameNumberAsync();
+
+        Assert.Equal(SameNumberMessage, await RefusedAsync(Uncited() with { Number = "0000001234", Series = "001" }));
+    }
+
+    [Fact]
+    public async Task Same_number_and_series_of_another_customer_issued_by_the_customer_is_accepted()
+    {
+        await SeedAsync();
+        await CustomerReturnWithTheSameNumberAsync(cardCode: OtherCustomer);
+
+        var key = await Service().ExecuteAsync(Uncited(), User);
+
+        Assert.Equal("000001234", (await StoredAsync(key)).TaxDocumentNumber);
+    }
+
+    [Fact]
+    public async Task Same_number_and_series_of_a_cancelled_customer_return_is_accepted()
+    {
+        await SeedAsync();
+        await CustomerReturnWithTheSameNumberAsync(status: InvoiceStatus.Cancelled);
+
+        var key = await Service().ExecuteAsync(Uncited(), User);
+
+        Assert.Equal("000001234", (await StoredAsync(key)).TaxDocumentNumber);
+    }
+
+    [Fact]
+    public async Task Same_number_and_series_of_our_own_note_to_the_same_customer_is_accepted()
+    {
+        await SeedAsync();
+        await CustomerReturnWithTheSameNumberAsync(byCustomer: false);
+
+        var key = await Service().ExecuteAsync(Uncited(), User);
+
+        Assert.Equal("000001234", (await StoredAsync(key)).TaxDocumentNumber);
+    }
+
     [Theory]
     [InlineData("sale")]
     [InlineData("purchase")]
@@ -962,6 +1038,28 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
 
         Assert.Equal("Esta chave de acesso já está em outro documento (000005555).", e.Message);
         Assert.Equal(["Begin", "KeyLock", "Lock", "Rollback"], Transaction!.Steps);
+        var after = await CountsAsync();
+        Assert.Equal(before with { Invoices = before.Invoices + 1, Items = before.Items + 1 }, after);
+        Assert.Empty(_s.Sap.CreatedDrafts);
+    }
+
+    /// <summary>
+    /// A mesma NF do mesmo cliente com outra chave, gravada por "outra requisição" enquanto esta esperava a trava: o número
+    /// e a série são relidos dentro da transação.
+    /// </summary>
+    [Fact]
+    public async Task Concurrent_registration_of_the_same_number_is_refused_inside_the_transaction()
+    {
+        await SeedAsync();
+        var lineLock = new RecordingLineLock(_saves.Steps,
+            whileWaitingForKey: () => CustomerReturnWithTheSameNumberAsync());
+        var service = Service(titles: true, lineLock: lineLock);
+        var before = await CountsAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => service.ExecuteAsync(Uncited(), User));
+
+        Assert.Equal(SameNumberMessage, e.Message);
+        Assert.Equal(["Begin", "KeyLock", "Rollback"], Transaction!.Steps);
         var after = await CountsAsync();
         Assert.Equal(before with { Invoices = before.Invoices + 1, Items = before.Items + 1 }, after);
         Assert.Empty(_s.Sap.CreatedDrafts);

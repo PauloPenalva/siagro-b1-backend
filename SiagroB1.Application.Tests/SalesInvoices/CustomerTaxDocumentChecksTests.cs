@@ -172,6 +172,36 @@ public class CustomerTaxDocumentChecksTests
         await Checks(db).EnsureAccessKeyNotUsedAsync(Key[..43] + "0");
     }
 
+    /// <summary>
+    /// Número e série da nota do cliente (S-1 da conferência real no SAP de teste): só conta a nota emitida pelo MESMO
+    /// cliente, em documento não cancelado. A nota nossa com o mesmo número (outra numeração) e a de outro cliente, não.
+    /// </summary>
+    [Fact]
+    public async Task Customer_number_check_refuses_only_a_live_note_of_the_same_customer()
+    {
+        var checkedDocument = new CheckedCustomerTaxDocument(Key, "000198238", "1");
+        SalesInvoice Note(string invoiceNumber, string cardCode, InvoiceStatus status, bool byCustomer) => new()
+        {
+            Key = Guid.NewGuid(), CardCode = cardCode, InvoiceNumber = invoiceNumber, InvoiceStatus = status,
+            TaxDocumentNumber = "000198238", TaxDocumentSeries = "1", TaxDocumentIssuedByThirdParty = byCustomer,
+        };
+
+        var db = TestDb.CreateUnitOfWork();
+        db.Context.SalesInvoices.AddRange(
+            Note("D1", CardCode, InvoiceStatus.Cancelled, true),
+            Note("D2", "C0002", InvoiceStatus.Confirmed, true),
+            Note("D3", CardCode, InvoiceStatus.Confirmed, false));
+        await db.SaveChangesAsync();
+        await Checks(db).EnsureCustomerNumberNotUsedAsync(CardCode, checkedDocument);
+
+        db.Context.SalesInvoices.Add(Note("D4", CardCode, InvoiceStatus.Pending, true));
+        await db.SaveChangesAsync();
+        var e = await Assert.ThrowsAsync<DefaultException>(
+            () => Checks(db).EnsureCustomerNumberNotUsedAsync(CardCode, checkedDocument));
+        Assert.Equal("Já existe uma nota do cliente com o número 000198238 e a série 1 registrada no documento D4. " +
+                     "Confira o número informado.", e.Message);
+    }
+
     private static Task RefusedAsync(CustomerTaxDocument doc, string message, UnitOfWork? db, string taxId)
     {
         db ??= TestDb.CreateUnitOfWork();

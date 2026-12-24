@@ -40,4 +40,23 @@ public class SalesInvoiceAccessKeyIndexTests
         Assert.False(index.IsUnique);
         Assert.Null(index.GetFilter());
     }
+
+    /// <summary>
+    /// S-1 da conferência real: a devolução do cliente relê, dentro da transação, se o número e a série da nota já estão em
+    /// outro documento do mesmo cliente (<c>CustomerTaxDocumentChecks.EnsureCustomerNumberNotUsedAsync</c>). Sem índice a
+    /// busca varria a tabela e esperava atrás da linha não gravada de outra devolução (3 s, erro 1222, medido na cópia).
+    /// Número, série e cliente na chave do índice: o número sozinho casa com as NF-e próprias de mesmo número. Não é único
+    /// (a nota cancelada guarda o número; documentos antigos) e não é filtrado (a consulta aceita status nulo).
+    /// </summary>
+    [Fact]
+    public void Sales_invoice_has_a_non_unique_unfiltered_index_on_the_tax_document_number_series_and_customer()
+    {
+        var index = Assert.Single(
+            TestDb.CreateUnitOfWork().Context.Model.FindEntityType(typeof(SalesInvoice))!.GetIndexes(),
+            i => i.Properties.Select(p => p.Name).SequenceEqual([nameof(SalesInvoice.TaxDocumentNumber),
+                nameof(SalesInvoice.TaxDocumentSeries), nameof(SalesInvoice.CardCode)]));
+
+        Assert.False(index.IsUnique);
+        Assert.Null(index.GetFilter());
+    }
 }
