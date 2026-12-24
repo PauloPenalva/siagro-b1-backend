@@ -1,0 +1,454 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+using SiagroB1.Application.Services.FiscalCoverage;
+using SiagroB1.Application.Services.PurchaseCoverage;
+using SiagroB1.Application.Services.SAP;
+using SiagroB1.Application.Tests.Sap;
+using SiagroB1.Application.Tests.Support;
+using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
+using SiagroB1.Domain.Exceptions;
+using SiagroB1.Infra;
+using SiagroB1.Infra.Context;
+
+namespace SiagroB1.Application.Tests.PurchaseCoverage;
+
+/// <summary>
+/// GAC-1226 A1, tarefa 10 (desenho §7.5): a NF de produtor que fica no Siagro não carrega cobertura; antes da contranota o
+/// usuário registra o PLANO na linha do produtor e o "Gerar contra-nota" o transforma em vínculo Pending da linha
+/// correspondente, no mesmo SaveChanges do create da contranota.
+/// </summary>
+public class PurchaseCoveragePlanTests
+{
+    private sealed class FakeRuralProducerRule(bool staysInSiagro)
+        : SapRuralProducerNoteRule(null!, null!, null!, NullLogger<SapRuralProducerNoteRule>.Instance)
+    {
+        public override Task<bool> StaysInSiagroAsync(PurchaseInvoice invoice) => Task.FromResult(staysInSiagro);
+    }
+
+    private static PurchaseCoveragePlanService Service(PurchaseCoverageSeed seed, FakeNfeNumberReservationService? reservation = null,
+        string erp = "SAPB1", bool? producer = true) =>
+        new(seed.Db.Context, TestConfiguration.Erp(erp), reservation ?? new FakeNfeNumberReservationService(),
+            new PurchaseCoverageCarrierResolver(seed.Db, producer is { } stays ? new FakeRuralProducerRule(stays) : null));
+
+    private static PurchaseCoverageLinkRequest Request(PurchaseInvoiceItem line, PurchaseContract contract,
+        decimal kg, decimal amount, StorageTransaction? tx = null) =>
+        new(line.Key!.Value, contract.Key, tx?.Key, kg, amount);
+
+    private static async Task<List<PurchaseCoveragePlan>> ReadPlansAsync(PurchaseCoverageSeed seed)
+    {
+        await using var fresh = seed.FreshContext();
+        return await fresh.PurchaseCoveragePlans.AsNoTracking().ToListAsync();
+    }
+
+    // ---------- SaveAsync ----------
+
+    [Fact]
+    public async Task Save_stores_a_rounded_plan_on_the_producer_line_without_creating_a_link()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, line) = await seed.AddProducerInvoiceAsync();
+        var tx = await seed.AddTransactionAsync(seed.Contract1, 6_000m);
+
+        var key = await Service(seed).SaveAsync(Request(line, seed.Contract1, 6_000.0004m, 12_000.004m, tx), "ana");
+
+        var plan = Assert.Single(await ReadPlansAsync(seed));
+        Assert.Equal(key, plan.Key);
+        Assert.Equal(line.Key, plan.PurchaseInvoiceItemKey);
+        Assert.Equal(seed.Contract1.Key, plan.PurchaseContractKey);
+        Assert.Equal(tx.Key, plan.StorageTransactionKey);
+        Assert.Equal((6_000m, 12_000m, "ana"), (plan.Quantity, plan.Amount, plan.CreatedBy));
+        Assert.Empty(await seed.ReadLinksAsync());
+    }
+
+    [Fact]
+    public async Task Save_again_the_same_contract_and_transaction_replaces_kg_and_amount()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, line) = await seed.AddProducerInvoiceAsync();
+        var first = await Service(seed).SaveAsync(Request(line, seed.Contract1, 30_000m, 60_000m), "ana");
+
+        // 30.000 kg já planejados: sem ignorar o próprio plano, regravar 25.000 estouraria o teto da linha.
+        var second = await Service(seed).SaveAsync(Request(line, seed.Contract1, 25_000m, 50_000m), "bia");
+
+        var plan = Assert.Single(await ReadPlansAsync(seed));
+        Assert.Equal(first, second);
+        Assert.Equal((25_000m, 50_000m), (plan.Quantity, plan.Amount));
+    }
+
+    [Fact]
+    public async Task Save_same_contract_with_another_transaction_is_another_plan()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, line) = await seed.AddProducerInvoiceAsync();
+        var tx = await seed.AddTransactionAsync(seed.Contract1, 10_000m);
+        await Service(seed).SaveAsync(Request(line, seed.Contract1, 10_000m, 20_000m, tx), "ana");
+
+        await Service(seed).SaveAsync(Request(line, seed.Contract1, 5_000m, 10_000m), "ana");
+
+        Assert.Equal(2, (await ReadPlansAsync(seed)).Count);
+    }
+
+    [Fact]
+    public async Task Plans_count_in_the_line_ceiling()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, line) = await seed.AddProducerInvoiceAsync();
+        await Service(seed).SaveAsync(Request(line, seed.Contract1, 20_000m, 40_000m), "ana");
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            Service(seed).SaveAsync(Request(line, seed.Contract2, 10_001m, 20_002m), "ana"));
+
+        Assert.False(string.IsNullOrWhiteSpace(ex.Message));
+        Assert.Single(await ReadPlansAsync(seed));
+    }
+
+    [Fact]
+    public async Task Replacing_a_plan_still_respects_the_ceiling_against_the_other_plans()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, line) = await seed.AddProducerInvoiceAsync();
+        await Service(seed).SaveAsync(Request(line, seed.Contract1, 20_000m, 40_000m), "ana");
+        await Service(seed).SaveAsync(Request(line, seed.Contract2, 5_000m, 10_000m), "ana");
+
+        await Assert.ThrowsAsync<DefaultException>(() =>
+            Service(seed).SaveAsync(Request(line, seed.Contract2, 10_001m, 20_002m), "ana"));
+
+        Assert.Equal(5_000m, (await ReadPlansAsync(seed)).Single(p => p.PurchaseContractKey == seed.Contract2.Key).Quantity);
+    }
+
+    [Fact]
+    public async Task Save_applies_the_link_rules_such_as_the_contract_supplier()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        await seed.Db.Context.BusinessPartners.AddAsync(new BusinessPartner { CardCode = "F0002", CardName = "Outro", TaxId = "98765432100", CardType = "S" });
+        await seed.Db.SaveChangesAsync();
+        var (_, line) = await seed.AddProducerInvoiceAsync();
+        var other = await seed.Db.Context.PurchaseContracts.SingleAsync(c => c.Key == seed.Contract2.Key);
+        other.CardCode = "F0002";
+        await seed.Db.SaveChangesAsync();
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            Service(seed).SaveAsync(Request(line, seed.Contract2, 1_000m, 2_000m), "ana"));
+
+        Assert.Equal("O contrato PC-2 é de outro fornecedor.", ex.Message);
+        Assert.Empty(await ReadPlansAsync(seed));
+    }
+
+    [Fact]
+    public async Task Save_with_zero_kg_or_amount_is_refused()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, line) = await seed.AddProducerInvoiceAsync();
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            Service(seed).SaveAsync(Request(line, seed.Contract1, 0m, 2_000m), "ana"));
+
+        Assert.Equal("Informe kg e valor maiores que zero.", ex.Message);
+    }
+
+    [Fact]
+    public async Task Save_with_the_switch_off_is_refused()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, line) = await seed.AddProducerInvoiceAsync();
+        (await seed.Db.Context.SapIntegrationSettings.SingleAsync()).PurchaseCoverageEnabled = false;
+        await seed.Db.SaveChangesAsync();
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            Service(seed).SaveAsync(Request(line, seed.Contract1, 1_000m, 2_000m), "ana"));
+
+        Assert.Equal(PurchaseCoverageCreateLinkService.DisabledMessage, ex.Message);
+    }
+
+    [Fact]
+    public async Task Save_on_an_invoice_that_carries_its_own_coverage_is_refused()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, line) = await seed.AddThirdPartyInvoiceAsync();
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            Service(seed, producer: null).SaveAsync(Request(line, seed.Contract1, 1_000m, 2_000m), "ana"));
+
+        Assert.Equal("Esta NF não usa plano de cobertura: vincule direto.", ex.Message);
+        Assert.Empty(await ReadPlansAsync(seed));
+    }
+
+    [Fact]
+    public async Task Save_on_a_producer_invoice_that_already_has_a_counter_note_is_refused()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (producer, line) = await seed.AddProducerInvoiceAsync();
+        await seed.AddCounterNoteAsync(producer, line);
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            Service(seed).SaveAsync(Request(line, seed.Contract1, 1_000m, 2_000m), "ana"));
+
+        Assert.Equal("Esta NF não usa plano de cobertura: vincule direto.", ex.Message);
+    }
+
+    [Fact]
+    public async Task Save_on_an_unknown_line_is_not_found()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+
+        var ex = await Assert.ThrowsAsync<NotFoundException>(() => Service(seed).SaveAsync(
+            new PurchaseCoverageLinkRequest(Guid.NewGuid(), seed.Contract1.Key, null, 1_000m, 2_000m), "ana"));
+
+        Assert.Equal("Linha de documento de entrada não encontrada.", ex.Message);
+    }
+
+    [Fact]
+    public async Task Save_takes_the_lock_once_on_the_producer_invoice_and_releases_it()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (producer, line) = await seed.AddProducerInvoiceAsync();
+        var reservation = new FakeNfeNumberReservationService();
+
+        await Service(seed, reservation).SaveAsync(Request(line, seed.Contract1, 1_000m, 2_000m), "ana");
+
+        Assert.Equal(1, reservation.LockAttempts);
+        Assert.Equal([producer.Key], reservation.LockedKeys);
+        Assert.Equal(0, reservation.LocksHeld);
+    }
+
+    [Fact]
+    public async Task Save_with_a_busy_lock_refuses_before_validating_and_writes_nothing()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, line) = await seed.AddProducerInvoiceAsync();
+
+        // Contrato inexistente seria recusado pela regra; com a trava ocupada, quem responde é a trava.
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            Service(seed, new FakeNfeNumberReservationService { EmissionBusy = true }).SaveAsync(
+                new PurchaseCoverageLinkRequest(line.Key!.Value, Guid.NewGuid(), null, 1_000m, 2_000m), "ana"));
+
+        Assert.Equal(FiscalCoverageManualGuard.BusyMessage, ex.Message);
+        Assert.Empty(await ReadPlansAsync(seed));
+    }
+
+    // ---------- RemoveAsync ----------
+
+    [Fact]
+    public async Task Remove_deletes_the_plan_under_the_producer_lock()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (producer, line) = await seed.AddProducerInvoiceAsync();
+        var plan = await seed.AddPlanAsync(line, seed.Contract1, 6_000m, 12_000m);
+        var reservation = new FakeNfeNumberReservationService();
+
+        await Service(seed, reservation).RemoveAsync(plan.Key);
+
+        Assert.Empty(await ReadPlansAsync(seed));
+        Assert.Equal([producer.Key], reservation.LockedKeys);
+        Assert.Equal(0, reservation.LocksHeld);
+    }
+
+    [Fact]
+    public async Task Remove_with_a_busy_lock_refuses_and_keeps_the_plan()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, line) = await seed.AddProducerInvoiceAsync();
+        var plan = await seed.AddPlanAsync(line, seed.Contract1, 6_000m, 12_000m);
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            Service(seed, new FakeNfeNumberReservationService { EmissionBusy = true }).RemoveAsync(plan.Key));
+
+        Assert.Equal(FiscalCoverageManualGuard.BusyMessage, ex.Message);
+        Assert.Single(await ReadPlansAsync(seed));
+    }
+
+    [Fact]
+    public async Task Remove_of_an_unknown_plan_is_not_found()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+
+        var ex = await Assert.ThrowsAsync<NotFoundException>(() => Service(seed).RemoveAsync(Guid.NewGuid()));
+
+        Assert.Equal("Plano de cobertura não encontrado.", ex.Message);
+    }
+
+    // ---------- "Gerar contra-nota" ----------
+
+    private const string ContractCode1 = "PC-1";
+    private const string ContractCode2 = "PC-2";
+
+    /// <summary>Unidade de trabalho que registra, a cada gravação, o que estava enfileirado, e pode derrubar a gravação.</summary>
+    private sealed class RecordingUnitOfWork(UnitOfWork inner, bool failSave = false) : IUnitOfWork
+    {
+        public List<(int Links, int DeletedPlans)> Saves { get; } = [];
+        public AppDbContext Context => inner.Context;
+        public Task BeginTransactionAsync() => inner.BeginTransactionAsync();
+        public Task CommitAsync() => inner.CommitAsync();
+        public Task RollbackAsync() => inner.RollbackAsync();
+
+        public Task SaveChangesAsync()
+        {
+            var entries = Context.ChangeTracker.Entries();
+            Saves.Add((entries.Count(e => e.Entity is FiscalCoverageLink && e.State == EntityState.Added),
+                entries.Count(e => e.Entity is PurchaseCoveragePlan && e.State == EntityState.Deleted)));
+            return failSave ? throw new InvalidOperationException("queda no SaveChanges") : inner.SaveChangesAsync();
+        }
+    }
+
+    /// <summary>Cenário SAPB1 da contra-nota (TRIGO 500 KG × R$ 125,00) com dois contratos aprovados do produtor e um romaneio no PC-1.</summary>
+    private static async Task<(CounterNoteSapScenario S, PurchaseInvoiceItem ProducerLine, PurchaseContract C1, PurchaseContract C2,
+        StorageTransaction Tx)> ScenarioAsync()
+    {
+        var s = await CounterNoteSapScenario.CreateAsync();
+        var context = s.Db.Context;
+        PurchaseContract Contract(string code) => new()
+        {
+            Key = Guid.NewGuid(), Code = code, CardCode = PurchaseNfeTestSeed.Supplier, ItemCode = "TRIGO",
+            UnitOfMeasureCode = "KG", HarvestSeasonCode = "25/26", Status = ContractStatus.Approved,
+            TotalVolume = 1_000_000m, FreightTerms = FreightTerms.Cif, DeliveryLocationCode = "01",
+        };
+        var c1 = Contract(ContractCode1);
+        var c2 = Contract(ContractCode2);
+        context.PurchaseContracts.AddRange(c1, c2);
+        var tx = new StorageTransaction
+        {
+            Key = Guid.NewGuid(), Code = "RM-PLAN-1", BranchCode = "01", CardCode = PurchaseNfeTestSeed.Supplier,
+            ItemCode = "TRIGO", UnitOfMeasureCode = "KG", WarehouseCode = "PORTO", TruckCode = "ABC1D23",
+            TransactionType = StorageTransactionType.Purchase, TransactionStatus = StorageTransactionsStatus.Confirmed,
+            TransactionDate = new DateTime(2026, 11, 29), GrossWeight = 300m, NetWeight = 300m,
+        };
+        context.StorageTransactions.Add(tx);
+        await s.Db.SaveChangesAsync();
+        var line = (await s.LoadAsync(s.ProducerKey)).Items.Single();
+        context.ChangeTracker.Clear();
+        return (s, line, c1, c2, tx);
+    }
+
+    private static async Task AddPlanAsync(CounterNoteSapScenario s, Guid lineKey, Guid contractKey, decimal kg, decimal amount,
+        Guid? transactionKey = null)
+    {
+        s.Db.Context.PurchaseCoveragePlans.Add(new PurchaseCoveragePlan
+        {
+            Key = Guid.NewGuid(), PurchaseInvoiceItemKey = lineKey, PurchaseContractKey = contractKey,
+            StorageTransactionKey = transactionKey, Quantity = kg, Amount = amount, CreatedAt = DateTime.Now, CreatedBy = "teste",
+        });
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+    }
+
+    private static async Task<(List<FiscalCoverageLink> Links, List<PurchaseCoveragePlan> Plans)> ReadAsync(CounterNoteSapScenario s)
+    {
+        s.Db.Context.ChangeTracker.Clear();
+        return (await s.Db.Context.FiscalCoverageLinks.AsNoTracking().ToListAsync(),
+            await s.Db.Context.PurchaseCoveragePlans.AsNoTracking().ToListAsync());
+    }
+
+    [Fact]
+    public async Task Counter_note_creation_turns_each_plan_into_a_pending_link_and_deletes_the_plans_in_the_first_save()
+    {
+        var (s, producerLine, c1, c2, tx) = await ScenarioAsync();
+        await AddPlanAsync(s, producerLine.Key!.Value, c1.Key, 300m, 37_500m, tx.Key);
+        await AddPlanAsync(s, producerLine.Key!.Value, c2.Key, 200m, 25_000m);
+        var unit = new RecordingUnitOfWork(s.Db);
+
+        var note = await s.Service(unit: unit).ExecuteAsync(s.ProducerKey, "carla");
+
+        var noteLine = note.Items.Single();
+        var (links, plans) = await ReadAsync(s);
+        Assert.Empty(plans);
+        Assert.Equal(2, links.Count);
+        Assert.All(links, l =>
+        {
+            Assert.Equal(noteLine.Key, l.PurchaseInvoiceItemKey);
+            Assert.Equal((FiscalCoverageSide.Purchase, FiscalCoverageKind.Invoice, FiscalCoverageOrigin.Manual, FiscalCoverageStatus.Pending, "carla"),
+                (l.Side, l.Kind, l.Origin, l.Status, l.CreatedBy));
+        });
+        var withTransaction = links.Single(l => l.PurchaseContractKey == c1.Key);
+        Assert.Equal((tx.Key, 300m, 37_500m), (withTransaction.StorageTransactionKey, withTransaction.Quantity, withTransaction.Amount));
+        var contractOnly = links.Single(l => l.PurchaseContractKey == c2.Key);
+        Assert.Equal((null, 200m, 25_000m), (contractOnly.StorageTransactionKey, contractOnly.Quantity, contractOnly.Amount));
+        // Vínculos e exclusão dos planos entram juntos na PRIMEIRA gravação (a que cria a contranota).
+        Assert.Equal((2, 2), unit.Saves[0]);
+        Assert.All(unit.Saves.Skip(1), x => Assert.Equal((0, 0), x));
+    }
+
+    [Fact]
+    public async Task Counter_note_creation_without_plans_creates_no_link()
+    {
+        var (s, _, _, _, _) = await ScenarioAsync();
+
+        await s.Service().ExecuteAsync(s.ProducerKey, "carla");
+
+        var (links, plans) = await ReadAsync(s);
+        Assert.Empty(links);
+        Assert.Empty(plans);
+    }
+
+    [Fact]
+    public async Task Refused_counter_note_creation_keeps_the_plans()
+    {
+        var (s, producerLine, c1, _, _) = await ScenarioAsync();
+        await AddPlanAsync(s, producerLine.Key!.Value, c1.Key, 300m, 37_500m);
+        // Unidade da linha diferente da do estoque no SAP ("KG"): a criação é recusada antes de qualquer escrita.
+        await s.UpdateProducerAsync(p => p.Items.Single().UnitOfMeasureCode = "SC");
+
+        await Assert.ThrowsAsync<DefaultException>(() => s.Service().ExecuteAsync(s.ProducerKey, "carla"));
+
+        var (links, plans) = await ReadAsync(s);
+        Assert.Empty(links);
+        Assert.Single(plans);
+    }
+
+    [Fact]
+    public async Task Failed_save_of_the_counter_note_keeps_the_plans_and_leaves_nothing_enqueued()
+    {
+        var (s, producerLine, c1, _, _) = await ScenarioAsync();
+        await AddPlanAsync(s, producerLine.Key!.Value, c1.Key, 300m, 37_500m);
+        var unit = new RecordingUnitOfWork(s.Db, failSave: true);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => s.Service(unit: unit).ExecuteAsync(s.ProducerKey, "carla"));
+
+        // Nada de vínculo nem de exclusão de plano ficou no change tracker: um SaveChanges posterior não os gravaria.
+        Assert.DoesNotContain(s.Db.Context.ChangeTracker.Entries(),
+            e => e.Entity is FiscalCoverageLink or PurchaseCoveragePlan && e.State is EntityState.Added or EntityState.Deleted);
+        var (links, plans) = await ReadAsync(s);
+        Assert.Empty(links);
+        Assert.Single(plans);
+    }
+
+    [Fact]
+    public async Task Plan_without_a_matching_counter_note_line_refuses_with_the_line_number()
+    {
+        var (s, producerLine, c1, _, _) = await ScenarioAsync();
+        await AddPlanAsync(s, producerLine.Key!.Value, c1.Key, 300m, 37_500m);
+        var producer = await s.LoadAsync(s.ProducerKey);
+        var strayLine = new PurchaseInvoiceItem { Key = Guid.NewGuid(), ProducerInvoiceItemKey = Guid.NewGuid() };
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            PurchaseCoveragePlanTransfer.EnqueueAsync(s.Db.Context, producer, [strayLine], "carla"));
+
+        Assert.Equal("O plano de cobertura da linha 1 não tem linha correspondente na contra-nota.", ex.Message);
+        Assert.DoesNotContain(s.Db.Context.ChangeTracker.Entries(),
+            e => e.Entity is FiscalCoverageLink or PurchaseCoveragePlan && e.State is EntityState.Added or EntityState.Deleted);
+    }
+
+    [Fact]
+    public async Task Authorized_counter_note_activates_the_transferred_link_and_creates_the_firm_on_the_producer_line()
+    {
+        var (s, producerLine, c1, _, tx) = await ScenarioAsync();
+        await AddPlanAsync(s, producerLine.Key!.Value, c1.Key, 300m, 37_500m, tx.Key);
+        var note = await s.Service().ExecuteAsync(s.ProducerKey, "carla");
+        s.Db.Context.ChangeTracker.Clear();
+        var noteRow = await s.Db.Context.PurchaseInvoices.SingleAsync(i => i.Key == note.Key);
+        noteRow.NfeStatus = NfeStatus.Authorized;
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+
+        await TaxTestServices.PurchaseConfirm(s.Db, "SAPB1", PurchaseNfeTestSeed.Partners(), erpDocument: s.Base.Service(),
+                issuanceGate: TaxTestServices.IssuanceGate(s.Db, "SAPB1"))
+            .ConfirmAfterNfeAsync(note.Key, "carla");
+
+        var (links, _) = await ReadAsync(s);
+        var link = Assert.Single(links);
+        Assert.Equal(FiscalCoverageStatus.Active, link.Status);
+        var firm = Assert.Single(await s.Db.Context.FinancialDocuments.AsNoTracking()
+            .Where(d => d.OriginType == FinancialDocumentOrigin.PurchaseFiscalReconciliation).ToListAsync());
+        Assert.Equal((link.Key, s.ProducerKey, c1.Key), (firm.OriginKey, firm.PurchaseInvoiceKey, firm.PurchaseContractKey));
+    }
+}

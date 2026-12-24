@@ -18,10 +18,11 @@ internal static class PurchaseCoverageLinkRules
     /// <summary>
     /// Ordem: contrato (fornecedor, aprovado, produto) → romaneio (tipo, cancelado, estorno de troca, sentido, produto,
     /// alocação NO CONTRATO DO PEDIDO) → kg da linha → teto (vínculos vivos + planos da linha) → proporção.
-    /// <paramref name="ignoreLinkKey"/> deixa de fora o vínculo que está sendo substituído.
+    /// <paramref name="ignoreLinkKey"/> deixa de fora o vínculo que está sendo substituído e <paramref name="ignorePlanKey"/>,
+    /// o plano que está sendo regravado (mesma linha, contrato e romaneio): sem isso o plano antigo contaria duas vezes no teto.
     /// </summary>
     public static async Task EnsureAsync(AppDbContext context, PurchaseInvoice invoice, PurchaseInvoiceItem line,
-        PurchaseCoverageLinkRequest request, PurchaseCoverageSettings settings, Guid? ignoreLinkKey = null)
+        PurchaseCoverageLinkRequest request, PurchaseCoverageSettings settings, Guid? ignoreLinkKey = null, Guid? ignorePlanKey = null)
     {
         var doc = PurchaseFiscalReconciliationRules.TaxDocument(invoice.TaxDocumentNumber, invoice.TaxDocumentSeries, invoice.InvoiceNumber);
 
@@ -55,7 +56,7 @@ internal static class PurchaseCoverageLinkRules
             .Select(g => new { Quantity = g.Sum(l => l.Quantity), Amount = g.Sum(l => l.Amount) })
             .FirstOrDefaultAsync();
         var planned = await context.PurchaseCoveragePlans.AsNoTracking()
-            .Where(p => p.PurchaseInvoiceItemKey == lineKey)
+            .Where(p => p.PurchaseInvoiceItemKey == lineKey && (ignorePlanKey == null || p.Key != ignorePlanKey))
             .GroupBy(p => 1)
             .Select(g => new { Quantity = g.Sum(p => p.Quantity), Amount = g.Sum(p => p.Amount) })
             .FirstOrDefaultAsync();

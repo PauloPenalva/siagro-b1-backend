@@ -87,8 +87,9 @@ internal sealed class CounterNoteSapScenario
     public async Task UpdateProducerAsync(Action<PurchaseInvoice> change) => await Base.UpdateAsync(change);
 
     public PurchaseInvoicesCounterNoteCreateService Service(SapPurchaseInvoiceReader? reader = null,
-        SapCounterNoteWithholdingSuggestion? suggestion = null, string erp = "SAPB1")
+        SapCounterNoteWithholdingSuggestion? suggestion = null, string erp = "SAPB1", SiagroB1.Infra.IUnitOfWork? unit = null)
     {
+        var work = unit ?? Db;
         var partners = PurchaseNfeTestSeed.Partners();
         var realReader = reader ?? new SapPurchaseInvoiceReader(SapDb);
         // Em SAPB1 a natureza vem do OUSG (UsageService do SAP), como em produção; no STANDALONE, a do Siagro.
@@ -98,9 +99,9 @@ internal sealed class CounterNoteSapScenario
                     NullLogger<SiagroB1.Application.Services.SAP.UsageService>.Instance),
                 partners, new IbsCbsRatesService(Db), new RuralContributionRatesService(Db))
             : TaxTestServices.PurchaseApply(Db, partners, erp);
-        var create = new PurchaseInvoicesCreateService(Db, partners, new FakeItemService(), taxApply,
+        var create = new PurchaseInvoicesCreateService(work, partners, new FakeItemService(), taxApply,
             new FakeDocNumberSequenceService());
-        return new PurchaseInvoicesCounterNoteCreateService(Db, new TaxCalculationGate(Db, NfeTestSeed.Config(erp)), create,
+        return new PurchaseInvoicesCounterNoteCreateService(work, new TaxCalculationGate(Db, NfeTestSeed.Config(erp)), create,
             NfeTestSeed.Clock, SiagroB1.Application.Services.Nfe.NfeIssueInputAssembler.BrasiliaZone,
             TaxTestServices.IssuanceGate(Db, erp), realReader,
             suggestion ?? new SapCounterNoteWithholdingSuggestion(Db, realReader,

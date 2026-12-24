@@ -2,6 +2,7 @@ using System.Data.Common;
 using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.PurchaseCoverage;
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Services.Taxes;
 using SiagroB1.Domain.Entities;
@@ -147,7 +148,19 @@ public class PurchaseInvoicesCounterNoteCreateService(
         if (sap && withholdingSuggestion is not null)
             note.SapWithholdingCodes = await withholdingSuggestion.SuggestAsync(producer.CardCode);
 
-        await createService.ExecuteAsync(note, userName, counterNote: true);
+        // Planos de cobertura da NF do produtor (GAC-1226 A1 §7.5): viram vínculos Pending da contra-nota e somem, no MESMO
+        // SaveChanges que insere o documento (o primeiro do create). Decide pelo dado: sem plano, nada muda. Se a criação
+        // falhar, o enfileirado é desfeito para nenhuma gravação posterior do contexto apagar plano sem criar a contra-nota.
+        await PurchaseCoveragePlanTransfer.EnqueueAsync(db.Context, producer, note.Items.ToList(), userName);
+        try
+        {
+            await createService.ExecuteAsync(note, userName, counterNote: true);
+        }
+        catch
+        {
+            PurchaseCoveragePlanTransfer.Discard(db.Context);
+            throw;
+        }
 
         return note;
     }
