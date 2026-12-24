@@ -8143,9 +8143,14 @@ namespace SiagroB1.Migrations.AppContext
 
                     b.HasIndex("BranchCode");
 
+                    b.HasIndex("ChaveNFe")
+                        .HasFilter("[ChaveNFe] IS NOT NULL");
+
                     b.HasIndex("CustodyStorageTransactionKey");
 
                     b.HasIndex("DocNumberKey");
+
+                    b.HasIndex("InvoiceNumber");
 
                     b.HasIndex("RefusalStorageTransactionKey");
 
