@@ -157,7 +157,8 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
         new("https://sap:50000/b1s/v1/", "SBO_TEST", "manager", "secret", false, "SBO_TEST");
 
     private FiscalCustomerReturnCreateService Service(string erp = "SAPB1", bool failCommit = false, bool titles = false,
-        IFiscalAdjustmentLineLock? lineLock = null, bool withSap = true, bool withSalesUnits = true)
+        IFiscalAdjustmentLineLock? lineLock = null, bool withSap = true, bool withSalesUnits = true,
+        SapItemSalesUnitReader? salesUnitReader = null)
     {
         var db = _db;
         var config = TaxTestServices.Config(erp);
@@ -184,7 +185,7 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
             usages, Items(), partners, new CustomerTaxDocumentChecks(Transaction, partners, clock), gate, clock,
             NullLogger<FiscalCustomerReturnCreateService>.Instance,
             lineLock ?? new SqlServerFiscalAdjustmentLineLock(db.Context), sapTaxDocument,
-            withSalesUnits ? new SapItemSalesUnitReader(_sapErp) : null);
+            salesUnitReader ?? (withSalesUnits ? new SapItemSalesUnitReader(_sapErp) : null));
     }
 
     private SalesInvoicesCreateService CreateService(string erp, FakeBusinessPartnerService partners)
@@ -249,7 +250,7 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
         var steps = Transaction!.Steps;
         Assert.Equal("Begin", steps.First());
         Assert.Equal(end, steps.Last());
-        Assert.All(steps.Skip(1).SkipLast(1), s => Assert.True(s is "Save" or "Lock" or "KeyLock", s));
+        Assert.All(steps.Skip(1).SkipLast(1), s => Assert.True(s is "Save" or "Lock" or "KeyLock" or "NumberLock", s));
         Assert.DoesNotContain(end == "Commit" ? "Rollback" : "Commit", steps);
     }
 
@@ -564,6 +565,29 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
         Assert.Equal("O produto SOJA está sem unidade de venda no SAP. A devolução do cliente só é lançada para produto em KG.",
             e.Message);
         Assert.Empty(_s.Sap.CreatedDrafts);
+        Assert.Equal(before, await CountsAsync());
+    }
+
+    /// <summary>Leitor do OITM cujo banco do SAP não responde (conexão caída, tempo esgotado, permissão).</summary>
+    private sealed class DownSalesUnitReader(Exception failure) : SapItemSalesUnitReader(null!)
+    {
+        internal override Task<string?> ReadAsync(string itemCode, CancellationToken ct) => throw failure;
+    }
+
+    [Fact]
+    public async Task Sap_database_down_on_the_sales_unit_read_refuses_with_the_friendly_message_and_writes_nothing()
+    {
+        await SeedAsync();
+        var before = await CountsAsync();
+        var reader = new DownSalesUnitReader(new TimeoutException("Execution Timeout Expired"));
+
+        var e = await Assert.ThrowsAsync<DefaultException>(
+            () => Service(salesUnitReader: reader).ExecuteAsync(Uncited(), User));
+
+        Assert.Equal(SapSalesInvoiceDraftService.SapReadFailedMessage, e.Message);
+        Assert.Empty(Transaction!.Steps);
+        Assert.Empty(_s.Sap.CreatedDrafts);
+        Assert.Empty(_s.Sap.ConvertedDrafts);
         Assert.Equal(before, await CountsAsync());
     }
 
@@ -1049,10 +1073,18 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
     /// outra requisição gravou enquanto esta esperava.
     /// </summary>
     private sealed class RecordingLineLock(List<string> steps, Func<Task>? whileWaiting = null,
-        Func<Task>? whileWaitingForKey = null) : IFiscalAdjustmentLineLock
+        Func<Task>? whileWaitingForKey = null, Func<Task>? whileWaitingForNumber = null) : IFiscalAdjustmentLineLock
     {
         public List<Guid> Keys { get; } = [];
         public List<string> AccessKeys { get; } = [];
+        public List<(string CardCode, string Number, string Series)> Numbers { get; } = [];
+
+        public async Task LockCustomerNumberAsync(string cardCode, string number, string series, CancellationToken ct = default)
+        {
+            steps.Add("NumberLock");
+            Numbers.Add((cardCode, number, series));
+            if (whileWaitingForNumber is not null) await whileWaitingForNumber();
+        }
 
         public async Task LockAccessKeyAsync(string accessKey, CancellationToken ct = default)
         {
@@ -1079,7 +1111,7 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
 
         Assert.Equal([Key()], lineLock.AccessKeys);
         Assert.Equal([OriginItemKey], lineLock.Keys);
-        Assert.Equal(["Begin", "KeyLock", "Lock"], Transaction!.Steps.Take(3));
+        Assert.Equal(["Begin", "KeyLock", "NumberLock", "Lock"], Transaction!.Steps.Take(4));
         Assert.Equal("Commit", Transaction.Steps.Last());
     }
 
@@ -1094,7 +1126,7 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
         // A chave normalizada (sem espaços nem pontos) é o recurso da trava.
         Assert.Equal([Key()], lineLock.AccessKeys);
         Assert.Empty(lineLock.Keys);
-        Assert.Equal(["Begin", "KeyLock"], Transaction!.Steps.Take(2));
+        Assert.Equal(["Begin", "KeyLock", "NumberLock"], Transaction!.Steps.Take(3));
     }
 
     /// <summary>Documento vivo com a mesma chave, gravado por "outra requisição" enquanto esta esperava a trava da chave.</summary>
@@ -1119,7 +1151,7 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
         var e = await Assert.ThrowsAsync<DefaultException>(() => service.ExecuteAsync(Uncited(), User));
 
         Assert.Equal("Esta chave de acesso já está em outro documento (000005555).", e.Message);
-        Assert.Equal(["Begin", "KeyLock", "Rollback"], Transaction!.Steps);
+        Assert.Equal(["Begin", "KeyLock", "NumberLock", "Rollback"], Transaction!.Steps);
         var after = await CountsAsync();
         Assert.Equal(before with { Invoices = before.Invoices + 1, Items = before.Items + 1 }, after);
         Assert.Empty(_s.Sap.CreatedDrafts);
@@ -1136,7 +1168,7 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
         var e = await Assert.ThrowsAsync<DefaultException>(() => service.ExecuteAsync(Cited(), User));
 
         Assert.Equal("Esta chave de acesso já está em outro documento (000005555).", e.Message);
-        Assert.Equal(["Begin", "KeyLock", "Lock", "Rollback"], Transaction!.Steps);
+        Assert.Equal(["Begin", "KeyLock", "NumberLock", "Lock", "Rollback"], Transaction!.Steps);
         var after = await CountsAsync();
         Assert.Equal(before with { Invoices = before.Invoices + 1, Items = before.Items + 1 }, after);
         Assert.Empty(_s.Sap.CreatedDrafts);
@@ -1158,10 +1190,73 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
         var e = await Assert.ThrowsAsync<DefaultException>(() => service.ExecuteAsync(Uncited(), User));
 
         Assert.Equal(SameNumberMessage, e.Message);
-        Assert.Equal(["Begin", "KeyLock", "Rollback"], Transaction!.Steps);
+        Assert.Equal(["Begin", "KeyLock", "NumberLock", "Rollback"], Transaction!.Steps);
         var after = await CountsAsync();
         Assert.Equal(before with { Invoices = before.Invoices + 1, Items = before.Items + 1 }, after);
         Assert.Empty(_s.Sap.CreatedDrafts);
+    }
+
+    [Fact]
+    public async Task The_customer_number_lock_is_taken_after_the_key_lock_with_the_stored_number_and_series()
+    {
+        await SeedAsync();
+        var lineLock = new RecordingLineLock(_saves.Steps);
+
+        await Service(lineLock: lineLock).ExecuteAsync(Uncited(), User);
+
+        Assert.Equal([(SapDraftBillingScenario.CardCode, "000001234", "1")], lineLock.Numbers);
+        Assert.Equal(["Begin", "KeyLock", "NumberLock"], Transaction!.Steps.Take(3));
+    }
+
+    /// <summary>
+    /// Mesma NF do mesmo cliente com OUTRA chave, gravada por "outra requisição" enquanto esta esperava a trava do número
+    /// (a trava da chave não as enfileira): a releitura do número, depois das duas travas, a enxerga.
+    /// </summary>
+    [Fact]
+    public async Task Same_number_saved_while_waiting_for_the_number_lock_is_caught_by_the_recheck()
+    {
+        await SeedAsync();
+        var lineLock = new RecordingLineLock(_saves.Steps, whileWaitingForNumber: () => CustomerReturnWithTheSameNumberAsync());
+        var service = Service(titles: true, lineLock: lineLock);
+        var before = await CountsAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => service.ExecuteAsync(Uncited(), User));
+
+        Assert.Equal(SameNumberMessage, e.Message);
+        Assert.Equal(["Begin", "KeyLock", "NumberLock", "Rollback"], Transaction!.Steps);
+        var after = await CountsAsync();
+        Assert.Equal(before with { Invoices = before.Invoices + 1, Items = before.Items + 1 }, after);
+        Assert.Empty(_s.Sap.CreatedDrafts);
+    }
+
+    [Fact]
+    public async Task Busy_customer_number_lock_refuses_with_the_busy_message_and_rolls_back()
+    {
+        await SeedAsync();
+        var lineLock = new RecordingLineLock(_saves.Steps,
+            whileWaitingForNumber: () => throw new FiscalAdjustmentLineBusyException());
+        var service = Service(titles: true, lineLock: lineLock);
+        var before = await CountsAsync();
+
+        var e = await Assert.ThrowsAsync<FiscalAdjustmentLineBusyException>(() => service.ExecuteAsync(Cited(), User));
+
+        Assert.Equal(SqlServerFiscalAdjustmentLineLock.BusyMessage, e.Message);
+        Assert.Equal(["Begin", "KeyLock", "NumberLock", "Rollback"], Transaction!.Steps);
+        Assert.Equal(before, await CountsAsync());
+        Assert.Empty(_s.Sap.CreatedDrafts);
+    }
+
+    [Fact]
+    public void Customer_number_lock_resource_has_its_own_prefix_and_stays_within_the_applock_limit()
+    {
+        var normal = SqlServerFiscalAdjustmentLineLock.CustomerNumberResource(" c0001 ", "000001234", "1");
+        var longCode = SqlServerFiscalAdjustmentLineLock.CustomerNumberResource(new string('X', 300), "000001234", "1");
+
+        Assert.Equal("siagro:customer-tax-number:C0001:000001234:1", normal);
+        Assert.True(longCode.Length <= 255);
+        Assert.StartsWith("siagro:customer-tax-number:", longCode);
+        Assert.EndsWith(":000001234:1", longCode);
+        Assert.NotEqual(longCode, SqlServerFiscalAdjustmentLineLock.CustomerNumberResource(new string('Y', 300), "000001234", "1"));
     }
 
     [Fact]
@@ -1187,7 +1282,7 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
         var e = await Assert.ThrowsAsync<DefaultException>(() => service.ExecuteAsync(Cited(), User));
 
         Assert.Equal("A devolução passa do que resta da NF: 500,000 KG.", e.Message);
-        Assert.Equal(["Begin", "KeyLock", "Lock", "Rollback"], Transaction!.Steps);
+        Assert.Equal(["Begin", "KeyLock", "NumberLock", "Lock", "Rollback"], Transaction!.Steps);
         var after = await CountsAsync();
         Assert.Equal((before.Invoices + 1, before.Items + 1), (after.Invoices, after.Items));
         Assert.Empty(_s.Sap.CreatedDrafts);

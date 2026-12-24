@@ -1,5 +1,9 @@
 using Microsoft.EntityFrameworkCore;
+using System.Data.Common;
+using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.SAP;
+using SiagroB1.Application.Tests.Support;
+using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra.Context;
 using SapItem = SiagroB1.Domain.Entities.SAP.Item;
 
@@ -35,5 +39,43 @@ public class SapItemSalesUnitReaderTests
 
         Assert.Equal("kg ", await new SapItemSalesUnitReader(sap).SalesUnitAsync("SOJA"));
         Assert.Null(await new SapItemSalesUnitReader(sap).SalesUnitAsync("MILHO"));
+    }
+
+    private sealed class FailingReader(Exception failure, ILogger<SapItemSalesUnitReader>? logger)
+        : SapItemSalesUnitReader(null!, logger)
+    {
+        internal override Task<string?> ReadAsync(string itemCode, CancellationToken ct) => throw failure;
+    }
+
+    private sealed class FakeDbException(string message) : DbException(message);
+
+    public static TheoryData<Exception> SapDown => new()
+    {
+        new FakeDbException("A network-related error occurred"),
+        new TimeoutException("Execution Timeout Expired"),
+    };
+
+    [Theory]
+    [MemberData(nameof(SapDown))]
+    public async Task Connection_or_timeout_failure_becomes_the_friendly_business_error_and_is_logged(Exception failure)
+    {
+        var log = new TestLogger<SapItemSalesUnitReader>();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => new FailingReader(failure, log).SalesUnitAsync("SOJA"));
+
+        Assert.Equal(SapSalesInvoiceDraftService.SapReadFailedMessage, e.Message);
+        Assert.Contains(log.Entries, x => x.Level == LogLevel.Error);
+        Assert.Same(failure, Assert.Single(log.Exceptions, x => x is not null));
+    }
+
+    [Fact]
+    public async Task Cancellation_of_the_request_is_not_swallowed()
+    {
+        var cancelled = new OperationCanceledException();
+
+        var e = await Assert.ThrowsAsync<OperationCanceledException>(
+            () => new FailingReader(cancelled, new TestLogger<SapItemSalesUnitReader>()).SalesUnitAsync("SOJA"));
+
+        Assert.Same(cancelled, e);
     }
 }

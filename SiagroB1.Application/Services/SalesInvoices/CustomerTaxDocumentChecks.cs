@@ -102,11 +102,6 @@ public class CustomerTaxDocumentChecks(IUnitOfWork db, IBusinessPartnerService p
     }
 
     /// <summary>
-    /// Só a unicidade: a chave (normalizada) não está em outra saída viva nem em entrada viva. Pública para a devolução do
-    /// cliente refazê-la dentro da transação, depois da trava da chave (GAC-1226 parte B). <paramref name="ignoreInvoiceKey"/>
-    /// é o documento que recebe a nota.
-    /// </summary>
-    /// <summary>
     /// Número e série da nota do cliente não estão em outro documento vivo do MESMO cliente com nota emitida por ele
     /// (<c>TaxDocumentIssuedByThirdParty</c>). Só a devolução do cliente chama (S-1 da conferência real no SAP de teste: o
     /// SAP aceita a segunda nota de crédito com o mesmo número e outra chave); o "Informar Nota Fiscal" não muda.
@@ -129,6 +124,11 @@ public class CustomerTaxDocumentChecks(IUnitOfWork db, IBusinessPartnerService p
                 $"{other.InvoiceNumber}. Confira o número informado.");
     }
 
+    /// <summary>
+    /// Só a unicidade: a chave (normalizada) não está em outra saída viva nem em entrada viva. Pública para a devolução do
+    /// cliente refazê-la dentro da transação, depois da trava da chave (GAC-1226 parte B). <paramref name="ignoreInvoiceKey"/>
+    /// é o documento que recebe a nota.
+    /// </summary>
     public async Task EnsureAccessKeyNotUsedAsync(string accessKey, Guid? ignoreInvoiceKey = null)
     {
         var sale = await db.Context.SalesInvoices.AsNoTracking()

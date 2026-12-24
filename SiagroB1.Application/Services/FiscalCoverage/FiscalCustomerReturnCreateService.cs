@@ -34,8 +34,10 @@ namespace SiagroB1.Application.Services.FiscalCoverage;
 /// <para>
 /// Travas, logo depois do Begin e nesta ordem: a da chave de acesso da nota do cliente
 /// (<see cref="IFiscalAdjustmentLineLock.LockAccessKeyAsync"/>; sem índice único, é o que impede duas registrações da mesma
-/// nota) e, com NF citada, a da linha dela (a mesma da devolução fiscal própria e da devolução física), com o teto relido;
-/// depois das duas, a chave é relida (<see cref="CustomerTaxDocumentChecks.EnsureAccessKeyNotUsedAsync"/>).
+/// nota), a do número e série do cliente (<see cref="IFiscalAdjustmentLineLock.LockCustomerNumberAsync"/>; a mesma NF com
+/// outra chave) e, com NF citada, a da linha dela (a mesma da devolução fiscal própria e da devolução física), com o teto
+/// relido; depois delas, a chave e o número são relidos (<see cref="CustomerTaxDocumentChecks.EnsureAccessKeyNotUsedAsync"/>,
+/// <see cref="CustomerTaxDocumentChecks.EnsureCustomerNumberNotUsedAsync"/>).
 /// </para>
 /// </summary>
 public class FiscalCustomerReturnCreateService(
@@ -163,9 +165,11 @@ public class FiscalCustomerReturnCreateService(
         {
             await db.BeginTransactionAsync();
 
-            // Ordem fixa das travas (chave → linha), para duas registrações não se travarem em cruz. A chave não tem
-            // índice único: duas registrações da mesma nota do cliente se enfileiram aqui (com ou sem NF citada).
+            // Ordem fixa das travas (chave → número do cliente → linha), para duas registrações não se travarem em cruz.
+            // A chave não tem índice único: duas registrações da mesma nota do cliente se enfileiram aqui (com ou sem NF
+            // citada). A do número pega a mesma NF com chaves diferentes, que a da chave não enfileira.
             await lineLock.LockAccessKeyAsync(checkedDocument.AccessKey);
+            await lineLock.LockCustomerNumberAsync(request.CardCode, checkedDocument.Number, checkedDocument.Series);
 
             // Duas devoluções sobre a mesma linha citada se enfileiram e a segunda enxerga a primeira.
             if (originLine is not null)

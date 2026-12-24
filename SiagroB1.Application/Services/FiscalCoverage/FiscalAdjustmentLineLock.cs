@@ -1,5 +1,6 @@
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using SiagroB1.Application.Services.SalesInvoices;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra.Context;
 
@@ -20,6 +21,14 @@ public interface IFiscalAdjustmentLineLock
     /// e antes de reler a chave. <paramref name="accessKey"/> = a chave normalizada (44 dígitos).
     /// </summary>
     Task LockAccessKeyAsync(string accessKey, CancellationToken ct = default);
+
+    /// <summary>
+    /// Trava do número e da série da nota do CLIENTE, por cliente (GAC-1226 parte B): serializa o "número/série não usado
+    /// pelo mesmo cliente" da devolução do cliente quando as chaves são DIFERENTES (a trava da chave não as enfileira).
+    /// Dentro da transação, logo depois da trava da chave e antes de reler a chave e o número. Número e série no formato
+    /// gravado (<see cref="CheckedCustomerTaxDocument"/>).
+    /// </summary>
+    Task LockCustomerNumberAsync(string cardCode, string number, string series, CancellationToken ct = default);
 }
 
 /// <summary>
@@ -84,16 +93,42 @@ public sealed class SqlServerFiscalAdjustmentLineLock(AppDbContext context) : IF
     /// <summary>Prefixo do recurso da trava: o nome é por banco, e o prefixo o separa de outras travas de aplicação.</summary>
     internal const string AccessKeyResourcePrefix = "siagro:customer-tax-document:";
 
-    public async Task LockAccessKeyAsync(string accessKey, CancellationToken ct = default)
+    /// <summary>Prefixo do recurso da trava do número/série do cliente (outro nome que o da chave: travas distintas).</summary>
+    internal const string CustomerNumberResourcePrefix = "siagro:customer-tax-number:";
+
+    /// <summary>Limite do nome de recurso do <c>sp_getapplock</c>, em caracteres.</summary>
+    internal const int ResourceMaxLength = 255;
+
+    /// <summary>
+    /// Nome do recurso: cliente (sem espaços nas pontas, maiúsculo: o nome da trava diferencia caixa) + número + série. Passando
+    /// do limite do SQL Server, o cliente vira o hash SHA-256 (64 hex), que o mantém dentro dele.
+    /// </summary>
+    internal static string CustomerNumberResource(string cardCode, string number, string series)
+    {
+        var customer = cardCode.Trim().ToUpperInvariant();
+        var resource = $"{CustomerNumberResourcePrefix}{customer}:{number}:{series}";
+        if (resource.Length <= ResourceMaxLength)
+            return resource;
+        var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(customer)));
+        return $"{CustomerNumberResourcePrefix}{hash}:{number}:{series}";
+    }
+
+    public Task LockAccessKeyAsync(string accessKey, CancellationToken ct = default) =>
+        ApplockAsync(AccessKeyResourcePrefix + accessKey, "da chave de acesso", ct);
+
+    public Task LockCustomerNumberAsync(string cardCode, string number, string series, CancellationToken ct = default) =>
+        ApplockAsync(CustomerNumberResource(cardCode, number, series), "do número da nota do cliente", ct);
+
+    private async Task ApplockAsync(string resource, string what, CancellationToken ct)
     {
         if (!context.Database.IsSqlServer())
             return;
         if (context.Database.CurrentTransaction is null)
-            throw new InvalidOperationException("A trava da chave de acesso exige transação aberta.");
+            throw new InvalidOperationException($"A trava {what} exige transação aberta.");
 
         var result = new SqlParameter("@result", System.Data.SqlDbType.Int) { Direction = System.Data.ParameterDirection.Output };
         await context.Database.ExecuteSqlRawAsync(AccessKeySql,
-            [result, new SqlParameter("@resource", System.Data.SqlDbType.NVarChar, 255) { Value = AccessKeyResourcePrefix + accessKey }],
+            [result, new SqlParameter("@resource", System.Data.SqlDbType.NVarChar, ResourceMaxLength) { Value = resource }],
             ct);
 
         switch ((int)result.Value)
@@ -103,7 +138,7 @@ public sealed class SqlServerFiscalAdjustmentLineLock(AppDbContext context) : IF
             case -1 or -3:
                 throw new FiscalAdjustmentLineBusyException();
             case var code:
-                throw new InvalidOperationException($"sp_getapplock devolveu {code} para a chave de acesso {accessKey}.");
+                throw new InvalidOperationException($"sp_getapplock devolveu {code} na trava {what} ({resource}).");
         }
     }
 
