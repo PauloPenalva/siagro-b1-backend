@@ -275,10 +275,11 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
         if (deletedLines.Count == 0)
             return;
 
-        var keys = deletedLines.ToList();
+        var keys = deletedLines.Select(k => (Guid?)k).ToList();
+        // Também a linha do produtor cuja contranota carrega o vínculo (mesmo predicado da guarda de serviço).
         var linked = context.Set<FiscalCoverageLink>().AsNoTracking()
-            .Any(l => l.Side == FiscalCoverageSide.Purchase && l.PurchaseInvoiceItemKey != null &&
-                      keys.Contains(l.PurchaseInvoiceItemKey.Value));
+            .Any(l => l.Side == FiscalCoverageSide.Purchase &&
+                      (keys.Contains(l.PurchaseInvoiceItemKey) || keys.Contains(l.PurchaseInvoiceItem!.ProducerInvoiceItemKey)));
         if (linked)
             throw new DefaultException(PurchaseCoverageDeleteGuard.LineMessage);
     }

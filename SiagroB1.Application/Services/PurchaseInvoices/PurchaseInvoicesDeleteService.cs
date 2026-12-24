@@ -4,6 +4,7 @@ using SiagroB1.Application.Services.StorageDeposits;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
+using SiagroB1.Infra.FiscalCoverage;
 using SiagroB1.Infra.Queries;
 
 namespace SiagroB1.Application.Services.PurchaseInvoices;
@@ -39,6 +40,10 @@ public class PurchaseInvoicesDeleteService(IUnitOfWork db, IPurchaseInvoiceErpDo
         if (invoice.InvoiceStatus != InvoiceStatus.Pending)
             throw new DefaultException(
                 "Somente documento pendente pode ser excluído. Cancele o documento.");
+
+        // GAC-1226 A1: vínculo de cobertura de compra (qualquer situação) tem FK Restrict. Decide pelo dado, antes do
+        // interceptor (que, com as linhas rastreadas, recusaria com a mensagem da linha) e de qualquer remoção.
+        await PurchaseCoverageDeleteGuard.EnsureInvoiceDeletableAsync(db.Context, invoice.Key);
 
         PurchaseInvoiceNfeLock.EnsureDeletable(invoice);
         await InvoiceSettledFinancialGuard.EnsurePurchaseHasNoSettlementAsync(db.Context, invoice.Key, invoice.InvoiceNumber);

@@ -6,6 +6,7 @@ using SiagroB1.Commons.Resources;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Infra.Context;
+using SiagroB1.Infra.FiscalCoverage;
 
 namespace SiagroB1.Application.Services.PurchaseContracts;
 
@@ -25,6 +26,9 @@ public class PurchaseContractsDeleteService(
     /// <returns></returns>
     public async Task<bool> ExecuteAsync(Guid key, string userName)
     {
+        // GAC-1226 A1: vínculo ou plano de cobertura de compra (FKs Restrict) impede a exclusão; antes de qualquer remoção.
+        await PurchaseCoverageDeleteGuard.EnsureContractDeletableAsync(context, key);
+
         return await DeleteAsyncWithTransaction(key, async entity =>
         {
             // Carrega filhos explicitamente

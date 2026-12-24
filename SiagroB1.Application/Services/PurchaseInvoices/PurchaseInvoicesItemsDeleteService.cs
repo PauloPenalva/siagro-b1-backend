@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using SiagroB1.Application.Services.Taxes;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
+using SiagroB1.Infra.FiscalCoverage;
 
 namespace SiagroB1.Application.Services.PurchaseInvoices;
 
@@ -19,6 +20,9 @@ public class PurchaseInvoicesItemsDeleteService(IUnitOfWork db, PurchaseInvoices
                    ?? throw new NotFoundException("Linha do documento de entrada não encontrada.");
 
         await PurchaseInvoiceLineGuard.EnsureParentIsPendingAsync(db, item.PurchaseInvoiceKey);
+
+        // GAC-1226 A1: a linha (ou a linha da contranota que aponta para ela) com vínculo não sai: FK Restrict.
+        await PurchaseCoverageDeleteGuard.EnsureLineDeletableAsync(db.Context, item.Key!.Value);
 
         var invoice = await db.Context.PurchaseInvoices.FirstAsync(x => x.Key == item.PurchaseInvoiceKey);
         PurchaseInvoiceSapLock.EnsureNoCounterNoteInSap(invoice);
