@@ -8,6 +8,7 @@ using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra;
+using SiagroB1.Infra.FiscalCoverage;
 
 namespace SiagroB1.Application.Services.PurchaseInvoices;
 
@@ -270,6 +271,10 @@ public class PurchaseInvoicesUpdateService(
 
         if (removed.Count > 0)
         {
+            // GAC-1226 A1: linha com vínculo de cobertura de compra (qualquer situação) não sai: FK Restrict.
+            await PurchaseCoverageDeleteGuard.EnsureLinesDeletableAsync(
+                db.Context, removed.Where(l => l.Key != null).Select(l => l.Key!.Value).ToList());
+
             PurchaseInvoiceNfeLock.EnsureLinesRemovable(existing);
             await PurchaseInvoiceCounterNote.EnsureLinesNotReferencedAsync(db.Context, removed);
         }

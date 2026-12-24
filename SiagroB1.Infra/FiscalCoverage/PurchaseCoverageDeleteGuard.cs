@@ -37,11 +37,19 @@ public static class PurchaseCoverageDeleteGuard
     /// A linha, ou a linha da contranota que aponta para ela (<c>ProducerInvoiceItemKey</c>), carrega vínculo em qualquer
     /// situação. Plano de cobertura não conta: some em cascata com a linha do produtor.
     /// </summary>
-    public static async Task EnsureLineDeletableAsync(DbContext context, Guid lineKey)
+    public static Task EnsureLineDeletableAsync(DbContext context, Guid lineKey) =>
+        EnsureLinesDeletableAsync(context, [lineKey]);
+
+    /// <summary>Mesma regra para um conjunto de linhas, numa consulta só (edição do documento que remove linhas).</summary>
+    public static async Task EnsureLinesDeletableAsync(DbContext context, IReadOnlyCollection<Guid> lineKeys)
     {
+        if (lineKeys.Count == 0)
+            return;
+
+        var keys = lineKeys.Select(k => (Guid?)k).ToList();
         var linked = await context.Set<FiscalCoverageLink>().AsNoTracking()
-            .AnyAsync(l => l.PurchaseInvoiceItemKey == lineKey ||
-                           l.PurchaseInvoiceItem!.ProducerInvoiceItemKey == lineKey);
+            .AnyAsync(l => keys.Contains(l.PurchaseInvoiceItemKey) ||
+                           keys.Contains(l.PurchaseInvoiceItem!.ProducerInvoiceItemKey));
         if (linked)
             throw new DefaultException(LineMessage);
     }

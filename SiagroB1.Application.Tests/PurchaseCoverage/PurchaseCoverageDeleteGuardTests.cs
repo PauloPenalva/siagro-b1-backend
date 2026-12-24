@@ -4,6 +4,7 @@ using SiagroB1.Application.Services.PurchaseContracts;
 using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Application.Tests.Support;
 using SiagroB1.Commons.Resources;
+using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
@@ -106,7 +107,29 @@ public class PurchaseCoverageDeleteGuardTests
         var (_, line) = await seed.AddThirdPartyInvoiceAsync(status: InvoiceStatus.Pending);
         await seed.AddLinkAsync(line, seed.Contract1, 30_000m, 60_000m, status: status);
 
-        var error = await Assert.ThrowsAsync<DefaultException>(() => LineDelete(seed.NewDb()).ExecuteAsync(line.Key!.Value));
+        // isStandalone: o interceptor lê a conciliação antiga e não olha vínculo de compra: só a guarda do serviço recusa.
+        var error = await Assert.ThrowsAsync<DefaultException>(() => LineDelete(seed.NewDb(isStandalone: true)).ExecuteAsync(line.Key!.Value));
+
+        Assert.Equal(PurchaseCoverageDeleteGuard.LineMessage, error.Message);
+        await using var check = seed.FreshContext();
+        Assert.True(await check.PurchaseInvoicesItems.AnyAsync(i => i.Key == line.Key));
+    }
+
+    [Theory]
+    [InlineData(FiscalCoverageStatus.Active)]
+    [InlineData(FiscalCoverageStatus.Reversed)]
+    public async Task Editing_a_document_so_that_a_linked_line_disappears_is_refused(FiscalCoverageStatus status)
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (invoice, line) = await seed.AddThirdPartyInvoiceAsync(status: InvoiceStatus.Pending);
+        await seed.AddLinkAsync(line, seed.Contract1, 30_000m, 60_000m, status: status);
+        var incoming = new PurchaseInvoice { CardCode = PurchaseCoverageSeed.Supplier };
+
+        // Sem interceptor de cobertura (standalone): só a guarda do SyncItems recusa.
+        var db = seed.NewDb(isStandalone: true);
+        var error = await Assert.ThrowsAsync<DefaultException>(() =>
+            new PurchaseInvoicesUpdateService(db, new FakeBusinessPartnerService(), new FakeItemService(),
+                TaxTestServices.InactivePurchaseApply(db)).ExecuteAsync(invoice.Key, incoming, "tester"));
 
         Assert.Equal(PurchaseCoverageDeleteGuard.LineMessage, error.Message);
         await using var check = seed.FreshContext();
@@ -139,7 +162,7 @@ public class PurchaseCoverageDeleteGuardTests
         Assert.Equal(PurchaseCoverageDeleteGuard.LineMessage, error.Message);
 
         // A linha da contranota que NÃO carrega vínculo não é afetada pela linha do produtor.
-        var (otherProducer, otherLine) = await seed.AddProducerInvoiceAsync();
+        var (_, otherLine) = await seed.AddProducerInvoiceAsync();
         await PurchaseCoverageDeleteGuard.EnsureLineDeletableAsync(context, otherLine.Key!.Value);
     }
 
