@@ -402,29 +402,19 @@ Não há erro de JavaScript da aplicação.
 
 ## Não verificado
 
-- **Linha citada em SC** (fator de unidade): a cópia só tem NF confirmada em KG.
+- **Linha citada em SC** (fator de unidade): nem a cópia nem o SAP de teste têm caminho para isso. Todas as linhas
+  confirmadas da cópia estão em KG, e os oito itens que integram com o Siagro no SAP de teste vendem em KG
+  (`NumInSale` 1). Veja S-4 da conferência real.
 - **Recusa do teto de 2.000 da busca de entregas**: nenhum cliente da cópia chega perto (máximo de 35 definitivas). O teto está coberto por teste de unidade.
-- **SEFAZ e TaxPlus reais**: a chave do cliente é conferida só na estrutura (veja a pergunta em aberto). O TaxPlus de mentira só foi chamado pela conferência de chaves das notas próprias.
-- **Tudo o que depende do SAP real**:
-  - o CFOP efetivamente gravado pelo SAP;
-  - o `OINM` do depósito de entrega direta;
-  - a numeração externa aceita pela Service Layer real.
+- **SEFAZ e TaxPlus reais**: a chave do cliente é conferida só na estrutura (veja a pergunta em aberto). Na conferência
+  real, a devolução do cliente não chamou o TaxPlus nem a SEFAZ (`NfeStatus` 0).
+- **Cancelamento no SAP acompanhado pela sincronização (R4) e D-4 com dado real**: depende de cancelar as notas de
+  crédito no SAP, o que só o usuário faz. O código foi lido (veja a conferência real).
+- **Sinais mistos no "Ratear" com dado real**: o cliente da NF 198241 tem uma só entrega rateável na cópia.
 
-### Conferência real (pendente de autorização do usuário)
-
-**Não feita.** O passo 4 da tarefa 15 grava na base de teste `SBO_YOKOTOBI_YJ_TST` e só pode rodar com autorização dada
-na hora. Ao pedir a autorização, avisar que **limpar a nota de crédito de terceiro exige cancelá-la direto no SAP**: o app não
-cancela devolução do cliente.
-
-Roteiro previsto:
-
-1. Uma devolução do cliente sem NF citada e outra citando a NF 198241 (ou a que o usuário indicar).
-2. Conferir na `ORIN`:
-   - sequência externa, número, série e `U_ChaveAcesso`;
-   - ausência de `OINM` (depósito de entrega direta);
-   - CFOP gravado de volta no Siagro;
-   - total do SAP contra o valor digitado.
-3. Cancelar cada nota de crédito no SAP e ver a sincronização acompanhar. Nesse ponto, confirmar também o D-4 com dado real.
+A conferência real no SAP de teste foi feita em 23/12/2026; está na seção "Conferência real no SAP de teste (parte B)",
+no fim deste documento. Ela respondeu o CFOP gravado pelo SAP, o `OINM` do depósito de entrega direta e a numeração
+externa aceita pela Service Layer real.
 
 ## Decisões registradas
 
@@ -879,3 +869,136 @@ essa conferência também para na linha da outra devolução. Corrigida só a ch
 - Material em `C:\Users\Penalva\AppData\Local\Temp\claude\s\907668927193\scratchpad\idx\`: `probe.py`, `number.py`,
   `purchase.py`, saídas `before.txt`, `filtered.txt`, `after.txt`, `after2.txt`, `number-before.txt`,
   `number-after.txt`, `purchase.txt`.
+
+## Conferência real no SAP de teste (parte B)
+
+Feita em 23/12/2026, com autorização do usuário ("pode fazer a conferência real no SAP de teste"). O app rodou do
+branch `feature/gac-1226-fiscal-adjustments-part-b` (backend 2f5b78f8, frontend b85973e), em modo `Erp=SAPB1`, sobre as
+cópias locais da parte A. Todas as escritas no SAP saíram dos fluxos do próprio app. Da minha parte, só houve leitura
+(GET na Service Layer e SELECT).
+
+### Prova de ambiente (só nomes)
+
+- Siagro: `localhost`, bancos `IDX_SIAGRO_DEV_GAC1226FC_REAL` e `IDX_SIAGRO_COMMON_GAC1226FC_REAL`.
+  - `sys.dm_exec_sessions` da Web só nessas duas cópias.
+  - "Nenhuma migration pendente". As migrations `AddSalesInvoiceAccessKeyIndex` e `AddSalesInvoiceNumberIndex` foram
+    aplicadas na cópia DEV com `--connection` explícito.
+- SAP, configuração efetiva lida do lançador e do log de subida da Web (senhas mascaradas):
+  - `ConnectionStrings:SapDB` → `SBO_YOKOTOBI_YJ_TST`; `SapCommon` → `SBO-COMMON`; `SapFiscalAddonDB` → `DBInvOne`;
+  - `SAPB1:CompanyDB` = `SBO_YOKOTOBI_YJ_TST`.
+- Por SQL: `db_name()` = `SBO_YOKOTOBI_YJ_TST`; `OADM.CompnyName` "Z261117 Empresa Teste" (PriceDec 6, SumDec 2, QtyDec 4).
+- Pela Service Layer: `CompanyService_GetAdminInfo` → "Z261117 Empresa Teste".
+- O gateway de produção não foi chamado. A Web e o Gateway rodaram em portas próprias (51010, 51020) e o frontend em 51080.
+- Nada foi transmitido à SEFAZ nem ao TaxPlus. As chaves de 44 dígitos das notas do cliente são sintéticas, com dígito
+  verificador correto, número 9902xx e série 1.
+
+### Resultado
+
+| Item | Resultado | Resumo |
+|---|---|---|
+| R1 | **Passou** | Devolução sem NF citada (doc `000002458`, 100 kg, R$ 198,33): Confirmado, esboço 131487 efetivado em ORIN 18797, título FN000296 aberto, nenhum esboço sobrando. "Ratear" gravou −60 kg / −R$ 119,00. Sinais mistos **não exercitados**: o cliente só tem uma entrega rateável. |
+| R2 | **Passou, com S-2** | Devolução citando a NF 198241 (doc `000002459`, 50 kg, R$ 99,17): produto e utilização vieram da NF, rateio no ato, ORIN 18798, título FN000297 quitado contra FN000280. Teto pela API: 1.851 kg → 400 "passa do que resta da NF: 1.850,000 KG". Sem item fora de KG para testar a conversão (S-4). |
+| R3 | **Passou, com S-1** | Chave repetida → 400 "já está em outro documento (000002458)", inclusive contra chave de nota real da base. Nenhum documento, pedido ou número queimado nas recusas. Número/série repetidos com outra chave **foram aceitos** (doc `000002460`, ORIN 18799). Recusa vinda do próprio SAP: não provocada. |
+| R4 | **Não feito — depende de cancelar no SAP** | Só leitura de código e log (abaixo). A rodada recorrente passou sem erro pelos documentos novos. |
+| R5 | **Passou** | Ajuste contábil −1 kg / −R$ 1,98 criado (vínculo 82C4DBFA, Kind 4) e estornado pela tela. `SAP_DOCUMENT_REQUESTS` ficou em 128 antes e depois, sem chamada à Service Layer no log. Valor de sinal oposto ao saldo pediu confirmação, que foi recusada. |
+| R6 | **Medido** | Esboço 2,66 s / 0,50 s / 0,39 s; efetivação 1,11 s / 0,88 s / 0,88 s (o primeiro esboço inclui o login na Service Layer). Recusa do teto: 174 ms. |
+
+Para o R5, a cópia não tinha entrega definitiva (`DeliveryStatus` Closed) dentro da cobertura. A linha da NF 198241
+(item `E5002C4D`) foi posta em Closed por SQL na cópia local só durante o teste e voltou a Open em seguida (conferido).
+
+### O que o SAP gravou
+
+Nota de crédito ORIN 18797 (devolução sem NF citada):
+
+- `ObjType` 14; `SeqCode` −2 (externa); `Serial` 990201; `SeriesStr` "1"; `Model` 39 (= NF-e 55 em `ONFM`); `BPLId` 3.
+- `DocDate` 23/12, `TaxDate` 22/12 (emissão do cliente), `DocDueDate` 23/12. `DocTotal` 198,33 = valor digitado; `VatSum` 0.
+- `U_ChaveAcesso` = chave digitada. `Comments` "SIAGRO X… DOC 000002458". `Footer` NULL.
+- `GroupNum` −1, uma parcela (`RIN6`) com vencimento no dia. `draftKey` 131487; o esboço ficou fechado (C).
+- `RIN1`: 100 KG, `NumPerMsr` 1, `Price` 1,9833 (PriceDec 6), `LineTotal` 198,33, utilização 70, CFOP 1504, CST 0.41,
+  depósito 02 (entrega direta), `BaseType` −1.
+- `OINM` 0 linhas, `RIN21` 0 linhas.
+- O CFOP 1504 voltou ao Siagro na linha. `SapLineTotal` ficou nulo, mesmo depois das rodadas da sincronização.
+- O GET de `CreditNotes(18797)` repete `SequenceCode` −2, `SequenceSerial` 990201, `SeriesString` "1",
+  `SequenceModel` "39", `Cancelled` tNO.
+
+ORIN 18798 (citando a NF 198241) é igual, exceto:
+
+- `Comments` termina com " DEV REF NF 198241.";
+- **sem base nem referência à NF**: `RIN1.BaseType` −1 e `RIN21` vazio;
+- a OINV 310035 seguiu com `OpenQty` 2400 e `PaidToDate` 1190.
+
+ORIN 18799 repete o `Serial` 990201 / série 1 do mesmo cliente, com outra chave.
+
+### Achados
+
+- **S-1 (média) — número, série e modelo repetidos do mesmo cliente são aceitos com outra chave.**
+  - O Siagro só confere a chave (`SiagroB1.Application/Services/FiscalCoverage/CustomerTaxDocumentChecks.cs:109-119`).
+    Número e série só são conferidos contra a própria chave (l.47, l.69).
+  - O SAP real também não barra: ORIN 18797 e 18799, ambas com Serial 990201 / série 1 / modelo 39 e C004587. A base de
+    teste já tinha outro grupo repetido.
+  - Resultado: dois lançamentos para o que pode ser a mesma nota digitada com um erro de chave.
+- **S-2 (média, decisão de negócio) — no SAP, a nota de crédito não se liga à NF citada.**
+  - `BuildExternal` (`SiagroB1.Application/Services/SAP/SapSalesReturnDraftBuilder.cs:127-166`) não manda base nem
+    `DocumentReferences`. A citação vai só no texto `Comments`.
+  - No Siagro, o título da devolução (FN000297) é compensado contra o título da NF (FN000280: quitado 2.181,67 → 2.280,84).
+  - No SAP, a OINV 310035 fica com `PaidToDate` 1190 intacto, e a ORIN 18798 fica aberta como crédito avulso do cliente.
+  - O financeiro dos dois lados diverge até alguém reconciliar à mão no SAP.
+  - O SAP de mentira não modelava esse vínculo; o plano não o exigia.
+- **S-3 (baixa) — o "Texto fiscal" digitado no diálogo não chega ao SAP.**
+  - Fica no Siagro (Inf. contribuinte), mas a ORIN fica com `Footer` NULL, porque `ClosingRemarks: null` em
+    `SapSalesReturnDraftBuilder.cs:158`.
+  - É o que o plano previa (l.42), mas a tela oferece o campo sem avisar que ele não vai ao SAP.
+- **S-4 (baixa, latente) — a quantidade vai ao SAP sem unidade.**
+  - `SapDraftLine.Priced` não leva UoM (`SapSalesReturnDraftBuilder.cs:143-145`), e o SAP grava na unidade de venda do item.
+  - No SAP de teste, todos os itens que integram com o Siagro (`U_YKT_Integra_Siagro` = "Sim") vendem em KG, com
+    `NumInSale` 1. Por isso, hoje não há caminho para o erro, nem pela tela: o value help só lista esses itens.
+  - Se entrar item em SC ou TON, os "kg" do Siagro seriam gravados como sacas/toneladas. Fica a questão l.38/F-7.
+- **Observação — `SapLineTotal` não é preenchido na devolução do cliente.** Ficou nulo nas três linhas depois das rodadas
+  da sincronização. Não verifiquei se o campo é esperado para nota de crédito externa.
+- **Observação — DocEntries antigos colidem na cópia.** A cópia `_REAL` tem DocEntries do SAP de mentira que colidem com a
+  numeração real, e a sincronização os ignora com "é da filial 1, mas o documento de saída … é da filial 3; ignorada"
+  (27 avisos). A trava filial × `BPLId` funcionou como deve. É resíduo da cópia, não defeito.
+
+### R4 — leitura do código
+
+- **Filial × `BPLId`** (`SiagroB1.Application/Services/SAP/SapInvoiceSyncService.cs:720-727`): compara o texto de
+  `OINV/ORIN.BPLId` com `SalesInvoice.BranchCode.Trim()`. Diferença = aviso e nada mais. Visto em ação no log.
+- **Ramo de documento emitido pelo Siagro**: `SyncIssuedAsync` (l.1426). Com `CANCELED='Y'`, ele:
+  1. confere se há nota viva do mesmo esboço (`CheckLiveSiblingAsync`, l.1367);
+  2. depois vai para `FollowCreditMemoCancellationAsync` (l.1664).
+- **Nota do cliente** (`IsCustomerNote`) cancelada: `SalesInvoicesCancelService.CancelForSapCancelledCreditMemoAsync`
+  (`SalesInvoicesCancelService.cs:66`), sob a trava do documento.
+  - Recusa de regra vira pendência (`MarkCancelPendingAsync`), com o documento intacto.
+- **Não cancelada**: `SyncCustomerNoteAsync` (l.1705), sem consulta ao add-on fiscal.
+- Nas rodadas até 22:44, os docs 2458–2460 não foram tocados pela sincronização: `UpdatedBy` ficou no usuário da tela, sem
+  pendência.
+
+### Documentos deixados em `SBO_YOKOTOBI_YJ_TST` (cancelar direto no SAP)
+
+Todos do cliente C004587, filial/BPL 3. O app não cancela nota de crédito de terceiro.
+
+| Objeto | DocEntry | DocNum | Valor | Siagro | Esboço |
+|---|---|---|---|---|---|
+| Nota de crédito (ORIN) | 18797 | 18797 | R$ 198,33 | `000002458` | 131487 (fechado) |
+| Nota de crédito (ORIN) | 18798 | 18798 | R$ 99,17 | `000002459` | 131488 (fechado) |
+| Nota de crédito (ORIN) | 18799 | 18799 | R$ 19,83 | `000002460` | 131489 (fechado) |
+
+Nenhum esboço ficou aberto. O último ODRF é 131489 e a última ORIN é 18799.
+
+Depois de cancelar no SAP, rodar a sincronização mostra o R4 e o D-4 com dado real. Os três documentos da cópia
+`_REAL` devem ir para Cancelado, e os títulos FN000296–FN000298 também. FN000297 tem compensação contra FN000280.
+
+### Resíduos e material
+
+- **Cópias locais**:
+  - migrations de índice aplicadas na DEV `_REAL` (permanente);
+  - documentos 2458–2460, títulos FN000296–298, vínculos de rateio, e o ajuste contábil criado e estornado.
+- **Desfeito e conferido**:
+  - usuário descartável removido (0 linhas);
+  - chave "Ajustes fiscais" desligada pela tela (`FiscalAdjustmentsEnabled` 0, demais chaves como antes);
+  - linha `E5002C4D` de volta a Open.
+- **Processos**: todos parados por PID, e as portas 51010/51020/51080 estão livres.
+- **Material** em `C:\Users\Penalva\AppData\Local\Temp\claude\s\907668927193\scratchpad\pb-real\`:
+  - `checklist.md`, `pids.txt`, `shots\pbr-01..04*.png`;
+  - leituras `sql-0*.txt`, `sl-01-creditnote-18797.json`, `sap-before.txt`;
+  - logs `web*.log` e `gateway.log`.
