@@ -223,6 +223,9 @@ public class FiscalCoverageOptionsDto
 
     /// <summary>Pode ratear depois e estornar ajustes: FISCAL_ADJUSTMENT_MANAGE ou papel ADMIN.</summary>
     public bool CanManageAdjustments { get; set; }
+
+    /// <summary>Cobertura fiscal da compra ligada (SAPB1, cobertura de venda ligada, chave de compra e data de início).</summary>
+    public bool PurchaseEnabled { get; set; }
 }
 
 /// <summary>

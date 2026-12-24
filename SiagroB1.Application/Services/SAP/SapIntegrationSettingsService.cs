@@ -91,6 +91,8 @@ public class SapIntegrationSettingsService(
     {
         var enabled = model.FiscalCoverageEnabled ?? row.FiscalCoverageEnabled;
         var startDate = model.FiscalCoverageStartDate ?? row.FiscalCoverageStartDate;
+        var purchase = model.PurchaseCoverageEnabled ?? row.PurchaseCoverageEnabled;
+        var purchaseStartDate = model.PurchaseCoverageStartDate ?? row.PurchaseCoverageStartDate;
         var advance = model.AdvanceBillingEnabled ?? row.AdvanceBillingEnabled;
         var toleranceQuantity = model.CoverageToleranceQuantity ?? row.CoverageToleranceQuantity;
         var toleranceAmount = model.CoverageToleranceAmount ?? row.CoverageToleranceAmount;
@@ -105,6 +107,17 @@ public class SapIntegrationSettingsService(
 
         if (adjustments && !enabled)
             throw new DefaultException("Os ajustes fiscais exigem a cobertura fiscal ligada.");
+
+        if (purchase && purchaseStartDate is null)
+            throw new DefaultException("Informe a data de início da cobertura fiscal de compra.");
+
+        if (purchase && !enabled)
+            throw new DefaultException("A cobertura fiscal de compra exige a cobertura fiscal ligada.");
+
+        if (row.PurchaseCoverageEnabled && !purchase
+            && (await db.Context.FiscalCoverageLinks.AnyAsync(l => l.Side == FiscalCoverageSide.Purchase)
+                || await db.Context.PurchaseCoveragePlans.AnyAsync()))
+            throw new DefaultException("A cobertura fiscal de compra não pode ser desligada: já existem vínculos de compra.");
 
         if (toleranceQuantity < 0 || toleranceAmount < 0)
             throw new DefaultException("A tolerância não pode ser negativa.");
@@ -123,6 +136,8 @@ public class SapIntegrationSettingsService(
 
         row.FiscalCoverageEnabled = enabled;
         row.FiscalCoverageStartDate = startDate?.Date;
+        row.PurchaseCoverageEnabled = purchase;
+        row.PurchaseCoverageStartDate = purchaseStartDate?.Date;
         row.AdvanceBillingEnabled = advance;
         row.FiscalAdjustmentsEnabled = adjustments;
         row.CoverageToleranceQuantity = decimal.Round(toleranceQuantity, 3, MidpointRounding.ToEven);
@@ -166,6 +181,8 @@ public class SapIntegrationSettingsService(
         RuralProducerGroupCodes = row.RuralProducerGroupCodes,
         FiscalCoverageEnabled = row.FiscalCoverageEnabled,
         FiscalCoverageStartDate = row.FiscalCoverageStartDate,
+        PurchaseCoverageEnabled = row.PurchaseCoverageEnabled,
+        PurchaseCoverageStartDate = row.PurchaseCoverageStartDate,
         AdvanceBillingEnabled = row.AdvanceBillingEnabled,
         FiscalAdjustmentsEnabled = row.FiscalAdjustmentsEnabled,
         CoverageRequireSameItem = row.CoverageRequireSameItem,

@@ -28,7 +28,8 @@ public class SapIntegrationSettingsEdmTests
             [
                 "AdvanceBillingEnabled", "CoverageRequireSameItem", "CoverageToleranceAmount", "CoverageToleranceQuantity", "FiscalAdjustmentsEnabled",
                 "FiscalCoverageEnabled", "FiscalCoverageStartDate", "InvoiceSyncEnabled", "InvoiceSyncIntervalMinutes",
-                "InvoiceSyncLastRunAt", "NfeCancellationDeadlineHours", "NfeCancellationWarningText", "RuralProducerGroupCodes",
+                "InvoiceSyncLastRunAt", "NfeCancellationDeadlineHours", "NfeCancellationWarningText", "PurchaseCoverageEnabled",
+                "PurchaseCoverageStartDate", "RuralProducerGroupCodes",
             ],
             type.StructuralProperties().Select(p => p.Name).OrderBy(n => n));
     }
@@ -56,6 +57,8 @@ public class SapIntegrationSettingsEdmTests
         {
             ["FiscalCoverageEnabled"] = "Edm.Boolean",
             ["FiscalCoverageStartDate"] = "Edm.DateTimeOffset",
+            ["PurchaseCoverageEnabled"] = "Edm.Boolean",
+            ["PurchaseCoverageStartDate"] = "Edm.DateTimeOffset",
             ["AdvanceBillingEnabled"] = "Edm.Boolean",
             ["FiscalAdjustmentsEnabled"] = "Edm.Boolean",
             ["CoverageRequireSameItem"] = "Edm.Boolean",

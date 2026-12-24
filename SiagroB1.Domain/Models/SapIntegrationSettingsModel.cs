@@ -17,6 +17,8 @@ public class SapIntegrationSettingsModel
     // (a data de início, só quando já definida).
     public bool? FiscalCoverageEnabled { get; set; }
     public DateTime? FiscalCoverageStartDate { get; set; }
+    public bool? PurchaseCoverageEnabled { get; set; }
+    public DateTime? PurchaseCoverageStartDate { get; set; }
     public bool? AdvanceBillingEnabled { get; set; }
     public bool? FiscalAdjustmentsEnabled { get; set; }
     public bool? CoverageRequireSameItem { get; set; }

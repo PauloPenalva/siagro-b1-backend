@@ -122,6 +122,7 @@ public class FiscalCoverageSummaryService(
             CanManage = canManage,
             AdjustmentsEnabled = coverage.AdjustmentsEnabled,
             CanManageAdjustments = await CanManageAdjustmentsAsync(userName),
+            PurchaseEnabled = await PurchaseCoverageSettings.TryReadAsync(context, configuration) is not null,
         };
     }
 

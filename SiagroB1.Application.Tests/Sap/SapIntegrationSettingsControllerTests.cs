@@ -46,6 +46,21 @@ public class SapIntegrationSettingsControllerTests
     }
 
     [Fact]
+    public async Task Purchase_coverage_parameters_reach_the_service()
+    {
+        var parameters = With("PurchaseCoverageEnabled", true);
+        parameters["FiscalCoverageEnabled"] = true;
+        parameters["FiscalCoverageStartDate"] = new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero);
+        parameters["PurchaseCoverageStartDate"] = new DateTimeOffset(2026, 12, 4, 0, 0, 0, TimeSpan.Zero);
+
+        var result = await Controller().SaveAsync(parameters);
+
+        var model = Assert.IsType<SapIntegrationSettingsModel>(Assert.IsType<OkObjectResult>(result).Value);
+        Assert.True(model.PurchaseCoverageEnabled);
+        Assert.Equal(new DateTime(2026, 12, 4), model.PurchaseCoverageStartDate);
+    }
+
+    [Fact]
     public async Task Whole_number_of_hours_is_saved()
     {
         var result = await Controller().SaveAsync(With("NfeCancellationDeadlineHours", 48.0));

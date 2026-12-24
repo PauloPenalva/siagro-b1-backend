@@ -106,6 +106,8 @@ public class SapIntegrationSettingsController(
                 // Cobertura fiscal (GAC-1226): opcionais; decimais chegam como double (o OData recusa decimal como string).
                 FiscalCoverageEnabled = Optional<bool>(parameters, "FiscalCoverageEnabled"),
                 FiscalCoverageStartDate = OptionalDate(parameters, "FiscalCoverageStartDate"),
+                PurchaseCoverageEnabled = Optional<bool>(parameters, "PurchaseCoverageEnabled"),
+                PurchaseCoverageStartDate = OptionalDate(parameters, "PurchaseCoverageStartDate"),
                 AdvanceBillingEnabled = Optional<bool>(parameters, "AdvanceBillingEnabled"),
                 FiscalAdjustmentsEnabled = Optional<bool>(parameters, "FiscalAdjustmentsEnabled"),
                 CoverageRequireSameItem = Optional<bool>(parameters, "CoverageRequireSameItem"),

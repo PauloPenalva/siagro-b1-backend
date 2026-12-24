@@ -818,6 +818,8 @@ public static class ODataConfigurations
         // Cobertura fiscal (GAC-1226): opcionais; nulo mantém o gravado. Decimais como double (o OData recusa string).
         sapIntegrationSettingsSave.Parameter<bool?>("FiscalCoverageEnabled").Optional();
         sapIntegrationSettingsSave.Parameter<DateTimeOffset?>("FiscalCoverageStartDate").Optional();
+        sapIntegrationSettingsSave.Parameter<bool?>("PurchaseCoverageEnabled").Optional();
+        sapIntegrationSettingsSave.Parameter<DateTimeOffset?>("PurchaseCoverageStartDate").Optional();
         sapIntegrationSettingsSave.Parameter<bool?>("AdvanceBillingEnabled").Optional();
         sapIntegrationSettingsSave.Parameter<bool?>("FiscalAdjustmentsEnabled").Optional();
         sapIntegrationSettingsSave.Parameter<bool?>("CoverageRequireSameItem").Optional();

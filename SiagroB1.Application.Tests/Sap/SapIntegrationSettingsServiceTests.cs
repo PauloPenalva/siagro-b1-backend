@@ -1,6 +1,7 @@
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Models;
 
@@ -221,5 +222,154 @@ public class SapIntegrationSettingsServiceTests
         off.FiscalCoverageEnabled = false;
         var e = await Assert.ThrowsAsync<DefaultException>(() => service.SaveAsync(off));
         Assert.Equal("Os ajustes fiscais exigem a cobertura fiscal ligada.", e.Message);
+    }
+
+    private static SapIntegrationSettingsModel SaleOn()
+    {
+        var model = Base();
+        model.FiscalCoverageEnabled = true;
+        model.FiscalCoverageStartDate = new DateTime(2026, 12, 1);
+        return model;
+    }
+
+    [Fact]
+    public async Task Get_defaults_for_the_purchase_coverage_fields()
+    {
+        var got = await new SapIntegrationSettingsService(TestDb.CreateUnitOfWork()).GetAsync();
+
+        Assert.False(got.PurchaseCoverageEnabled);
+        Assert.Null(got.PurchaseCoverageStartDate);
+    }
+
+    [Fact]
+    public async Task Purchase_coverage_without_a_start_date_is_refused()
+    {
+        var service = new SapIntegrationSettingsService(TestDb.CreateUnitOfWork());
+        await service.SaveAsync(SaleOn());
+        var model = Base();
+        model.PurchaseCoverageEnabled = true;
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => service.SaveAsync(model));
+        Assert.Equal("Informe a data de início da cobertura fiscal de compra.", e.Message);
+    }
+
+    [Fact]
+    public async Task Purchase_coverage_requires_sale_coverage_on()
+    {
+        var service = new SapIntegrationSettingsService(TestDb.CreateUnitOfWork());
+        var model = Base();
+        model.PurchaseCoverageEnabled = true;
+        model.PurchaseCoverageStartDate = new DateTime(2026, 12, 1);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => service.SaveAsync(model));
+        Assert.Equal("A cobertura fiscal de compra exige a cobertura fiscal ligada.", e.Message);
+    }
+
+    [Fact]
+    public async Task Turning_sale_coverage_off_with_purchase_on_is_refused()
+    {
+        var service = new SapIntegrationSettingsService(TestDb.CreateUnitOfWork());
+        var model = SaleOn();
+        model.PurchaseCoverageEnabled = true;
+        model.PurchaseCoverageStartDate = new DateTime(2026, 12, 1);
+        await service.SaveAsync(model);
+
+        var off = Base();
+        off.FiscalCoverageEnabled = false;
+        var e = await Assert.ThrowsAsync<DefaultException>(() => service.SaveAsync(off));
+        Assert.Equal("A cobertura fiscal de compra exige a cobertura fiscal ligada.", e.Message);
+    }
+
+    [Fact]
+    public async Task Purchase_start_date_is_saved_without_time_and_null_keeps_it()
+    {
+        var service = new SapIntegrationSettingsService(TestDb.CreateUnitOfWork());
+        var model = SaleOn();
+        model.PurchaseCoverageEnabled = true;
+        model.PurchaseCoverageStartDate = new DateTime(2026, 12, 3, 14, 30, 0);
+
+        var saved = await service.SaveAsync(model);
+        Assert.True(saved.PurchaseCoverageEnabled);
+        Assert.Equal(new DateTime(2026, 12, 3), saved.PurchaseCoverageStartDate);
+
+        var kept = await service.SaveAsync(Base());
+        Assert.True(kept.PurchaseCoverageEnabled);
+        Assert.Equal(new DateTime(2026, 12, 3), kept.PurchaseCoverageStartDate);
+    }
+
+    [Fact]
+    public async Task Purchase_start_date_changes_freely_even_with_purchase_and_sale_links()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var service = new SapIntegrationSettingsService(db);
+        var model = SaleOn();
+        model.PurchaseCoverageEnabled = true;
+        model.PurchaseCoverageStartDate = new DateTime(2026, 12, 1);
+        await service.SaveAsync(model);
+        db.Context.FiscalCoverageLinks.Add(new FiscalCoverageLink { CreatedBy = "t", Side = FiscalCoverageSide.Purchase });
+        await db.SaveChangesAsync();
+
+        var change = Base();
+        change.PurchaseCoverageStartDate = new DateTime(2026, 12, 9);
+        var saved = await service.SaveAsync(change);
+
+        Assert.Equal(new DateTime(2026, 12, 9), saved.PurchaseCoverageStartDate);
+    }
+
+    [Fact]
+    public async Task Sale_start_date_rule_ignores_purchase_links()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var service = new SapIntegrationSettingsService(db);
+        await service.SaveAsync(SaleOn());
+        db.Context.FiscalCoverageLinks.Add(new FiscalCoverageLink { CreatedBy = "t", Side = FiscalCoverageSide.Purchase });
+        await db.SaveChangesAsync();
+
+        var change = SaleOn();
+        change.FiscalCoverageStartDate = new DateTime(2026, 12, 2);
+        var saved = await service.SaveAsync(change);
+
+        Assert.Equal(new DateTime(2026, 12, 2), saved.FiscalCoverageStartDate);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Turning_purchase_coverage_off_is_refused_when_purchase_bindings_exist(bool withPlan)
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var service = new SapIntegrationSettingsService(db);
+        var model = SaleOn();
+        model.PurchaseCoverageEnabled = true;
+        model.PurchaseCoverageStartDate = new DateTime(2026, 12, 1);
+        await service.SaveAsync(model);
+        if (withPlan)
+            db.Context.PurchaseCoveragePlans.Add(new PurchaseCoveragePlan { CreatedBy = "t" });
+        else
+            db.Context.FiscalCoverageLinks.Add(new FiscalCoverageLink { CreatedBy = "t", Side = FiscalCoverageSide.Purchase });
+        await db.SaveChangesAsync();
+
+        var off = Base();
+        off.PurchaseCoverageEnabled = false;
+        var e = await Assert.ThrowsAsync<DefaultException>(() => service.SaveAsync(off));
+        Assert.Equal("A cobertura fiscal de compra não pode ser desligada: já existem vínculos de compra.", e.Message);
+    }
+
+    [Fact]
+    public async Task Turning_purchase_coverage_off_is_allowed_with_only_sale_links()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var service = new SapIntegrationSettingsService(db);
+        var model = SaleOn();
+        model.PurchaseCoverageEnabled = true;
+        model.PurchaseCoverageStartDate = new DateTime(2026, 12, 1);
+        await service.SaveAsync(model);
+        db.Context.FiscalCoverageLinks.Add(new FiscalCoverageLink { CreatedBy = "t" });
+        await db.SaveChangesAsync();
+
+        var off = Base();
+        off.PurchaseCoverageEnabled = false;
+
+        Assert.False((await service.SaveAsync(off)).PurchaseCoverageEnabled);
     }
 }
