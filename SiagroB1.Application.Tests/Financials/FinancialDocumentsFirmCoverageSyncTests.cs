@@ -222,6 +222,88 @@ public class FinancialDocumentsFirmCoverageSyncTests
         Assert.NotEqual(invoice.Key, returnFirm.PurchaseInvoiceKey);
     }
 
+    /// <summary>Produtor 30.000 kg (R$ 60.000,00), contranota confirmada e vínculo de 10.000 kg na contranota ao PC-1, já com firme.</summary>
+    private static async Task<(PurchaseInvoice Producer, PurchaseInvoiceItem ProducerLine, PurchaseInvoice Note,
+        PurchaseInvoiceItem NoteLine, FiscalCoverageLink Link, FinancialDocument Firm)> CounterNoteFirmAsync(PurchaseCoverageSeed seed)
+    {
+        var (producer, producerLine) = await seed.AddProducerInvoiceAsync();
+        producerLine.UsageCode = UsageCode;
+        await seed.Db.SaveChangesAsync();
+        var (note, noteLine) = await seed.AddCounterNoteAsync(producer, producerLine);
+        noteLine.UsageCode = UsageCode;
+        await seed.Db.SaveChangesAsync();
+        var transaction = await seed.AddTransactionAsync(seed.Contract1, 10_000m);
+        var link = await seed.AddLinkAsync(noteLine, seed.Contract1, 10_000m, 20_000m, transaction);
+        await SyncAsync(seed, link);
+        return (producer, producerLine, note, noteLine, link, Assert.Single(ActiveFirms(seed)));
+    }
+
+    [Fact]
+    public async Task Return_against_producer_line_nets_against_firm_of_counter_note_link()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, producerLine, _, _, _, originFirm) = await CounterNoteFirmAsync(seed);
+        Assert.Equal(20_000m, originFirm.NetAmount);
+        var (_, returnLine) = await seed.AddThirdPartyInvoiceAsync(quantity: 3_000m, type: PurchaseInvoiceType.Return);
+        returnLine.UsageCode = UsageCode;
+        returnLine.PurchaseInvoiceItemOriginKey = producerLine.Key;
+        await seed.Db.SaveChangesAsync();
+        var transaction = await seed.AddTransactionAsync(seed.Contract1, 3_000m, StorageTransactionType.PurchaseReturn);
+        var returnLink = await seed.AddLinkAsync(returnLine, seed.Contract1, 3_000m, 6_000m, transaction);
+
+        await SyncAsync(seed, returnLink);
+
+        var returnFirm = await seed.Db.Context.FinancialDocuments.AsNoTracking().SingleAsync(d => d.OriginKey == returnLink.Key);
+        Assert.Equal(FinancialDocumentNature.PurchaseReturn, returnFirm.Nature);
+        Assert.Equal(0m, returnFirm.OpenAmount);
+        var origin = await seed.Db.Context.FinancialDocuments.AsNoTracking().SingleAsync(d => d.Key == originFirm.Key);
+        Assert.Equal(14_000m, origin.OpenAmount);
+    }
+
+    [Fact]
+    public async Task Cancelled_counter_note_cancels_loose_firm_even_with_producer_valid()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (producer, _, note, _, link, firm) = await CounterNoteFirmAsync(seed);
+        var tracked = await seed.Db.Context.PurchaseInvoices.SingleAsync(i => i.Key == note.Key);
+        tracked.InvoiceStatus = InvoiceStatus.Cancelled;
+        await seed.Db.SaveChangesAsync();
+        Assert.Equal(InvoiceStatus.Confirmed, producer.InvoiceStatus);
+
+        await SyncAsync(seed, link);
+
+        Assert.Empty(ActiveFirms(seed));
+        var canceled = await seed.Db.Context.FinancialDocuments.AsNoTracking().SingleAsync(d => d.Key == firm.Key);
+        Assert.Equal(PurchaseFirmPayableRules.LinkUndoneReason, canceled.CancellationReason);
+    }
+
+    [Fact]
+    public async Task Line_without_nature_creates_no_firm_and_cancels_existing()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (link, firm, _) = await FirmAsync(seed);
+        var line = await seed.Db.Context.PurchaseInvoicesItems.SingleAsync(l => l.Key == link.PurchaseInvoiceItemKey);
+        line.UsageCode = null;
+        await seed.Db.SaveChangesAsync();
+
+        await SyncAsync(seed, link);
+
+        Assert.Empty(ActiveFirms(seed));
+        Assert.Equal(FinancialDocumentStatus.Canceled,
+            (await seed.Db.Context.FinancialDocuments.AsNoTracking().SingleAsync(d => d.Key == firm.Key)).Status);
+    }
+
+    [Fact]
+    public async Task Link_keys_of_producer_line_include_counter_note_links()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, producerLine, _, _, link, _) = await CounterNoteFirmAsync(seed);
+        var (_, unrelatedLine) = await InvoiceAsync(seed);
+
+        Assert.Equal([link.Key], await PurchaseCoverageLinkKeys.OfLinesAsync(seed.Db.Context, [producerLine.Key!.Value]));
+        Assert.Empty(await PurchaseCoverageLinkKeys.OfLinesAsync(seed.Db.Context, [unrelatedLine.Key!.Value]));
+    }
+
     [Fact]
     public async Task Link_keys_include_old_and_new_tables()
     {

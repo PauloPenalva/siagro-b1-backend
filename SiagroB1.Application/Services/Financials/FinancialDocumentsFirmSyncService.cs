@@ -97,6 +97,20 @@ public class FinancialDocumentsFirmSyncService(
     public async Task EnqueueCoverageSyncAsync(FiscalCoverageLink link, string userName)
     {
         var context = db.Context;
+        var firm = PurchaseFirmPayableRules.ActiveFirmsOf(context, [link.Key]).FirstOrDefault();
+
+        void CancelLooseFirm()
+        {
+            if (firm is not null)
+                PurchaseFirmPayableRules.CancelLooseFirms(context, [link.Key], userName);
+        }
+
+        // Pendente, estornado ou só de contrato: decide antes de ler as linhas (o estorno não depende delas).
+        if (link.Status != FiscalCoverageStatus.Active || link.StorageTransactionKey is null)
+        {
+            CancelLooseFirm();
+            return;
+        }
 
         var line = await LineWithInvoiceAsync(link.PurchaseInvoiceItemKey
                                               ?? throw new NotFoundException("Linha de documento de entrada não encontrada."));
@@ -105,15 +119,11 @@ public class FinancialDocumentsFirmSyncService(
             : line;
         var baseInvoice = baseLine.PurchaseInvoice!;
 
-        var firm = PurchaseFirmPayableRules.ActiveFirmsOf(context, [link.Key]).FirstOrDefault();
-
-        if (link.Status != FiscalCoverageStatus.Active || link.StorageTransactionKey is null ||
-            line.PurchaseInvoice!.InvoiceStatus == InvoiceStatus.Cancelled ||
+        if (line.PurchaseInvoice!.InvoiceStatus == InvoiceStatus.Cancelled ||
             baseInvoice.InvoiceStatus == InvoiceStatus.Cancelled ||
             !await CreatesFinancialDocumentAsync(baseLine.UsageCode))
         {
-            if (firm is not null)
-                PurchaseFirmPayableRules.CancelLooseFirms(context, [link.Key], userName);
+            CancelLooseFirm();
             return;
         }
 
