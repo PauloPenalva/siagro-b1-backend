@@ -30,7 +30,8 @@ public class FiscalCoverageSideIsolationTests
         var link = new FiscalCoverageLink
         {
             Key = Guid.NewGuid(), Side = FiscalCoverageSide.Purchase, SalesInvoiceItemKey = null, SalesContractKey = null,
-            DeliveryItemKey = null, Quantity = 1_000m, Amount = 900m, Kind = FiscalCoverageKind.Invoice,
+            DeliveryItemKey = null, PurchaseInvoiceItemKey = Guid.NewGuid(), PurchaseContractKey = Guid.NewGuid(),
+            Quantity = 1_000m, Amount = 900m, Kind = FiscalCoverageKind.Invoice,
             Origin = FiscalCoverageOrigin.System, Status = FiscalCoverageStatus.Pending, CreatedAt = DateTime.Now, CreatedBy = User,
         };
         db.Context.FiscalCoverageLinks.Add(link);

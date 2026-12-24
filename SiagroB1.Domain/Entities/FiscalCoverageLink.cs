@@ -36,6 +36,18 @@ public class FiscalCoverageLink
     public Guid? ShipmentLoadKey { get; set; }
     public ShipmentLoad? ShipmentLoad { get; set; }
 
+    /// <summary>Linha da NF de compra coberta. Preenchida só no vínculo de compra (<see cref="Side"/> = Purchase).</summary>
+    public Guid? PurchaseInvoiceItemKey { get; set; }
+    public PurchaseInvoiceItem? PurchaseInvoiceItem { get; set; }
+
+    /// <summary>Contrato de compra que a linha cobre. Preenchido só no vínculo de compra.</summary>
+    public Guid? PurchaseContractKey { get; set; }
+    public PurchaseContract? PurchaseContract { get; set; }
+
+    /// <summary>Romaneio de entrada (armazenagem) coberto, quando o vínculo é por romaneio. Só no vínculo de compra.</summary>
+    public Guid? StorageTransactionKey { get; set; }
+    public StorageTransaction? StorageTransaction { get; set; }
+
     /// <summary>Kg coberto, com sinal.</summary>
     [Column(TypeName = "DECIMAL(18,3)")]
     public decimal Quantity { get; set; }

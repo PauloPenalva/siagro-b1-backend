@@ -1,4 +1,6 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Metadata;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Infra.Context;
@@ -45,7 +47,7 @@ public class AppDbContextModelTests
 
         Assert.Equal("FISCAL_COVERAGE_LINKS", entity.GetTableName());
 
-        var unique = entity.GetIndexes().Single(i => i.IsUnique);
+        var unique = entity.GetIndexes().Single(i => i.IsUnique && i.Properties.Any(p => p.Name == "SalesInvoiceItemKey"));
         Assert.Equal(
             ["SalesInvoiceItemKey", "DeliveryItemKey", "SalesContractKey", "ShipmentLoadKey"],
             unique.Properties.Select(p => p.Name));
@@ -53,10 +55,63 @@ public class AppDbContextModelTests
         Assert.Equal(FiscalCoverageSide.Sale, entity.FindProperty(nameof(FiscalCoverageLink.Side))!.GetDefaultValue());
 
         var simple = entity.GetIndexes().Where(i => !i.IsUnique).Select(i => i.Properties.Single().Name);
-        Assert.Equivalent(new[] { "DeliveryItemKey", "SalesContractKey", "ShipmentLoadKey" }, simple);
+        Assert.Contains("DeliveryItemKey", simple);
+        Assert.Contains("SalesContractKey", simple);
+        Assert.Contains("ShipmentLoadKey", simple);
 
         Assert.All(entity.GetForeignKeys(), fk => Assert.Equal(DeleteBehavior.Restrict, fk.DeleteBehavior));
-        Assert.Equal(4, entity.GetForeignKeys().Count());
+    }
+
+    [Fact]
+    public void FiscalCoverageLinks_has_purchase_columns_check_and_purchase_unique_index()
+    {
+        using var context = ModelOnlyContext();
+        var entity = context.Model.FindEntityType(typeof(FiscalCoverageLink))!;
+
+        var purchaseUnique = entity.GetIndexes().Single(i => i.IsUnique && i.GetFilter()!.Contains("[Side] = 1"));
+        Assert.Equal(["PurchaseInvoiceItemKey", "StorageTransactionKey", "PurchaseContractKey"], purchaseUnique.Properties.Select(p => p.Name));
+        Assert.Equal("[Side] = 1 AND [Status] <> 2 AND [Origin] = 0", purchaseUnique.GetFilter());
+
+        var simple = entity.GetIndexes().Where(i => !i.IsUnique).Select(i => i.Properties.Single().Name);
+        Assert.Equivalent(new[]
+        {
+            "DeliveryItemKey", "SalesContractKey", "ShipmentLoadKey",
+            "PurchaseInvoiceItemKey", "PurchaseContractKey", "StorageTransactionKey",
+        }, simple);
+
+        Assert.All(entity.GetForeignKeys(), fk => Assert.Equal(DeleteBehavior.Restrict, fk.DeleteBehavior));
+        Assert.Equal(7, entity.GetForeignKeys().Count());
+
+        // O modelo de execução não guarda CHECK; o de design (o que a migration lê) guarda.
+        var designEntity = context.GetService<IDesignTimeModel>().Model.FindEntityType(typeof(FiscalCoverageLink))!;
+        var check = Assert.Single(designEntity.GetCheckConstraints());
+        Assert.Equal("CK_FISCAL_COVERAGE_LINKS_Side", check.Name);
+        Assert.Equal(
+            "([Side] = 0 AND [SalesContractKey] IS NOT NULL AND [DeliveryItemKey] IS NOT NULL AND [PurchaseInvoiceItemKey] IS NULL AND [PurchaseContractKey] IS NULL AND [StorageTransactionKey] IS NULL) " +
+            "OR ([Side] = 1 AND [PurchaseInvoiceItemKey] IS NOT NULL AND [PurchaseContractKey] IS NOT NULL AND [SalesInvoiceItemKey] IS NULL AND [SalesContractKey] IS NULL AND [DeliveryItemKey] IS NULL AND [ShipmentLoadKey] IS NULL)",
+            check.Sql);
+    }
+
+    [Fact]
+    public void PurchaseCoveragePlans_has_table_unique_index_and_cascade_only_on_line()
+    {
+        using var context = ModelOnlyContext();
+        var entity = context.Model.FindEntityType(typeof(PurchaseCoveragePlan))!;
+
+        Assert.Equal("PURCHASE_COVERAGE_PLANS", entity.GetTableName());
+
+        var unique = entity.GetIndexes().Single(i => i.IsUnique);
+        Assert.Equal(["PurchaseInvoiceItemKey", "PurchaseContractKey", "StorageTransactionKey"], unique.Properties.Select(p => p.Name));
+        Assert.Null(unique.GetFilter());
+
+        var foreignKeys = entity.GetForeignKeys().ToDictionary(fk => fk.Properties.Single().Name, fk => fk.DeleteBehavior);
+        Assert.Equal(3, foreignKeys.Count);
+        Assert.Equal(DeleteBehavior.Cascade, foreignKeys["PurchaseInvoiceItemKey"]);
+        Assert.Equal(DeleteBehavior.Restrict, foreignKeys["PurchaseContractKey"]);
+        Assert.Equal(DeleteBehavior.Restrict, foreignKeys["StorageTransactionKey"]);
+
+        Assert.Equal("DECIMAL(18,3)", entity.FindProperty(nameof(PurchaseCoveragePlan.Quantity))!.GetColumnType());
+        Assert.Equal("DECIMAL(18,2)", entity.FindProperty(nameof(PurchaseCoveragePlan.Amount))!.GetColumnType());
     }
 
     [Fact]
@@ -67,6 +122,8 @@ public class AppDbContextModelTests
 
         Assert.Equal(true, entity.FindProperty(nameof(SapIntegrationSettings.CoverageRequireSameItem))!.GetDefaultValue());
         Assert.Equal(24, entity.FindProperty(nameof(SapIntegrationSettings.NfeCancellationDeadlineHours))!.GetDefaultValue());
+        Assert.Equal(false, entity.FindProperty(nameof(SapIntegrationSettings.PurchaseCoverageEnabled))!.GetDefaultValue() ?? false);
+        Assert.True(entity.FindProperty(nameof(SapIntegrationSettings.PurchaseCoverageStartDate))!.IsNullable);
     }
 
     [Fact]

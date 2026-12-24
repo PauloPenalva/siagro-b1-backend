@@ -2053,6 +2053,12 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<int>("Origin")
                         .HasColumnType("int");
 
+                    b.Property<Guid?>("PurchaseContractKey")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid?>("PurchaseInvoiceItemKey")
+                        .HasColumnType("uniqueidentifier");
+
                     b.Property<decimal>("Quantity")
                         .HasColumnType("DECIMAL(18,3)");
 
@@ -2088,9 +2094,16 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<int>("Status")
                         .HasColumnType("int");
 
+                    b.Property<Guid?>("StorageTransactionKey")
+                        .HasColumnType("uniqueidentifier");
+
                     b.HasKey("Key");
 
                     b.HasIndex("DeliveryItemKey");
+
+                    b.HasIndex("PurchaseContractKey");
+
+                    b.HasIndex("PurchaseInvoiceItemKey");
 
                     b.HasIndex("SalesContractKey");
 
@@ -2098,11 +2111,20 @@ namespace SiagroB1.Migrations.AppContext
 
                     b.HasIndex("ShipmentLoadKey");
 
+                    b.HasIndex("StorageTransactionKey");
+
+                    b.HasIndex("PurchaseInvoiceItemKey", "StorageTransactionKey", "PurchaseContractKey")
+                        .IsUnique()
+                        .HasFilter("[Side] = 1 AND [Status] <> 2 AND [Origin] = 0");
+
                     b.HasIndex("SalesInvoiceItemKey", "DeliveryItemKey", "SalesContractKey", "ShipmentLoadKey")
                         .IsUnique()
                         .HasFilter("[Status] <> 2 AND [Origin] = 0 AND [Side] = 0");
 
-                    b.ToTable("FISCAL_COVERAGE_LINKS");
+                    b.ToTable("FISCAL_COVERAGE_LINKS", t =>
+                        {
+                            t.HasCheckConstraint("CK_FISCAL_COVERAGE_LINKS_Side", "([Side] = 0 AND [SalesContractKey] IS NOT NULL AND [DeliveryItemKey] IS NOT NULL AND [PurchaseInvoiceItemKey] IS NULL AND [PurchaseContractKey] IS NULL AND [StorageTransactionKey] IS NULL) OR ([Side] = 1 AND [PurchaseInvoiceItemKey] IS NOT NULL AND [PurchaseContractKey] IS NOT NULL AND [SalesInvoiceItemKey] IS NULL AND [SalesContractKey] IS NULL AND [DeliveryItemKey] IS NULL AND [ShipmentLoadKey] IS NULL)");
+                        });
                 });
 
             modelBuilder.Entity("SiagroB1.Domain.Entities.FiscalInventoryOpeningBalance", b =>
@@ -6003,6 +6025,46 @@ namespace SiagroB1.Migrations.AppContext
                     b.ToTable("PURCHASE_CONTRACTS_WASHOUTS");
                 });
 
+            modelBuilder.Entity("SiagroB1.Domain.Entities.PurchaseCoveragePlan", b =>
+                {
+                    b.Property<Guid>("Key")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<decimal>("Amount")
+                        .HasColumnType("DECIMAL(18,2)");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("CreatedBy")
+                        .IsRequired()
+                        .HasColumnType("VARCHAR(100)");
+
+                    b.Property<Guid>("PurchaseContractKey")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("PurchaseInvoiceItemKey")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<decimal>("Quantity")
+                        .HasColumnType("DECIMAL(18,3)");
+
+                    b.Property<Guid?>("StorageTransactionKey")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("Key");
+
+                    b.HasIndex("PurchaseContractKey");
+
+                    b.HasIndex("StorageTransactionKey");
+
+                    b.HasIndex("PurchaseInvoiceItemKey", "PurchaseContractKey", "StorageTransactionKey")
+                        .IsUnique();
+
+                    b.ToTable("PURCHASE_COVERAGE_PLANS");
+                });
+
             modelBuilder.Entity("SiagroB1.Domain.Entities.PurchaseFiscalReconciliation", b =>
                 {
                     b.Property<Guid>("Key")
@@ -8835,6 +8897,12 @@ namespace SiagroB1.Migrations.AppContext
 
                     b.Property<string>("NfeCancellationWarningText")
                         .HasColumnType("NVARCHAR(1000)");
+
+                    b.Property<bool>("PurchaseCoverageEnabled")
+                        .HasColumnType("bit");
+
+                    b.Property<DateTime?>("PurchaseCoverageStartDate")
+                        .HasColumnType("datetime2");
 
                     b.Property<string>("RuralProducerGroupCodes")
                         .HasColumnType("VARCHAR(200)");
@@ -13101,6 +13169,16 @@ namespace SiagroB1.Migrations.AppContext
                         .HasForeignKey("DeliveryItemKey")
                         .OnDelete(DeleteBehavior.Restrict);
 
+                    b.HasOne("SiagroB1.Domain.Entities.PurchaseContract", "PurchaseContract")
+                        .WithMany()
+                        .HasForeignKey("PurchaseContractKey")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("SiagroB1.Domain.Entities.PurchaseInvoiceItem", "PurchaseInvoiceItem")
+                        .WithMany()
+                        .HasForeignKey("PurchaseInvoiceItemKey")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.HasOne("SiagroB1.Domain.Entities.SalesContract", "SalesContract")
                         .WithMany()
                         .HasForeignKey("SalesContractKey")
@@ -13116,13 +13194,24 @@ namespace SiagroB1.Migrations.AppContext
                         .HasForeignKey("ShipmentLoadKey")
                         .OnDelete(DeleteBehavior.Restrict);
 
+                    b.HasOne("SiagroB1.Domain.Entities.StorageTransaction", "StorageTransaction")
+                        .WithMany()
+                        .HasForeignKey("StorageTransactionKey")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.Navigation("DeliveryItem");
+
+                    b.Navigation("PurchaseContract");
+
+                    b.Navigation("PurchaseInvoiceItem");
 
                     b.Navigation("SalesContract");
 
                     b.Navigation("SalesInvoiceItem");
 
                     b.Navigation("ShipmentLoad");
+
+                    b.Navigation("StorageTransaction");
                 });
 
             modelBuilder.Entity("SiagroB1.Domain.Entities.FiscalStockPeriodEvent", b =>
@@ -13791,6 +13880,32 @@ namespace SiagroB1.Migrations.AppContext
                     b.Navigation("PriceFixation");
 
                     b.Navigation("PurchaseContract");
+                });
+
+            modelBuilder.Entity("SiagroB1.Domain.Entities.PurchaseCoveragePlan", b =>
+                {
+                    b.HasOne("SiagroB1.Domain.Entities.PurchaseContract", "PurchaseContract")
+                        .WithMany()
+                        .HasForeignKey("PurchaseContractKey")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("SiagroB1.Domain.Entities.PurchaseInvoiceItem", "PurchaseInvoiceItem")
+                        .WithMany()
+                        .HasForeignKey("PurchaseInvoiceItemKey")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("SiagroB1.Domain.Entities.StorageTransaction", "StorageTransaction")
+                        .WithMany()
+                        .HasForeignKey("StorageTransactionKey")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.Navigation("PurchaseContract");
+
+                    b.Navigation("PurchaseInvoiceItem");
+
+                    b.Navigation("StorageTransaction");
                 });
 
             modelBuilder.Entity("SiagroB1.Domain.Entities.PurchaseFiscalReconciliation", b =>

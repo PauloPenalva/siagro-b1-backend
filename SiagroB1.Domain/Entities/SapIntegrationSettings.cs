@@ -45,6 +45,12 @@ public class SapIntegrationSettings
     /// <summary>Só NFs a partir desta data entram na cobertura. Fixa depois que existe vínculo.</summary>
     public DateTime? FiscalCoverageStartDate { get; set; }
 
+    /// <summary>Liga a cobertura fiscal da compra (GAC-1226). Exige <see cref="FiscalCoverageEnabled"/>. Desligada, nada muda.</summary>
+    public bool PurchaseCoverageEnabled { get; set; }
+
+    /// <summary>Só NFs de compra a partir desta data entram na cobertura da compra.</summary>
+    public DateTime? PurchaseCoverageStartDate { get; set; }
+
     /// <summary>Permite emitir a NF antes da expedição. Exige <see cref="FiscalCoverageEnabled"/>.</summary>
     public bool AdvanceBillingEnabled { get; set; }
 

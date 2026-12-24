@@ -185,6 +185,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<WarehouseReconciliationRelease> WarehouseReconciliationReleases { get; set; }
     public DbSet<ShipmentLoad> ShipmentLoads { get; set; }
     public DbSet<FiscalCoverageLink> FiscalCoverageLinks { get; set; }
+    public DbSet<PurchaseCoveragePlan> PurchaseCoveragePlans { get; set; }
     public DbSet<ShipmentLoadMovement> ShipmentLoadMovements { get; set; }
     public DbSet<ShipmentLoadComment> ShipmentLoadsComments { get; set; }
     public DbSet<ShipmentLoadChangeLog> ShipmentLoadsChangeLogs { get; set; }
@@ -684,6 +685,31 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             b.HasIndex(x => x.DeliveryItemKey);
             b.HasIndex(x => x.SalesContractKey);
             b.HasIndex(x => x.ShipmentLoadKey);
+
+            // Cobertura da compra: mesma tabela, outras três chaves. Um vínculo ativo/pendente do sistema por combinação.
+            b.HasOne(x => x.PurchaseInvoiceItem).WithMany().HasForeignKey(x => x.PurchaseInvoiceItemKey).OnDelete(DeleteBehavior.Restrict);
+            b.HasOne(x => x.PurchaseContract).WithMany().HasForeignKey(x => x.PurchaseContractKey).OnDelete(DeleteBehavior.Restrict);
+            b.HasOne(x => x.StorageTransaction).WithMany().HasForeignKey(x => x.StorageTransactionKey).OnDelete(DeleteBehavior.Restrict);
+            b.HasIndex(x => new { x.PurchaseInvoiceItemKey, x.StorageTransactionKey, x.PurchaseContractKey })
+                .IsUnique()
+                .HasFilter($"[Side] = {(int)FiscalCoverageSide.Purchase} AND [Status] <> {(int)FiscalCoverageStatus.Reversed} AND [Origin] = {(int)FiscalCoverageOrigin.System}");
+            b.HasIndex(x => x.PurchaseInvoiceItemKey);
+            b.HasIndex(x => x.PurchaseContractKey);
+            b.HasIndex(x => x.StorageTransactionKey);
+
+            // Cada lado preenche só as suas chaves.
+            b.ToTable(t => t.HasCheckConstraint("CK_FISCAL_COVERAGE_LINKS_Side",
+                "([Side] = 0 AND [SalesContractKey] IS NOT NULL AND [DeliveryItemKey] IS NOT NULL AND [PurchaseInvoiceItemKey] IS NULL AND [PurchaseContractKey] IS NULL AND [StorageTransactionKey] IS NULL) " +
+                "OR ([Side] = 1 AND [PurchaseInvoiceItemKey] IS NOT NULL AND [PurchaseContractKey] IS NOT NULL AND [SalesInvoiceItemKey] IS NULL AND [SalesContractKey] IS NULL AND [DeliveryItemKey] IS NULL AND [ShipmentLoadKey] IS NULL)"));
+        });
+
+        // GAC-1226 compra: plano de cobertura por linha de NF de compra. Some com a linha (Cascade); contrato e romaneio Restrict.
+        modelBuilder.Entity<PurchaseCoveragePlan>(b =>
+        {
+            b.HasOne(x => x.PurchaseInvoiceItem).WithMany().HasForeignKey(x => x.PurchaseInvoiceItemKey).OnDelete(DeleteBehavior.Cascade);
+            b.HasOne(x => x.PurchaseContract).WithMany().HasForeignKey(x => x.PurchaseContractKey).OnDelete(DeleteBehavior.Restrict);
+            b.HasOne(x => x.StorageTransaction).WithMany().HasForeignKey(x => x.StorageTransactionKey).OnDelete(DeleteBehavior.Restrict);
+            b.HasIndex(x => new { x.PurchaseInvoiceItemKey, x.PurchaseContractKey, x.StorageTransactionKey }).IsUnique().HasFilter(null);
         });
 
         // GAC-1226 parte B: registro de cada escrita no SAP. Sem FK (o documento pode sumir; o log fica). Índices de consulta.
