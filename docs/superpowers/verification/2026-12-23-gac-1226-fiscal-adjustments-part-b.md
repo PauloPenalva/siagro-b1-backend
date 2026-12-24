@@ -1002,3 +1002,131 @@ Depois de cancelar no SAP, rodar a sincronização mostra o R4 e o D-4 com dado 
   - `checklist.md`, `pids.txt`, `shots\pbr-01..04*.png`;
   - leituras `sql-0*.txt`, `sl-01-creditnote-18797.json`, `sap-before.txt`;
   - logs `web*.log` e `gateway.log`.
+
+## Correções da conferência real (S-1, S-3, S-4)
+
+Conferência das correções `c579112e` (S-1), `ba3d28c8` (S-3) e `c7f738c2` (S-4), em 24/12/2026. Backend `c7f738c2`,
+frontend `b85973e` (sem mudança desde a última rodada verificada; QUnit não rodado de novo).
+
+### Ambiente (só nomes)
+
+- Siagro nas cópias locais `IDX_SIAGRO_DEV_GAC1226FC` e `IDX_SIAGRO_COMMON_GAC1226FC`. A migration
+  `AddSalesInvoiceTaxDocumentNumberIndex` já estava em `__EFMigrationsHistory` da cópia: nada aplicado.
+- SAP de mentira: SQL em `STUB_SBO_GAC1226FC` / `STUB_INVONE_GAC1226FC` e Service Layer/TaxPlus falsos em
+  `127.0.0.1:50850`. Antes do primeiro registro, a configuração efetiva só tinha `localhost`/`127.0.0.1`, e
+  `sys.dm_exec_sessions` mostrou a Web ligada só aos bancos locais acima. Nenhuma conexão da Web ou do Gateway para fora
+  do localhost.
+- Usuário descartável local; Web `:50810`, Gateway `:50820`, `ui5 serve` `:50880`.
+
+### Resultado
+
+| Item | Resultado |
+|---|---|
+| Suíte `SiagroB1.Application.Tests` com build | passou: 12.136/12.136, 0 falhas (8 min 23 s) |
+| 0. Stub sem a coluna `OITM.SalUnitMsr` | o diálogo mostra só "Erro 500 ao comunicar com o servidor." (T-1). Nada gravado, nenhum pedido ao SAP de mentira, número não consumido |
+| 1. Caminho feliz | passou. Pelo diálogo: doc 000002552, esboço 7578 → NC 9136. Pela API: "kg " (minúscula e espaço) no P000802 → doc 000002553 / NC 9137; citando a NF 5161 → doc 000002554 / NC 9138. Esboço e efetivação como antes |
+| 2. S-3 `ClosingRemarks` | passou: com texto vai aparado; sem texto e com texto só de espaços o campo não vai (corpos abaixo) |
+| 3. S-4 SC / vazio | passou: SC (sem e com NF citada), NULL, '' e '   ' recusados com as mensagens pedidas; 0 POST ao SAP de mentira, nenhum documento, título, vínculo ou pedido gravado, `DOC_NUMBERS` igual (próximo 2555 antes e depois). Também pelo diálogo |
+| 4. S-1 número e série | passou: mesmo cliente com outra chave, "000900131"/"001" e " 900131"/"01" recusados ("Já existe uma nota do cliente com o número 000900131 e a série 1 registrada no documento 000002552. Confira o número informado."); nada gravado. Outro cliente (C020202) aceito (doc 000002555). NC 9136 cancelada no SAP de mentira + sincronização → doc 2552 Cancelado (mantém número e série) → o mesmo número registra de novo (doc 000002556). Recusa também pelo diálogo, citando o 000002556 |
+| 5. Consultas no SQL Server | passou: as três conferências (chave, número, cliente/número/série) e a leitura de `SalUnitMsr` rodaram sem erro no SQL Server |
+| 6a. "Informar Nota Fiscal" da devolução física | não feito: o material anterior não tem devolução física pronta para esse botão |
+| 6b. Complemento da parte A pelo diálogo | passou: doc 000002558 (tipo 3), esboço oInvoices 7584, título FN000399 R$ 50,00 |
+| 6c. Console e rede | passou: só as recusas provocadas (2× 400), o 500 do item 0, `PaymentConditions(-1)` 400 (conhecido da parte A), HEAD `/odata/` 405 e o ruído do servidor de desenvolvimento (404 de preload, cachebuster e lrep) |
+
+### S-3: corpos recebidos pelo SAP de mentira
+
+Sem segredo nos corpos. Com texto digitado no diálogo:
+
+```
+POST /b1s/v2/Drafts {"DocObjectCode":"oCreditNotes","CardCode":"C020057","BPL_IDAssignedToInvoice":3,"DocDate":"2026-12-24","SequenceCode":-2,"Comments":"SIAGRO X52C3F9BF6B3 DOC 000002552","ClosingRemarks":"Devolucao teste T0","DocumentLines":[{"ItemCode":"P026031","Quantity":100,"UnitPrice":2,"WarehouseCode":"02","Usage":71}],"TaxDate":"2026-12-23","SequenceSerial":900131,"SeriesString":"1","SequenceModel":"39","U_ChaveAcesso":"35261200000000000191550010009001311153150376"}
+```
+
+Texto com espaços nas pontas ("  Devolução por avaria, milho  "):
+
+```
+..."Comments":"SIAGRO X752AA075066 DOC 000002553","ClosingRemarks":"Devolu\u00E7\u00E3o por avaria, milho","DocumentLines":[{"ItemCode":"P000802",...
+```
+
+Sem texto (NF citada) e com texto só de espaços (outro cliente), sem `ClosingRemarks`:
+
+```
+..."Comments":"SIAGRO X2907B723FAA DOC 000002554 DEV REF NF 5161.","DocumentLines":[{"ItemCode":"P026031","Quantity":10,"UnitPrice":2.208,...
+..."Comments":"SIAGRO X2F33B8F1F9A DOC 000002555","DocumentLines":[{"ItemCode":"P026031","Quantity":10,"UnitPrice":2,...
+```
+
+### SQL que a Web registrou (log do EF ligado só nesta rodada)
+
+Uma leitura de unidade por registração (a devolução do cliente tem uma linha só). As conferências de chave e de número
+rodam duas vezes: antes da transação e de novo depois da trava.
+
+```
+Executed DbCommand (2ms) [Parameters=[@itemCode='?' (Size = 50) (DbType = AnsiString)]
+SELECT TOP(1) [o].[SalUnitMsr]
+FROM [OITM] AS [o]
+WHERE [o].[ItemCode] = @itemCode
+
+Executed DbCommand (8ms) [Parameters=[@number='000900137' (Size = 9), @series='1' (Size = 3), @cardCode='C020057' (Size = 15)]
+SELECT TOP(1) [s].[InvoiceNumber]
+FROM [SALES_INVOICES] AS [s]
+WHERE [s].[TaxDocumentNumber] = @number AND [s].[TaxDocumentSeries] = @series AND [s].[CardCode] = @cardCode
+  AND [s].[TaxDocumentIssuedByThirdParty] = CAST(1 AS bit) AND ([s].[InvoiceStatus] <> 2 OR [s].[InvoiceStatus] IS NULL)
+```
+
+O plano da consulta de número não foi medido de novo nesta rodada. A medição com o índice é a do implementador.
+
+### Unidades lidas na empresa de teste (`SBO_YOKOTOBI_YJ_TST`, só SELECT)
+
+Prova do alvo por SQL: `db_name()` = `SBO_YOKOTOBI_YJ_TST`, empresa "Z261117 Empresa Teste". Leitura numa transação desfeita
+no fim. Nenhuma chamada à Service Layer.
+
+| Item (`U_YKT_Integra_Siagro` = Sim) | `SalUnitMsr` | `NumInSale` | `UgpEntry` | `SUoMEntry` | `InvntryUom` |
+|---|---|---|---|---|---|
+| P000802 Milho, P000803 Trigo, P000805 Feijão carioca, P000806 Feijão rosinha, P006719 Feijão preto, P012755 Sorgo, P013510 Triticale, P026031 Soja | `'KG'` (2 caracteres, sem espaço) | 1 | -1 | NULL | KG |
+
+- As 3 notas de crédito da conferência real (ORIN 18797–18799, P026031) têm `RIN1.unitMsr` "KG", `NumPerMsr` 1,
+  `UomEntry` -1 e `UomCode` "Manual".
+- Itens vendáveis (`SellItem = 'Y'`), por `SalUnitMsr`: PC 51.416, UN 10.935, SC 1.383, PAR 751, MT 719, BAG 527,
+  NULL 489, BD 429, GL 421, **KG 388**, … TON 116, SC40 135, '' 14 (49 valores distintos). Há grupos de unidade em
+  uso no cadastro (OITM com `UgpEntry` ≠ -1: 1.223 de 94.903), mas nenhum nos 8 itens que integram.
+- Conclusão: o valor literal é "KG", e a regra nova aceita os 8 itens que integram hoje. Um item novo em SC, TON ou
+  sem unidade seria recusado na devolução do cliente.
+- `ORIN.Footer` de 18797, 18798 e 18799: NULL nos três, como esperado (anteriores ao S-3).
+
+### Achados novos
+
+- **T-1, baixa.** Se a leitura de `OITM.SalUnitMsr` falha (coluna ausente no SAP de mentira; no SAP real, perda de
+  conexão ou permissão), o usuário vê só "Erro 500 ao comunicar com o servidor.", sem dizer que o problema é a leitura do
+  produto no SAP.
+  - O registro não grava nada, e o número não é consumido.
+  - Causa provável: a exceção do SQL sobe sem tratamento de `SapItemSalesUnitReader.SalesUnitAsync`
+    (`SiagroB1.Application/Services/SAP/SapItemSalesUnitReader.cs:15`), chamada em `EnsureSoldInKgAsync`
+    (`FiscalCustomerReturnCreateService.cs:230`), antes da transação.
+  - No SAP real a coluna existe, então o caso é raro.
+- **Observação.** O SAP de mentira local precisa da coluna `OITM.SalUnitMsr` para a devolução do cliente. Ela foi
+  semeada só durante esta rodada e removida no fim. Quem usar o stub de novo precisa semeá-la.
+
+### O que ainda depende de gravar no SAP real
+
+- **S-3**: que a Service Layer real grave `ClosingRemarks` em `ORIN.Footer` (e em `ODRF.Footer`). Aqui só se provou que
+  o pedido leva o campo.
+- **S-1**: a recusa contra as notas reais. Na cópia `_REAL`, os documentos 2458 e 2460 já têm o mesmo número 990201/1:
+  o par continua lá, e um terceiro seria recusado. Também falta provar o "registra de novo" depois de cancelar a ORIN no
+  SAP real e a sincronização real marcar o documento.
+- **S-4**: `RIN1.unitMsr`/`NumPerMsr`/`Quantity` de uma devolução aceita depois da correção. A leitura já mostra KG nos
+  8 itens.
+
+### Processos, sementes e resíduos
+
+- **Processos**: fake, Web (duas vezes; a segunda com log de SQL), Gateway e `ui5 serve`, todos parados por PID. Portas
+  50810/50820/50850/50880 livres, navegador fechado.
+- **Sementes desfeitas e conferidas por SQL**:
+  - stub: colunas `OITM.SalUnitMsr`, `ORIN.U_ChaveAcesso`/`TaxDate` e `OWHS.DropShip` removidas; `CRD1` C004587 apagada;
+    `OUSG` 70 `CFOPOIS`/`CFOPOOS` de volta a NULL;
+  - app: `FiscalCoverageStartDate` 2026-12-01, `FiscalAdjustmentsEnabled` False;
+  - comum: usuários, papel e perfil temporários apagados, 0 sessões órfãs.
+- **Resíduos nas cópias locais**: documentos 000002552–000002558 e os títulos deles; NCs 9136–9142 no stub (9136
+  cancelada); esboço 7584 do complemento.
+- **Material** em `C:\Users\Penalva\AppData\Local\Temp\claude\s\907668927193\scratchpad\pb-e2e4\`:
+  - `checklist.md`, `pids.txt`;
+  - `shots\` (t0-sem-coluna, s1-recusa-dialogo, s4-recusa-dialogo, console-errors.txt, network.txt);
+  - `fakes\requests.log`, `web1.log`, `web.log`, `reg-sql.log`, `p2-out.txt`, `app-tests.txt`.
