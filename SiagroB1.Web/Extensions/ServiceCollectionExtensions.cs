@@ -689,6 +689,10 @@ public static class ServiceCollectionExtensions
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageSummaryService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageReverseLinkService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageCreateLinkService>();
+        // GAC-1226 A1 (compra): quem carrega a cobertura e o vínculo à mão. O resolvedor tem a regra do produtor rural como
+        // dependência opcional: ela só existe em SAPB1 (AddSapPurchaseInvoiceDocument); em STANDALONE o DI usa o padrão nulo.
+        services.AddScoped<SiagroB1.Application.Services.PurchaseCoverage.PurchaseCoverageCarrierResolver>();
+        services.AddScoped<SiagroB1.Application.Services.PurchaseCoverage.PurchaseCoverageCreateLinkService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalAccountingAdjustmentsCreateService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalAdjustmentLinksService>();
         // GAC-1226 parte A: emitir complemento/devolução fiscal. Recusa fora do SAPB1 pela chave; as dependências
