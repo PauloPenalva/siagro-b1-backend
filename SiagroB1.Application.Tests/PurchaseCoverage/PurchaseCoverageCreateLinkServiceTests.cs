@@ -1,5 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
+using SiagroB1.Application.Services.DocNumbers;
+using SiagroB1.Application.Services.Financials;
 using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.PurchaseCoverage;
 using SiagroB1.Application.Services.SAP;
@@ -110,14 +112,91 @@ public class PurchaseCoverageCreateLinkServiceTests
     public async Task Lock_is_taken_once_on_the_invoice_key()
     {
         var seed = await PurchaseCoverageSeed.CreateAsync();
-        var (_, line) = await InvoiceAsync(seed);
+        var (invoice, line) = await InvoiceAsync(seed);
         var reservation = new FakeNfeNumberReservationService();
 
         await Service(seed, reservation).ExecuteAsync(
             new PurchaseCoverageLinkRequest(line.Key!.Value, seed.Contract1.Key, null, 10_000m, 20_000m), "ana");
 
         Assert.Equal(1, reservation.LockAttempts);
+        Assert.Equal([invoice.Key], reservation.LockedKeys);
         Assert.Equal(0, reservation.LocksHeld);
+    }
+
+    [Fact]
+    public async Task Lock_comes_before_the_carrier_validation()
+    {
+        // NF de produtor com contra-nota seria recusada pelo resolvedor; com a trava ocupada, quem responde é a trava.
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (producer, producerLine) = await seed.AddProducerInvoiceAsync();
+        await seed.AddCounterNoteAsync(producer, producerLine);
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            Service(seed, new FakeNfeNumberReservationService { EmissionBusy = true }, producer: true).ExecuteAsync(
+                new PurchaseCoverageLinkRequest(producerLine.Key!.Value, seed.Contract1.Key, null, 10_000m, 20_000m), "ana"));
+
+        Assert.Equal(FiscalCoverageManualGuard.BusyMessage, ex.Message);
+    }
+
+    [Fact]
+    public async Task Lock_is_released_after_a_refusal()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (producer, producerLine) = await seed.AddProducerInvoiceAsync();
+        await seed.AddCounterNoteAsync(producer, producerLine);
+        var reservation = new FakeNfeNumberReservationService();
+
+        await Assert.ThrowsAsync<DefaultException>(() => Service(seed, reservation, producer: true).ExecuteAsync(
+            new PurchaseCoverageLinkRequest(producerLine.Key!.Value, seed.Contract1.Key, null, 10_000m, 20_000m), "ana"));
+
+        Assert.Equal(1, reservation.LockAttempts);
+        Assert.Equal(0, reservation.LocksHeld);
+    }
+
+    /// <summary>Numeração que recusa: o firme falha depois do Add, antes do SaveChanges.</summary>
+    private sealed class RefusingSequence() : DocNumberSequenceService(null!)
+    {
+        public override Task<DocNumberAssignment> AssignAsync(DocNumberRequest request) =>
+            throw new DefaultException("Numeração indisponível.");
+    }
+
+    [Fact]
+    public async Task Firm_sync_refusal_leaves_nothing_written()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, line) = await InvoiceAsync(seed);
+        var transaction = await seed.AddTransactionAsync(seed.Contract1, 10_000m);
+        var service = new PurchaseCoverageCreateLinkService(seed.Db.Context, TestConfiguration.Erp("SAPB1"),
+            new FakeNfeNumberReservationService(), new PurchaseCoverageCarrierResolver(seed.Db),
+            new FinancialDocumentsFirmSyncService(seed.Db, new RefusingSequence(),
+                new FinancialDocumentChangeLogService(seed.Db.Context),
+                new SiagroB1.Application.Services.UsageService(seed.Db, NullLogger<SiagroB1.Application.Services.UsageService>.Instance), TestConfiguration.Erp("SAPB1"),
+                new FinancialDocumentsNettingService(seed.Db)));
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => service.ExecuteAsync(
+            new PurchaseCoverageLinkRequest(line.Key!.Value, seed.Contract1.Key, transaction.Key, 10_000m, 20_000m), "ana"));
+
+        Assert.Equal("Numeração indisponível.", ex.Message);
+        Assert.Empty(await seed.ReadLinksAsync());
+        Assert.Empty(Firms(seed));
+    }
+
+    [Theory]
+    [InlineData("1.0005", "2.001", "1.000", "2.00")]
+    [InlineData("1.000", "2.005", "1.000", "2.00")]
+    [InlineData("1.0015", "2.003", "1.002", "2.00")]
+    public async Task Kg_and_amount_are_rounded_to_even(string kg, string amount, string expectedKg, string expectedAmount)
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, line) = await InvoiceAsync(seed);
+
+        await Service(seed).ExecuteAsync(new PurchaseCoverageLinkRequest(line.Key!.Value, seed.Contract1.Key, null,
+            decimal.Parse(kg, System.Globalization.CultureInfo.InvariantCulture),
+            decimal.Parse(amount, System.Globalization.CultureInfo.InvariantCulture)), "ana");
+
+        var link = Assert.Single(await seed.ReadLinksAsync());
+        Assert.Equal(decimal.Parse(expectedKg, System.Globalization.CultureInfo.InvariantCulture), link.Quantity);
+        Assert.Equal(decimal.Parse(expectedAmount, System.Globalization.CultureInfo.InvariantCulture), link.Amount);
     }
 
     [Fact]

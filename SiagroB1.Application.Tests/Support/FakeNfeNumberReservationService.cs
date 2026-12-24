@@ -24,6 +24,9 @@ public sealed class FakeNfeNumberReservationService(int next = 1) : NfeNumberRes
 
     public int LockAttempts { get; private set; }
 
+    /// <summary>As chaves pedidas à trava de emissão, em ordem (inclusive as recusadas).</summary>
+    public List<Guid> LockedKeys { get; } = [];
+
     public int LocksHeld { get; private set; }
 
     /// <summary>Pedidos recusados porque a chave já estava tomada (<see cref="NonReentrant"/>).</summary>
@@ -42,6 +45,7 @@ public sealed class FakeNfeNumberReservationService(int next = 1) : NfeNumberRes
     public override Task<IAsyncDisposable> AcquireEmissionLockAsync(Guid invoiceKey)
     {
         LockAttempts++;
+        LockedKeys.Add(invoiceKey);
 
         if (EmissionBusy)
             throw new DefaultException("A emissão deste documento já está em andamento. Aguarde e consulte a situação.");
