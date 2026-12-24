@@ -5,6 +5,7 @@ using SiagroB1.Application.Services.StorageCustody;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.PurchaseCoverage;
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Services.Taxes;
 using SiagroB1.Domain.Entities;
@@ -207,6 +208,11 @@ public class PurchaseInvoicesConfirmService(
         invoice.InvoiceStatus = InvoiceStatus.Confirmed;
         invoice.ApprovedAt = DateTime.Now;
         invoice.ApprovedBy = userName;
+
+        // GAC-1226 A1 (desenho §7.4): os vínculos de cobertura de compra Pending das linhas viram Active e pedem o firme, no
+        // MESMO SaveChanges (e na transação do lançamento no SAP): recusa, falha do SAP ou da gravação desfazem junto.
+        // Decide pelo dado: documento sem vínculo custa uma consulta e não muda nada.
+        await PurchaseCoverageActivation.EnqueueAsync(db.Context, firmSync, invoice, lines, userName);
 
         // Contabilização on-line (650 itens / 660 total), no MESMO SaveChanges: LP com erro recusa a confirmação.
         if (accounting is not null)
