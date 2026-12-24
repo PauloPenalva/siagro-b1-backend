@@ -375,3 +375,76 @@ lista de NFs com número, chave, tipo, situação e valor rateado (RV7). O conso
 
 - Invent: rota de documentos recebidos na API (se vier, troca-se só o leitor da 6.1).
 - Partes B e C.
+
+## 15. Ajustes depois do levantamento de código (24/12)
+
+O mapeamento do código para o plano mostrou pontos em que o desenho partia de algo que não existe. Valem estes
+ajustes [proposta], que prevalecem sobre as seções anteriores onde houver conflito.
+
+### 15.1 Dois planos
+
+A parte A é executada em dois planos, cada um entregando software que funciona sozinho:
+
+- **A1 — vínculos da compra:** `Side` e colunas de compra na tabela de cobertura; vínculo, estorno e "vincular saldo"
+  no Documento de Entrada; a Conciliação Fiscal de Compras lendo e gravando a estrutura nova; conversão ao ligar a
+  chave; contranota carregando a cobertura e o plano de cobertura; título firme; bloqueios (RE8); guardas de exclusão;
+  chave e data de início; visão no contrato de compra.
+- **A2 — caixa e entrada:** leitor do add-on, cópia incremental e tela da caixa; "Dar entrada" pelo XML; adoção da nota
+  já lançada no SAP; entrada de produtor gerando a contranota na mesma ação.
+
+### 15.2 Tabela de cobertura (A1)
+
+- O índice único filtrado de hoje (`SalesInvoiceItemKey, DeliveryItemKey, SalesContractKey, ShipmentLoadKey`) ganha
+  `AND [Side] = 0` no filtro: no SQL Server nulos são iguais em índice único, e o segundo vínculo de compra de origem
+  `System` o violaria. Índice único próprio da compra: (`PurchaseInvoiceItemKey`, `StorageTransactionKey`,
+  `PurchaseContractKey`) com `Side = 1 AND Status <> 2 AND Origin = 0`.
+- `CHECK` declarado no modelo (`HasCheckConstraint`), não em SQL à mão na migration.
+- Das consultas de venda, as que mudam de comportamento com vínculo de compra são: o estorno manual
+  (`FiscalCoverageReverseLinkService` acha o dono pelo documento de saída: para compra rodaria sem trava), a trava da
+  data de início (`SapIntegrationSettingsService`: `AnyAsync()` global) e a varredura (`FiscalCoverageSweepService`).
+  Essas ganham ramo ou filtro por `Side`; as demais já filtram pela linha de saída e seguem iguais.
+- Trava: vincular e estornar à mão travam pela chave do Documento de Entrada (a mesma trava de documento da venda,
+  `AcquireEmissionLockAsync`, que não espera) e releem depois dela.
+- Guardas de exclusão para compra: excluir linha ou Documento de Entrada, contrato de compra ou romaneio com vínculo
+  não estornado recusa com mensagem de negócio (as FKs novas são `Restrict` e o vínculo nunca é apagado).
+
+### 15.3 Conciliação, interceptor e exclusões (A1)
+
+- Hoje os vínculos são apagados em três lugares: `Remove`/`Save` com quantidade zero, o
+  `PurchaseFiscalReconciliationCleanupInterceptor` e o `FinancialDocumentsFirmUnwind` chamado por
+  `PurchaseContractsAllocationDeleteService.ExecuteAsync`. Com a chave ligada os três estornam.
+- A recusa da RE8 fica em `PurchaseContractsAllocationDeleteService.ExecuteAsync`, porque cinco cascatas o chamam sem
+  passar pelos guardas de `ExecuteWithTransactionAsync`.
+- "Confirmação estornada → `Reversed`" é regra nova: hoje estornar a confirmação não mexe em vínculo.
+- O interceptor pode ler a configuração (o `FiscalCoverageSyncInterceptor` já lê); decide pela chave, não pelo dado.
+- Há dois SQL crus que leem `PURCHASE_FISCAL_RECONCILIATIONS` pelo nome; entram na troca.
+- As rotas da conciliação não checam permissão hoje. Com a chave ligada, gravar e remover exigem
+  `FISCAL_COVERAGE_MANAGE`; com a chave desligada, como hoje.
+
+### 15.4 Título firme (A1)
+
+Hoje o firme exige o contrato na **linha**, usa o contrato da linha e vale `GrandTotal − FunruralValue` proporcional ao
+kg. Passa a usar o **contrato do vínculo**. O valor continua o da regra de hoje; no vínculo que está na contranota, a
+base é a linha da NF do produtor (`ProducerInvoiceItemKey`), porque a contranota nasce sem Funrural.
+
+### 15.5 Adoção (A2)
+
+- Não existe adoção de nota avulsa hoje: a nota de entrada digitada no SAP com o mesmo fornecedor, número e série é
+  **recusada** como duplicada, e a contranota achada pela chave também. A adoção é método novo.
+- Documento adotado é marcado (`SapAdopted`). O Siagro nunca cancela no SAP a nota que não lançou: "Cancelar" recusa
+  com "Esta nota foi lançada no SAP pelo fiscal. Cancele-a no SAP; o Siagro acompanha.", e a sincronização segue o
+  cancelamento. Estornar a confirmação só desfaz a entrada no Siagro e devolve a NF à caixa.
+- Linhas da nota adotada: a leitura de PCH1 mapeada hoje não tem unidade nem preço; a leitura é ampliada.
+
+### 15.6 Caixa e contranota (A2)
+
+- O banco do add-on só tem contexto registrado quando `SAPB1:FiscalAddon = InvOne`; a Yokotobi usa `TaxPlusApi`. O
+  leitor da caixa abre a conexão `SapFiscalAddonDB` por conta própria, e a chave de configuração exige que ela exista.
+- A empresa do add-on se resolve por `SettingCompany.CompanyDb` = banco do SAP; a filial, pelo CNPJ do destinatário ×
+  `Branch.TaxId`.
+- A tela `receivedDfes` usa a filial da sessão e o menu dela é só do STANDALONE: em SAPB1 entra item de menu próprio.
+- "Gerar contra-nota" exige o documento do produtor Confirmado e a unidade da linha igual à unidade de estoque do
+  produto: "Dar entrada" de produtor confirma o documento só no Siagro e então gera a contranota.
+- A contranota passa a `Active` pela autorização lida do TaxPlus (com o add-on InvOne não haveria esse retorno para
+  nota de entrada).
+- No STANDALONE o "Dar entrada" é feito no frontend; em SAPB1 a montagem pelo XML é serviço do backend.
