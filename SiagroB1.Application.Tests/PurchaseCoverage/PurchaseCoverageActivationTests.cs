@@ -25,10 +25,16 @@ public class PurchaseCoverageActivationTests
     private sealed class SaveCountingUnitOfWork(UnitOfWork inner, bool failSave = false) : IUnitOfWork
     {
         public int Saves { get; private set; }
+        public int Rollbacks { get; private set; }
         public AppDbContext Context => inner.Context;
         public Task BeginTransactionAsync() => inner.BeginTransactionAsync();
         public Task CommitAsync() => inner.CommitAsync();
-        public Task RollbackAsync() => inner.RollbackAsync();
+
+        public Task RollbackAsync()
+        {
+            Rollbacks++;
+            return inner.RollbackAsync();
+        }
 
         public Task SaveChangesAsync()
         {
@@ -136,6 +142,50 @@ public class PurchaseCoverageActivationTests
         Assert.Equal(FiscalCoverageStatus.Reversed, (await ReadLinkAsync(seed, reversed.Key)).Status);
         Assert.Equal(FiscalCoverageStatus.Active, (await ReadLinkAsync(seed, mine.Key)).Status);
         Assert.Equal(FiscalCoverageStatus.Pending, (await ReadLinkAsync(seed, other.Key)).Status);
+    }
+
+    [Fact]
+    public async Task Active_link_and_its_firm_are_untouched_by_the_confirmation()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (invoice, line) = await PendingInvoiceAsync(seed);
+        var transaction = await seed.AddTransactionAsync(seed.Contract1, 10_000m);
+        var link = await seed.AddLinkAsync(line, seed.Contract1, 10_000m, 20_000m, transaction);
+        await FinancialDocumentTestServices.FirmSync(seed.Db, null, "SAPB1").EnqueueCoverageSyncAsync(link, "ana");
+        await seed.Db.SaveChangesAsync();
+        var firm = Assert.Single(ActiveFirms(seed));
+        var pending = await seed.AddLinkAsync(line, seed.Contract2, 5_000m, 10_000m,
+            await seed.AddTransactionAsync(seed.Contract2, 5_000m), FiscalCoverageStatus.Pending);
+        seed.Db.Context.ChangeTracker.Clear();
+
+        await Confirm(seed).ExecuteAsync(invoice.Key, "bia");
+
+        // O Active de antes não ganha segundo firme nem é tocado; só o Pending vira Active e ganha o dele.
+        var firms = ActiveFirms(seed);
+        Assert.Equal(2, firms.Count);
+        var kept = Assert.Single(firms, f => f.OriginKey == link.Key);
+        Assert.Equal((firm.Key, 20_000m, "ana"), (kept.Key, kept.NetAmount, kept.UpdatedBy));
+        Assert.Single(firms, f => f.OriginKey == pending.Key);
+        Assert.Equal(FiscalCoverageStatus.Active, (await ReadLinkAsync(seed, pending.Key)).Status);
+    }
+
+    [Theory]
+    [InlineData(NfeStatus.Cancelled)]
+    [InlineData(NfeStatus.Denied)]
+    public async Task Document_with_dead_nfe_keeps_the_link_pending(NfeStatus nfeStatus)
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (invoice, line) = await PendingInvoiceAsync(seed);
+        invoice.NfeStatus = nfeStatus;
+        await seed.Db.SaveChangesAsync();
+        var transaction = await seed.AddTransactionAsync(seed.Contract1, 10_000m);
+        var link = await seed.AddLinkAsync(line, seed.Contract1, 10_000m, 20_000m, transaction, FiscalCoverageStatus.Pending);
+
+        await Confirm(seed).ExecuteAsync(invoice.Key, "ana");
+
+        Assert.Equal(InvoiceStatus.Confirmed, await ReadStatusAsync(seed, invoice.Key));
+        Assert.Equal(FiscalCoverageStatus.Pending, (await ReadLinkAsync(seed, link.Key)).Status);
+        Assert.Empty(ActiveFirms(seed));
     }
 
     [Fact]
@@ -278,19 +328,45 @@ public class PurchaseCoverageActivationTests
 
     // ---------- Confirmar com lançamento no SAP ----------
 
-    private static async Task<Guid> AddPendingLinkAsync(PurchaseInvoiceSapScenario s)
+    /// <summary>
+    /// Vínculo Pending na linha do documento do cenário SAP (TRIGO 1.000 kg × R$ 1,50). Com romaneio: contrato CP-SAP e
+    /// romaneio gravados no banco do cenário, para o firme nascer (1.000 kg → R$ 1.500,00); sem: só de contrato.
+    /// </summary>
+    private static async Task<(Guid LinkKey, Guid ContractKey)> AddPendingLinkAsync(PurchaseInvoiceSapScenario s,
+        bool withTransaction = false)
     {
+        var context = s.Db.Context;
         var line = (await s.LoadAsync()).Items.Single();
+        var contractKey = Guid.NewGuid();
+        Guid? transactionKey = null;
+        if (withTransaction)
+        {
+            context.PurchaseContracts.Add(new PurchaseContract
+            {
+                Key = contractKey, Code = "CP-SAP", CardCode = PurchaseNfeTestSeed.Supplier, ItemCode = "TRIGO",
+                UnitOfMeasureCode = "KG", HarvestSeasonCode = "25/26", Status = ContractStatus.Approved,
+                TotalVolume = 1_000_000m, FreightTerms = FreightTerms.Cif, DeliveryLocationCode = "01",
+            });
+            transactionKey = Guid.NewGuid();
+            context.StorageTransactions.Add(new StorageTransaction
+            {
+                Key = transactionKey.Value, Code = "RM-SAP-1", BranchCode = "01", CardCode = PurchaseNfeTestSeed.Supplier,
+                ItemCode = "TRIGO", UnitOfMeasureCode = "KG", WarehouseCode = "PORTO", TruckCode = "ABC1D23",
+                TransactionType = StorageTransactionType.Purchase, TransactionStatus = StorageTransactionsStatus.Confirmed,
+                TransactionDate = new DateTime(2026, 11, 29), GrossWeight = 1_000m, NetWeight = 1_000m,
+            });
+        }
+
         var link = new FiscalCoverageLink
         {
             Key = Guid.NewGuid(), Side = FiscalCoverageSide.Purchase, PurchaseInvoiceItemKey = line.Key,
-            PurchaseContractKey = Guid.NewGuid(), Quantity = 1_000m, Amount = 1_500m, Status = FiscalCoverageStatus.Pending,
-            CreatedAt = DateTime.Now, CreatedBy = "teste",
+            PurchaseContractKey = contractKey, StorageTransactionKey = transactionKey, Quantity = 1_000m, Amount = 1_500m,
+            Status = FiscalCoverageStatus.Pending, CreatedAt = DateTime.Now, CreatedBy = "teste",
         };
-        s.Db.Context.FiscalCoverageLinks.Add(link);
+        context.FiscalCoverageLinks.Add(link);
         await s.Db.SaveChangesAsync();
-        s.Db.Context.ChangeTracker.Clear();
-        return link.Key;
+        context.ChangeTracker.Clear();
+        return (link.Key, contractKey);
     }
 
     private static async Task<FiscalCoverageStatus> LinkStatusAsync(PurchaseInvoiceSapScenario s, Guid key)
@@ -299,11 +375,18 @@ public class PurchaseCoverageActivationTests
         return (await s.Db.Context.FiscalCoverageLinks.AsNoTracking().SingleAsync(l => l.Key == key)).Status;
     }
 
+    private static async Task<List<FinancialDocument>> SapFirmsAsync(PurchaseInvoiceSapScenario s)
+    {
+        s.Db.Context.ChangeTracker.Clear();
+        return await s.Db.Context.FinancialDocuments.AsNoTracking()
+            .Where(d => d.OriginType == FinancialDocumentOrigin.PurchaseFiscalReconciliation).ToListAsync();
+    }
+
     [Fact]
     public async Task Confirm_posting_to_sap_activates_the_link_with_the_confirmation()
     {
         var s = await PurchaseInvoiceSapScenario.CreateAsync();
-        var linkKey = await AddPendingLinkAsync(s);
+        var (linkKey, _) = await AddPendingLinkAsync(s);
 
         await s.ConfirmAsync();
 
@@ -312,11 +395,37 @@ public class PurchaseCoverageActivationTests
         Assert.Equal((1, 1, 0), (s.Counting.Begins, s.Counting.Commits, s.Counting.Rollbacks));
     }
 
+    /// <summary>
+    /// O firme nasce pelo ramo transacional do SAP: numeração e título pedidos dentro da transação do lançamento, gravados
+    /// no SaveChanges que vem depois do PostAsync, com o commit.
+    /// </summary>
     [Fact]
-    public async Task Sap_posting_failure_rolls_the_activation_back_with_the_confirmation()
+    public async Task Confirm_posting_to_sap_creates_the_firm_of_the_link_inside_the_posting_transaction()
     {
         var s = await PurchaseInvoiceSapScenario.CreateAsync();
-        var linkKey = await AddPendingLinkAsync(s);
+        var (linkKey, contractKey) = await AddPendingLinkAsync(s, withTransaction: true);
+
+        await s.ConfirmAsync();
+
+        Assert.Equal((1, 1, 0), (s.Counting.Begins, s.Counting.Commits, s.Counting.Rollbacks));
+        Assert.Equal(PurchaseInvoiceSapScenario.DocEntry, (await s.LoadAsync()).SapDocEntry);
+        Assert.Equal(FiscalCoverageStatus.Active, await LinkStatusAsync(s, linkKey));
+        var firm = Assert.Single(await SapFirmsAsync(s));
+        Assert.Equal((linkKey, contractKey, s.Key, 1_500m, FinancialDocumentStatus.Open),
+            (firm.OriginKey, firm.PurchaseContractKey, firm.PurchaseInvoiceKey, firm.NetAmount, firm.Status));
+        Assert.Equal("RM-SAP-1", firm.StorageTransactionCode);
+    }
+
+    /// <summary>
+    /// Falha ANTES da gravação (o SAP recusa a efetivação): nada foi gravado, então o vínculo segue Pending sem depender do
+    /// rollback — este teste só prova que a recusa do SAP não deixa ativação para trás. O desfazer de verdade é o caso
+    /// seguinte (gravação que cai depois do lançamento).
+    /// </summary>
+    [Fact]
+    public async Task Sap_refusal_before_the_save_leaves_the_link_pending()
+    {
+        var s = await PurchaseInvoiceSapScenario.CreateAsync();
+        var (linkKey, _) = await AddPendingLinkAsync(s);
         s.Sap.FailConvertWith = new DefaultException("SAP recusou");
 
         await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync());
@@ -324,5 +433,38 @@ public class PurchaseCoverageActivationTests
         await s.AssertNothingPostedInSiagroAsync();
         Assert.Equal(FiscalCoverageStatus.Pending, await LinkStatusAsync(s, linkKey));
         Assert.Equal(1, s.Counting.Rollbacks);
+    }
+
+    /// <summary>
+    /// A nota JÁ está no SAP e a gravação do Siagro cai: é aqui que a ativação depende do rollback da transação.
+    /// O que este teste prova (EF InMemory não tem transação real): a ativação e o firme estavam ENFILEIRADOS na unidade de
+    /// trabalho que caiu (Modified/Added no change tracker), o caminho de falha correu (mensagem de nota lançada, um
+    /// rollback) e nenhum contexto novo vê vínculo Active nem firme. Que o ROLLBACK do SQL Server desfaz uma gravação já
+    /// enviada fica para a verificação em SQL Server (Tarefa 19).
+    /// </summary>
+    [Fact]
+    public async Task Save_failure_after_sap_posting_leaves_no_activation_nor_firm()
+    {
+        var s = await PurchaseInvoiceSapScenario.CreateAsync();
+        var (linkKey, _) = await AddPendingLinkAsync(s, withTransaction: true);
+        var unit = new SaveCountingUnitOfWork(s.Db, failSave: true);
+        var confirm = TaxTestServices.PurchaseConfirm(s.Db, s.Erp, PurchaseNfeTestSeed.Partners(), erpDocument: s.Service(),
+            confirmDb: unit);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => confirm.ExecuteAsync(s.Key, "tester"));
+
+        // A nota foi lançada no SAP antes da queda (senão a exceção seria a crua).
+        Assert.Equal(SiagroB1.Application.Services.SAP.SapPurchaseInvoicePostService.SaveFailedMessage, e.Message);
+        Assert.Equal((1, 1), (unit.Saves, unit.Rollbacks));
+        // A ativação e o firme estavam na unidade de trabalho que caiu.
+        var tracker = s.Db.Context.ChangeTracker;
+        Assert.Contains(tracker.Entries<FiscalCoverageLink>(),
+            x => x.Entity.Key == linkKey && x.Entity.Status == FiscalCoverageStatus.Active && x.State == EntityState.Modified);
+        Assert.Contains(tracker.Entries<FinancialDocument>(),
+            x => x.Entity.OriginKey == linkKey && x.State == EntityState.Added);
+
+        Assert.Equal(FiscalCoverageStatus.Pending, await LinkStatusAsync(s, linkKey));
+        Assert.Empty(await SapFirmsAsync(s));
+        Assert.Equal(InvoiceStatus.Pending, (await s.LoadAsync()).InvoiceStatus);
     }
 }
