@@ -78,6 +78,8 @@ public static class ServiceCollectionExtensions
         services.AddScoped<IPaymentConditionLookup, Application.Services.SAP.SapPaymentConditionLookup>();
         // GAC-1226 cobertura fiscal: valor da nota do SAP nos vínculos (lê INV1/RIN1 pelo SapErpDbContext, só em SAPB1).
         services.AddScoped<Application.Services.FiscalCoverage.FiscalCoverageSapAmountService>();
+        // GAC-1226 parte B (S-4): unidade de venda do item (OITM.SalUnitMsr) para a devolução do cliente só aceitar KG.
+        services.AddScoped<Application.Services.SAP.SapItemSalesUnitReader>();
 
         return services;
     }
@@ -714,7 +716,8 @@ public static class ServiceCollectionExtensions
             sp.GetRequiredService<TimeProvider>(),
             sp.GetRequiredService<ILogger<SiagroB1.Application.Services.FiscalCoverage.FiscalCustomerReturnCreateService>>(),
             sp.GetRequiredService<SiagroB1.Application.Services.FiscalCoverage.IFiscalAdjustmentLineLock>(),
-            sp.GetService<Application.Services.SAP.SapSalesReturnTaxDocumentService>()));
+            sp.GetService<Application.Services.SAP.SapSalesReturnTaxDocumentService>(),
+            sp.GetService<Application.Services.SAP.SapItemSalesUnitReader>()));
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalAdjustmentsQueryService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.FiscalCoverageDocumentLockService>();
         services.AddScoped<SiagroB1.Application.Services.FiscalCoverage.NfeCancellationWarningService>();

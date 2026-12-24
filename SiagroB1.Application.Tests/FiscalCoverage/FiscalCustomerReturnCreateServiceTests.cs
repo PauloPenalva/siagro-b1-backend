@@ -88,6 +88,18 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
         _saleUsage = (await _s.Db.Context.Usages.AsNoTracking().SingleAsync()).Code;
         _origin = await OriginAsync();
         ProgramSap();
+        await SapSalesUnitAsync("KG");
+    }
+
+    /// <summary>OITM do SAP de mentira: SOJA com a unidade de venda (<c>SalUnitMsr</c>) dada; nula = item fora do OITM.</summary>
+    private async Task SapSalesUnitAsync(string? salesUnit, bool exists = true)
+    {
+        var item = await _sapErp.Items.SingleOrDefaultAsync(i => i.ItemCode == "SOJA");
+        if (item is not null) _sapErp.Items.Remove(item);
+        if (exists)
+            _sapErp.Items.Add(new Domain.Entities.SAP.Item
+                { ItemCode = "SOJA", ItemName = "SOJA EM GRAOS", SalesUom = salesUnit, InventoryUom = "KG" });
+        await _sapErp.SaveChangesAsync();
     }
 
     /// <summary>NF de venda emitida no SAP, confirmada e autorizada, alocada no contrato do cenário.</summary>
@@ -145,7 +157,7 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
         new("https://sap:50000/b1s/v1/", "SBO_TEST", "manager", "secret", false, "SBO_TEST");
 
     private FiscalCustomerReturnCreateService Service(string erp = "SAPB1", bool failCommit = false, bool titles = false,
-        IFiscalAdjustmentLineLock? lineLock = null, bool withSap = true)
+        IFiscalAdjustmentLineLock? lineLock = null, bool withSap = true, bool withSalesUnits = true)
     {
         var db = _db;
         var config = TaxTestServices.Config(erp);
@@ -171,7 +183,8 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
         return new FiscalCustomerReturnCreateService(Transaction, config, CreateService(erp, partners), confirm, links,
             usages, Items(), partners, new CustomerTaxDocumentChecks(Transaction, partners, clock), gate, clock,
             NullLogger<FiscalCustomerReturnCreateService>.Instance,
-            lineLock ?? new SqlServerFiscalAdjustmentLineLock(db.Context), sapTaxDocument);
+            lineLock ?? new SqlServerFiscalAdjustmentLineLock(db.Context), sapTaxDocument,
+            withSalesUnits ? new SapItemSalesUnitReader(_sapErp) : null);
     }
 
     private SalesInvoicesCreateService CreateService(string erp, FakeBusinessPartnerService partners)
@@ -487,6 +500,71 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
         Assert.Equal(("SOJA", "KG", _saleUsage), (line.ItemCode, line.UnitOfMeasureCode, line.UsageCode));
         Assert.Equal((_origin.Key, OriginItemKey), (stored.SalesInvoiceOriginKey, line.SalesInvoiceItemOriginKey));
         Assert.Null(line.SalesContractKey);
+    }
+
+    // ------------------------------------------------------------------ unidade de venda no SAP (S-4)
+
+    /// <summary>
+    /// S-4 da conferência real: a linha da nota de crédito vai ao SAP em kg e sem unidade, e o SAP lê a quantidade na
+    /// unidade de venda do item (<c>OITM.SalUnitMsr</c>). Só KG garante o número certo; o resto é recusado antes de tudo.
+    /// </summary>
+    [Theory]
+    [InlineData("KG")]
+    [InlineData("kg ")]
+    [InlineData(" Kg")]
+    public async Task Item_sold_in_kg_in_the_sap_is_accepted(string salesUnit)
+    {
+        await SeedAsync();
+        await SapSalesUnitAsync(salesUnit);
+
+        var key = await Service().ExecuteAsync(Uncited(), User);
+
+        Assert.Equal("KG", (await StoredAsync(key)).Items.Single().UnitOfMeasureCode);
+        Assert.Single(_s.Sap.CreatedDrafts);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Item_not_sold_in_kg_in_the_sap_is_refused_before_anything(bool cited)
+    {
+        await SeedAsync();
+        await SapSalesUnitAsync("SC");
+
+        Assert.Equal("O produto SOJA não está em KG no SAP (SC). A devolução do cliente só é lançada para produto em KG.",
+            await RefusedAsync(cited ? Cited() : Uncited()));
+        Assert.Null(Transaction!.Steps.FirstOrDefault());
+        Assert.Empty(_s.Sap.ConvertedDrafts);
+    }
+
+    public static TheoryData<string?, bool> UnknownUnits => new() { { null, true }, { "  ", true }, { null, false } };
+
+    [Theory]
+    [MemberData(nameof(UnknownUnits))]
+    public async Task Item_without_sales_unit_in_the_sap_is_refused_before_anything(string? salesUnit, bool exists)
+    {
+        await SeedAsync();
+        await SapSalesUnitAsync(salesUnit, exists);
+
+        Assert.Equal("O produto SOJA está sem unidade de venda no SAP. A devolução do cliente só é lançada para produto em KG.",
+            await RefusedAsync(Uncited()));
+        Assert.Null(Transaction!.Steps.FirstOrDefault());
+    }
+
+    /// <summary>Sem o leitor do SAP (registro faltando), a unidade não pode ser garantida: recusa.</summary>
+    [Fact]
+    public async Task Without_the_sales_unit_reader_registration_is_refused()
+    {
+        await SeedAsync();
+        var before = await CountsAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(
+            () => Service(withSalesUnits: false).ExecuteAsync(Uncited(), User));
+
+        Assert.Equal("O produto SOJA está sem unidade de venda no SAP. A devolução do cliente só é lançada para produto em KG.",
+            e.Message);
+        Assert.Empty(_s.Sap.CreatedDrafts);
+        Assert.Equal(before, await CountsAsync());
     }
 
     // ------------------------------------------------------------------ regra 5: quantidade, valor, preço
@@ -1210,6 +1288,15 @@ public sealed class FiscalCustomerReturnCreateServiceTests : IDisposable
             d => d.ServiceType == typeof(FiscalCustomerReturnCreateService));
         Assert.Contains(new ServiceCollection().AddSapServices().AddApplicationServices(),
             d => d.ServiceType == typeof(FiscalCustomerReturnCreateService));
+    }
+
+    /// <summary>S-4: o leitor da unidade de venda do SAP existe em SAPB1 (sem ele, toda devolução do cliente é recusada).</summary>
+    [Fact]
+    public void Sales_unit_reader_is_registered_in_sapb1()
+    {
+        Assert.Contains(new ServiceCollection().AddSapServices(), d => d.ServiceType == typeof(SapItemSalesUnitReader));
+        Assert.DoesNotContain(new ServiceCollection().AddStandAloneServices(),
+            d => d.ServiceType == typeof(SapItemSalesUnitReader));
     }
 
     // ------------------------------------------------------------------ transação emulada (a mesma da parte A)

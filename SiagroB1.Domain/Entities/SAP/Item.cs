@@ -42,4 +42,11 @@ public class Item : ISapActivityFlags
     /// <summary>OITM.InvntryUom — unidade de estoque do item ("KG" para os grãos).</summary>
     [Column("InvntryUom")]
     public string? InventoryUom { get; set; }
+
+    /// <summary>
+    /// OITM.SalUnitMsr — unidade de venda do item ("KG" nos grãos que integram com o Siagro). A linha de documento de venda
+    /// enviada sem unidade é lida pelo SAP nesta unidade (GAC-1226 parte B, S-4).
+    /// </summary>
+    [Column("SalUnitMsr")]
+    public string? SalesUom { get; set; }
 }

@@ -52,7 +52,8 @@ public class FiscalCustomerReturnCreateService(
     TimeProvider clock,
     ILogger<FiscalCustomerReturnCreateService> logger,
     IFiscalAdjustmentLineLock lineLock,
-    SapSalesReturnTaxDocumentService? sapTaxDocument = null)
+    SapSalesReturnTaxDocumentService? sapTaxDocument = null,
+    SapItemSalesUnitReader? salesUnits = null)
 {
     private const int SettingsKey = 1;
     private static readonly CultureInfo PtBr = CultureInfo.GetCultureInfo("pt-BR");
@@ -113,6 +114,10 @@ public class FiscalCustomerReturnCreateService(
             usageCode = chosenUsage;
             unit = CustomerReturnUnit;
         }
+
+        // Regra 4b: a linha da nota de crédito vai ao SAP sem unidade, e o SAP lê a quantidade na unidade de venda do item.
+        // Só em KG o número enviado é o certo (S-4 da conferência real). Leitura do SAP por SQL, antes da transação.
+        await EnsureSoldInKgAsync(itemCode);
 
         // Regra 5: quantidade, valor e preço de 6 casas que fecha com o valor.
         var quantity = FiscalAdjustmentDocumentRules.Scaled(request.Quantity, 3,
@@ -214,6 +219,21 @@ public class FiscalCustomerReturnCreateService(
         }
 
         return invoice.Key;
+    }
+
+    /// <summary>
+    /// Unidade de venda do item no SAP (<c>OITM.SalUnitMsr</c>) = KG, sem diferença de caixa nem de espaços. Sem o leitor
+    /// (registro do SAP faltando), sem o item no OITM ou sem unidade: não há como garantir, e a devolução é recusada.
+    /// </summary>
+    private async Task EnsureSoldInKgAsync(string itemCode)
+    {
+        var salesUnit = salesUnits is null ? null : (await salesUnits.SalesUnitAsync(itemCode))?.Trim();
+        if (string.IsNullOrEmpty(salesUnit))
+            throw new DefaultException(
+                $"O produto {itemCode} está sem unidade de venda no SAP. A devolução do cliente só é lançada para produto em KG.");
+        if (!string.Equals(salesUnit, CustomerReturnUnit, StringComparison.OrdinalIgnoreCase))
+            throw new DefaultException(
+                $"O produto {itemCode} não está em KG no SAP ({salesUnit}). A devolução do cliente só é lançada para produto em KG.");
     }
 
     private async Task<FiscalCoverageManualGuard.Settings> EnsureEnabledAsync()

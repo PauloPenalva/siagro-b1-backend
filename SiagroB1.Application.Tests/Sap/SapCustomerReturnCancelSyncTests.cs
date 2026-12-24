@@ -120,6 +120,9 @@ public sealed class SapCustomerReturnCancelSyncTests : IDisposable
         _s.Sap.DraftFactory = d => new SapDocumentResult(CustomerDraftEntry, null, 0m, null, null,
             d.DocumentLines.Select(_ => new SapDocumentLineResult("RTS-0001", "1202")).ToList());
         _s.Sap.CreditMemoAfterConvert = new SapDocumentResult(CreditMemoEntry, CreditMemoEntry, 0m, 1234, "1", []);
+        // OITM: SOJA vendida em KG (a devolução do cliente só é lançada para produto em KG no SAP).
+        _sapErp.Items.Add(new Domain.Entities.SAP.Item { ItemCode = "SOJA", ItemName = "SOJA EM GRAOS", SalesUom = "KG" });
+        await _sapErp.SaveChangesAsync();
 
         BuildProvider();
     }
@@ -186,7 +189,7 @@ public sealed class SapCustomerReturnCancelSyncTests : IDisposable
         return new FiscalCustomerReturnCreateService(db, config, create, confirm, links, usages, Items(), partners,
             new CustomerTaxDocumentChecks(db, partners, clock), gate, clock,
             NullLogger<FiscalCustomerReturnCreateService>.Instance, new SqlServerFiscalAdjustmentLineLock(db.Context),
-            sapTaxDocument);
+            sapTaxDocument, new SapItemSalesUnitReader(_sapErp));
     }
 
     private static string Key(string number = "1234", string series = "1", string issuer = "07526557000100")
