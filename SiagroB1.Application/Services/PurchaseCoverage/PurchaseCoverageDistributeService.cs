@@ -35,6 +35,8 @@ public class PurchaseCoverageDistributeService(AppDbContext context, IConfigurat
             throw new DefaultException("Informe ao menos uma entrega.");
         if (parts.Any(p => decimal.Round(p.Quantity, 3, MidpointRounding.ToEven) <= 0m))
             throw new DefaultException("Informe kg maiores que zero em cada entrega.");
+        if (parts.Select(p => p.StorageTransactionKey).Distinct().Count() != parts.Count)
+            throw new DefaultException("A mesma entrega aparece mais de uma vez.");
 
         var invoiceKey = await context.FiscalCoverageLinks.AsNoTracking()
                              .Where(l => l.Key == linkKey && l.Side == FiscalCoverageSide.Purchase)
@@ -45,7 +47,7 @@ public class PurchaseCoverageDistributeService(AppDbContext context, IConfigurat
         await using var documentLock = await FiscalCoverageManualGuard.LockAsync(reservation, invoiceKey);
 
         // Daqui em diante, só o banco depois da trava.
-        var link = await FreshAsync(linkKey) ?? throw new NotFoundException("Vínculo não encontrado.");
+        var link = await FiscalCoverageManualGuard.FreshLinkAsync(context, linkKey) ?? throw new NotFoundException("Vínculo não encontrado.");
         if (link.Status == FiscalCoverageStatus.Reversed)
             throw new DefaultException("Este vínculo já foi estornado.");
         if (link.StorageTransactionKey != null)
@@ -63,11 +65,17 @@ public class PurchaseCoverageDistributeService(AppDbContext context, IConfigurat
         var invoice = await context.PurchaseInvoices.AsNoTracking().FirstOrDefaultAsync(i => i.Key == invoiceKey)
                       ?? throw new NotFoundException("Documento de entrada não encontrado.");
 
-        // R$ na proporção do kg; a sobra, quando há, entra na divisão como o vínculo só de contrato.
+        // R$ na proporção do kg; a sobra, quando há, entra na divisão como o vínculo só de contrato. Sobra dentro da
+        // tolerância, ou que ficaria com R$ 0,00, conta como tudo distribuído: kg e R$ vão para as entregas (kg e R$ do vínculo
+        // são sempre positivos).
         var weights = distributed.Select((kg, i) => (Key: i, Weight: kg)).ToList();
-        if (remainder > 0m)
-            weights.Add((Key: parts.Count, Weight: remainder));
         var split = FiscalCoverageRules.Split(link.Quantity, link.Amount, weights);
+        if (remainder > FiscalCoverageRules.QuantityTolerance)
+        {
+            var withRemainder = FiscalCoverageRules.Split(link.Quantity, link.Amount, [.. weights, (Key: parts.Count, Weight: remainder)]);
+            if (withRemainder[^1].Amount > 0m)
+                split = withRemainder;
+        }
 
         var contractKey = link.PurchaseContractKey!.Value;
         for (var i = 0; i < parts.Count; i++)
@@ -108,16 +116,5 @@ public class PurchaseCoverageDistributeService(AppDbContext context, IConfigurat
         }
 
         return created.Select(c => c.Key).ToList();
-    }
-
-    /// <summary>O vínculo como está no banco agora: o já rastreado pela requisição é recarregado, não confiado.</summary>
-    private async Task<FiscalCoverageLink?> FreshAsync(Guid linkKey)
-    {
-        var tracked = context.ChangeTracker.Entries<FiscalCoverageLink>().FirstOrDefault(e => e.Entity.Key == linkKey);
-        if (tracked is null)
-            return await context.FiscalCoverageLinks.FirstOrDefaultAsync(l => l.Key == linkKey);
-
-        await tracked.ReloadAsync();
-        return tracked.State == EntityState.Detached ? null : tracked.Entity;
     }
 }

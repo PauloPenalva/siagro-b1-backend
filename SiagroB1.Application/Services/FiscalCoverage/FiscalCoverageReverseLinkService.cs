@@ -1,6 +1,5 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
-using SiagroB1.Application.Services.Financials;
 using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.PurchaseCoverage;
 using SiagroB1.Domain.Entities;
@@ -18,8 +17,7 @@ namespace SiagroB1.Application.Services.FiscalCoverage;
 /// viver. Vale para qualquer vínculo vigente, devolução inclusive. A situação é lida do banco com as travas dos documentos
 /// da NF e da entrega tomadas.
 /// </summary>
-public class FiscalCoverageReverseLinkService(AppDbContext context, IConfiguration configuration, NfeNumberReservationService reservation,
-    FinancialDocumentsFirmSyncService? firmSync = null)
+public class FiscalCoverageReverseLinkService(AppDbContext context, IConfiguration configuration, NfeNumberReservationService reservation)
 {
     private const int MaxReasonLength = 500;
 
@@ -54,7 +52,7 @@ public class FiscalCoverageReverseLinkService(AppDbContext context, IConfigurati
         await using var documentLock = await FiscalCoverageManualGuard.LockAsync(reservation,
             new[] { owner.Note, owner.Delivery }.Where(k => k != null).Select(k => k!.Value).ToArray());
 
-        var link = await FreshAsync(linkKey) ?? throw new NotFoundException("Vínculo não encontrado.");
+        var link = await FiscalCoverageManualGuard.FreshLinkAsync(context, linkKey) ?? throw new NotFoundException("Vínculo não encontrado.");
         if (link.Status == FiscalCoverageStatus.Reversed)
             throw new DefaultException("Este vínculo já foi estornado.");
 
@@ -92,7 +90,7 @@ public class FiscalCoverageReverseLinkService(AppDbContext context, IConfigurati
 
         await using var documentLock = await FiscalCoverageManualGuard.LockAsync(reservation, invoiceKey);
 
-        var link = await FreshAsync(linkKey) ?? throw new NotFoundException("Vínculo não encontrado.");
+        var link = await FiscalCoverageManualGuard.FreshLinkAsync(context, linkKey) ?? throw new NotFoundException("Vínculo não encontrado.");
         if (link.Status == FiscalCoverageStatus.Reversed)
             throw new DefaultException("Este vínculo já foi estornado.");
 
@@ -153,16 +151,5 @@ public class FiscalCoverageReverseLinkService(AppDbContext context, IConfigurati
         if (insideNow && !insideWithout)
             throw new DefaultException(
                 "Estornar este vínculo deixaria o rateio da devolução do cliente fora da NF: estorne antes os vínculos do outro sinal.");
-    }
-
-    /// <summary>O vínculo como está no banco agora: o já rastreado pela requisição é recarregado, não confiado.</summary>
-    private async Task<FiscalCoverageLink?> FreshAsync(Guid linkKey)
-    {
-        var tracked = context.ChangeTracker.Entries<FiscalCoverageLink>().FirstOrDefault(e => e.Entity.Key == linkKey);
-        if (tracked is null)
-            return await context.FiscalCoverageLinks.FirstOrDefaultAsync(l => l.Key == linkKey);
-
-        await tracked.ReloadAsync();
-        return tracked.State == EntityState.Detached ? null : tracked.Entity;
     }
 }

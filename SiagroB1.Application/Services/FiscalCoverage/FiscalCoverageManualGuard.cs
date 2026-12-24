@@ -181,6 +181,20 @@ internal static class FiscalCoverageManualGuard
         return new Locks(held);
     }
 
+    /// <summary>
+    /// O vínculo como está no banco agora, para gravar: o já rastreado pela requisição é recarregado, não confiado. Chamar
+    /// depois da trava do documento.
+    /// </summary>
+    public static async Task<FiscalCoverageLink?> FreshLinkAsync(AppDbContext context, Guid linkKey)
+    {
+        var tracked = context.ChangeTracker.Entries<FiscalCoverageLink>().FirstOrDefault(e => e.Entity.Key == linkKey);
+        if (tracked is null)
+            return await context.FiscalCoverageLinks.FirstOrDefaultAsync(l => l.Key == linkKey);
+
+        await tracked.ReloadAsync();
+        return tracked.State == EntityState.Detached ? null : tracked.Entity;
+    }
+
     private static async Task ReleaseAsync(List<IAsyncDisposable> held)
     {
         for (var i = held.Count - 1; i >= 0; i--)

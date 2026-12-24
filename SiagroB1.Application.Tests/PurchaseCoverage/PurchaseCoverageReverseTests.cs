@@ -16,8 +16,7 @@ public class PurchaseCoverageReverseTests
 
     private static FiscalCoverageReverseLinkService Service(PurchaseCoverageSeed seed, FakeNfeNumberReservationService? reservation = null,
         string erp = "SAPB1") =>
-        new(seed.Db.Context, TestConfiguration.Erp(erp), reservation ?? new FakeNfeNumberReservationService(),
-            FinancialDocumentTestServices.FirmSync(seed.Db, null, erp));
+        new(seed.Db.Context, TestConfiguration.Erp(erp), reservation ?? new FakeNfeNumberReservationService());
 
     private static List<FinancialDocument> Firms(PurchaseCoverageSeed seed, bool includeCanceled = false) =>
         seed.Db.Context.FinancialDocuments.AsNoTracking()
@@ -117,6 +116,25 @@ public class PurchaseCoverageReverseTests
         Assert.Equal(FiscalCoverageStatus.Active, stored.Status);
         Assert.Null(stored.ReversalReason);
         Assert.Equal(FinancialDocumentStatus.Open, (await fresh.FinancialDocuments.AsNoTracking().SingleAsync(d => d.Key == firm.Key)).Status);
+    }
+
+    [Fact]
+    public async Task Composed_firm_refuses_and_nothing_changes()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, link) = await LinkWithFirmAsync(seed);
+        var firm = await seed.Db.Context.FinancialDocuments.SingleAsync(d => d.OriginKey == link.Key);
+        seed.Db.Context.Set<FinancialDocumentComposition>().Add(new FinancialDocumentComposition
+        {
+            Key = Guid.NewGuid(), ProvisionalDocumentKey = Guid.NewGuid(), ComposedDocumentKey = firm.Key, Amount = firm.NetAmount,
+        });
+        await seed.Db.SaveChangesAsync();
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => Service(seed).ExecuteAsync(link.Key, "motivo", "maria"));
+
+        Assert.Equal(SiagroB1.Infra.Queries.PurchaseFirmPayableRules.ComposedRefusal(firm.Code, null), ex.Message);
+        Assert.Equal(FiscalCoverageStatus.Active, Assert.Single(await seed.ReadLinksAsync()).Status);
+        Assert.Single(Firms(seed));
     }
 
     [Fact]

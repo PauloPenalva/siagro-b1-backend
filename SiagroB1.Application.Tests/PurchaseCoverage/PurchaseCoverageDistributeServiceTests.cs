@@ -150,6 +150,75 @@ public class PurchaseCoverageDistributeServiceTests
     }
 
     [Fact]
+    public async Task Remainder_within_tolerance_is_treated_as_fully_distributed()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, _, original) = await ContractOnlyAsync(seed);
+        var t1 = await seed.AddTransactionAsync(seed.Contract1, 6_000m);
+        var t2 = await seed.AddTransactionAsync(seed.Contract1, 3_999m);
+
+        await Service(seed).ExecuteAsync(original.Key,
+            [new PurchaseCoverageDistribution(t1.Key, 6_000m), new PurchaseCoverageDistribution(t2.Key, 3_999.999m)], "maria");
+
+        var created = (await seed.ReadLinksAsync()).Where(l => l.Key != original.Key).ToList();
+        Assert.Equal(2, created.Count);
+        Assert.All(created, l => Assert.NotNull(l.StorageTransactionKey));
+        Assert.All(created, l => Assert.True(l.Quantity > 0m && l.Amount > 0m));
+        Assert.Equal(10_000m, created.Sum(l => l.Quantity));
+        Assert.Equal(20_000m, created.Sum(l => l.Amount));
+    }
+
+    [Fact]
+    public async Task Remainder_with_zero_amount_is_not_created()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, _, original) = await ContractOnlyAsync(seed);
+        var t1 = await seed.AddTransactionAsync(seed.Contract1, 10_000m);
+
+        // Sobra de 0,002 kg (acima da tolerância) levaria R$ 0,00 (20.000 × 0,002 ÷ 10.000 = 0,004): tudo vai para a entrega.
+        await Service(seed).ExecuteAsync(original.Key, [new PurchaseCoverageDistribution(t1.Key, 9_999.998m)], "maria");
+
+        var created = Assert.Single((await seed.ReadLinksAsync()).Where(l => l.Key != original.Key));
+        Assert.Equal((10_000m, 20_000m, t1.Key), (created.Quantity, created.Amount, created.StorageTransactionKey));
+    }
+
+    [Fact]
+    public async Task Duplicate_transaction_in_parts_refuses_before_the_lock()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, _, original) = await ContractOnlyAsync(seed);
+        var t1 = await seed.AddTransactionAsync(seed.Contract1, 6_000m);
+        var reservation = new FakeNfeNumberReservationService();
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => Service(seed, reservation).ExecuteAsync(original.Key,
+            [new PurchaseCoverageDistribution(t1.Key, 2_000m), new PurchaseCoverageDistribution(t1.Key, 3_000m)], "maria"));
+
+        Assert.Equal("A mesma entrega aparece mais de uma vez.", ex.Message);
+        Assert.Equal(0, reservation.LockAttempts);
+        Assert.Single(await seed.ReadLinksAsync());
+    }
+
+    [Fact]
+    public async Task Uneven_parts_keep_the_amount_sum_equal_to_the_original()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, line) = await seed.AddThirdPartyInvoiceAsync();
+        var original = await seed.AddLinkAsync(line, seed.Contract1, 10_000m, 20_000.01m);
+        var t1 = await seed.AddTransactionAsync(seed.Contract1, 3_333m);
+        var t2 = await seed.AddTransactionAsync(seed.Contract1, 3_333m);
+        var t3 = await seed.AddTransactionAsync(seed.Contract1, 3_334m);
+
+        await Service(seed).ExecuteAsync(original.Key,
+            [new PurchaseCoverageDistribution(t1.Key, 3_333m), new PurchaseCoverageDistribution(t2.Key, 3_333m),
+             new PurchaseCoverageDistribution(t3.Key, 3_334m)], "maria");
+
+        var created = (await seed.ReadLinksAsync()).Where(l => l.Key != original.Key).ToList();
+        Assert.Equal(3, created.Count);
+        Assert.Equal(20_000.01m, created.Sum(l => l.Amount));
+        Assert.Equal(10_000m, created.Sum(l => l.Quantity));
+    }
+
+    [Fact]
     public async Task Link_with_transaction_cannot_be_distributed()
     {
         var seed = await PurchaseCoverageSeed.CreateAsync();
