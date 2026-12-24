@@ -833,3 +833,49 @@ controle que não é de formulário dentro de `FormElement`: os `VBox` novos fic
   contábil `0A6CF2D0`.
 - Material em `C:\Users\Penalva\AppData\Local\Temp\claude\s\907668927193\scratchpad\pb-e2e3\`: `shots\` (24 capturas
   e `pb3-console.txt`), `pids.txt`, `qunit.txt`, `qunit-red.txt`.
+
+### Índice da chave de acesso (I-1)
+
+Data: 23/12/2026. A decisão sobre a sondagem de concorrência foi criar migrations de índice. A medição foi feita só
+em SQL, sem a aplicação, na cópia `IDX_SIAGRO_DEV_GAC1226FC` (2.520 linhas em `SALES_INVOICES`, 1.359 sem chave,
+sem RCSI).
+
+**Como foi medido.** A sessão 1 abre uma transação e insere uma linha em `SALES_INVOICES` com a chave A (ou o número
+A), sem commit. A sessão 2 roda, com `SET LOCK_TIMEOUT 3000`, o SQL que o EF gera (tirado com `ToQueryString`) com a
+chave B (ou o número B), parametrizado por `sp_executesql`. No fim, rollback: nenhuma linha de teste sobrou.
+
+| Consulta da sessão 2 | Antes | Depois |
+|---|---|---|
+| chave já usada, com o documento ignorado (`ChaveNFe = @accessKey AND [Key] <> @ignore AND (InvoiceStatus <> 2 OR IS NULL)`) | 3.025 ms, erro 1222 (Clustered Index Seek em faixas de `[Key]`, na prática uma varredura) | 1 ms, Index Seek em `IX_SALES_INVOICES_ChaveNFe` |
+| chave já usada, sem o documento ignorado | 3.024 ms, erro 1222 (Clustered Index Scan) | 1 ms, Index Seek |
+| número livre da criação (`EXISTS … InvoiceNumber = @c`) | 3.019 ms, erro 1222 (Clustered Index Scan) | 1 ms, Index Seek em `IX_SALES_INVOICES_InvoiceNumber` |
+| mesma chave A | 3.022 ms, erro 1222 | 3.013 ms, erro 1222. Continua esperando de propósito: é a trava de unicidade |
+
+**Por que são dois índices.** Na mesma transação da devolução do cliente, depois da conferência da chave,
+`SalesInvoicesCreateService` confere se o número gerado está livre (`AnyAsync` por `InvoiceNumber`). Sem índice,
+essa conferência também para na linha da outra devolução. Corrigida só a chave, a fila continuaria no mesmo lugar.
+
+**O formato.**
+
+- `IX_SALES_INVOICES_ChaveNFe` é filtrado por `[ChaveNFe] IS NOT NULL`. O plano real mostrou que o SQL Server usa o
+  filtro com a chave parametrizada, com e sem o documento ignorado. Metade das linhas fica de fora (104 KB na
+  cópia). A forma sem filtro não foi medida.
+- `IX_SALES_INVOICES_InvoiceNumber` não tem filtro.
+- Nenhum dos dois é único. A cópia já tem 4 chaves repetidas em documentos antigos, a numeração aceita número
+  digitado, e um índice único derrubaria a migration no deploy.
+- Tempo de criação na cópia: 37 ms e 20 ms. As duas migrations foram aplicadas com `dotnet ef database update
+  --connection` apontando para a cópia.
+
+**O que continua.**
+
+- A mesma chave em paralelo espera, como deve.
+- `PURCHASE_INVOICES` já tinha o índice único filtrado da chave, e ele casa com a consulta: com hint, 1 ms sem espera.
+  Mesmo assim, com 23 linhas o otimizador prefere varrer a tabela. Com uma entrada não gravada na sessão 1, a metade
+  "entrada" da conferência esperou 3.018 ms. Isso só acontece com um Documento de Entrada sendo gravado ao mesmo
+  tempo, e o otimizador tende a buscar pelo índice quando a tabela cresce. Nada foi mudado.
+- A sondagem pela aplicação (duas devoluções com o SAP de mentira lento) **não foi refeita**, porque exige refazer as
+  sementes da rodada final. Outras leituras dentro da transação (confirmação, rateio, título) não foram medidas.
+  - O número vem de `DOC_NUMBERS` numa conexão Dapper à parte, em autocommit, e não segura trava.
+- Material em `C:\Users\Penalva\AppData\Local\Temp\claude\s\907668927193\scratchpad\idx\`: `probe.py`, `number.py`,
+  `purchase.py`, saídas `before.txt`, `filtered.txt`, `after.txt`, `after2.txt`, `number-before.txt`,
+  `number-after.txt`, `purchase.txt`.
