@@ -1,17 +1,20 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.Financials;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
 using SiagroB1.Infra.Enums;
+using SiagroB1.Infra.FiscalCoverage;
 using SiagroB1.Infra.Queries;
 
 namespace SiagroB1.Application.Services.PurchaseContracts;
 
 public class PurchaseContractsAllocationDeleteService(
     IUnitOfWork db,
-    ILogger<PurchaseContractsAllocationDeleteService> logger)
+    ILogger<PurchaseContractsAllocationDeleteService> logger,
+    IConfiguration? configuration = null)
 {
     public async Task ExecuteWithTransactionAsync(Guid key, string userName)
     {
@@ -93,11 +96,20 @@ public class PurchaseContractsAllocationDeleteService(
         if (storageTransaction.TransactionStatus == StorageTransactionsStatus.Invoiced)
             throw new ApplicationException("Cannot delete an allocation of an invoiced storage transaction.");
 
+        // GAC-1226 A1, RE8: romaneio com NF vinculada (vínculo de compra vivo) NAQUELE contrato não perde a alocação. Aqui, e não
+        // nos guardas de ExecuteWithTransactionAsync, porque as cascatas (transferência de titularidade, entrada em
+        // armazenagem, expedição, conferência de armazém, fatura de saída, conferência de entregas) chamam só este método.
+        // Pelo dado, antes de qualquer mudança. Sem vínculo (chave desligada, STANDALONE) não recusa nunca.
+        await PurchaseCoverageSwapGuard.EnsureNoLiveLinkAsync(db.Context, storageTransaction.Key, alloc.PurchaseContractKey);
+
+        // Chave da compra ligada: a conciliação antiga já foi convertida e não é tocada (configuração nula = desligada).
+        var purchaseCoverageOn = await PurchaseCoverageSettings.TryReadAsync(db.Context, configuration) is not null;
+
         // Spec 2026-10-13 (títulos firmes, regras 23–24): o estorno do romaneio desfaz a composição dos firmes dele,
         // remove os vínculos fiscais com documentos deste contrato e cancela os firmes — ou recusa, se o provisório já
         // tem baixa. ANTES de qualquer outra mudança; tudo enfileirado no mesmo SaveChanges do estorno.
         await FinancialDocumentsFirmUnwind.EnqueueForAllocationAsync(
-            db.Context, storageTransaction, alloc.PurchaseContractKey, userName);
+            db.Context, storageTransaction, alloc.PurchaseContractKey, userName, purchaseCoverageOn);
 
         db.Context.PurchaseContractsAllocations.Remove(alloc);
 

@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using SiagroB1.Application.Services.Royalties;
 using SiagroB1.Application.Services.ShippingTransactions;
 using SiagroB1.Application.Services.StorageDeposits;
@@ -9,6 +10,7 @@ using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
 using SiagroB1.Infra.Enums;
+using SiagroB1.Infra.FiscalCoverage;
 using SiagroB1.Infra.Queries;
 
 namespace SiagroB1.Application.Services.PurchaseContracts;
@@ -46,7 +48,8 @@ public class PurchaseTransactionsChangeSupplierService(
     StorageTransactionsCreateService storageCreateService,
     StorageTransactionsConfirmedService storageConfirmedService,
     PurchaseContractsAllocationCreateService allocationCreateService,
-    ShippingReleaseChangeReconciliationGuard reconciliationGuard)
+    ShippingReleaseChangeReconciliationGuard reconciliationGuard,
+    IConfiguration? configuration = null)
 {
     private const string NotChangeableMessage =
         "Só romaneio de compra confirmado com saldo a alocar pode ter o fornecedor/armazém trocado.";
@@ -127,10 +130,18 @@ public class PurchaseTransactionsChangeSupplierService(
         // Troca total = o original inteiro muda de dono (sem alocação nem troca anterior): só aí a
         // NF do produtor e os vínculos da conciliação vão junto. Parcial com nota não tem como
         // dividir a nota — o usuário desaloca e faz a troca total (decisão 6 do usuário).
+        // GAC-1226 A1, RE8: romaneio com NF vinculada (vínculo de compra vivo) não troca de fornecedor, total nem parcial
+        // (a parcial divide o romaneio). Pelo dado e antes de qualquer escrita.
+        await PurchaseCoverageSwapGuard.EnsureNoLiveLinkAsync(db.Context, original.Key);
+
+        // Chave da compra ligada: a conciliação antiga já foi convertida e não é lida nem movida (configuração nula = desligada).
+        var purchaseCoverageOn = await PurchaseCoverageSettings.TryReadAsync(db.Context, configuration) is not null;
+
         var isFullChange = quantity == original.NetWeight;
         if (!isFullChange &&
             (HasProducerInvoice(original) ||
-             await db.Context.PurchaseFiscalReconciliations.AnyAsync(x => x.StorageTransactionKey == original.Key)))
+             (!purchaseCoverageOn &&
+              await db.Context.PurchaseFiscalReconciliations.AnyAsync(x => x.StorageTransactionKey == original.Key))))
             throw new ApplicationException(
                 "Romaneio com nota fiscal e parte alocada: remova as alocações antes de trocar o fornecedor/armazém.");
 
@@ -185,7 +196,7 @@ public class PurchaseTransactionsChangeSupplierService(
             newPurchase.PurchaseTransactionChangeKey = changeKey;
 
             if (isFullChange)
-                await MoveInvoiceAsync(original, newPurchase);
+                await MoveInvoiceAsync(original, newPurchase, purchaseCoverageOn);
 
             await db.SaveChangesAsync();
 
@@ -288,11 +299,14 @@ public class PurchaseTransactionsChangeSupplierService(
     /// romaneio muda — linha do Documento de Entrada, fornecedor do documento e financeiro ficam
     /// como estão (sem alocação, o original só pode estar em linhas sem contrato).
     /// </summary>
-    private async Task MoveInvoiceAsync(StorageTransaction original, StorageTransaction newPurchase)
+    private async Task MoveInvoiceAsync(StorageTransaction original, StorageTransaction newPurchase, bool purchaseCoverageOn)
     {
-        var links = await db.Context.PurchaseFiscalReconciliations
-            .Where(x => x.StorageTransactionKey == original.Key)
-            .ToListAsync();
+        // Com a cobertura de compra ligada a tabela antiga não é tocada: os vínculos vivos já recusaram a troca.
+        var links = purchaseCoverageOn
+            ? []
+            : await db.Context.PurchaseFiscalReconciliations
+                .Where(x => x.StorageTransactionKey == original.Key)
+                .ToListAsync();
 
         foreach (var link in links)
             link.StorageTransactionKey = newPurchase.Key;

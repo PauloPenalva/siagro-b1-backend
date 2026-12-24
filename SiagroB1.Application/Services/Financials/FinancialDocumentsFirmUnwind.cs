@@ -14,8 +14,15 @@ namespace SiagroB1.Application.Services.Financials;
 public static class FinancialDocumentsFirmUnwind
 {
     public static async Task EnqueueForAllocationAsync(
-        AppDbContext context, StorageTransaction transaction, Guid purchaseContractKey, string userName)
+        AppDbContext context, StorageTransaction transaction, Guid purchaseContractKey, string userName,
+        bool purchaseCoverageOn)
     {
+        // GAC-1226 A1 (desenho §15.3): com a cobertura de compra ligada os vínculos vivem em FISCAL_COVERAGE_LINKS e a tabela
+        // antiga já foi convertida: não se lê nem se remove nada dela. A recusa do vínculo vivo vem antes, em
+        // PurchaseCoverageSwapGuard (e o firme dele segue o estorno do vínculo, não o romaneio).
+        if (purchaseCoverageOn)
+            return;
+
         // Regra 24: devolução (9) e quebra (16) não travam nem desfazem nada — o efeito vem do título de devolução.
         if (transaction.TransactionType is StorageTransactionType.PurchaseReturn or StorageTransactionType.PurchaseDischargeLoss)
             return;

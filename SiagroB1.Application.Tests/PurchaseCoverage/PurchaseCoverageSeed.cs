@@ -83,8 +83,8 @@ internal sealed class PurchaseCoverageSeed
         return (note, line);
     }
 
-    /// <summary>Romaneio alocado no contrato (a alocação tem o volume líquido inteiro).</summary>
-    public Task<StorageTransaction> AddTransactionAsync(PurchaseContract contract, decimal net = 30_000m,
+    /// <summary>Romaneio alocado no contrato (a alocação tem o volume líquido inteiro); sem contrato, nasce sem alocação.</summary>
+    public Task<StorageTransaction> AddTransactionAsync(PurchaseContract? contract, decimal net = 30_000m,
         StorageTransactionType type = StorageTransactionType.Purchase) =>
         _base.AddTransactionAsync(net, type, contract);
 
