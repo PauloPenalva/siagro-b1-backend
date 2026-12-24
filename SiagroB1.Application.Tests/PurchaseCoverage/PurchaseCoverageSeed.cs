@@ -6,6 +6,7 @@ using SiagroB1.Domain.Enums;
 using SiagroB1.Infra;
 using SiagroB1.Infra.Context;
 using SiagroB1.Infra.FiscalCoverage;
+using SiagroB1.Infra.Interceptors;
 
 namespace SiagroB1.Application.Tests.PurchaseCoverage;
 
@@ -51,6 +52,13 @@ internal sealed class PurchaseCoverageSeed
 
     /// <summary>Contexto novo sobre o mesmo banco (change tracker limpo, como outro escopo de DI). Quem pede descarta.</summary>
     public AppDbContext FreshContext() => new(TestDb.Options(_databaseName));
+
+    /// <summary>
+    /// Unidade de trabalho nova sobre o mesmo banco com o <see cref="PurchaseFiscalReconciliationCleanupInterceptor"/>
+    /// plugado (SAPB1 por padrão): a mutação feita nela passa pelo interceptor sem o fixup do contexto da semeadura.
+    /// </summary>
+    public UnitOfWork NewDb(bool isStandalone = false) =>
+        TestDb.CreateUnitOfWork(_databaseName, new PurchaseFiscalReconciliationCleanupInterceptor(isStandalone));
 
     /// <summary>NF de terceiro com uma linha. Padrão: confirmada, 30.000 kg.</summary>
     public Task<(PurchaseInvoice Invoice, PurchaseInvoiceItem Line)> AddThirdPartyInvoiceAsync(

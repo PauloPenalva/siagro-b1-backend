@@ -127,10 +127,14 @@ internal sealed class CounterNoteIssueHarness
             .Where(r => r.DocumentKey == NoteKey).OrderBy(r => r.CreatedAt).ToListAsync();
     }
 
-    /// <summary>O retorno da NF-e (Task 11a) com a fonte fiscal e o leitor dados, sobre a unidade de trabalho do cenário.</summary>
-    public SapCounterNoteStatusApplier Applier(ISapFiscalDocumentSource fiscal, SapPurchaseInvoiceReader? reader = null)
+    /// <summary>
+    /// O retorno da NF-e (Task 11a) com a fonte fiscal e o leitor dados, sobre a unidade de trabalho do cenário ou a
+    /// <paramref name="unitOfWork"/> dada (ex.: uma com interceptor plugado).
+    /// </summary>
+    public SapCounterNoteStatusApplier Applier(ISapFiscalDocumentSource fiscal, SapPurchaseInvoiceReader? reader = null,
+        UnitOfWork? unitOfWork = null)
     {
-        var db = S.Db;
+        var db = unitOfWork ?? S.Db;
         var erp = B.Service();
         var confirm = TaxTestServices.PurchaseConfirm(db, "SAPB1", PurchaseNfeTestSeed.Partners(), erpDocument: erp,
             issuanceGate: TaxTestServices.IssuanceGate(db, "SAPB1"));

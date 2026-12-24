@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
+using SiagroB1.Infra.FiscalCoverage;
 using SiagroB1.Infra.Queries;
 using R = SiagroB1.Infra.Queries.PurchaseFiscalReconciliationRules;
 
@@ -52,6 +53,8 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
         var undoneInvoices = new Dictionary<Guid, string>();
         // Revisão final (C1): cabeçalho com tipo ou emitente trocado.
         var headerChanged = new List<Guid>();
+        // GAC-1226 A1 (só o caminho da chave ligada lê): quem cancelou/estornou, para o ReversedBy do vínculo.
+        var coverage = new CoverageChanges();
 
         foreach (var entry in context.ChangeTracker.Entries())
         {
@@ -60,14 +63,17 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
                 case StorageTransaction t when entry.State == EntityState.Deleted ||
                                                BecameCancelled(entry, nameof(StorageTransaction.TransactionStatus), StorageTransactionsStatus.Cancelled):
                     cancelledTransactions.Add(t.Key);
+                    coverage.TransactionUsers[t.Key] = ModifiedUser(entry, nameof(StorageTransaction.CanceledBy));
                     break;
                 case PurchaseInvoice i when entry.State == EntityState.Deleted ||
                                             BecameCancelled(entry, nameof(PurchaseInvoice.InvoiceStatus), InvoiceStatus.Cancelled):
                     cancelledInvoices.Add(i.Key);
                     undoneInvoices[i.Key] = i.CanceledBy ?? PurchaseFirmPayableRules.SystemUserName;
+                    coverage.CancelledInvoiceUsers[i.Key] = ModifiedUser(entry, nameof(PurchaseInvoice.CanceledBy));
                     break;
                 case PurchaseInvoice i when ConfirmationReversed(entry):
                     undoneInvoices[i.Key] = i.UpdatedBy ?? PurchaseFirmPayableRules.SystemUserName;
+                    coverage.ConfirmationReversedUsers[i.Key] = ModifiedUser(entry, nameof(PurchaseInvoice.UpdatedBy));
                     if (HeaderChanged(entry)) headerChanged.Add(i.Key);
                     break;
                 case PurchaseInvoice i when HeaderChanged(entry):
@@ -86,6 +92,16 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
             undoneInvoices.Count + headerChanged.Count == 0)
             return;
 
+        // GAC-1226 A1 (desenho §15.3): a chave da cobertura de compra é lida uma vez, só quando há mudança que interessa.
+        // Ligada, as regras olham os vínculos de compra (FISCAL_COVERAGE_LINKS) e a conciliação antiga não é tocada;
+        // desligada (e sempre no STANDALONE), segue o caminho de antes, intocado.
+        if (PurchaseCoverageSettings.TryRead(context, isSapB1: !isStandalone) is not null)
+        {
+            ApplyCoverage(context, coverage, cancelledTransactions, cancelledInvoices, deletedLines, changedLines,
+                undoneInvoices, headerChanged);
+            return;
+        }
+
         var links = context.Set<PurchaseFiscalReconciliation>();
 
         foreach (var invoiceKey in headerChanged)
@@ -103,20 +119,7 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
         foreach (var line in changedLines.Where(l => l.Entity.PurchaseInvoiceKey is not { } k || !cancelledInvoices.Contains(k)))
             SyncFirmsWithLineEdit(context, links, line, removedLinks, cancelledTransactions);
 
-        // D11: o firme do complemento de valor segue o documento (cancelado, excluído ou com a confirmação estornada).
-        if (undoneInvoices.Count > 0)
-        {
-            var invoiceKeys = undoneInvoices.Keys.ToList();
-            var linesByInvoice = context.Set<PurchaseInvoiceItem>().AsNoTracking()
-                .Where(l => l.PurchaseInvoiceKey != null && invoiceKeys.Contains(l.PurchaseInvoiceKey.Value))
-                .Select(l => new { InvoiceKey = l.PurchaseInvoiceKey!.Value, LineKey = l.Key!.Value })
-                .ToList()
-                .GroupBy(l => l.InvoiceKey);
-
-            foreach (var group in linesByInvoice)
-                PurchaseFirmPayableRules.CancelValueComplementFirms(
-                    context, group.Select(l => l.LineKey).ToList(), undoneInvoices[group.Key]);
-        }
+        CancelValueComplementFirms(context, undoneInvoices);
 
         if (cancelledTransactions.Count + cancelledInvoices.Count + deletedLines.Count == 0)
             return;
@@ -145,6 +148,268 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
         {
             tx.FiscalReconciledAt = null;
             tx.FiscalReconciledBy = null;
+        }
+    }
+
+    /// <summary>D11: o firme do complemento de valor segue o documento (cancelado, excluído ou com a confirmação estornada).</summary>
+    private static void CancelValueComplementFirms(DbContext context, Dictionary<Guid, string> undoneInvoices)
+    {
+        if (undoneInvoices.Count == 0)
+            return;
+
+        var invoiceKeys = undoneInvoices.Keys.ToList();
+        var linesByInvoice = context.Set<PurchaseInvoiceItem>().AsNoTracking()
+            .Where(l => l.PurchaseInvoiceKey != null && invoiceKeys.Contains(l.PurchaseInvoiceKey.Value))
+            .Select(l => new { InvoiceKey = l.PurchaseInvoiceKey!.Value, LineKey = l.Key!.Value })
+            .ToList()
+            .GroupBy(l => l.InvoiceKey);
+
+        foreach (var group in linesByInvoice)
+            PurchaseFirmPayableRules.CancelValueComplementFirms(
+                context, group.Select(l => l.LineKey).ToList(), undoneInvoices[group.Key]);
+    }
+
+    // ---------- GAC-1226 A1: cobertura de compra ligada ----------
+
+    /// <summary>Quem fez cada fato que estorna vínculos (vale só com a chave ligada).</summary>
+    private sealed class CoverageChanges
+    {
+        public Dictionary<Guid, string> TransactionUsers { get; } = new();
+        public Dictionary<Guid, string> CancelledInvoiceUsers { get; } = new();
+        public Dictionary<Guid, string> ConfirmationReversedUsers { get; } = new();
+    }
+
+    /// <summary>Usuário carimbado nesta gravação (propriedade alterada e preenchida); senão "Sistema".</summary>
+    private static string ModifiedUser(EntityEntry entry, string property)
+    {
+        if (entry.State != EntityState.Modified) return PurchaseFirmPayableRules.SystemUserName;
+        var p = entry.Property(property);
+        return p.IsModified && p.CurrentValue is string user && !string.IsNullOrWhiteSpace(user)
+            ? user
+            : PurchaseFirmPayableRules.SystemUserName;
+    }
+
+    /// <summary>
+    /// Cobertura de compra ligada (GAC-1226 A1, desenho §7.2/§15.3). Vínculo nunca é apagado:
+    /// <list type="bullet">
+    /// <item>linha excluída com qualquer vínculo (mesmo estornado: a FK é Restrict) → recusa;</item>
+    /// <item>documento cancelado/excluído → vínculos vivos estornados "NF cancelada"; romaneio cancelado/excluído →
+    /// "Entrega cancelada"; confirmação estornada → "Confirmação estornada". O firme solto de cada um é cancelado antes;
+    /// composto ou baixado recusa a gravação inteira;</item>
+    /// <item>cabeçalho (tipo, emitente), produto, quantidade abaixo do vinculado ou unidade sem fator com vínculo vivo → recusa;
+    /// contrato da linha trocado → passa (o contrato que vale é o do vínculo);</item>
+    /// <item>natureza ou valor da linha → o firme de cada vínculo vivo segue a linha base (a do produtor, no vínculo da
+    /// contranota), como no caminho antigo.</item>
+    /// </list>
+    /// Vínculos estornados aqui são gravados pelo mesmo SaveChanges (carregados rastreados neste contexto).
+    /// </summary>
+    private void ApplyCoverage(DbContext context, CoverageChanges coverage, HashSet<Guid> cancelledTransactions,
+        HashSet<Guid> cancelledInvoices, HashSet<Guid> deletedLines, List<EntityEntry<PurchaseInvoiceItem>> changedLines,
+        Dictionary<Guid, string> undoneInvoices, List<Guid> headerChanged)
+    {
+        EnsureDeletedLinesHaveNoLinks(context, deletedLines);
+
+        var reversals = CoverageReversals(context, coverage, cancelledTransactions);
+        // Fora das travas e do recálculo: os que esta gravação estorna e os já estornados em memória (outro caminho).
+        var leaving = reversals.Keys
+            .Concat(context.ChangeTracker.Entries<FiscalCoverageLink>()
+                .Where(e => e.Entity.Status == FiscalCoverageStatus.Reversed)
+                .Select(e => e.Entity.Key))
+            .ToHashSet();
+
+        foreach (var invoiceKey in headerChanged)
+            EnsureHeaderEditKeepsCoverage(context, invoiceKey, leaving);
+
+        foreach (var line in changedLines)
+            EnsureLineEditKeepsCoverage(context, line, leaving);
+
+        foreach (var line in changedLines.Where(l => l.Entity.PurchaseInvoiceKey is not { } k || !cancelledInvoices.Contains(k)))
+            SyncCoverageFirmsWithLineEdit(context, line, leaving);
+
+        CancelValueComplementFirms(context, undoneInvoices);
+
+        if (reversals.Count == 0)
+            return;
+
+        // Regra 7: composto ou baixado recusa a gravação inteira, antes de qualquer firme ou vínculo mudar.
+        foreach (var firm in PurchaseFirmPayableRules.ActiveFirmsOf(context, reversals.Keys.ToList()))
+            PurchaseFirmPayableRules.EnsureLoose(context, firm);
+
+        var now = DateTime.Now;
+        foreach (var (link, reason, user) in reversals.Values)
+        {
+            PurchaseFirmPayableRules.CancelLooseFirms(context, [link.Key], user);
+            PurchaseCoverageRules.Reverse(link, now, user, reason, manually: false);
+        }
+    }
+
+    /// <summary>Linha excluída com qualquer vínculo de compra, em qualquer situação: recusa.</summary>
+    private static void EnsureDeletedLinesHaveNoLinks(DbContext context, HashSet<Guid> deletedLines)
+    {
+        if (deletedLines.Count == 0)
+            return;
+
+        var keys = deletedLines.ToList();
+        var linked = context.Set<FiscalCoverageLink>().AsNoTracking()
+            .Any(l => l.Side == FiscalCoverageSide.Purchase && l.PurchaseInvoiceItemKey != null &&
+                      keys.Contains(l.PurchaseInvoiceItemKey.Value));
+        if (linked)
+            throw new DefaultException(PurchaseCoverageDeleteGuard.LineMessage);
+    }
+
+    /// <summary>
+    /// Vínculos vivos a estornar, RASTREADOS, com motivo e usuário. Um vínculo atingido por mais de um fato fica com o
+    /// primeiro: documento cancelado, depois confirmação estornada, depois romaneio cancelado.
+    /// </summary>
+    private static Dictionary<Guid, (FiscalCoverageLink Link, string Reason, string User)> CoverageReversals(
+        DbContext context, CoverageChanges coverage, HashSet<Guid> cancelledTransactions)
+    {
+        var result = new Dictionary<Guid, (FiscalCoverageLink, string, string)>();
+
+        void Add(IEnumerable<FiscalCoverageLink> links, string reason, Func<FiscalCoverageLink, string> user)
+        {
+            // O banco disse "vivo"; a cópia rastreada pode já ter sido estornada nesta gravação.
+            foreach (var link in links.Where(l => l.Status != FiscalCoverageStatus.Reversed))
+                result.TryAdd(link.Key, (link, reason, user(link)));
+        }
+
+        // Vínculos vivos das linhas dos documentos, rastreados (só o vínculo; a linha não entra no change tracker).
+        void AddOfInvoices(Dictionary<Guid, string> users, string reason)
+        {
+            if (users.Count == 0)
+                return;
+
+            var invoiceKeys = users.Keys.ToList();
+            var rows = PurchaseCoverageRules.Live(context)
+                .Where(l => l.PurchaseInvoiceItem!.PurchaseInvoiceKey != null &&
+                            invoiceKeys.Contains(l.PurchaseInvoiceItem.PurchaseInvoiceKey.Value))
+                .Select(l => new { Link = l, InvoiceKey = l.PurchaseInvoiceItem!.PurchaseInvoiceKey!.Value })
+                .ToList();
+            var invoiceOf = rows.ToDictionary(r => r.Link.Key, r => r.InvoiceKey);
+            Add(rows.Select(r => r.Link), reason, l => users[invoiceOf[l.Key]]);
+        }
+
+        AddOfInvoices(coverage.CancelledInvoiceUsers, FiscalCoverageRules.CancelledReason);
+        AddOfInvoices(coverage.ConfirmationReversedUsers, FiscalCoverageRules.ConfirmationReversedReason);
+
+        if (cancelledTransactions.Count > 0)
+        {
+            var transactionKeys = cancelledTransactions.ToList();
+            var links = PurchaseCoverageRules.Live(context)
+                .Where(l => l.StorageTransactionKey != null && transactionKeys.Contains(l.StorageTransactionKey.Value))
+                .ToList();
+            Add(links, FiscalCoverageRules.DeliveryCancelledReason,
+                l => coverage.TransactionUsers[l.StorageTransactionKey!.Value]);
+        }
+
+        return result;
+    }
+
+    /// <summary>Kg e chaves dos vínculos vivos da linha, sem os que saem nesta gravação.</summary>
+    private static List<(Guid Key, decimal Quantity, Guid? StorageTransactionKey)> LiveLinksOfLine(
+        DbContext context, Guid lineKey, HashSet<Guid> leaving) =>
+        PurchaseCoverageRules.Live(context).AsNoTracking()
+            .Where(l => l.PurchaseInvoiceItemKey == lineKey)
+            .Select(l => new { l.Key, l.Quantity, l.StorageTransactionKey })
+            .ToList()
+            .Where(l => !leaving.Contains(l.Key))
+            .Select(l => (l.Key, l.Quantity, l.StorageTransactionKey))
+            .ToList();
+
+    /// <summary>R1: tipo ou emitente trocado com vínculo vivo em alguma linha do documento.</summary>
+    private static void EnsureHeaderEditKeepsCoverage(DbContext context, Guid invoiceKey, HashSet<Guid> leaving)
+    {
+        var linked = PurchaseCoverageRules.Live(context).AsNoTracking()
+            .Where(l => l.PurchaseInvoiceItem!.PurchaseInvoiceKey == invoiceKey)
+            .Select(l => l.Key)
+            .ToList()
+            .Any(k => !leaving.Contains(k));
+        if (linked)
+            throw new DefaultException(
+                "Documento com vínculo de cobertura fiscal: estorne os vínculos antes de alterar o tipo ou o emitente.");
+    }
+
+    /// <summary>R2/R3: produto trocado, quantidade abaixo do vinculado ou unidade sem fator com vínculo vivo.</summary>
+    private static void EnsureLineEditKeepsCoverage(DbContext context, EntityEntry<PurchaseInvoiceItem> entry, HashSet<Guid> leaving)
+    {
+        var quantity = entry.Property(x => x.Quantity);
+        var item = entry.Property(x => x.ItemCode);
+        var unit = entry.Property(x => x.UnitOfMeasureCode);
+        if (!quantity.IsModified && !item.IsModified && !unit.IsModified)
+            return;
+
+        var live = LiveLinksOfLine(context, entry.Entity.Key!.Value, leaving);
+        if (live.Count == 0)
+            return;
+
+        if (item.IsModified && !string.Equals(item.OriginalValue, item.CurrentValue, StringComparison.OrdinalIgnoreCase))
+            throw new DefaultException(
+                "A linha da NF tem vínculo de cobertura fiscal; estorne os vínculos antes de trocar o produto.");
+
+        var linked = live.Sum(l => l.Quantity);
+        var complement = context.Set<ItemComplement>().AsNoTracking().FirstOrDefault(c => c.ItemCode == entry.Entity.ItemCode);
+        var factor = R.KgFactor(entry.Entity.UnitOfMeasureCode, complement);
+        if (factor is null || entry.Entity.Quantity * factor.Value < linked)
+            throw new DefaultException(
+                $"A linha da NF tem {linked:N3} KG vinculados; estorne vínculos antes de reduzir a quantidade ou trocar a unidade.");
+    }
+
+    /// <summary>
+    /// R5/R6: natureza ou valor da linha alterados. A linha é a BASE do firme dos vínculos dela (se não for contranota) e
+    /// dos vínculos das linhas de contranota que apontam para ela (ProducerInvoiceItemKey, Tarefa 5). Natureza sem
+    /// financeiro cancela o firme solto; valor recalcula o solto com log; não-solto recusa. Troca de contrato não recusa.
+    /// </summary>
+    private void SyncCoverageFirmsWithLineEdit(DbContext context, EntityEntry<PurchaseInvoiceItem> entry, HashSet<Guid> leaving)
+    {
+        var usage = entry.Property(x => x.UsageCode);
+        var usageChanged = usage.IsModified && usage.OriginalValue != usage.CurrentValue;
+
+        var original = (PurchaseInvoiceItem)entry.OriginalValues.ToObject();
+        var line = entry.Entity;
+        var valueChanged = original.GrandTotal != line.GrandTotal || original.FunruralValue != line.FunruralValue ||
+                           original.Quantity != line.Quantity ||
+                           !string.Equals(original.UnitOfMeasureCode, line.UnitOfMeasureCode, StringComparison.Ordinal);
+
+        if (!usageChanged && !valueChanged)
+            return;
+
+        var key = line.Key!.Value;
+        // Linha de contranota não é base de nada: o firme dos vínculos dela segue a linha do produtor.
+        var isBaseOfOwnLinks = line.ProducerInvoiceItemKey == null;
+        var based = PurchaseCoverageRules.Live(context).AsNoTracking()
+            .Where(l => l.StorageTransactionKey != null &&
+                        ((isBaseOfOwnLinks && l.PurchaseInvoiceItemKey == key) ||
+                         l.PurchaseInvoiceItem!.ProducerInvoiceItemKey == key))
+            .Select(l => new { l.Key, l.Quantity })
+            .ToList()
+            .Where(l => !leaving.Contains(l.Key))
+            .ToList();
+        if (based.Count == 0)
+            return;
+
+        var userName = UserOf(context, line.PurchaseInvoiceKey);
+
+        if (usageChanged && !CreatesFinancialDocument(context, line.UsageCode))
+        {
+            PurchaseFirmPayableRules.CancelLooseFirms(
+                context, based.Select(l => l.Key).ToList(), userName, PurchaseFirmPayableRules.NatureWithoutFinancialReason);
+            return;
+        }
+
+        if (!valueChanged)
+            return;
+
+        var complement = context.Set<ItemComplement>().AsNoTracking().FirstOrDefault(c => c.ItemCode == line.ItemCode);
+        var factor = R.KgFactor(line.UnitOfMeasureCode, complement);
+        if (factor is null)
+            return; // Os vínculos da própria linha já foram recusados (R3); só a base de contranota chega aqui sem fator.
+
+        var lineKg = line.Quantity * factor.Value;
+        foreach (var link in based)
+        foreach (var firm in PurchaseFirmPayableRules.ActiveFirmsOf(context, [link.Key]))
+        {
+            var amount = PurchaseFirmPayableRules.Amount(link.Quantity, lineKg, line.GrandTotal, line.FunruralValue);
+            PurchaseFirmPayableRules.RecalculateLooseFirm(context, firm, amount, userName);
         }
     }
 
