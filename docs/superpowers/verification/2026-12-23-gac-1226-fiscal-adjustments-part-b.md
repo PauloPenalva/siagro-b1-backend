@@ -1155,3 +1155,24 @@ Base `SBO_YOKOTOBI_YJ_TST`, backend `15c780ba`, chamadas pelo endpoint do app vi
   `FiscalCoverageSapAmountService.Candidates` exclui `TaxDocumentIssuedByThirdParty`.
 - **Resíduo no SAP de teste, para o usuário cancelar:** ORIN 18800 (R$ 19,83, documento
   000002461), além de 18797–18799; cliente C004587, filial 3.
+
+## Cancelamento pela sincronização com dado real (24/12)
+
+O usuário cancelou no SAP de teste a ORIN 18797 (o SAP gerou a 18801, baseada nela). A
+sincronização (`SapInvoiceSyncService`, job recorrente da Web) rodou nas cópias `_REAL`,
+sem gravação no SAP.
+
+- **Documento 000002458 — passou:** virou `Cancelled` (`CanceledBy` sap-sync) mantendo número
+  000990201, série 1, chave de acesso, data de emissão e a marca de nota do cliente.
+- **Título FN000296 — passou:** `Canceled`.
+- **Vínculo de cobertura do documento — passou:** estornado por sap-sync, motivo "NF cancelada".
+- **Outros documentos — passou:** 000002459, 000002460, 000002461, seus títulos e vínculos intactos.
+- **Idempotência — passou:** segunda rodada da sincronização sem nenhuma diferença nos
+  instantâneos de documentos, títulos, vínculos e pedidos ao SAP.
+- **Reaceitação (por consulta, sem registrar):** nenhuma nota não cancelada usa mais a chave
+  da 000002458, então a chave volta a ser aceita. O número 000990201 série 1 continua
+  recusado, corretamente, porque a 000002460 (viva) usa o mesmo número.
+- **Observações:** o cancelamento grava `CanceledAt`/`CanceledBy` e não mexe em
+  `UpdatedAt`/`UpdatedBy` (já era assim antes da parte B). `SapNoteCancelledAt` fica vazio
+  porque marca documento VIVO com nota morta no SAP; aqui o próprio documento é cancelado.
+- **Resíduo no SAP de teste:** ORIN 18798, 18799 e 18800 seguem abertas.
