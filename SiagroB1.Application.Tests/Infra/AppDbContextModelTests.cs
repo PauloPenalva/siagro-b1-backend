@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
 using SiagroB1.Infra.Context;
 
 namespace SiagroB1.Application.Tests.Infra;
@@ -48,7 +49,8 @@ public class AppDbContextModelTests
         Assert.Equal(
             ["SalesInvoiceItemKey", "DeliveryItemKey", "SalesContractKey", "ShipmentLoadKey"],
             unique.Properties.Select(p => p.Name));
-        Assert.Equal("[Status] <> 2 AND [Origin] = 0", unique.GetFilter());
+        Assert.Equal("[Status] <> 2 AND [Origin] = 0 AND [Side] = 0", unique.GetFilter());
+        Assert.Equal(FiscalCoverageSide.Sale, entity.FindProperty(nameof(FiscalCoverageLink.Side))!.GetDefaultValue());
 
         var simple = entity.GetIndexes().Where(i => !i.IsUnique).Select(i => i.Properties.Single().Name);
         Assert.Equivalent(new[] { "DeliveryItemKey", "SalesContractKey", "ShipmentLoadKey" }, simple);

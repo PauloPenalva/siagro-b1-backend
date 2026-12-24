@@ -84,6 +84,10 @@ public class FiscalCoverageSummaryService(
     {
         public required FiscalCoverageLink Link { get; init; }
         public Guid InvoiceKey { get; init; }
+
+        // Os vínculos lidos aqui são sempre de venda (Side = Sale, com as duas chaves preenchidas): Guid.Empty nunca ocorre.
+        public Guid DeliveryKey => Link.DeliveryItemKey ?? Guid.Empty;
+        public Guid ContractKey => Link.SalesContractKey ?? Guid.Empty;
         public string? ContractCode { get; init; }
         public string? LoadCode { get; init; }
 
@@ -207,7 +211,7 @@ public class FiscalCoverageSummaryService(
         // desses estornos; nunca negativo. Só o do sistema conta como "estornado": o manual que recompôs e foi estornado de
         // novo não soma duas vezes. Enquanto sobra algo, a tela usa como teto o maior entre a falta da entrega e isso.
         var pairLinks = await context.FiscalCoverageLinks.AsNoTracking()
-            .Where(l => l.SalesInvoiceItemKey == salesInvoiceItemKey
+            .Where(l => l.Side == FiscalCoverageSide.Sale && l.SalesInvoiceItemKey == salesInvoiceItemKey
                         && ((l.Origin == FiscalCoverageOrigin.System && l.ReversedManually)
                             || (l.Origin == FiscalCoverageOrigin.Manual && l.Status != FiscalCoverageStatus.Reversed)))
             .Select(l => new { l.DeliveryItemKey, l.SalesContractKey, l.Origin, l.Quantity, l.Amount, l.CreatedAt, l.ReversedAt })
@@ -360,7 +364,9 @@ public class FiscalCoverageSummaryService(
         var deliveryKeys = await context.SalesInvoicesItems
             .Where(i => i.SalesInvoice!.ShipmentLoadKey == loadKey && i.SalesInvoice.InvoiceType == SalesInvoiceType.Normal)
             .Select(i => i.Key!.Value)
-            .Union(context.FiscalCoverageLinks.Where(l => l.ShipmentLoadKey == loadKey).Select(l => l.DeliveryItemKey))
+            .Union(context.FiscalCoverageLinks
+                .Where(l => l.Side == FiscalCoverageSide.Sale && l.ShipmentLoadKey == loadKey && l.DeliveryItemKey != null)
+                .Select(l => l.DeliveryItemKey!.Value))
             .ToListAsync();
 
         return await SummarizeAsync(coverage, deliveryKeys, contractKey: null, coveringInvoiceKey: null, load);
@@ -381,7 +387,9 @@ public class FiscalCoverageSummaryService(
                          && a.SalesInvoiceItem.SalesInvoiceItemOriginKey != null
                 ? a.SalesInvoiceItem.SalesInvoiceItemOriginKey.Value
                 : a.SalesInvoiceItemKey)
-            .Union(context.FiscalCoverageLinks.Where(l => l.SalesContractKey == contractKey).Select(l => l.DeliveryItemKey))
+            .Union(context.FiscalCoverageLinks
+                .Where(l => l.Side == FiscalCoverageSide.Sale && l.SalesContractKey == contractKey && l.DeliveryItemKey != null)
+                .Select(l => l.DeliveryItemKey!.Value))
             .ToListAsync();
 
         // O expedido é da carga, não do contrato: fica 0 aqui (§9 mostra no contrato só Real, Fiscal e Saldo).
@@ -422,8 +430,8 @@ public class FiscalCoverageSummaryService(
         // As entregas que as linhas do documento cobrem, mais as do próprio documento (a de origem, na devolução). O
         // documento de ajuste não entrega nada: só as entregas que ele cobre.
         var deliveryKeys = await context.FiscalCoverageLinks
-            .Where(l => l.SalesInvoiceItem!.SalesInvoiceKey == invoiceKey)
-            .Select(l => l.DeliveryItemKey)
+            .Where(l => l.Side == FiscalCoverageSide.Sale && l.SalesInvoiceItem!.SalesInvoiceKey == invoiceKey && l.DeliveryItemKey != null)
+            .Select(l => l.DeliveryItemKey!.Value)
             .ToListAsync();
         if (!isAdjustment)
             deliveryKeys = deliveryKeys.Union(await context.SalesInvoicesItems
@@ -607,8 +615,8 @@ public class FiscalCoverageSummaryService(
             .ToHashSet();
         summary.HasOlderDeliveries = older.Count > 0;
         allocations.RemoveAll(a => older.Contains(a.DeliveryKey) || !deliveries.ContainsKey(a.DeliveryKey));
-        links.RemoveAll(l => older.Contains(l.Link.DeliveryItemKey) || !deliveries.ContainsKey(l.Link.DeliveryItemKey));
-        accounting.RemoveAll(l => older.Contains(l.Link.DeliveryItemKey) || !deliveries.ContainsKey(l.Link.DeliveryItemKey));
+        links.RemoveAll(l => older.Contains(l.DeliveryKey) || !deliveries.ContainsKey(l.DeliveryKey));
+        accounting.RemoveAll(l => older.Contains(l.DeliveryKey) || !deliveries.ContainsKey(l.DeliveryKey));
         // Ajuste contábil (§5.3): só o Active conta; o estornado fica só no histórico da lista.
         var activeAccounting = accounting.Where(l => l.Link.Status == FiscalCoverageStatus.Active).ToList();
 
@@ -622,8 +630,8 @@ public class FiscalCoverageSummaryService(
         var fiscal = live.Where(l => l.Link.Status == FiscalCoverageStatus.Active).ToList();
 
         var contractCodes = allocations.Select(a => (a.ContractKey, a.ContractCode))
-            .Concat(links.Select(l => (ContractKey: l.Link.SalesContractKey, l.ContractCode)))
-            .Concat(accounting.Select(l => (ContractKey: l.Link.SalesContractKey, l.ContractCode)))
+            .Concat(links.Select(l => (ContractKey: l.ContractKey, l.ContractCode)))
+            .Concat(accounting.Select(l => (ContractKey: l.ContractKey, l.ContractCode)))
             .GroupBy(c => c.ContractKey)
             .ToDictionary(g => g.Key, g => g.First().ContractCode ?? string.Empty);
 
@@ -632,8 +640,8 @@ public class FiscalCoverageSummaryService(
             .Where(g => g.Sum(a => a.Volume) != 0m)
             .Select(g => g.Key)
             .Union(links.Where(l => l.Link.Status != FiscalCoverageStatus.Reversed)
-                .Select(l => (DeliveryKey: l.Link.DeliveryItemKey, ContractKey: l.Link.SalesContractKey)))
-            .Union(activeAccounting.Select(l => (DeliveryKey: l.Link.DeliveryItemKey, ContractKey: l.Link.SalesContractKey)))
+                .Select(l => (DeliveryKey: l.DeliveryKey, ContractKey: l.ContractKey)))
+            .Union(activeAccounting.Select(l => (DeliveryKey: l.DeliveryKey, ContractKey: l.ContractKey)))
             .ToList();
 
         var rows = new List<(FiscalCoverageDeliveryDto Dto, DeliveryRow Delivery, bool MissingKg)>();
@@ -642,9 +650,9 @@ public class FiscalCoverageSummaryService(
         {
             var delivery = deliveries[deliveryKey];
             var assessment = AssessmentOf(delivery);
-            var pairFiscal = fiscal.Where(l => l.Link.DeliveryItemKey == deliveryKey && l.Link.SalesContractKey == rowContractKey).ToList();
+            var pairFiscal = fiscal.Where(l => l.DeliveryKey == deliveryKey && l.ContractKey == rowContractKey).ToList();
             var pairAccounting = activeAccounting
-                .Where(l => l.Link.DeliveryItemKey == deliveryKey && l.Link.SalesContractKey == rowContractKey).ToList();
+                .Where(l => l.DeliveryKey == deliveryKey && l.ContractKey == rowContractKey).ToList();
 
             var dto = new FiscalCoverageDeliveryDto
             {
@@ -757,7 +765,7 @@ public class FiscalCoverageSummaryService(
         summary.UnassessedCount = unassessed.Select(r => r.Dto.SalesInvoiceKey).Distinct().Count();
         // Sem apuração: o faturado vigente (ativo e pendente, NF viva) dessas entregas; a linha mostra só o ativo.
         var unassessedPairs = unassessed.Select(r => (r.Dto.DeliveryItemKey, r.Dto.SalesContractKey)).ToHashSet();
-        var unassessedLinks = vigent.Where(l => unassessedPairs.Contains((l.Link.DeliveryItemKey, l.Link.SalesContractKey))).ToList();
+        var unassessedLinks = vigent.Where(l => unassessedPairs.Contains((l.DeliveryKey, l.ContractKey))).ToList();
         summary.UnassessedQuantity = unassessedLinks.Sum(l => l.Link.Quantity);
         summary.UnassessedAmount = unassessedLinks.Sum(l => l.Link.Amount);
 
@@ -769,7 +777,7 @@ public class FiscalCoverageSummaryService(
         summary.Links = links
             .Where(l => coveringInvoiceKey is null || l.InvoiceKey == coveringInvoiceKey)
             .Concat(accounting.Where(l => coveringInvoiceKey is null
-                                          || deliveries[l.Link.DeliveryItemKey].InvoiceKey == coveringInvoiceKey))
+                                          || deliveries[l.DeliveryKey].InvoiceKey == coveringInvoiceKey))
             .OrderBy(l => l.Link.CreatedAt)
             .Select(ToDto)
             .ToList();
@@ -895,8 +903,9 @@ public class FiscalCoverageSummaryService(
     private async Task<List<LinkRow>> LinksAsync(List<Guid> deliveryKeys, Guid? contractKey)
     {
         // Vínculo sem linha de documento (ajuste contábil da parte B) não tem NF para o resumo: fica de fora.
+        var nullableKeys = deliveryKeys.Select(k => (Guid?)k).ToList();
         var links = context.FiscalCoverageLinks.AsNoTracking()
-            .Where(l => deliveryKeys.Contains(l.DeliveryItemKey) && l.SalesInvoiceItemKey != null);
+            .Where(l => l.Side == FiscalCoverageSide.Sale && nullableKeys.Contains(l.DeliveryItemKey) && l.SalesInvoiceItemKey != null);
         if (contractKey is { } key)
             links = links.Where(l => l.SalesContractKey == key);
 
@@ -929,8 +938,10 @@ public class FiscalCoverageSummaryService(
     /// </summary>
     private async Task<List<LinkRow>> AccountingAdjustmentsAsync(List<Guid> deliveryKeys, Guid? contractKey)
     {
+        var nullableKeys = deliveryKeys.Select(k => (Guid?)k).ToList();
         var links = context.FiscalCoverageLinks.AsNoTracking()
-            .Where(l => deliveryKeys.Contains(l.DeliveryItemKey) && l.Kind == FiscalCoverageKind.AccountingAdjustment);
+            .Where(l => l.Side == FiscalCoverageSide.Sale && nullableKeys.Contains(l.DeliveryItemKey)
+                        && l.Kind == FiscalCoverageKind.AccountingAdjustment);
         if (contractKey is { } key)
             links = links.Where(l => l.SalesContractKey == key);
 
@@ -975,8 +986,8 @@ public class FiscalCoverageSummaryService(
             Key = row.Link.Key,
             SalesInvoiceKey = row.InvoiceKey,
             SalesInvoiceItemKey = row.Link.SalesInvoiceItemKey ?? Guid.Empty,
-            DeliveryItemKey = row.Link.DeliveryItemKey,
-            SalesContractKey = row.Link.SalesContractKey,
+            DeliveryItemKey = row.Link.DeliveryItemKey ?? Guid.Empty,
+            SalesContractKey = row.Link.SalesContractKey ?? Guid.Empty,
             ShipmentLoadKey = row.Link.ShipmentLoadKey,
             InvoiceNumber = row.InvoiceNumber ?? string.Empty,
             TaxDocumentNumber = row.TaxDocumentNumber ?? string.Empty,

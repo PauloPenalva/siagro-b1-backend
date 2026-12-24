@@ -31,7 +31,7 @@ public class FiscalCoverageSweepService(AppDbContext context)
         // Chaves primeiro (DISTINCT só da chave), documentos depois: a consulta fica no índice dos vínculos.
         var keys = await context.FiscalCoverageLinks.AsNoTracking()
             // Sem linha de documento (ajuste contábil) não há NF a varrer: o JOIN nulo daria documento "vazio" e chave nula.
-            .Where(l => l.Status != FiscalCoverageStatus.Reversed && l.SalesInvoiceItemKey != null)
+            .Where(l => l.Side == FiscalCoverageSide.Sale && l.Status != FiscalCoverageStatus.Reversed && l.SalesInvoiceItemKey != null)
             .Select(l => l.SalesInvoiceItem!.SalesInvoice!)
             .Where(i => i.InvoiceStatus == null
                         || i.InvoiceStatus == InvoiceStatus.Pending
@@ -46,8 +46,9 @@ public class FiscalCoverageSweepService(AppDbContext context)
         // Entregas de documento que deixou de estar confirmado com vínculo vigente de outra NF (FiscalCoverageLinkSync.IsUndelivered).
         keys.AddRange(await context.FiscalCoverageLinks.AsNoTracking()
             // Também o ajuste contábil vigente (sem linha de NF; só pela entrega): o vínculo da própria NF pode já estar estornado.
-            .Where(l => (l.Status != FiscalCoverageStatus.Reversed && l.Kind == FiscalCoverageKind.Invoice)
-                        || (l.Status == FiscalCoverageStatus.Active && l.Kind == FiscalCoverageKind.AccountingAdjustment))
+            .Where(l => l.Side == FiscalCoverageSide.Sale
+                        && ((l.Status != FiscalCoverageStatus.Reversed && l.Kind == FiscalCoverageKind.Invoice)
+                            || (l.Status == FiscalCoverageStatus.Active && l.Kind == FiscalCoverageKind.AccountingAdjustment)))
             .Select(l => l.DeliveryItem!.SalesInvoice!)
             .Where(i => i.InvoiceType == SalesInvoiceType.Normal
                         && (i.InvoiceStatus == null || i.InvoiceStatus == InvoiceStatus.Pending || i.InvoiceStatus == InvoiceStatus.Cancelled))

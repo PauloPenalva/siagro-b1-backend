@@ -370,11 +370,11 @@ public static class FiscalCoverageLinkSync
             var changed = losers.Keys.Concat(gainers.Select(g => g.Contract)).ToHashSet();
             foreach (var adjustment in accountingAdjustments.Where(l => l.DeliveryItemKey == deliveryKey
                                                                          && l.Status != FiscalCoverageStatus.Reversed
-                                                                         && changed.Contains(l.SalesContractKey)))
+                                                                         && changed.Contains(l.SalesContractKey!.Value)))
                 Reverse(context, adjustment, now, userName, FiscalCoverageRules.DeliveryReallocatedReason);
 
             var live = deliveryLinks.Where(l => l.DeliveryItemKey == deliveryKey && l.Status != FiscalCoverageStatus.Reversed).ToList();
-            var reversing = live.Where(l => losers.ContainsKey(l.SalesContractKey)).ToList();
+            var reversing = live.Where(l => losers.ContainsKey(l.SalesContractKey!.Value)).ToList();
             if (reversing.Count == 0)
                 continue;
 
@@ -388,8 +388,8 @@ public static class FiscalCoverageLinkSync
             var parts = new List<(FiscalCoverageLink Source, FiscalCoverageStatus Status, Guid Contract, decimal Quantity, decimal Amount)>();
             foreach (var link in reversing)
             {
-                var f = losers[link.SalesContractKey];
-                var weights = new List<(Guid Key, decimal Weight)> { (link.SalesContractKey, 1m - f) };
+                var f = losers[link.SalesContractKey!.Value];
+                var weights = new List<(Guid Key, decimal Weight)> { (link.SalesContractKey!.Value, 1m - f) };
                 weights.AddRange(gainers.Select(g => (g.Contract, f * g.Gain / totalGain)));
                 foreach (var (contract, quantity, amount) in FiscalCoverageRules.Split(link.Quantity, link.Amount, weights))
                     if (quantity != 0 || amount != 0)
@@ -409,7 +409,7 @@ public static class FiscalCoverageLinkSync
                                                 && l.SalesContractKey == group.Key.Contract
                                                 && l.ShipmentLoadKey == group.Key.ShipmentLoadKey) is { } existing)
                 {
-                    members.Add((existing, existing.Status, existing.SalesContractKey, existing.Quantity, existing.Amount));
+                    members.Add((existing, existing.Status, existing.SalesContractKey!.Value, existing.Quantity, existing.Amount));
                     Reverse(context, existing, now, userName, reason);
                 }
 
@@ -571,12 +571,13 @@ public static class FiscalCoverageLinkSync
     {
         var nullableKeys = itemKeys.Select(k => (Guid?)k).ToList();
         var links = context.Set<FiscalCoverageLink>()
-            .Where(l => nullableKeys.Contains(l.SalesInvoiceItemKey))
+            .Where(l => l.Side == FiscalCoverageSide.Sale && nullableKeys.Contains(l.SalesInvoiceItemKey))
             .ToList();
 
         var known = links.Select(l => l.Key).ToHashSet();
         foreach (var entry in context.ChangeTracker.Entries<FiscalCoverageLink>())
-            if (entry.State == EntityState.Added && nullableKeys.Contains(entry.Entity.SalesInvoiceItemKey) && known.Add(entry.Entity.Key))
+            if (entry.State == EntityState.Added && entry.Entity.Side == FiscalCoverageSide.Sale
+                && nullableKeys.Contains(entry.Entity.SalesInvoiceItemKey) && known.Add(entry.Entity.Key))
                 links.Add(entry.Entity);
 
         return links;
@@ -587,8 +588,9 @@ public static class FiscalCoverageLinkSync
     /// sobre os valores correntes.</summary>
     private static List<FiscalCoverageLink> LoadDeliveryLinks(DbContext context, List<Guid> deliveryKeys)
     {
+        var nullableKeys = deliveryKeys.Select(k => (Guid?)k).ToList();
         var links = context.Set<FiscalCoverageLink>()
-            .Where(l => deliveryKeys.Contains(l.DeliveryItemKey)
+            .Where(l => l.Side == FiscalCoverageSide.Sale && nullableKeys.Contains(l.DeliveryItemKey)
                         && (l.Kind == FiscalCoverageKind.Invoice || l.Kind == FiscalCoverageKind.Complement
                             || l.Kind == FiscalCoverageKind.FiscalReturn)
                         && l.Status != FiscalCoverageStatus.Reversed)
@@ -596,7 +598,8 @@ public static class FiscalCoverageLinkSync
 
         var known = links.Select(l => l.Key).ToHashSet();
         foreach (var entry in context.ChangeTracker.Entries<FiscalCoverageLink>())
-            if (entry.State == EntityState.Added && deliveryKeys.Contains(entry.Entity.DeliveryItemKey)
+            if (entry.State == EntityState.Added && entry.Entity.Side == FiscalCoverageSide.Sale
+                && nullableKeys.Contains(entry.Entity.DeliveryItemKey)
                 && entry.Entity.Kind is FiscalCoverageKind.Invoice or FiscalCoverageKind.Complement or FiscalCoverageKind.FiscalReturn
                 && known.Add(entry.Entity.Key))
                 links.Add(entry.Entity);
@@ -610,15 +613,17 @@ public static class FiscalCoverageLinkSync
     /// </summary>
     private static List<FiscalCoverageLink> LoadAccountingAdjustments(DbContext context, List<Guid> deliveryKeys)
     {
+        var nullableKeys = deliveryKeys.Select(k => (Guid?)k).ToList();
         var links = context.Set<FiscalCoverageLink>()
-            .Where(l => deliveryKeys.Contains(l.DeliveryItemKey)
+            .Where(l => l.Side == FiscalCoverageSide.Sale && nullableKeys.Contains(l.DeliveryItemKey)
                         && l.Kind == FiscalCoverageKind.AccountingAdjustment
                         && l.Status != FiscalCoverageStatus.Reversed)
             .ToList();
 
         var known = links.Select(l => l.Key).ToHashSet();
         foreach (var entry in context.ChangeTracker.Entries<FiscalCoverageLink>())
-            if (entry.State == EntityState.Added && deliveryKeys.Contains(entry.Entity.DeliveryItemKey)
+            if (entry.State == EntityState.Added && entry.Entity.Side == FiscalCoverageSide.Sale
+                && nullableKeys.Contains(entry.Entity.DeliveryItemKey)
                 && entry.Entity.Kind == FiscalCoverageKind.AccountingAdjustment
                 && known.Add(entry.Entity.Key))
                 links.Add(entry.Entity);

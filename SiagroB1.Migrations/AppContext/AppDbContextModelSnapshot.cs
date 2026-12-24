@@ -2044,7 +2044,7 @@ namespace SiagroB1.Migrations.AppContext
                         .IsRequired()
                         .HasColumnType("VARCHAR(100)");
 
-                    b.Property<Guid>("DeliveryItemKey")
+                    b.Property<Guid?>("DeliveryItemKey")
                         .HasColumnType("uniqueidentifier");
 
                     b.Property<int>("Kind")
@@ -2071,7 +2071,7 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<bool>("ReversedManually")
                         .HasColumnType("bit");
 
-                    b.Property<Guid>("SalesContractKey")
+                    b.Property<Guid?>("SalesContractKey")
                         .HasColumnType("uniqueidentifier");
 
                     b.Property<Guid?>("SalesInvoiceItemKey")
@@ -2079,6 +2079,11 @@ namespace SiagroB1.Migrations.AppContext
 
                     b.Property<Guid?>("ShipmentLoadKey")
                         .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("Side")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int")
+                        .HasDefaultValue(0);
 
                     b.Property<int>("Status")
                         .HasColumnType("int");
@@ -2095,7 +2100,7 @@ namespace SiagroB1.Migrations.AppContext
 
                     b.HasIndex("SalesInvoiceItemKey", "DeliveryItemKey", "SalesContractKey", "ShipmentLoadKey")
                         .IsUnique()
-                        .HasFilter("[Status] <> 2 AND [Origin] = 0");
+                        .HasFilter("[Status] <> 2 AND [Origin] = 0 AND [Side] = 0");
 
                     b.ToTable("FISCAL_COVERAGE_LINKS");
                 });
@@ -13094,14 +13099,12 @@ namespace SiagroB1.Migrations.AppContext
                     b.HasOne("SiagroB1.Domain.Entities.SalesInvoiceItem", "DeliveryItem")
                         .WithMany()
                         .HasForeignKey("DeliveryItemKey")
-                        .OnDelete(DeleteBehavior.Restrict)
-                        .IsRequired();
+                        .OnDelete(DeleteBehavior.Restrict);
 
                     b.HasOne("SiagroB1.Domain.Entities.SalesContract", "SalesContract")
                         .WithMany()
                         .HasForeignKey("SalesContractKey")
-                        .OnDelete(DeleteBehavior.Restrict)
-                        .IsRequired();
+                        .OnDelete(DeleteBehavior.Restrict);
 
                     b.HasOne("SiagroB1.Domain.Entities.SalesInvoiceItem", "SalesInvoiceItem")
                         .WithMany()

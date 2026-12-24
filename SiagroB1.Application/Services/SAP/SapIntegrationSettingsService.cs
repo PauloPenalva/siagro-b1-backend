@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Models;
 using SiagroB1.Infra;
@@ -117,7 +118,7 @@ public class SapIntegrationSettingsService(
         // A data decide quais NFs entram na cobertura: com vínculo gravado, mudá-la reescreveria o histórico.
         if (model.FiscalCoverageStartDate is { } newDate && row.FiscalCoverageStartDate is { } oldDate
             && newDate.Date != oldDate.Date
-            && await db.Context.FiscalCoverageLinks.AnyAsync())
+            && await db.Context.FiscalCoverageLinks.AnyAsync(l => l.Side == FiscalCoverageSide.Sale))
             throw new DefaultException("A data de início não pode mudar: já existem vínculos de cobertura fiscal.");
 
         row.FiscalCoverageEnabled = enabled;

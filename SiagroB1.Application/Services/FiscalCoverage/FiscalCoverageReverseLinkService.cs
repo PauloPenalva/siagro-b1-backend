@@ -31,7 +31,7 @@ public class FiscalCoverageReverseLinkService(AppDbContext context, IConfigurati
             throw new DefaultException($"O motivo do estorno deve ter até {MaxReasonLength} caracteres.");
 
         var owner = await context.FiscalCoverageLinks.AsNoTracking()
-                        .Where(l => l.Key == linkKey)
+                        .Where(l => l.Key == linkKey && l.Side == FiscalCoverageSide.Sale)
                         .Select(l => new { Note = l.SalesInvoiceItem!.SalesInvoiceKey, Delivery = l.DeliveryItem!.SalesInvoiceKey })
                         .FirstOrDefaultAsync()
                     ?? throw new NotFoundException("Vínculo não encontrado.");

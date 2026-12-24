@@ -10,6 +10,13 @@ public enum FiscalCoverageKind
     AccountingAdjustment = 4,
 }
 
+/// <summary>Lado do vínculo de cobertura fiscal: NF de venda × entrega, ou NF de compra × romaneio. Venda é o padrão das linhas antigas.</summary>
+public enum FiscalCoverageSide
+{
+    Sale = 0,
+    Purchase = 1,
+}
+
 /// <summary>Quem criou o vínculo: o sistema (sincronização) ou o usuário.</summary>
 public enum FiscalCoverageOrigin
 {

@@ -16,16 +16,21 @@ public class FiscalCoverageLink
     [DatabaseGenerated(DatabaseGeneratedOption.Identity)]
     public Guid Key { get; set; }
 
+    /// <summary>Lado do vínculo; as linhas antigas e todo vínculo de venda são <see cref="FiscalCoverageSide.Sale"/>.</summary>
+    public FiscalCoverageSide Side { get; set; }
+
     /// <summary>Linha da NF que cobre.</summary>
     /// <summary>Nula só no ajuste contábil, que não tem linha de NF.</summary>
     public Guid? SalesInvoiceItemKey { get; set; }
     public SalesInvoiceItem? SalesInvoiceItem { get; set; }
 
-    public Guid SalesContractKey { get; set; }
+    /// <summary>Nula só no vínculo de compra (<see cref="Side"/> = Purchase).</summary>
+    public Guid? SalesContractKey { get; set; }
     public SalesContract? SalesContract { get; set; }
 
     /// <summary>Entrega coberta: a linha do documento de saída que levou a mercadoria.</summary>
-    public Guid DeliveryItemKey { get; set; }
+    /// <summary>Nula só no vínculo de compra (<see cref="Side"/> = Purchase).</summary>
+    public Guid? DeliveryItemKey { get; set; }
     public SalesInvoiceItem? DeliveryItem { get; set; }
 
     public Guid? ShipmentLoadKey { get; set; }
