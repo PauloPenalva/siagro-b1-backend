@@ -1,6 +1,8 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using SiagroB1.Application.Services.Financials;
 using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.PurchaseCoverage;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
@@ -16,12 +18,24 @@ namespace SiagroB1.Application.Services.FiscalCoverage;
 /// viver. Vale para qualquer vínculo vigente, devolução inclusive. A situação é lida do banco com as travas dos documentos
 /// da NF e da entrega tomadas.
 /// </summary>
-public class FiscalCoverageReverseLinkService(AppDbContext context, IConfiguration configuration, NfeNumberReservationService reservation)
+public class FiscalCoverageReverseLinkService(AppDbContext context, IConfiguration configuration, NfeNumberReservationService reservation,
+    FinancialDocumentsFirmSyncService? firmSync = null)
 {
     private const int MaxReasonLength = 500;
 
     public async Task ExecuteAsync(Guid linkKey, string? reason, string userName)
     {
+        // O lado é dado do vínculo: o de compra tem ramo próprio; o da venda segue abaixo, como sempre foi.
+        var side = await context.FiscalCoverageLinks.AsNoTracking()
+            .Where(l => l.Key == linkKey)
+            .Select(l => (FiscalCoverageSide?)l.Side)
+            .FirstOrDefaultAsync();
+        if (side == FiscalCoverageSide.Purchase)
+        {
+            await ReversePurchaseAsync(linkKey, reason, userName);
+            return;
+        }
+
         await FiscalCoverageManualGuard.SettingsAsync(context, configuration);
 
         var text = reason?.Trim();
@@ -52,6 +66,48 @@ public class FiscalCoverageReverseLinkService(AppDbContext context, IConfigurati
         link.ReversalReason = text;
         link.ReversedManually = true;
         await context.SaveChangesAsync();
+    }
+
+    /// <summary>
+    /// Estorno do vínculo de COMPRA (GAC-1226 A1): mesmo texto e limite de motivo da venda; trava o Documento de Entrada que
+    /// carrega a cobertura antes de reler o vínculo; estorna e cancela o firme solto no mesmo <c>SaveChanges</c>
+    /// (firme composto ou baixado recusa e nada é gravado). A permissão é conferida no controller.
+    /// </summary>
+    private async Task ReversePurchaseAsync(Guid linkKey, string? reason, string userName)
+    {
+        _ = await PurchaseCoverageSettings.TryReadAsync(context, configuration)
+            ?? throw new DefaultException(PurchaseCoverageCreateLinkService.DisabledMessage);
+
+        var text = reason?.Trim();
+        if (string.IsNullOrEmpty(text))
+            throw new DefaultException("Informe o motivo do estorno do vínculo.");
+        if (text.Length > MaxReasonLength)
+            throw new DefaultException($"O motivo do estorno deve ter até {MaxReasonLength} caracteres.");
+
+        var invoiceKey = await context.FiscalCoverageLinks.AsNoTracking()
+                             .Where(l => l.Key == linkKey && l.Side == FiscalCoverageSide.Purchase)
+                             .Select(l => l.PurchaseInvoiceItem!.PurchaseInvoiceKey)
+                             .FirstOrDefaultAsync()
+                         ?? throw new NotFoundException("Vínculo não encontrado.");
+
+        await using var documentLock = await FiscalCoverageManualGuard.LockAsync(reservation, invoiceKey);
+
+        var link = await FreshAsync(linkKey) ?? throw new NotFoundException("Vínculo não encontrado.");
+        if (link.Status == FiscalCoverageStatus.Reversed)
+            throw new DefaultException("Este vínculo já foi estornado.");
+
+        // O firme primeiro: composto ou baixado recusa antes de o vínculo mudar.
+        PurchaseFirmPayableRules.CancelLooseFirms(context, [link.Key], userName);
+        PurchaseCoverageRules.Reverse(link, DateTime.Now, userName, text, manually: true);
+
+        try
+        {
+            await context.SaveChangesAsync();
+        }
+        catch (Exception e) when (FiscalCoverageManualGuard.IsConcurrencyConflict(e))
+        {
+            throw new DefaultException(FiscalCoverageManualGuard.ConcurrencyConflictMessage);
+        }
     }
 
     /// <summary>

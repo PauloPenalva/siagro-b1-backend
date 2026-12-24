@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.SalesContracts;
 using SiagroB1.Application.Services.SAP;
+using SiagroB1.Application.Tests.PurchaseCoverage;
 using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
@@ -112,18 +113,22 @@ public class FiscalCoverageSideIsolationTests
     }
 
     [Fact]
-    public async Task Sale_reverse_refuses_purchase_link_until_purchase_branch_exists()
+    public async Task Purchase_link_is_reversed_through_the_purchase_branch_locking_the_purchase_document()
     {
-        var seed = await FiscalCoverageSeed.CreateAsync();
-        var purchase = await AddPurchaseLinkAsync(seed);
+        // O vínculo de compra não é achado pelo ramo da venda: quem o estorna é o ramo de compra, pelo lado (dado) do vínculo,
+        // com a trava do Documento de Entrada que o carrega (e não a de um documento de venda).
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (invoice, line) = await seed.AddThirdPartyInvoiceAsync();
+        var purchase = await seed.AddLinkAsync(line, seed.Contract1, 10_000m, 20_000m);
         var locks = new FakeNfeNumberReservationService { NonReentrant = true };
 
-        var e = await Assert.ThrowsAsync<NotFoundException>(
-            () => new FiscalCoverageReverseLinkService(seed.NewDb().Context, TestConfiguration.Erp("SAPB1"), locks)
-                .ExecuteAsync(purchase, "x", User));
+        await new FiscalCoverageReverseLinkService(seed.FreshContext(), TestConfiguration.Erp("SAPB1"), locks)
+            .ExecuteAsync(purchase.Key, "x", User);
 
-        Assert.Equal("Vínculo não encontrado.", e.Message);
-        await AssertPurchaseLinkUntouchedAsync(seed, purchase);
+        Assert.Equal([invoice.Key], locks.LockedKeys);
+        var reversed = Assert.Single(await seed.ReadLinksAsync());
+        Assert.Equal((FiscalCoverageStatus.Reversed, "x", User, true),
+            (reversed.Status, reversed.ReversalReason, reversed.ReversedBy, reversed.ReversedManually));
     }
 
     [Fact]
