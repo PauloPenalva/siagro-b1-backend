@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra.Context;
+using SiagroB1.Infra.FiscalCoverage;
 
 namespace SiagroB1.Infra.Queries;
 
@@ -19,10 +20,8 @@ public static class InvoiceSettledFinancialGuard
             .Where(x => x.PurchaseInvoiceKey == invoiceKey && x.Key != null)
             .Select(x => x.Key!.Value)
             .ToListAsync();
-        var linkKeys = await context.PurchaseFiscalReconciliations.AsNoTracking()
-            .Where(x => lineKeys.Contains(x.PurchaseInvoiceItemKey))
-            .Select(x => x.Key)
-            .ToListAsync();
+        // Vínculos da conciliação antiga e da cobertura de compra (GAC-1226).
+        var linkKeys = await PurchaseCoverageLinkKeys.OfLinesAsync(context, lineKeys);
         var originKeys = lineKeys.Concat(linkKeys).ToList();
 
         var titleCode = await context.FinancialDocuments.AsNoTracking()

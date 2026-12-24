@@ -3,6 +3,7 @@ using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
+using SiagroB1.Infra.FiscalCoverage;
 using SiagroB1.Infra.Queries;
 
 namespace SiagroB1.Application.Services.Financials;
@@ -26,10 +27,8 @@ public class FinancialDocumentsNettingService(IUnitOfWork db, SiagroB1.Applicati
             return;
 
         var context = db.Context;
-        var originLinkKeys = await context.PurchaseFiscalReconciliations.AsNoTracking()
-            .Where(l => l.PurchaseInvoiceItemKey == originLineKey.Value)
-            .Select(l => l.Key)
-            .ToListAsync();
+        // Vínculos da conciliação antiga e da cobertura de compra (GAC-1226): o firme guarda a chave em OriginKey.
+        var originLinkKeys = await PurchaseCoverageLinkKeys.OfLinesAsync(context, [originLineKey.Value]);
         if (originLinkKeys.Count == 0)
             return;
 

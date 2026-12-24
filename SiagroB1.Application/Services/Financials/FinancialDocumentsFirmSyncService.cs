@@ -49,12 +49,8 @@ public class FinancialDocumentsFirmSyncService(
     {
         var context = db.Context;
 
-        var line = await context.PurchaseInvoicesItems.AsNoTracking()
-                       .Include(l => l.PurchaseInvoice)
-                       .FirstOrDefaultAsync(l => l.Key == link.PurchaseInvoiceItemKey)
-                   ?? throw new NotFoundException("Linha de documento de entrada não encontrada.");
-        var invoice = line.PurchaseInvoice
-                      ?? throw new NotFoundException("Documento de entrada não encontrado.");
+        var line = await LineWithInvoiceAsync(link.PurchaseInvoiceItemKey);
+        var invoice = line.PurchaseInvoice!;
 
         var firm = PurchaseFirmPayableRules.ActiveFirmsOf(context, [link.Key]).FirstOrDefault();
 
@@ -68,16 +64,8 @@ public class FinancialDocumentsFirmSyncService(
             return;
         }
 
-        var taxDocument = R.TaxDocument(invoice.TaxDocumentNumber, invoice.TaxDocumentSeries, invoice.InvoiceNumber);
-        var complement = line.ItemCode is null
-            ? null
-            : await context.ItemComplements.AsNoTracking().FirstOrDefaultAsync(c => c.ItemCode == line.ItemCode);
-        var factor = R.KgFactor(line.UnitOfMeasureCode, complement)
-                     ?? throw new DefaultException(
-                         $"Cadastre o fator da unidade {line.UnitOfMeasureCode} no Complemento do Produto {line.ItemCode} para vincular a NF {taxDocument}.");
-
         // Regra 4. Em SAPB1 o Funrural da linha é zero: o firme sai pelo bruto.
-        var amount = PurchaseFirmPayableRules.Amount(link.Quantity, line.Quantity * factor, line.GrandTotal, line.FunruralValue);
+        var amount = await AmountAsync(link.Quantity, line, invoice);
 
         if (firm is not null)
         {
@@ -96,13 +84,94 @@ public class FinancialDocumentsFirmSyncService(
             return;
         }
 
+        await AddFirmAsync(link.Key, line.PurchaseContractKey.Value, link.StorageTransactionKey, line, invoice, amount, userName);
+    }
+
+    /// <summary>
+    /// GAC-1226 A1 (desenho §15.4): o firme do vínculo de cobertura de COMPRA. Nasce quando o vínculo está Active e tem
+    /// romaneio; contrato = o do VÍNCULO (não o da linha); valor = regra 4 sobre a linha base. No vínculo da contranota a
+    /// base é a linha do produtor (ProducerInvoiceItemKey) e o título aponta o documento do produtor. Vínculo pendente,
+    /// estornado ou só de contrato, documento cancelado ou natureza sem financeiro: cancela o firme solto e sai.
+    /// ENQUEUE-ONLY e fora de transação (numeração por Dapper), como <see cref="EnqueueSyncAsync"/>.
+    /// </summary>
+    public async Task EnqueueCoverageSyncAsync(FiscalCoverageLink link, string userName)
+    {
+        var context = db.Context;
+
+        var line = await LineWithInvoiceAsync(link.PurchaseInvoiceItemKey
+                                              ?? throw new NotFoundException("Linha de documento de entrada não encontrada."));
+        var baseLine = line.ProducerInvoiceItemKey is { } producerLineKey
+            ? await LineWithInvoiceAsync(producerLineKey)
+            : line;
+        var baseInvoice = baseLine.PurchaseInvoice!;
+
+        var firm = PurchaseFirmPayableRules.ActiveFirmsOf(context, [link.Key]).FirstOrDefault();
+
+        if (link.Status != FiscalCoverageStatus.Active || link.StorageTransactionKey is null ||
+            line.PurchaseInvoice!.InvoiceStatus == InvoiceStatus.Cancelled ||
+            baseInvoice.InvoiceStatus == InvoiceStatus.Cancelled ||
+            !await CreatesFinancialDocumentAsync(baseLine.UsageCode))
+        {
+            if (firm is not null)
+                PurchaseFirmPayableRules.CancelLooseFirms(context, [link.Key], userName);
+            return;
+        }
+
+        var amount = await AmountAsync(link.Quantity, baseLine, baseInvoice);
+
+        if (firm is not null)
+        {
+            // Valor igual não toca no título nem recusa o composto; senão só o solto muda (regra 6).
+            PurchaseFirmPayableRules.RecalculateLooseFirm(context, firm, amount, userName);
+            return;
+        }
+
+        var contractKey = link.PurchaseContractKey
+                          ?? throw new NotFoundException("Contrato de compra não encontrado.");
+        await AddFirmAsync(link.Key, contractKey, link.StorageTransactionKey, baseLine, baseInvoice, amount, userName);
+    }
+
+    private async Task<PurchaseInvoiceItem> LineWithInvoiceAsync(Guid lineKey)
+    {
+        var line = await db.Context.PurchaseInvoicesItems.AsNoTracking()
+                       .Include(l => l.PurchaseInvoice)
+                       .FirstOrDefaultAsync(l => l.Key == lineKey)
+                   ?? throw new NotFoundException("Linha de documento de entrada não encontrada.");
+        _ = line.PurchaseInvoice ?? throw new NotFoundException("Documento de entrada não encontrado.");
+        return line;
+    }
+
+    /// <summary>Regra 4 sobre a linha: kg do vínculo × (GrandTotal − Funrural) ÷ kg da linha.</summary>
+    private async Task<decimal> AmountAsync(decimal linkedKg, PurchaseInvoiceItem line, PurchaseInvoice invoice)
+    {
+        var complement = line.ItemCode is null
+            ? null
+            : await db.Context.ItemComplements.AsNoTracking().FirstOrDefaultAsync(c => c.ItemCode == line.ItemCode);
+        var factor = R.KgFactor(line.UnitOfMeasureCode, complement)
+                     ?? throw new DefaultException(
+                         $"Cadastre o fator da unidade {line.UnitOfMeasureCode} no Complemento do Produto {line.ItemCode} para vincular a NF {TaxDocumentOf(invoice)}.");
+
+        return PurchaseFirmPayableRules.Amount(linkedKg, line.Quantity * factor, line.GrandTotal, line.FunruralValue);
+    }
+
+    private static string TaxDocumentOf(PurchaseInvoice invoice) =>
+        R.TaxDocument(invoice.TaxDocumentNumber, invoice.TaxDocumentSeries, invoice.InvoiceNumber);
+
+    /// <summary>
+    /// Firme novo do vínculo: documento, fornecedor e número fiscal da <paramref name="line"/> base; contrato dado por quem
+    /// chama. Devolução nasce compensando o firme de origem (regra 8).
+    /// </summary>
+    private async Task AddFirmAsync(Guid linkKey, Guid contractKey, Guid? transactionKey,
+        PurchaseInvoiceItem line, PurchaseInvoice invoice, decimal amount, string userName)
+    {
+        var context = db.Context;
         var contract = await context.PurchaseContracts.AsNoTracking()
-                           .Where(c => c.Key == line.PurchaseContractKey)
+                           .Where(c => c.Key == contractKey)
                            .Select(c => new { c.Code })
                            .FirstOrDefaultAsync()
                        ?? throw new NotFoundException("Contrato de compra não encontrado.");
         var transactionCode = await context.StorageTransactions.AsNoTracking()
-            .Where(t => t.Key == link.StorageTransactionKey)
+            .Where(t => t.Key == transactionKey)
             .Select(t => t.Code)
             .FirstOrDefaultAsync();
 
@@ -136,13 +205,13 @@ public class FinancialDocumentsFirmSyncService(
             Currency = CurrencyType.Brl,
             NetAmount = amount,
             OriginType = FinancialDocumentOrigin.PurchaseFiscalReconciliation,
-            OriginKey = link.Key,
+            OriginKey = linkKey,
             OriginDocNumber = contract.Code,
-            PurchaseContractKey = line.PurchaseContractKey,
+            PurchaseContractKey = contractKey,
             PurchaseInvoiceKey = invoice.Key,
-            StorageTransactionKey = link.StorageTransactionKey,
+            StorageTransactionKey = transactionKey,
             StorageTransactionCode = transactionCode,
-            TaxDocumentNumber = taxDocument,
+            TaxDocumentNumber = TaxDocumentOf(invoice),
             CreatedAt = now,
             CreatedBy = userName,
             UpdatedAt = now,

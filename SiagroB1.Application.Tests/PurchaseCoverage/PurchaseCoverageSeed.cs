@@ -95,6 +95,11 @@ internal sealed class PurchaseCoverageSeed
         return link;
     }
 
+    /// <summary>Vínculo da conciliação ANTIGA (PURCHASE_FISCAL_RECONCILIATIONS), gravado direto.</summary>
+    public Task<PurchaseFiscalReconciliation> AddReconciliationAsync(
+        PurchaseInvoiceItem line, StorageTransaction transaction, decimal quantity) =>
+        _base.LinkAsync(line, transaction, quantity);
+
     public async Task<PurchaseCoveragePlan> AddPlanAsync(PurchaseInvoiceItem line, PurchaseContract contract, decimal quantity, decimal amount)
     {
         var plan = new PurchaseCoveragePlan

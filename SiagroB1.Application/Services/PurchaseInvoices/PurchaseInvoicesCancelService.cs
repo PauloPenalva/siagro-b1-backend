@@ -7,6 +7,7 @@ using SiagroB1.Application.Services.StorageDeposits;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
+using SiagroB1.Infra.FiscalCoverage;
 using SiagroB1.Infra.FiscalStock;
 using SiagroB1.Infra.Queries;
 
@@ -150,19 +151,17 @@ public class PurchaseInvoicesCancelService(
         // Títulos firmes (spec 2026-10-13, regras 6-7): cancelar o documento desfaz os vínculos, e o interceptor recusa
         // se algum firme está composto ou baixado. Sem este ensaio a recusa viria no SaveChanges da fase 2, DEPOIS de
         // a SEFAZ já ter cancelado a NF-e (NfeStatus=Cancelled com o documento ainda ativo).
-        var linkKeys = await db.Context.PurchaseFiscalReconciliations.AsNoTracking()
-            .Where(l => l.PurchaseInvoiceItem!.PurchaseInvoiceKey == key)
-            .Select(l => l.Key)
+        // Vínculos da conciliação antiga e da cobertura de compra (GAC-1226).
+        var lineKeys = await db.Context.PurchaseInvoicesItems.AsNoTracking()
+            .Where(l => l.PurchaseInvoiceKey == key)
+            .Select(l => l.Key!.Value)
             .ToListAsync();
+        var linkKeys = await PurchaseCoverageLinkKeys.OfLinesAsync(db.Context, lineKeys);
         foreach (var firm in PurchaseFirmPayableRules.ActiveFirmsOf(db.Context, linkKeys))
             PurchaseFirmPayableRules.EnsureLoose(db.Context, firm);
 
         // Spec 2026-10-13 D11: o complemento de valor tem o firme na LINHA (OriginType PurchaseInvoice); composto ou
         // baixado, recusa aqui também, antes da SEFAZ (P12).
-        var lineKeys = await db.Context.PurchaseInvoicesItems.AsNoTracking()
-            .Where(l => l.PurchaseInvoiceKey == key)
-            .Select(l => l.Key!.Value)
-            .ToListAsync();
         PurchaseFirmPayableRules.EnsureValueComplementFirmsLoose(db.Context, lineKeys);
 
         // Outra compra (spec 2026-10-17 §3): parcela ou retenção já baixada recusa aqui, antes da SEFAZ.
