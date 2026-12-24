@@ -16,7 +16,13 @@ namespace SiagroB1.Application.Services.PurchaseCoverage;
 /// </summary>
 internal static class PurchaseCoveragePlanTransfer
 {
-    public static async Task EnqueueAsync(AppDbContext context, PurchaseInvoice producer,
+    /// <summary>O que o <see cref="EnqueueAsync"/> enfileirou: só isto é desfeito por <see cref="Discard"/>.</summary>
+    public sealed record Batch(IReadOnlyList<FiscalCoverageLink> Links, IReadOnlyList<PurchaseCoveragePlan> Plans)
+    {
+        public static readonly Batch Empty = new([], []);
+    }
+
+    public static async Task<Batch> EnqueueAsync(AppDbContext context, PurchaseInvoice producer,
         IReadOnlyList<PurchaseInvoiceItem> counterLines, string userName)
     {
         var producerLines = NfeItemNumbering.Ordered(producer.Items);
@@ -26,7 +32,7 @@ internal static class PurchaseCoveragePlanTransfer
             .Where(p => producerKeys.Contains(p.PurchaseInvoiceItemKey))
             .ToListAsync();
         if (plans.Count == 0)
-            return;
+            return Batch.Empty;
 
         // Toda a verificação antes de enfileirar qualquer coisa: plano sem linha correspondente recusa a criação.
         var counterByProducerLine = counterLines
@@ -43,9 +49,10 @@ internal static class PurchaseCoveragePlanTransfer
             }
         }
 
+        var links = new List<FiscalCoverageLink>();
         foreach (var plan in plans)
         {
-            context.FiscalCoverageLinks.Add(new FiscalCoverageLink
+            var link = new FiscalCoverageLink
             {
                 Key = Guid.NewGuid(),
                 Side = FiscalCoverageSide.Purchase,
@@ -59,23 +66,28 @@ internal static class PurchaseCoveragePlanTransfer
                 Status = FiscalCoverageStatus.Pending,
                 CreatedAt = DateTime.Now,
                 CreatedBy = userName,
-            });
+            };
+            links.Add(link);
+            context.FiscalCoverageLinks.Add(link);
             context.PurchaseCoveragePlans.Remove(plan);
         }
+
+        return new Batch(links, plans);
     }
 
     /// <summary>
-    /// A criação da contranota falhou depois de <see cref="EnqueueAsync"/>: tira do change tracker os vínculos novos e
-    /// devolve os planos ao estado original, para que nenhum SaveChanges posterior do mesmo contexto os grave.
+    /// A criação da contranota falhou depois de <see cref="EnqueueAsync"/>: tira do change tracker os vínculos enfileirados
+    /// (se ainda Added) e devolve os planos enfileirados (se ainda Deleted) ao estado original, para que nenhum SaveChanges
+    /// posterior do mesmo contexto os grave. Só mexe no que o Enqueue enfileirou.
     /// </summary>
-    public static void Discard(AppDbContext context)
+    public static void Discard(AppDbContext context, Batch batch)
     {
-        foreach (var entry in context.ChangeTracker.Entries().ToList())
-        {
-            if (entry is { Entity: FiscalCoverageLink, State: EntityState.Added })
+        foreach (var link in batch.Links)
+            if (context.Entry(link) is { State: EntityState.Added } entry)
                 entry.State = EntityState.Detached;
-            else if (entry is { Entity: PurchaseCoveragePlan, State: EntityState.Deleted })
+
+        foreach (var plan in batch.Plans)
+            if (context.Entry(plan) is { State: EntityState.Deleted } entry)
                 entry.State = EntityState.Unchanged;
-        }
     }
 }

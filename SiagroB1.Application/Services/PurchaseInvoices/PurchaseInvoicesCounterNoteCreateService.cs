@@ -1,6 +1,9 @@
 using System.Data.Common;
 using System.Globalization;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using SiagroB1.Application.Services.FiscalCoverage;
+using SiagroB1.Infra.FiscalCoverage;
 using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.PurchaseCoverage;
 using SiagroB1.Application.Services.SAP;
@@ -25,7 +28,9 @@ public class PurchaseInvoicesCounterNoteCreateService(
     TimeZoneInfo? storageZone = null,
     NfeIssuanceGate? issuanceGate = null,
     SapPurchaseInvoiceReader? sapReader = null,
-    SapCounterNoteWithholdingSuggestion? withholdingSuggestion = null)
+    SapCounterNoteWithholdingSuggestion? withholdingSuggestion = null,
+    NfeNumberReservationService? reservation = null,
+    IConfiguration? configuration = null)
 {
     public const string ProducerNotePostedInSapMessage =
         "Esta nota já está lançada no SAP (nota de entrada {0}): a contra-nota duplicaria a entrada.";
@@ -40,7 +45,33 @@ public class PurchaseInvoicesCounterNoteCreateService(
     // Mesmo fuso em que o OData grava as datas (o do servidor): a emissão o converte de volta para Brasília.
     private readonly TimeZoneInfo _storageZone = storageZone ?? TimeZoneInfo.Local;
 
+    /// <summary>
+    /// Com a cobertura de compra ligada (GAC-1226 A1), a criação toma a trava do documento do produtor ANTES de ler o
+    /// documento e os planos e a segura até o fim da gravação: sem ela, um plano gravado depois da leitura ficaria órfão na
+    /// linha do produtor e uma regravação de kg de um plano em transferência se perderia. Chave desligada ou STANDALONE:
+    /// nada de trava, tudo como antes. A trava não é reentrante: nada dentro desta criação toma a do produtor.
+    /// </summary>
     public async Task<PurchaseInvoice> ExecuteAsync(Guid producerInvoiceKey, string userName)
+    {
+        await using var documentLock = await LockProducerAsync(producerInvoiceKey);
+        return await CreateAsync(producerInvoiceKey, userName);
+    }
+
+    private async Task<IAsyncDisposable> LockProducerAsync(Guid producerInvoiceKey)
+    {
+        if (reservation is null || await PurchaseCoverageSettings.TryReadAsync(db.Context, configuration) is null)
+            return NoLock.Instance;
+
+        return await FiscalCoverageManualGuard.LockAsync(reservation, producerInvoiceKey);
+    }
+
+    private sealed class NoLock : IAsyncDisposable
+    {
+        public static readonly NoLock Instance = new();
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private async Task<PurchaseInvoice> CreateAsync(Guid producerInvoiceKey, string userName)
     {
         var producer = await db.Context.PurchaseInvoices.AsNoTracking().Include(i => i.Items)
                            .FirstOrDefaultAsync(i => i.Key == producerInvoiceKey)
@@ -151,14 +182,14 @@ public class PurchaseInvoicesCounterNoteCreateService(
         // Planos de cobertura da NF do produtor (GAC-1226 A1 §7.5): viram vínculos Pending da contra-nota e somem, no MESMO
         // SaveChanges que insere o documento (o primeiro do create). Decide pelo dado: sem plano, nada muda. Se a criação
         // falhar, o enfileirado é desfeito para nenhuma gravação posterior do contexto apagar plano sem criar a contra-nota.
-        await PurchaseCoveragePlanTransfer.EnqueueAsync(db.Context, producer, note.Items.ToList(), userName);
+        var transferred = await PurchaseCoveragePlanTransfer.EnqueueAsync(db.Context, producer, note.Items.ToList(), userName);
         try
         {
             await createService.ExecuteAsync(note, userName, counterNote: true);
         }
         catch
         {
-            PurchaseCoveragePlanTransfer.Discard(db.Context);
+            PurchaseCoveragePlanTransfer.Discard(db.Context, transferred);
             throw;
         }
 

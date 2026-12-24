@@ -76,7 +76,7 @@ public class PurchaseCoveragePlanService(AppDbContext context, IConfiguration co
         plan.Quantity = quantity;
         plan.Amount = amount;
 
-        await SaveAsync();
+        await SaveMappingConflictAsync();
         return plan.Key;
     }
 
@@ -98,10 +98,11 @@ public class PurchaseCoveragePlanService(AppDbContext context, IConfiguration co
         var plan = await context.PurchaseCoveragePlans.FirstOrDefaultAsync(p => p.Key == planKey)
                    ?? throw new NotFoundException(NotFoundMessage);
         context.PurchaseCoveragePlans.Remove(plan);
-        await SaveAsync();
+        await SaveMappingConflictAsync();
     }
 
-    private async Task SaveAsync()
+    /// <summary>Uma gravação só; conflito de concorrência (ou impasse) vira a mensagem de negócio padrão.</summary>
+    private async Task SaveMappingConflictAsync()
     {
         try
         {

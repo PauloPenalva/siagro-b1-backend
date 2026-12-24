@@ -381,8 +381,9 @@ public class PurchaseCoveragePlanTests
     }
 
     [Fact]
-    public async Task Refused_counter_note_creation_keeps_the_plans()
+    public async Task Counter_note_refused_before_the_transfer_keeps_the_plans()
     {
+        // Recusa da validação do próprio "Gerar contra-nota", ANTES do enfileiramento: só prova que nada é tocado.
         var (s, producerLine, c1, _, _) = await ScenarioAsync();
         await AddPlanAsync(s, producerLine.Key!.Value, c1.Key, 300m, 37_500m);
         // Unidade da linha diferente da do estoque no SAP ("KG"): a criação é recusada antes de qualquer escrita.
@@ -393,6 +394,114 @@ public class PurchaseCoveragePlanTests
         var (links, plans) = await ReadAsync(s);
         Assert.Empty(links);
         Assert.Single(plans);
+    }
+
+    [Fact]
+    public async Task Counter_note_refused_inside_the_inner_create_restores_the_plans_in_the_tracker()
+    {
+        var (s, producerLine, c1, c2, tx) = await ScenarioAsync();
+        await AddPlanAsync(s, producerLine.Key!.Value, c1.Key, 300m, 37_500m, tx.Key);
+        await AddPlanAsync(s, producerLine.Key!.Value, c2.Key, 200m, 25_000m);
+        // Contrato inexistente na linha do produtor: copiado para a contra-nota, é recusado pelo create interno, DEPOIS do enfileiramento.
+        await s.UpdateProducerAsync(p => p.Items.Single().PurchaseContractKey = Guid.NewGuid());
+        var unit = new RecordingUnitOfWork(s.Db);
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => s.Service(unit: unit).ExecuteAsync(s.ProducerKey, "carla"));
+
+        Assert.Equal("Contrato de compra informado na linha não foi encontrado.", ex.Message);
+        Assert.Empty(unit.Saves);
+        Assert.DoesNotContain(s.Db.Context.ChangeTracker.Entries(),
+            e => e.Entity is FiscalCoverageLink or PurchaseCoveragePlan && e.State is EntityState.Added or EntityState.Deleted);
+        Assert.Equal(2, s.Db.Context.ChangeTracker.Entries<PurchaseCoveragePlan>().Count(e => e.State == EntityState.Unchanged));
+        // Um SaveChanges qualquer do mesmo contexto não apaga plano nem cria vínculo.
+        await s.Db.SaveChangesAsync();
+        var (links, plans) = await ReadAsync(s);
+        Assert.Empty(links);
+        Assert.Equal(2, plans.Count);
+    }
+
+    // ---------- trava do documento do produtor na criação da contra-nota ----------
+
+    private static async Task SwitchAsync(CounterNoteSapScenario s, bool on)
+    {
+        var settings = await s.Db.Context.SapIntegrationSettings.SingleAsync();
+        settings.FiscalCoverageEnabled = on;
+        settings.PurchaseCoverageEnabled = on;
+        settings.PurchaseCoverageStartDate = new DateTime(2026, 12, 1);
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+    }
+
+    [Fact]
+    public async Task Counter_note_creation_with_the_switch_on_locks_the_producer_document_and_releases_it()
+    {
+        var (s, _, _, _, _) = await ScenarioAsync();
+        await SwitchAsync(s, true);
+        var reservation = new FakeNfeNumberReservationService();
+
+        await s.Service(reservation: reservation).ExecuteAsync(s.ProducerKey, "carla");
+
+        Assert.Equal([s.ProducerKey], reservation.LockedKeys);
+        Assert.Equal(0, reservation.LocksHeld);
+    }
+
+    [Fact]
+    public async Task Counter_note_creation_releases_the_lock_when_it_is_refused()
+    {
+        var (s, _, _, _, _) = await ScenarioAsync();
+        await SwitchAsync(s, true);
+        await s.UpdateProducerAsync(p => p.Items.Single().UnitOfMeasureCode = "SC");
+        var reservation = new FakeNfeNumberReservationService();
+
+        await Assert.ThrowsAsync<DefaultException>(() => s.Service(reservation: reservation).ExecuteAsync(s.ProducerKey, "carla"));
+
+        Assert.Equal([s.ProducerKey], reservation.LockedKeys);
+        Assert.Equal(0, reservation.LocksHeld);
+    }
+
+    [Fact]
+    public async Task Counter_note_creation_with_the_switch_off_takes_no_lock()
+    {
+        var (s, _, _, _, _) = await ScenarioAsync();
+        var reservation = new FakeNfeNumberReservationService();
+
+        await s.Service(reservation: reservation).ExecuteAsync(s.ProducerKey, "carla");
+
+        Assert.Equal(0, reservation.LockAttempts);
+    }
+
+    [Fact]
+    public async Task Counter_note_creation_in_standalone_takes_no_lock_even_with_the_switch_on()
+    {
+        var (s, _, _, _, _) = await ScenarioAsync();
+        await SwitchAsync(s, true);
+        var reservation = new FakeNfeNumberReservationService();
+
+        // Em STANDALONE a criação cai na regra da filial (não emite NF-e pelo Siagro): recusa, mas sem tocar na trava.
+        await Assert.ThrowsAsync<DefaultException>(() =>
+            s.Service(erp: "STANDALONE", reservation: reservation).ExecuteAsync(s.ProducerKey, "carla"));
+
+        Assert.Equal(0, reservation.LockAttempts);
+    }
+
+    [Fact]
+    public async Task Counter_note_creation_with_a_busy_lock_refuses_and_writes_nothing()
+    {
+        var (s, producerLine, c1, _, _) = await ScenarioAsync();
+        await AddPlanAsync(s, producerLine.Key!.Value, c1.Key, 300m, 37_500m);
+        await SwitchAsync(s, true);
+        var unit = new RecordingUnitOfWork(s.Db);
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() =>
+            s.Service(unit: unit, reservation: new FakeNfeNumberReservationService { EmissionBusy = true })
+                .ExecuteAsync(s.ProducerKey, "carla"));
+
+        Assert.Equal(FiscalCoverageManualGuard.BusyMessage, ex.Message);
+        Assert.Empty(unit.Saves);
+        var (links, plans) = await ReadAsync(s);
+        Assert.Empty(links);
+        Assert.Single(plans);
+        Assert.False(await s.Db.Context.PurchaseInvoices.AnyAsync(i => i.ProducerInvoiceKey == s.ProducerKey));
     }
 
     [Fact]

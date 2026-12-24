@@ -87,7 +87,8 @@ internal sealed class CounterNoteSapScenario
     public async Task UpdateProducerAsync(Action<PurchaseInvoice> change) => await Base.UpdateAsync(change);
 
     public PurchaseInvoicesCounterNoteCreateService Service(SapPurchaseInvoiceReader? reader = null,
-        SapCounterNoteWithholdingSuggestion? suggestion = null, string erp = "SAPB1", SiagroB1.Infra.IUnitOfWork? unit = null)
+        SapCounterNoteWithholdingSuggestion? suggestion = null, string erp = "SAPB1", SiagroB1.Infra.IUnitOfWork? unit = null,
+        SiagroB1.Application.Services.Nfe.NfeNumberReservationService? reservation = null)
     {
         var work = unit ?? Db;
         var partners = PurchaseNfeTestSeed.Partners();
@@ -105,7 +106,8 @@ internal sealed class CounterNoteSapScenario
             NfeTestSeed.Clock, SiagroB1.Application.Services.Nfe.NfeIssueInputAssembler.BrasiliaZone,
             TaxTestServices.IssuanceGate(Db, erp), realReader,
             suggestion ?? new SapCounterNoteWithholdingSuggestion(Db, realReader,
-                NullLogger<SapCounterNoteWithholdingSuggestion>.Instance));
+                NullLogger<SapCounterNoteWithholdingSuggestion>.Instance),
+            reservation ?? new FakeNfeNumberReservationService(), NfeTestSeed.Config(erp));
     }
 
     public async Task<PurchaseInvoice> LoadAsync(Guid key)
