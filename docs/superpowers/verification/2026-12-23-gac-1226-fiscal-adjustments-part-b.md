@@ -1130,3 +1130,28 @@ no fim. Nenhuma chamada à Service Layer.
   - `checklist.md`, `pids.txt`;
   - `shots\` (t0-sem-coluna, s1-recusa-dialogo, s4-recusa-dialogo, console-errors.txt, network.txt);
   - `fakes\requests.log`, `web1.log`, `web.log`, `reg-sql.log`, `p2-out.txt`, `app-tests.txt`.
+
+## Reconferência real das correções S-1, S-3 e S-4 (24/12)
+
+Base `SBO_YOKOTOBI_YJ_TST`, backend `15c780ba`, chamadas pelo endpoint do app via Gateway
+(sem frontend), cópias locais `_GAC1226FC_REAL`. Uma única gravação, autorizada pelo usuário.
+
+- **Leitura prévia:** ORIN 18797–18799 abertas, não canceladas, `Footer` NULL. Os 8 itens
+  com `U_YKT_Integra_Siagro = 'Sim'` vendem em KG (`NumInSale` 1, `UgpEntry` -1).
+- **S-1 — passou:** número 990202 série 1 (do documento 000002459) com outra chave →
+  HTTP 400 "Já existe uma nota do cliente com o número 000990202 e a série 1 registrada no
+  documento 000002459. Confira o número informado." Nenhum esboço (ODRF) nem ORIN novos,
+  nenhum pedido ao SAP, nenhum número do Siagro consumido.
+- **S-3 — passou:** devolução 990301 série 1, 10 kg, R$ 19,83, sem NF citada, texto fiscal
+  com espaços nas pontas → `ORIN.Footer` e `ODRF.Footer` com o texto aparado, acentos e
+  travessão íntegros.
+- **S-4 — passou:** `RIN1` em KG, `NumPerMsr` 1, `Quantity` 10, `LineTotal` 19,83, CFOP 1504;
+  numeração externa, modelo 39, `U_ChaveAcesso` igual à digitada; sem movimento de estoque;
+  título FN000299 aberto.
+- **Tempos:** esboço 2,41 s (com login), efetivação 0,96 s.
+- **Não feito:** cancelamento pela sincronização com dado real (nenhuma ORIN cancelada no
+  SAP); a trava nova por cliente + número + série sob concorrência no SQL Server.
+- **`SapLineTotal` vazio na devolução do cliente:** de propósito —
+  `FiscalCoverageSapAmountService.Candidates` exclui `TaxDocumentIssuedByThirdParty`.
+- **Resíduo no SAP de teste, para o usuário cancelar:** ORIN 18800 (R$ 19,83, documento
+  000002461), além de 18797–18799; cliente C004587, filial 3.
