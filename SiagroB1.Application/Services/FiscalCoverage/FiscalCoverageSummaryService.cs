@@ -109,8 +109,12 @@ public class FiscalCoverageSummaryService(
     public async Task<FiscalCoverageOptionsDto> OptionsAsync(string userName)
     {
         var coverage = await CoverageAsync();
+
+        // A compra tem a própria chave e data de início: o flag vem só de PurchaseCoverageSettings (a mesma leitura que o serviço
+        // de vínculo usa), não da cobertura de venda. STANDALONE devolve nulo sem consulta.
+        var purchaseEnabled = await PurchaseCoverageSettings.TryReadAsync(context, configuration) is not null;
         if (coverage is null)
-            return new FiscalCoverageOptionsDto();
+            return new FiscalCoverageOptionsDto { PurchaseEnabled = purchaseEnabled };
 
         var canManage = await CanManageAsync(userName);
 
@@ -122,7 +126,7 @@ public class FiscalCoverageSummaryService(
             CanManage = canManage,
             AdjustmentsEnabled = coverage.AdjustmentsEnabled,
             CanManageAdjustments = await CanManageAdjustmentsAsync(userName),
-            PurchaseEnabled = await PurchaseCoverageSettings.TryReadAsync(context, configuration) is not null,
+            PurchaseEnabled = purchaseEnabled,
         };
     }
 

@@ -48,27 +48,41 @@ public class PurchaseCoverageSummaryServiceTests
 
     // ---------------------------------------------------------------- opções (a chave de compra)
 
+    private static FiscalCoverageSummaryService Coverage(PurchaseCoverageSeed seed, string erp) =>
+        new(seed.FreshContext(), new SalesContractsFixedVolumeService(seed.FreshContext()), TestConfiguration.Erp(erp), new FakeUserPermissions());
+
     [Fact]
     public async Task Options_expose_the_purchase_flag_only_with_the_switch_on_in_SAPB1()
     {
         var seed = await PurchaseCoverageSeed.CreateAsync();
-        // A cobertura de venda ligada de verdade tem data de início; o cenário da compra não a grava.
+        // Com a cobertura de venda completa (com data de início) o flag da compra segue só a chave da compra.
         await SettingsAsync(seed, s => s.FiscalCoverageStartDate = PurchaseCoverageSeed.StartDate);
 
-        FiscalCoverageSummaryService Coverage(string erp) =>
-            new(seed.FreshContext(), new SalesContractsFixedVolumeService(seed.FreshContext()), TestConfiguration.Erp(erp), new FakeUserPermissions());
-
-        Assert.True((await Coverage("SAPB1").OptionsAsync("ana")).PurchaseEnabled);
+        Assert.True((await Coverage(seed, "SAPB1").OptionsAsync("ana")).PurchaseEnabled);
 
         // STANDALONE não consulta nem a configuração: tudo desligado.
-        var standalone = await Coverage("STANDALONE").OptionsAsync("ana");
+        var standalone = await Coverage(seed, "STANDALONE").OptionsAsync("ana");
         Assert.False(standalone.PurchaseEnabled);
         Assert.False(standalone.Enabled);
 
         await SettingsAsync(seed, s => s.PurchaseCoverageEnabled = false);
-        var off = await Coverage("SAPB1").OptionsAsync("ana");
+        var off = await Coverage(seed, "SAPB1").OptionsAsync("ana");
         Assert.False(off.PurchaseEnabled);
         Assert.True(off.Enabled); // a cobertura de venda segue ligada
+    }
+
+    [Fact]
+    public async Task Options_purchase_flag_does_not_depend_on_the_sales_start_date()
+    {
+        // Venda ligada sem data de início + compra ligada com a dela: o serviço de vínculo aceita, então o flag tem de ser true.
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+
+        var options = await Coverage(seed, "SAPB1").OptionsAsync("ana");
+
+        Assert.True(options.PurchaseEnabled);
+        // O lado da venda segue como sempre: sem data de início a venda não está habilitada.
+        Assert.Equal((false, false, (DateTime?)null, false, false, false),
+            (options.Enabled, options.AdvanceBillingEnabled, options.StartDate, options.CanManage, options.AdjustmentsEnabled, options.CanManageAdjustments));
     }
 
     // ---------------------------------------------------------------- Documento de Entrada
@@ -241,6 +255,8 @@ public class PurchaseCoverageSummaryServiceTests
         var (_, line) = await seed.AddThirdPartyInvoiceAsync();
         await using (var db = seed.FreshContext())
         {
+            // Outro cadastro do mesmo CPF (produtor com 2 inscrições): o contrato dele também é oferecido.
+            db.BusinessPartners.Add(new BusinessPartner { CardCode = "F0002", CardName = "Mesma pessoa", TaxId = "123.456.789-01", CardType = "S" });
             db.PurchaseContracts.AddRange(
                 Contract("OUTRO-FORN", cardCode: "F9999"),
                 Contract("OUTRO-PROD", itemCode: "OUTRO"),
@@ -251,7 +267,7 @@ public class PurchaseCoverageSummaryServiceTests
 
         var offered = await Service(seed).LinkableContractsAsync(line.Key!.Value);
 
-        Assert.Equal(["PC-1", "PC-2"], offered.Select(c => c.Code).Order());
+        Assert.Equal(["MESMO-DONO", "PC-1", "PC-2"], offered.Select(c => c.Code).Order());
         Assert.All(offered, c => Assert.Equal((PurchaseCoverageSeed.Product, false), (c.ItemCode, c.IsLineContract)));
 
         // O contrato da linha aparece marcado e na frente.

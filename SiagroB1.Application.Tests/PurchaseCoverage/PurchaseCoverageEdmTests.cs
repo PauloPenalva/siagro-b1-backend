@@ -31,6 +31,9 @@ public class PurchaseCoverageEdmTests
     private static void AssertProperties(IEdmComplexType type, params string[] expected) =>
         Assert.Equal(expected.Order(StringComparer.Ordinal), type.StructuralProperties().Select(p => p.Name).Order(StringComparer.Ordinal));
 
+    private static void AssertTypes(IEdmComplexType type, params (string Name, string Type)[] expected) =>
+        Assert.All(expected, e => Assert.Equal(e.Type, type.FindProperty(e.Name).Type.FullName()));
+
     private static IEdmComplexType ElementOf(IEdmComplexType type, string property)
     {
         var collection = type.FindProperty(property).Type;
@@ -73,12 +76,16 @@ public class PurchaseCoverageEdmTests
         AssertProperties(line, "PurchaseInvoiceItemKey", "ItemCode", "ItemName", "UnitOfMeasureCode", "QuantityKg", "Amount", "LinkedQuantity",
             "LinkedAmount", "AvailableQuantity", "AvailableAmount", "PurchaseContractKey", "ContractCode");
         Assert.True(line.FindProperty("QuantityKg").Type.IsNullable);
+        AssertTypes(line, ("PurchaseInvoiceItemKey", "Edm.Guid"), ("QuantityKg", "Edm.Decimal"), ("Amount", "Edm.Decimal"), ("LinkedQuantity", "Edm.Decimal"),
+            ("LinkedAmount", "Edm.Decimal"), ("AvailableQuantity", "Edm.Decimal"), ("AvailableAmount", "Edm.Decimal"), ("PurchaseContractKey", "Edm.Guid"));
 
         var link = ElementOf(invoice, "Links");
         Assert.Equal("PurchaseCoverageLinkDto", link.Name);
         AssertProperties(link, "Key", "PurchaseInvoiceItemKey", "PurchaseInvoiceKey", "InvoiceNumber", "TaxDocument", "InvoiceType",
             "PurchaseContractKey", "ContractCode", "StorageTransactionKey", "StorageTransactionCode", "Quantity", "Amount", "Status", "Origin",
             "CreatedAt", "CreatedBy", "ReversedAt", "ReversedBy", "ReversalReason", "ReplacesLinkKey", "FirmDocumentCode");
+        AssertTypes(link, ("Key", "Edm.Guid"), ("PurchaseInvoiceItemKey", "Edm.Guid"), ("PurchaseInvoiceKey", "Edm.Guid"), ("PurchaseContractKey", "Edm.Guid"),
+            ("StorageTransactionKey", "Edm.Guid"), ("ReplacesLinkKey", "Edm.Guid"), ("Quantity", "Edm.Decimal"), ("Amount", "Edm.Decimal"));
         // Situação e origem são enum no EDM, como a Apuração (Assessment) do resumo da venda.
         var status = Assert.IsAssignableFrom<IEdmEnumType>(link.FindProperty("Status").Type.Definition);
         Assert.Equal(["Pending", "Active", "Reversed"], status.Members.Select(m => m.Name));
@@ -89,6 +96,8 @@ public class PurchaseCoverageEdmTests
         Assert.Equal("PurchaseCoveragePlanDto", plan.Name);
         AssertProperties(plan, "Key", "PurchaseInvoiceItemKey", "PurchaseContractKey", "ContractCode", "StorageTransactionKey",
             "StorageTransactionCode", "Quantity", "Amount", "CreatedAt", "CreatedBy");
+        AssertTypes(plan, ("Key", "Edm.Guid"), ("PurchaseInvoiceItemKey", "Edm.Guid"), ("PurchaseContractKey", "Edm.Guid"),
+            ("StorageTransactionKey", "Edm.Guid"), ("Quantity", "Edm.Decimal"), ("Amount", "Edm.Decimal"));
     }
 
     [Fact]
@@ -100,6 +109,10 @@ public class PurchaseCoverageEdmTests
             "Deliveries", "Links");
         Assert.All(new[] { "PricePerKg", "DeliveredAmount", "BalanceAmount" }, name => Assert.True(contract.FindProperty(name).Type.IsNullable, name));
         Assert.False(contract.FindProperty("CoveredAmount").Type.IsNullable);
+        AssertTypes(contract, ("PurchaseContractKey", "Edm.Guid"), ("ContractedQuantity", "Edm.Decimal"), ("DeliveredQuantity", "Edm.Decimal"),
+            ("CoveredQuantity", "Edm.Decimal"), ("PendingQuantity", "Edm.Decimal"), ("BalanceQuantity", "Edm.Decimal"), ("ContractOnlyQuantity", "Edm.Decimal"),
+            ("PricePerKg", "Edm.Decimal"), ("DeliveredAmount", "Edm.Decimal"), ("CoveredAmount", "Edm.Decimal"), ("PendingAmount", "Edm.Decimal"),
+            ("BalanceAmount", "Edm.Decimal"));
 
         var delivery = ElementOf(contract, "Deliveries");
         Assert.Equal("PurchaseCoverageDeliveryDto", delivery.Name);
@@ -107,6 +120,9 @@ public class PurchaseCoverageEdmTests
             "BalanceQuantity", "InvoiceNumbers");
         Assert.Equal("PurchaseCoverageLinkDto", ElementOf(contract, "Links").Name);
 
+        AssertTypes(delivery, ("StorageTransactionKey", "Edm.Guid"), ("AllocatedQuantity", "Edm.Decimal"), ("CoveredQuantity", "Edm.Decimal"),
+            ("PendingQuantity", "Edm.Decimal"), ("BalanceQuantity", "Edm.Decimal"));
+        AssertTypes(Complex("PurchaseCoverageContractOptionDto"), ("PurchaseContractKey", "Edm.Guid"));
         AssertProperties(Complex("PurchaseCoverageContractOptionDto"), "PurchaseContractKey", "Code", "ItemCode", "IsLineContract");
     }
 
