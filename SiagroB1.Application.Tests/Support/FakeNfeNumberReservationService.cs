@@ -16,6 +16,9 @@ public sealed class FakeNfeNumberReservationService(int next = 1) : NfeNumberRes
     /// <summary>Simula a trava de emissão já tomada por outra requisição.</summary>
     public bool EmissionBusy { get; set; }
 
+    /// <summary>Documentos com a trava de emissão tomada por outra requisição (só eles recusam).</summary>
+    public HashSet<Guid> BusyKeys { get; } = [];
+
     /// <summary>
     /// Trava de SESSÃO como a do SQL Server (<c>sp_getapplock</c> por conexão de requisição): pedir de novo a trava de uma
     /// chave ainda tomada recusa, mesmo vindo do mesmo fluxo — ela não é reentrante. Desligado, como sempre foi.
@@ -47,7 +50,7 @@ public sealed class FakeNfeNumberReservationService(int next = 1) : NfeNumberRes
         LockAttempts++;
         LockedKeys.Add(invoiceKey);
 
-        if (EmissionBusy)
+        if (EmissionBusy || BusyKeys.Contains(invoiceKey))
             throw new DefaultException("A emissão deste documento já está em andamento. Aguarde e consulte a situação.");
 
         if (NonReentrant && _held.GetValueOrDefault(invoiceKey) > 0)

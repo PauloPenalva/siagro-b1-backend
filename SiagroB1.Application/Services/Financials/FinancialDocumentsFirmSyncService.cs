@@ -129,16 +129,50 @@ public class FinancialDocumentsFirmSyncService(
 
         var amount = await AmountAsync(link.Quantity, baseLine, baseInvoice);
 
+        var contractKey = link.PurchaseContractKey
+                          ?? throw new NotFoundException("Contrato de compra não encontrado.");
+
         if (firm is not null)
         {
+            // Desenho §15.4: o firme é do contrato do VÍNCULO. O de hoje pode ter nascido no contrato da linha (conversão
+            // da conciliação antiga): só o solto muda de contrato (regra 6), com registro no log do título.
+            if (firm.PurchaseContractKey != contractKey)
+            {
+                PurchaseFirmPayableRules.EnsureLoose(context, firm);
+                var contractCode = await ContractCodeAsync(contractKey);
+                changeLog.Register(firm.Key, FinancialDocumentChangeLogFields.Contract, firm.OriginDocNumber, contractCode, userName);
+                ApplyContract(firm, contractKey, contractCode);
+                firm.UpdatedAt = DateTime.Now;
+                firm.UpdatedBy = userName;
+            }
+
             // Valor igual não toca no título nem recusa o composto; senão só o solto muda (regra 6).
             PurchaseFirmPayableRules.RecalculateLooseFirm(context, firm, amount, userName);
             return;
         }
 
-        var contractKey = link.PurchaseContractKey
-                          ?? throw new NotFoundException("Contrato de compra não encontrado.");
         await AddFirmAsync(link.Key, contractKey, link.StorageTransactionKey, baseLine, baseInvoice, amount, userName);
+    }
+
+    /// <summary>Código do contrato de compra (vai em <see cref="FinancialDocument.OriginDocNumber"/>).</summary>
+    private async Task<string?> ContractCodeAsync(Guid contractKey)
+    {
+        var contract = await db.Context.PurchaseContracts.AsNoTracking()
+                           .Where(c => c.Key == contractKey)
+                           .Select(c => new { c.Code })
+                           .FirstOrDefaultAsync()
+                       ?? throw new NotFoundException("Contrato de compra não encontrado.");
+        return contract.Code;
+    }
+
+    /// <summary>
+    /// Todo campo do firme que vem do contrato. Único ponto para a criação e para a mudança de contrato, para os dois
+    /// caminhos não divergirem (fornecedor, documento e número fiscal vêm da NF, não do contrato).
+    /// </summary>
+    private static void ApplyContract(FinancialDocument firm, Guid contractKey, string? contractCode)
+    {
+        firm.PurchaseContractKey = contractKey;
+        firm.OriginDocNumber = contractCode;
     }
 
     private async Task<PurchaseInvoiceItem> LineWithInvoiceAsync(Guid lineKey)
@@ -175,11 +209,7 @@ public class FinancialDocumentsFirmSyncService(
         PurchaseInvoiceItem line, PurchaseInvoice invoice, decimal amount, string userName)
     {
         var context = db.Context;
-        var contract = await context.PurchaseContracts.AsNoTracking()
-                           .Where(c => c.Key == contractKey)
-                           .Select(c => new { c.Code })
-                           .FirstOrDefaultAsync()
-                       ?? throw new NotFoundException("Contrato de compra não encontrado.");
+        var contractCode = await ContractCodeAsync(contractKey);
         var transactionCode = await context.StorageTransactions.AsNoTracking()
             .Where(t => t.Key == transactionKey)
             .Select(t => t.Code)
@@ -216,8 +246,6 @@ public class FinancialDocumentsFirmSyncService(
             NetAmount = amount,
             OriginType = FinancialDocumentOrigin.PurchaseFiscalReconciliation,
             OriginKey = linkKey,
-            OriginDocNumber = contract.Code,
-            PurchaseContractKey = contractKey,
             PurchaseInvoiceKey = invoice.Key,
             StorageTransactionKey = transactionKey,
             StorageTransactionCode = transactionCode,
@@ -227,6 +255,7 @@ public class FinancialDocumentsFirmSyncService(
             UpdatedAt = now,
             UpdatedBy = userName,
         };
+        ApplyContract(document, contractKey, contractCode);
 
         context.FinancialDocuments.Add(document);
         await FinancialDocumentsRecalculateBalanceService.RecalculateAsync(context, document.Key);

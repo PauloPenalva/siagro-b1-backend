@@ -1,7 +1,10 @@
+using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.Financials;
+using SiagroB1.Application.Services.FiscalCoverage;
+using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
@@ -16,20 +19,31 @@ namespace SiagroB1.Application.Services.PurchaseCoverage;
 /// Conversão da Conciliação Fiscal de Compras (GAC-1226 A1, desenho §9): cada linha de
 /// <c>PURCHASE_FISCAL_RECONCILIATIONS</c> vira vínculo de compra (<c>Origin = System</c>, kg e R$, com contrato) ou, na
 /// NF de produtor que fica no Siagro e ainda não tem contra-nota, plano de cobertura. A <c>Key</c> é preservada: o firme
-/// de hoje (<c>OriginKey</c> = chave antiga) passa a ser o do vínculo. A tabela antiga não é apagada (fica como histórico).
+/// de hoje (<c>OriginKey</c> = chave antiga) passa a ser o do vínculo (e vai para o contrato dele). A tabela antiga não é
+/// apagada (fica como histórico).
 /// <para>Idempotente pela chave: candidata é a linha antiga cuja chave não está em <c>FISCAL_COVERAGE_LINKS</c> nem em
 /// <c>PURCHASE_COVERAGE_PLANS</c>. Todas as partes de uma linha antiga (rateio entre contratos) vão no mesmo SaveChanges,
 /// então a chave original gravada garante que as partes também foram.</para>
-/// Lotes de <see cref="BatchSize"/> linhas antigas, cada um com a própria gravação e o change tracker limpo no fim; o lote
-/// que falha é refeito linha a linha, e a linha que falha (firme composto ou baixado que precisaria mudar, produto sem
-/// fator de kg...) vai para o log com NF e romaneio e fica sem converter — a próxima gravação da configuração tenta de novo.
+/// <para>Páginas de <see cref="BatchSize"/> linhas antigas, agrupadas pelo documento que carrega a cobertura (a NF, ou a
+/// contra-nota do produtor): por documento, a trava de emissão (a mesma do vínculo à mão e da confirmação, sem espera) e
+/// uma gravação, com o change tracker limpo no fim. Documento em uso → as linhas dele ficam para a próxima gravação da
+/// configuração. Depois da trava tudo é relido e o teto da linha (vínculos vivos + planos + o que já entrou nesta
+/// gravação) é respeitado. A gravação que falha é refeita linha a linha, e a linha que falha (firme composto ou baixado
+/// que precisaria mudar, produto sem fator de kg...) vai para o log com NF e romaneio e fica sem converter.</para>
 /// ⚠️ Fora de transação: o firme novo pede número por Dapper numa conexão própria (<see cref="FinancialDocumentsFirmSyncService"/>).
 /// </summary>
 public class PurchaseCoverageConversionService(AppDbContext context, IConfiguration configuration,
-    PurchaseCoverageCarrierResolver carriers, FinancialDocumentsFirmSyncService firmSync,
+    NfeNumberReservationService reservation, PurchaseCoverageCarrierResolver carriers, FinancialDocumentsFirmSyncService firmSync,
     ILogger<PurchaseCoverageConversionService>? logger = null)
 {
     public const int BatchSize = 50;
+
+    private static readonly CultureInfo PtBr = CultureInfo.GetCultureInfo("pt-BR");
+
+    private const string Unconverted = "Conversão da conciliação: NF {Document} × romaneio {Transaction} ficou sem converter";
+
+    /// <summary>A linha antiga com o rótulo do log (NF e romaneio), lido antes da trava.</summary>
+    private sealed record OldRow(PurchaseFiscalReconciliation Old, string Document, string Transaction);
 
     /// <returns>Quantas linhas antigas foram convertidas; 0 com a chave desligada (ou fora do SAPB1).</returns>
     public async Task<int> ExecuteAsync(CancellationToken ct = default)
@@ -45,23 +59,30 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
         while (true)
         {
             ct.ThrowIfCancellationRequested();
-            var batch = await Candidates(context, left).ToListAsync(ct);
-            if (batch.Count == 0)
+            var page = await Candidates(context, left).ToListAsync(ct);
+            if (page.Count == 0)
                 break;
 
-            if (await TryConvertAsync(batch, ct) is { } count)
+            // Agrupa pelo documento que carrega a cobertura: uma trava e uma gravação por documento.
+            var groups = new Dictionary<Guid, List<OldRow>>();
+            foreach (var old in page)
             {
-                converted += count;
-                left += batch.Count - count;
-                continue;
+                if (await PrepareAsync(old, ct) is not { } prepared)
+                {
+                    left++;
+                    continue;
+                }
+
+                if (!groups.TryGetValue(prepared.DocumentKey, out var rows))
+                    groups[prepared.DocumentKey] = rows = [];
+                rows.Add(prepared.Row);
             }
 
-            // Uma linha derrubou o lote: cada uma na própria gravação, para as outras seguirem.
-            foreach (var row in batch)
+            foreach (var (documentKey, rows) in groups)
             {
-                var one = await TryConvertAsync([row], ct) ?? 0;
-                converted += one;
-                left += 1 - one;
+                var count = await ConvertDocumentAsync(documentKey, rows, ct);
+                converted += count;
+                left += rows.Count - count;
             }
         }
 
@@ -83,24 +104,79 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
             .Skip(skip)
             .Take(BatchSize);
 
-    /// <summary>Rótulo da linha antiga para o log: NF e romaneio.</summary>
-    private sealed class RowLabel
+    /// <summary>Rótulo da linha antiga e documento que carrega a cobertura dela (só leitura). Nulo = sem converter, já no log.</summary>
+    private async Task<(OldRow Row, Guid DocumentKey)?> PrepareAsync(PurchaseFiscalReconciliation old, CancellationToken ct)
     {
-        public string Document = "?";
-        public string Transaction = "?";
+        var document = "?";
+        var transaction = old.StorageTransactionKey.ToString();
+        try
+        {
+            var invoice = await context.PurchaseInvoicesItems.AsNoTracking()
+                              .Where(l => l.Key == old.PurchaseInvoiceItemKey)
+                              .Select(l => l.PurchaseInvoice)
+                              .FirstOrDefaultAsync(ct)
+                          ?? throw new NotFoundException("Documento de entrada não encontrado.");
+            document = R.TaxDocument(invoice.TaxDocumentNumber, invoice.TaxDocumentSeries, invoice.InvoiceNumber);
+            transaction = await context.StorageTransactions.AsNoTracking()
+                              .Where(t => t.Key == old.StorageTransactionKey)
+                              .Select(t => t.Code)
+                              .FirstOrDefaultAsync(ct)
+                          ?? transaction;
+
+            var documentKey = invoice.Key;
+            if (PurchaseCoverageRules.StateOf(invoice).State != CoverageDocumentState.Dead
+                && await carriers.ResolveAsync(invoice) is { Kind: PurchaseCoverageCarrierKind.CounterNote, CounterNoteKey: { } noteKey })
+                documentKey = noteKey;
+
+            return (new OldRow(old, document, transaction), documentKey);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            logger?.LogWarning(e, Unconverted + ". {Reason}", document, transaction, e.Message);
+            return null;
+        }
     }
 
-    /// <returns>Linhas antigas convertidas; nulo quando a gravação falhou (no lote de uma linha, já no log).</returns>
-    private async Task<int?> TryConvertAsync(IReadOnlyList<PurchaseFiscalReconciliation> rows, CancellationToken ct)
+    /// <summary>Converte as linhas de um documento sob a trava dele. Documento em uso: nenhuma, com aviso por linha.</summary>
+    private async Task<int> ConvertDocumentAsync(Guid documentKey, List<OldRow> rows, CancellationToken ct)
     {
-        // Os avisos só vão ao log depois da gravação: o lote refeito linha a linha não os repete.
+        IAsyncDisposable documentLock;
+        try
+        {
+            documentLock = await FiscalCoverageManualGuard.LockAsync(reservation, documentKey);
+        }
+        catch (DefaultException)
+        {
+            foreach (var row in rows)
+                logger?.LogWarning(Unconverted + ": o documento está em uso por outra operação; a próxima gravação da configuração tenta de novo.",
+                    row.Document, row.Transaction);
+            return 0;
+        }
+
+        // A trava fica tomada até a gravação de cada linha.
+        await using (documentLock)
+        {
+            if (await TryConvertAsync(rows, documentKey, ct) is { } count)
+                return count;
+
+            // Uma linha derrubou a gravação: cada uma na própria, para as outras seguirem.
+            var converted = 0;
+            foreach (var row in rows)
+                converted += await TryConvertAsync([row], documentKey, ct) ?? 0;
+            return converted;
+        }
+    }
+
+    /// <returns>Linhas antigas convertidas; nulo quando a gravação falhou (com uma linha só, já no log).</returns>
+    private async Task<int?> TryConvertAsync(IReadOnlyList<OldRow> rows, Guid documentKey, CancellationToken ct)
+    {
+        // Os avisos só vão ao log depois da gravação: a gravação refeita linha a linha não os repete.
         var notes = new List<Action>();
-        var label = new RowLabel();
         try
         {
             var count = 0;
             foreach (var row in rows)
-                if (await StageAsync(row, label, notes, ct))
+                if (await StageAsync(row, documentKey, notes, ct))
                     count++;
 
             await context.SaveChangesAsync(ct);
@@ -111,40 +187,33 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
         catch (Exception e) when (e is not OperationCanceledException)
         {
             if (rows.Count == 1)
-                logger?.LogWarning(e,
-                    "Conversão da conciliação: NF {Document} × romaneio {Transaction} ficou sem converter. {Reason}",
-                    label.Document, label.Transaction, e.Message);
+                logger?.LogWarning(e, Unconverted + ". {Reason}", rows[0].Document, rows[0].Transaction, e.Message);
             return null;
         }
         finally
         {
-            // Lote seguinte com o change tracker limpo: o que falhou não vai junto, e a memória não cresce.
+            // Gravação seguinte com o change tracker limpo: o que falhou não vai junto, e a memória não cresce.
             context.ChangeTracker.Clear();
         }
     }
 
     /// <summary>Enfileira o vínculo (ou o plano) da linha antiga e o firme dele. Falso = fica sem converter (com aviso).</summary>
-    private async Task<bool> StageAsync(PurchaseFiscalReconciliation row, RowLabel label, List<Action> notes, CancellationToken ct)
+    private async Task<bool> StageAsync(OldRow oldRow, Guid documentKey, List<Action> notes, CancellationToken ct)
     {
+        var (row, document, transaction) = oldRow;
+
+        // Daqui em diante, só o banco depois da trava.
         var line = await context.PurchaseInvoicesItems.AsNoTracking()
                        .Include(l => l.PurchaseInvoice)
                        .FirstOrDefaultAsync(l => l.Key == row.PurchaseInvoiceItemKey, ct)
                    ?? throw new NotFoundException("Linha de documento de entrada não encontrada.");
         var invoice = line.PurchaseInvoice ?? throw new NotFoundException("Documento de entrada não encontrado.");
-        var transactionCode = await context.StorageTransactions.AsNoTracking()
-            .Where(t => t.Key == row.StorageTransactionKey)
-            .Select(t => t.Code)
-            .FirstOrDefaultAsync(ct);
-        var document = R.TaxDocument(invoice.TaxDocumentNumber, invoice.TaxDocumentSeries, invoice.InvoiceNumber);
-        var transaction = transactionCode ?? row.StorageTransactionKey.ToString();
-        label.Document = document;
-        label.Transaction = transaction;
 
         var contracts = await ContractsAsync(row.StorageTransactionKey, line.PurchaseContractKey, ct);
         if (contracts.Count == 0)
         {
             notes.Add(() => logger?.LogWarning(
-                "Conversão da conciliação: NF {Document} × romaneio {Transaction} ficou sem converter: o romaneio não está alocado em contrato e a linha não tem contrato.",
+                Unconverted + ": o romaneio não está alocado em contrato (com volume líquido positivo) e a linha não tem contrato.",
                 document, transaction));
             return false;
         }
@@ -181,6 +250,10 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
             }
         }
 
+        // A trava tomada é a do documento que carrega; se isso mudou desde a leitura de antes da trava, fica para depois.
+        if (carrierLine.PurchaseInvoiceKey != documentKey)
+            throw new DefaultException("O documento que carrega a cobertura mudou durante a conversão; a próxima gravação da configuração tenta de novo.");
+
         // R$ = kg × total da linha que carrega ÷ kg dela.
         var complement = carrierLine.ItemCode is null
             ? null
@@ -190,7 +263,39 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
                          FiscalCoverageRules.MissingKgFactorMessage(carrierLine.ItemCode ?? "", carrierLine.UnitOfMeasureCode ?? ""));
         if (lineKg <= 0m)
             throw new DefaultException($"A linha da NF {document} não tem quantidade.");
-        var amount = decimal.Round(kg * PurchaseCoverageRules.LineAmount(carrierLine) / lineKg, 2, MidpointRounding.ToEven);
+        var lineAmount = PurchaseCoverageRules.LineAmount(carrierLine);
+        var amount = decimal.Round(kg * lineAmount / lineKg, 2, MidpointRounding.ToEven);
+
+        // Teto da linha que carrega (o vínculo nascido estornado não ocupa): o gravado + o que já entrou nesta gravação.
+        if (state != CoverageDocumentState.Dead)
+        {
+            var lineKey = carrierLine.Key!.Value;
+            var (savedKg, savedAmount) = await PurchaseCoverageLinkRules.UsedAsync(context, lineKey, ct: ct);
+            var (stagedKg, stagedAmount) = Staged(lineKey);
+            var usedKg = savedKg + stagedKg;
+            var remaining = lineAmount - savedAmount - stagedAmount;
+
+            if (usedKg + kg > lineKg + FiscalCoverageRules.QuantityTolerance)
+            {
+                var (kgText, lineKgText, usedKgText) = (kg.ToString("N3", PtBr), lineKg.ToString("N3", PtBr), usedKg.ToString("N3", PtBr));
+                notes.Add(() => logger?.LogWarning(
+                    Unconverted + ": {Kg} kg passariam do kg da linha ({LineKg} kg, {UsedKg} kg já cobertos).",
+                    document, transaction, kgText, lineKgText, usedKgText));
+                return false;
+            }
+
+            if (remaining <= 0m)
+            {
+                var lineAmountText = lineAmount.ToString("N2", PtBr);
+                notes.Add(() => logger?.LogWarning(
+                    Unconverted + ": o valor da linha (R$ {LineAmount}) já está todo coberto.",
+                    document, transaction, lineAmountText));
+                return false;
+            }
+
+            // O arredondamento proporcional nunca passa do total da linha: a última leva só o que resta.
+            amount = Math.Min(amount, remaining);
+        }
 
         var shares = contracts.Count == 1
             ? [(contracts[0].Key, kg, amount)]
@@ -253,17 +358,32 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
             links.Add(link);
         }
 
-        // Pending mantém o firme de hoje até a confirmação; Active recalcula (valor igual não toca) ou cria o da parte nova;
-        // estornado cancela o solto. Uma chamada por vínculo neste SaveChanges.
+        // Pending mantém o firme de hoje até a confirmação; Active recalcula (valor igual não toca), move para o contrato do
+        // vínculo ou cria o da parte nova; estornado cancela o solto. Uma chamada por vínculo neste SaveChanges.
         foreach (var link in links.Where(l => l.Status != FiscalCoverageStatus.Pending))
             await firmSync.EnqueueCoverageSyncAsync(link, PurchaseCoverageRules.ConversionUser);
 
         return true;
     }
 
+    /// <summary>Kg e R$ vivos da linha que esta gravação já enfileirou (vínculos e planos ainda não gravados).</summary>
+    private (decimal Kg, decimal Amount) Staged(Guid lineKey)
+    {
+        var links = context.ChangeTracker.Entries<FiscalCoverageLink>()
+            .Where(e => e.State == EntityState.Added && e.Entity.PurchaseInvoiceItemKey == lineKey
+                        && e.Entity.Status != FiscalCoverageStatus.Reversed)
+            .Select(e => (e.Entity.Quantity, e.Entity.Amount));
+        var plans = context.ChangeTracker.Entries<PurchaseCoveragePlan>()
+            .Where(e => e.State == EntityState.Added && e.Entity.PurchaseInvoiceItemKey == lineKey)
+            .Select(e => (e.Entity.Quantity, e.Entity.Amount));
+        var all = links.Concat(plans).ToList();
+        return (all.Sum(x => x.Quantity), all.Sum(x => x.Amount));
+    }
+
     /// <summary>
-    /// Contrato(s) do vínculo, com o peso do rateio: o da linha, se o romaneio está alocado nele; senão o da única alocação;
-    /// várias alocações → todas, pelo volume alocado; romaneio sem alocação → o da linha, se houver. Vazio = sem contrato.
+    /// Contrato(s) do vínculo, com o peso do rateio, só entre contratos com volume líquido alocado positivo: o da linha,
+    /// se o romaneio está alocado nele; senão o da única alocação; várias → todas, pelo volume; romaneio sem alocação
+    /// positiva → o da linha, se houver. Vazio = sem contrato.
     /// </summary>
     private async Task<List<(Guid Key, decimal Weight)>> ContractsAsync(Guid transactionKey, Guid? lineContractKey,
         CancellationToken ct)
@@ -273,14 +393,12 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
             .GroupBy(a => a.PurchaseContractKey)
             .Select(g => new { ContractKey = g.Key, Volume = g.Sum(a => a.Volume) })
             .ToListAsync(ct);
+        var positive = allocations.Where(a => a.Volume > 0m).OrderBy(a => a.ContractKey).ToList();
 
         if (lineContractKey is { } lineContract
-            && (allocations.Count == 0 || allocations.Any(a => a.ContractKey == lineContract)))
+            && (positive.Count == 0 || positive.Any(a => a.ContractKey == lineContract)))
             return [(lineContract, 1m)];
 
-        return allocations
-            .OrderBy(a => a.ContractKey)
-            .Select(a => (a.ContractKey, Math.Abs(a.Volume)))
-            .ToList();
+        return positive.Select(a => (a.ContractKey, a.Volume)).ToList();
     }
 }

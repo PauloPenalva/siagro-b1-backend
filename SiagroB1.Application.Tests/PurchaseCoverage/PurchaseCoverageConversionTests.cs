@@ -64,11 +64,12 @@ public class PurchaseCoverageConversionTests
     }
 
     private static PurchaseCoverageConversionService Conversion(Scenario s, bool? producer = null, string erp = "SAPB1",
-        ILogger<PurchaseCoverageConversionService>? logger = null)
+        ILogger<PurchaseCoverageConversionService>? logger = null, FakeNfeNumberReservationService? reservation = null)
     {
         // Como outro escopo de DI: nada da semeadura fica rastreado.
         s.Seed.Db.Context.ChangeTracker.Clear();
         return new PurchaseCoverageConversionService(s.Seed.Db.Context, TestConfiguration.Erp(erp),
+            reservation ?? new FakeNfeNumberReservationService { NonReentrant = true },
             new PurchaseCoverageCarrierResolver(s.Seed.Db, producer is { } stays ? new FakeRuralProducerRule(stays) : null),
             FinancialDocumentTestServices.FirmSync(s.Seed.Db, s.Numbers, "SAPB1"), logger);
     }
@@ -163,6 +164,135 @@ public class PurchaseCoverageConversionTests
         Assert.Equal(s.Seed.Contract2.Key, Assert.Single(await s.Seed.ReadLinksAsync()).PurchaseContractKey);
     }
 
+    /// <summary>Desenho §15.4: o firme é do contrato do VÍNCULO. O de hoje nasceu no contrato da linha (PC-1) e muda para o PC-2.</summary>
+    [Fact]
+    public async Task Firm_born_in_the_line_contract_moves_to_the_contract_of_the_link()
+    {
+        var s = await ScenarioAsync();
+        var tx = await s.Seed.AddTransactionAsync(s.Seed.Contract2, 10_000m);
+        var row = await OldRowAsync(s.Seed, s.Line, tx, 10_000m);
+        var firm = await OldFirmAsync(s, row);
+        Assert.Equal(s.Seed.Contract1.Key, firm.PurchaseContractKey);
+
+        Assert.Equal(1, await Conversion(s).ExecuteAsync());
+
+        var moved = Assert.Single(Firms(s.Seed));
+        Assert.Equal((firm.Key, firm.Code, s.Seed.Contract2.Key, "PC-2", 20_000m, FinancialDocumentStatus.Open),
+            (moved.Key, moved.Code, moved.PurchaseContractKey, moved.OriginDocNumber, moved.NetAmount, moved.Status));
+        await using var fresh = s.Seed.FreshContext();
+        var log = Assert.Single(await fresh.FinancialDocumentChangeLogs.AsNoTracking()
+            .Where(l => l.FinancialDocumentKey == firm.Key).ToListAsync());
+        Assert.Equal((FinancialDocumentChangeLogFields.Contract, "PC-1", "PC-2", PurchaseCoverageRules.ConversionUser),
+            (log.Field, log.OldValue, log.NewValue, log.ChangedBy));
+    }
+
+    /// <summary>Rateio em que a maior parte NÃO é o contrato do firme de hoje: o firme vai com a chave original para o PC-2.</summary>
+    [Fact]
+    public async Task Split_with_the_larger_share_in_another_contract_moves_the_original_firm_with_it()
+    {
+        var s = await ScenarioAsync();
+        var tx = await s.Seed.AddTransactionAsync(s.Seed.Contract1, 10_000m);
+        var row = await OldRowAsync(s.Seed, s.Line, tx, 10_000m);
+        var firm = await OldFirmAsync(s, row);
+        s.Line.PurchaseContractKey = null;
+        (await s.Seed.Db.Context.PurchaseContractsAllocations.SingleAsync(a => a.StorageTransactionKey == tx.Key)).Volume = 4_000m;
+        s.Seed.Db.Context.PurchaseContractsAllocations.Add(new PurchaseContractAllocation
+            { Key = Guid.NewGuid(), PurchaseContractKey = s.Seed.Contract2.Key, StorageTransactionKey = tx.Key, Volume = 6_000m });
+        await s.Seed.Db.SaveChangesAsync();
+
+        Assert.Equal(1, await Conversion(s).ExecuteAsync());
+
+        var links = await s.Seed.ReadLinksAsync();
+        var original = Assert.Single(links, l => l.Key == row.Key);
+        Assert.Equal((s.Seed.Contract2.Key, 6_000m, 12_000m), (original.PurchaseContractKey, original.Quantity, original.Amount));
+        var sibling = Assert.Single(links, l => l.Key != row.Key);
+        Assert.Equal((s.Seed.Contract1.Key, 4_000m, 8_000m), (sibling.PurchaseContractKey, sibling.Quantity, sibling.Amount));
+
+        var firms = Firms(s.Seed);
+        var moved = Assert.Single(firms, f => f.OriginKey == row.Key);
+        Assert.Equal((firm.Key, firm.Code, s.Seed.Contract2.Key, "PC-2", 12_000m),
+            (moved.Key, moved.Code, moved.PurchaseContractKey, moved.OriginDocNumber, moved.NetAmount));
+        var born = Assert.Single(firms, f => f.OriginKey == sibling.Key);
+        Assert.Equal((s.Seed.Contract1.Key, "PC-1", 8_000m), (born.PurchaseContractKey, born.OriginDocNumber, born.NetAmount));
+    }
+
+    /// <summary>Firme composto que teria de mudar de contrato recusa: a linha fica sem converter (log) e a rodada segue.</summary>
+    [Fact]
+    public async Task Composed_firm_that_would_change_contract_leaves_its_row_unconverted()
+    {
+        var s = await ScenarioAsync();
+        var healthyTx = await s.Seed.AddTransactionAsync(s.Seed.Contract1, 5_000m);
+        var healthy = await OldRowAsync(s.Seed, s.Line, healthyTx, 5_000m);
+        await OldFirmAsync(s, healthy);
+        var tx = await s.Seed.AddTransactionAsync(s.Seed.Contract2, 10_000m);
+        var row = await OldRowAsync(s.Seed, s.Line, tx, 10_000m);
+        var firm = await OldFirmAsync(s, row);
+        await ComposeAsync(s, firm);
+        var logger = new TestLogger<PurchaseCoverageConversionService>();
+
+        Assert.Equal(1, await Conversion(s, logger: logger).ExecuteAsync());
+
+        Assert.Equal(healthy.Key, Assert.Single(await s.Seed.ReadLinksAsync()).Key);
+        var kept = Assert.Single(Firms(s.Seed), f => f.OriginKey == row.Key);
+        Assert.Equal((s.Seed.Contract1.Key, 20_000m), (kept.PurchaseContractKey, kept.NetAmount));
+        var entry = Assert.Single(logger.Entries, e => e.Level >= LogLevel.Warning);
+        Assert.Contains($"romaneio {tx.Code}", entry.Message);
+        Assert.Contains("já está composto", entry.Message);
+    }
+
+    private static async Task ComposeAsync(Scenario s, FinancialDocument firm)
+    {
+        var provisional = new FinancialDocument
+        {
+            Key = Guid.NewGuid(), Code = $"FN-PROV-{Guid.NewGuid():N}"[..16], CardCode = PurchaseCoverageSeed.Supplier,
+            Direction = FinancialDirection.Payable, Nature = FinancialDocumentNature.Provisional,
+            Status = FinancialDocumentStatus.Open, DueDate = new DateTime(2026, 12, 31), NetAmount = 100_000m,
+            OriginType = FinancialDocumentOrigin.PurchaseContractPriceFixation, OriginKey = Guid.NewGuid(),
+            OriginDocNumber = s.Seed.Contract1.Code, PurchaseContractKey = s.Seed.Contract1.Key, BranchCode = "01",
+            Currency = CurrencyType.Brl,
+        };
+        s.Seed.Db.Context.FinancialDocuments.Add(provisional);
+        s.Seed.Db.Context.FinancialDocumentCompositions.Add(new FinancialDocumentComposition
+            { Key = Guid.NewGuid(), ProvisionalDocumentKey = provisional.Key, ComposedDocumentKey = firm.Key, Amount = firm.NetAmount });
+        await s.Seed.Db.SaveChangesAsync();
+    }
+
+    /// <summary>Contrato com volume líquido alocado zero (alocação e estorno) não leva parte do rateio.</summary>
+    [Fact]
+    public async Task Contract_with_non_positive_net_allocation_gets_no_share()
+    {
+        var s = await ScenarioAsync(lineContract: false);
+        var tx = await s.Seed.AddTransactionAsync(s.Seed.Contract1, 10_000m);
+        s.Seed.Db.Context.PurchaseContractsAllocations.AddRange(
+            new PurchaseContractAllocation { Key = Guid.NewGuid(), PurchaseContractKey = s.Seed.Contract2.Key, StorageTransactionKey = tx.Key, Volume = 4_000m },
+            new PurchaseContractAllocation { Key = Guid.NewGuid(), PurchaseContractKey = s.Seed.Contract2.Key, StorageTransactionKey = tx.Key, Volume = -4_000m });
+        await s.Seed.Db.SaveChangesAsync();
+        var row = await OldRowAsync(s.Seed, s.Line, tx, 10_000m);
+
+        Assert.Equal(1, await Conversion(s).ExecuteAsync());
+
+        var link = Assert.Single(await s.Seed.ReadLinksAsync());
+        Assert.Equal((row.Key, s.Seed.Contract1.Key, 10_000m, 20_000m),
+            (link.Key, link.PurchaseContractKey, link.Quantity, link.Amount));
+    }
+
+    [Fact]
+    public async Task Romaneio_with_only_non_positive_allocations_and_line_without_contract_stays_unconverted()
+    {
+        var s = await ScenarioAsync(lineContract: false);
+        var tx = await s.Seed.AddTransactionAsync(null, 10_000m);
+        s.Seed.Db.Context.PurchaseContractsAllocations.Add(new PurchaseContractAllocation
+            { Key = Guid.NewGuid(), PurchaseContractKey = s.Seed.Contract2.Key, StorageTransactionKey = tx.Key, Volume = -4_000m });
+        await s.Seed.Db.SaveChangesAsync();
+        await OldRowAsync(s.Seed, s.Line, tx, 10_000m);
+        var logger = new TestLogger<PurchaseCoverageConversionService>();
+
+        Assert.Equal(0, await Conversion(s, logger: logger).ExecuteAsync());
+
+        Assert.Empty(await s.Seed.ReadLinksAsync());
+        Assert.Contains($"romaneio {tx.Code}", Assert.Single(logger.Entries, e => e.Level == LogLevel.Warning).Message);
+    }
+
     [Fact]
     public async Task Romaneio_in_two_contracts_and_line_without_contract_splits_by_allocation_volume()
     {
@@ -201,6 +331,7 @@ public class PurchaseCoverageConversionTests
             (born.NetAmount, born.PurchaseContractKey, born.Status));
 
         // Idempotente: a chave original está gravada, as partes não se repetem.
+        await AssertNoCandidatesAsync(s.Seed);
         Assert.Equal(0, await Conversion(s).ExecuteAsync());
         Assert.Equal(2, (await s.Seed.ReadLinksAsync()).Count);
         Assert.Equal(2, Firms(s.Seed).Count);
@@ -314,6 +445,7 @@ public class PurchaseCoverageConversionTests
         Assert.Equal((firm.Key, FinancialDocumentStatus.Canceled), (cancelled.Key, cancelled.Status));
 
         // Idempotente também pelo plano.
+        await AssertNoCandidatesAsync(s.Seed);
         Assert.Equal(0, await Conversion(s, producer: true).ExecuteAsync());
         Assert.Single(await ReadPlansAsync(s.Seed));
     }
@@ -329,10 +461,103 @@ public class PurchaseCoverageConversionTests
         await OldFirmAsync(s, row);
 
         Assert.Equal(1, await Conversion(s).ExecuteAsync());
-        Assert.Equal(0, await Conversion(s).ExecuteAsync());
+        // Só o anti-join garante isto: a chave gravada tira a linha antiga das candidatas.
+        await AssertNoCandidatesAsync(s.Seed);
+        var logger = new TestLogger<PurchaseCoverageConversionService>();
+        Assert.Equal(0, await Conversion(s, logger: logger).ExecuteAsync());
 
+        Assert.DoesNotContain(logger.Entries, e => e.Level >= LogLevel.Warning);
         Assert.Single(await s.Seed.ReadLinksAsync());
         Assert.Single(Firms(s.Seed));
+    }
+
+    private static async Task AssertNoCandidatesAsync(PurchaseCoverageSeed seed)
+    {
+        await using var fresh = seed.FreshContext();
+        Assert.Empty(await PurchaseCoverageConversionService.Candidates(fresh, 0).ToListAsync());
+    }
+
+    // ---------- teto da linha e trava do documento ----------
+
+    [Fact]
+    public async Task Old_row_on_a_line_already_filled_by_a_manual_link_stays_unconverted_and_is_logged()
+    {
+        var s = await ScenarioAsync();
+        await s.Seed.AddLinkAsync(s.Line, s.Seed.Contract1, 30_000m, 60_000m);
+        var tx = await s.Seed.AddTransactionAsync(s.Seed.Contract1, 10_000m);
+        await OldRowAsync(s.Seed, s.Line, tx, 10_000m);
+        var logger = new TestLogger<PurchaseCoverageConversionService>();
+
+        Assert.Equal(0, await Conversion(s, logger: logger).ExecuteAsync());
+
+        Assert.Single(await s.Seed.ReadLinksAsync());
+        var entry = Assert.Single(logger.Entries, e => e.Level == LogLevel.Warning);
+        Assert.Contains($"NF {Document(s.Invoice)}", entry.Message);
+        Assert.Contains($"romaneio {tx.Code}", entry.Message);
+        Assert.Contains("10.000,000 kg", entry.Message);
+    }
+
+    /// <summary>
+    /// Linha de 3.000 kg = R$ 2.000,00; três linhas antigas de 1.000 kg dariam R$ 666,67 cada (R$ 2.000,01): a última
+    /// leva só o que resta, e a soma fecha no total da linha.
+    /// </summary>
+    [Fact]
+    public async Task Rows_that_fill_the_line_never_pass_the_line_total_by_rounding()
+    {
+        var s = await ScenarioAsync(lineContract: false);
+        s.Line.Quantity = 3_000m;
+        s.Line.UnitPrice = 0.6666667m;
+        await s.Seed.Db.SaveChangesAsync();
+        Assert.Equal(2_000m, s.Line.Total);
+        for (var i = 0; i < 3; i++)
+            await OldRowAsync(s.Seed, s.Line, await s.Seed.AddTransactionAsync(s.Seed.Contract1, 1_000m), 1_000m);
+
+        Assert.Equal(3, await Conversion(s).ExecuteAsync());
+
+        var links = await s.Seed.ReadLinksAsync();
+        Assert.Equal(3, links.Count);
+        Assert.Equal(3_000m, links.Sum(l => l.Quantity));
+        Assert.Equal(2_000m, links.Sum(l => l.Amount));
+    }
+
+    [Fact]
+    public async Task Busy_document_leaves_its_rows_unconverted_and_the_other_documents_convert()
+    {
+        var s = await ScenarioAsync();
+        var (busyInvoice, busyLine) = await s.Seed.AddThirdPartyInvoiceAsync();
+        busyLine.UsageCode = UsageCode;
+        busyLine.PurchaseContractKey = s.Seed.Contract1.Key;
+        await s.Seed.Db.SaveChangesAsync();
+        var tx = await s.Seed.AddTransactionAsync(s.Seed.Contract1, 10_000m);
+        var row = await OldRowAsync(s.Seed, s.Line, tx, 10_000m);
+        var busyTx = await s.Seed.AddTransactionAsync(s.Seed.Contract1, 10_000m);
+        await OldRowAsync(s.Seed, busyLine, busyTx, 10_000m);
+        var reservation = new FakeNfeNumberReservationService { NonReentrant = true };
+        reservation.BusyKeys.Add(busyInvoice.Key);
+        var logger = new TestLogger<PurchaseCoverageConversionService>();
+
+        Assert.Equal(1, await Conversion(s, logger: logger, reservation: reservation).ExecuteAsync());
+
+        Assert.Equal(row.Key, Assert.Single(await s.Seed.ReadLinksAsync()).Key);
+        Assert.Contains(busyInvoice.Key, reservation.LockedKeys);
+        Assert.Contains(s.Invoice.Key, reservation.LockedKeys);
+        Assert.Equal(0, reservation.LocksHeld);
+        var entry = Assert.Single(logger.Entries, e => e.Level == LogLevel.Warning);
+        Assert.Contains($"NF {Document(busyInvoice)}", entry.Message);
+        Assert.Contains($"romaneio {busyTx.Code}", entry.Message);
+    }
+
+    [Fact]
+    public async Task Producer_row_locks_the_counter_note_that_carries_the_coverage()
+    {
+        var (s, _, _, _) = await ProducerScenarioAsync();
+        var (note, _) = await s.Seed.AddCounterNoteAsync(s.Invoice, s.Line, InvoiceStatus.Confirmed, NfeStatus.Authorized);
+        var reservation = new FakeNfeNumberReservationService { NonReentrant = true };
+
+        Assert.Equal(1, await Conversion(s, producer: true, reservation: reservation).ExecuteAsync());
+
+        Assert.Equal([note.Key], reservation.LockedKeys);
+        Assert.Equal(0, reservation.LocksHeld);
     }
 
     [Theory]
@@ -471,7 +696,7 @@ public class PurchaseCoverageConversionTests
         var broken = s.Seed.FreshContext();
         await broken.DisposeAsync();
         var conversion = new PurchaseCoverageConversionService(broken, TestConfiguration.Erp("SAPB1"),
-            new PurchaseCoverageCarrierResolver(s.Seed.Db), FinancialDocumentTestServices.FirmSync(s.Seed.Db, s.Numbers, "SAPB1"));
+            new FakeNfeNumberReservationService(), new PurchaseCoverageCarrierResolver(s.Seed.Db), FinancialDocumentTestServices.FirmSync(s.Seed.Db, s.Numbers, "SAPB1"));
         var logger = new TestLogger<SapIntegrationSettingsService>();
 
         var saved = await new SapIntegrationSettingsService(s.Seed.Db, logger, conversion: conversion).SaveAsync(PurchaseOn());

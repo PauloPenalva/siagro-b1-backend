@@ -49,23 +49,31 @@ internal static class PurchaseCoverageLinkRules
                      ?? throw new DefaultException(FiscalCoverageRules.MissingKgFactorMessage(line.ItemCode ?? "", line.UnitOfMeasureCode ?? ""));
         var lineAmount = PurchaseCoverageRules.LineAmount(line);
 
-        var lineKey = request.PurchaseInvoiceItemKey;
+        var (usedKg, usedAmount) = await UsedAsync(context, request.PurchaseInvoiceItemKey, ignoreLinkKey, ignorePlanKey);
+
+        FiscalCoverageRules.EnsureWithinLine(lineKg, lineAmount, usedKg, usedAmount, request.Quantity, request.Amount);
+        FiscalCoverageRules.EnsureProportional(lineKg, lineAmount, usedKg, usedAmount, request.Quantity, request.Amount);
+    }
+
+    /// <summary>
+    /// O que a linha já cobre no banco: vínculos vivos + planos (kg e R$). Teto do vínculo à mão e da conversão da
+    /// conciliação antiga. Lê só o gravado (<c>AsNoTracking</c>): o que está pendente no change tracker é de quem chama.
+    /// </summary>
+    public static async Task<(decimal Kg, decimal Amount)> UsedAsync(AppDbContext context, Guid lineKey,
+        Guid? ignoreLinkKey = null, Guid? ignorePlanKey = null, CancellationToken ct = default)
+    {
         var linked = await PurchaseCoverageRules.Live(context)
             .Where(l => l.PurchaseInvoiceItemKey == lineKey && (ignoreLinkKey == null || l.Key != ignoreLinkKey))
             .GroupBy(l => 1)
             .Select(g => new { Quantity = g.Sum(l => l.Quantity), Amount = g.Sum(l => l.Amount) })
-            .FirstOrDefaultAsync();
+            .FirstOrDefaultAsync(ct);
         var planned = await context.PurchaseCoveragePlans.AsNoTracking()
             .Where(p => p.PurchaseInvoiceItemKey == lineKey && (ignorePlanKey == null || p.Key != ignorePlanKey))
             .GroupBy(p => 1)
             .Select(g => new { Quantity = g.Sum(p => p.Quantity), Amount = g.Sum(p => p.Amount) })
-            .FirstOrDefaultAsync();
+            .FirstOrDefaultAsync(ct);
 
-        var usedKg = (linked?.Quantity ?? 0m) + (planned?.Quantity ?? 0m);
-        var usedAmount = (linked?.Amount ?? 0m) + (planned?.Amount ?? 0m);
-
-        FiscalCoverageRules.EnsureWithinLine(lineKg, lineAmount, usedKg, usedAmount, request.Quantity, request.Amount);
-        FiscalCoverageRules.EnsureProportional(lineKg, lineAmount, usedKg, usedAmount, request.Quantity, request.Amount);
+        return ((linked?.Quantity ?? 0m) + (planned?.Quantity ?? 0m), (linked?.Amount ?? 0m) + (planned?.Amount ?? 0m));
     }
 
     private static async Task EnsureTransactionAsync(AppDbContext context, PurchaseInvoice invoice, PurchaseInvoiceItem line,
