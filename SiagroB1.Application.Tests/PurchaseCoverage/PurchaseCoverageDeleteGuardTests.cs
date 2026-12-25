@@ -200,6 +200,138 @@ public class PurchaseCoverageDeleteGuardTests
         // cascata. A FK Cascade (PURCHASE_COVERAGE_PLANS → linha) é conferida no SQL Server (tarefa 19).
     }
 
+    // ───────────── revisão final I3: conciliação antiga (FK Restrict para a linha) ─────────────
+
+    private const string UnconvertedMessage =
+        "Esta NF tem conciliação antiga ainda não convertida para a cobertura fiscal. Grave a Integração SAP para converter e tente de novo.";
+
+    private static PurchaseInvoicesDeleteService InvoiceDelete(UnitOfWork db, string erp) =>
+        new(db, configuration: TestConfiguration.Erp(erp));
+
+    private static PurchaseInvoicesItemsDeleteService LineDelete(UnitOfWork db, string erp) =>
+        new(db, TaxTestServices.InactivePurchaseApply(db), TestConfiguration.Erp(erp));
+
+    /// <summary>Linha da conciliação antiga na linha dada; <paramref name="converted"/> = já levada pela conversão.</summary>
+    private static async Task<PurchaseFiscalReconciliation> OldRowAsync(PurchaseCoverageSeed seed, PurchaseInvoiceItem line, bool converted)
+    {
+        var tx = await seed.AddTransactionAsync(seed.Contract1, 10_000m);
+        var row = await seed.AddReconciliationAsync(line, tx, 10_000m);
+        if (converted)
+        {
+            row.ConvertedAt = new DateTime(2026, 12, 24, 10, 0, 0);
+            await seed.Db.SaveChangesAsync();
+        }
+
+        seed.Db.Context.ChangeTracker.Clear();
+        return row;
+    }
+
+    private static async Task<List<Guid>> OldRowKeysAsync(PurchaseCoverageSeed seed)
+    {
+        await using var check = seed.FreshContext();
+        return await check.PurchaseFiscalReconciliations.AsNoTracking().Select(r => r.Key).ToListAsync();
+    }
+
+    [Fact]
+    public async Task Deleting_a_line_removes_its_converted_old_rows_with_the_switch_on()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, line) = await seed.AddThirdPartyInvoiceAsync(status: InvoiceStatus.Pending);
+        await OldRowAsync(seed, line, converted: true);
+        var (_, otherLine) = await seed.AddThirdPartyInvoiceAsync(status: InvoiceStatus.Pending);
+        var other = await OldRowAsync(seed, otherLine, converted: true);
+
+        await LineDelete(seed.NewDb(), "SAPB1").ExecuteAsync(line.Key!.Value);
+
+        await using var check = seed.FreshContext();
+        Assert.False(await check.PurchaseInvoicesItems.AnyAsync(i => i.Key == line.Key));
+        Assert.Equal([other.Key], await OldRowKeysAsync(seed));
+    }
+
+    [Fact]
+    public async Task Deleting_a_line_with_an_unconverted_old_row_is_refused_with_the_switch_on()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, line) = await seed.AddThirdPartyInvoiceAsync(status: InvoiceStatus.Pending);
+        await OldRowAsync(seed, line, converted: true);
+        var unconverted = await OldRowAsync(seed, line, converted: false);
+
+        var error = await Assert.ThrowsAsync<DefaultException>(() => LineDelete(seed.NewDb(), "SAPB1").ExecuteAsync(line.Key!.Value));
+
+        Assert.Equal(UnconvertedMessage, error.Message);
+        await using var check = seed.FreshContext();
+        Assert.True(await check.PurchaseInvoicesItems.AnyAsync(i => i.Key == line.Key));
+        Assert.Contains(unconverted.Key, await OldRowKeysAsync(seed));
+        Assert.Equal(2, (await OldRowKeysAsync(seed)).Count);
+    }
+
+    [Fact]
+    public async Task Deleting_a_document_removes_its_converted_old_rows_with_the_switch_on()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (invoice, line) = await seed.AddThirdPartyInvoiceAsync(status: InvoiceStatus.Pending);
+        await OldRowAsync(seed, line, converted: true);
+
+        await InvoiceDelete(seed.NewDb(), "SAPB1").ExecuteAsync(invoice.Key);
+
+        await using var check = seed.FreshContext();
+        Assert.False(await check.PurchaseInvoices.AnyAsync(i => i.Key == invoice.Key));
+        Assert.Empty(await OldRowKeysAsync(seed));
+    }
+
+    [Fact]
+    public async Task Deleting_a_document_with_an_unconverted_old_row_is_refused_with_the_switch_on()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (invoice, line) = await seed.AddThirdPartyInvoiceAsync(status: InvoiceStatus.Pending);
+        await OldRowAsync(seed, line, converted: false);
+
+        var error = await Assert.ThrowsAsync<DefaultException>(() => InvoiceDelete(seed.NewDb(), "SAPB1").ExecuteAsync(invoice.Key));
+
+        Assert.Equal(UnconvertedMessage, error.Message);
+        await using var check = seed.FreshContext();
+        Assert.True(await check.PurchaseInvoices.AnyAsync(i => i.Key == invoice.Key));
+        Assert.Single(await OldRowKeysAsync(seed));
+    }
+
+    [Fact]
+    public async Task Editing_a_document_so_that_a_line_with_an_unconverted_old_row_disappears_is_refused_with_the_switch_on()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (invoice, line) = await seed.AddThirdPartyInvoiceAsync(status: InvoiceStatus.Pending);
+        await OldRowAsync(seed, line, converted: false);
+        var incoming = new PurchaseInvoice { CardCode = PurchaseCoverageSeed.Supplier };
+
+        var db = seed.NewDb();
+        var error = await Assert.ThrowsAsync<DefaultException>(() =>
+            new PurchaseInvoicesUpdateService(db, new FakeBusinessPartnerService(), new FakeItemService(),
+                TaxTestServices.InactivePurchaseApply(db), configuration: TestConfiguration.Erp("SAPB1"))
+                .ExecuteAsync(invoice.Key, incoming, "tester"));
+
+        Assert.Equal(UnconvertedMessage, error.Message);
+        await using var check = seed.FreshContext();
+        Assert.True(await check.PurchaseInvoicesItems.AnyAsync(i => i.Key == line.Key));
+    }
+
+    /// <summary>Chave desligada (e STANDALONE): o caminho de antes — o interceptor apaga a linha antiga junto, sem recusa.</summary>
+    [Theory]
+    [InlineData("SAPB1", false)]
+    [InlineData("STANDALONE", true)]
+    public async Task Switch_off_deleting_a_line_with_an_unconverted_old_row_keeps_the_old_path(string erp, bool purchaseEnabled)
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        (await seed.Db.Context.SapIntegrationSettings.SingleAsync()).PurchaseCoverageEnabled = purchaseEnabled;
+        await seed.Db.SaveChangesAsync();
+        var (_, line) = await seed.AddThirdPartyInvoiceAsync(status: InvoiceStatus.Pending);
+        await OldRowAsync(seed, line, converted: false);
+
+        await LineDelete(seed.NewDb(isStandalone: erp == "STANDALONE"), erp).ExecuteAsync(line.Key!.Value);
+
+        await using var check = seed.FreshContext();
+        Assert.False(await check.PurchaseInvoicesItems.AnyAsync(i => i.Key == line.Key));
+        Assert.Empty(await OldRowKeysAsync(seed));
+    }
+
     // ───────────────────────── contrato ─────────────────────────
 
     [Theory]

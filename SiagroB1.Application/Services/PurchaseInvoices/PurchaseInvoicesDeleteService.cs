@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using SiagroB1.Application.Services.StorageCustody;
 using SiagroB1.Application.Services.StorageDeposits;
 using SiagroB1.Domain.Enums;
@@ -21,7 +22,8 @@ namespace SiagroB1.Application.Services.PurchaseInvoices;
 ///
 /// O userName não carimba nada (o registro deixa de existir): só vai ao registro de pedidos ao SAP.
 /// </summary>
-public class PurchaseInvoicesDeleteService(IUnitOfWork db, IPurchaseInvoiceErpDocument? erp = null)
+public class PurchaseInvoicesDeleteService(IUnitOfWork db, IPurchaseInvoiceErpDocument? erp = null,
+    IConfiguration? configuration = null)
 {
     /// <param name="userName">Só para o registro de pedidos ao SAP (exclusão do esboço deixado por uma tentativa).</param>
     public async Task ExecuteAsync(Guid key, string userName = "Unknown")
@@ -42,8 +44,9 @@ public class PurchaseInvoicesDeleteService(IUnitOfWork db, IPurchaseInvoiceErpDo
                 "Somente documento pendente pode ser excluído. Cancele o documento.");
 
         // GAC-1226 A1: vínculo de cobertura de compra (qualquer situação) tem FK Restrict. Decide pelo dado, antes do
-        // interceptor (que, com as linhas rastreadas, recusaria com a mensagem da linha) e de qualquer remoção.
-        await PurchaseCoverageDeleteGuard.EnsureInvoiceDeletableAsync(db.Context, invoice.Key);
+        // interceptor (que, com as linhas rastreadas, recusaria com a mensagem da linha) e de qualquer remoção. Com a chave
+        // ligada, a conciliação antiga das linhas: convertida sai junto, não convertida recusa (revisão final I3).
+        await PurchaseCoverageDeleteGuard.EnsureInvoiceDeletableAsync(db.Context, invoice.Key, configuration);
 
         PurchaseInvoiceNfeLock.EnsureDeletable(invoice);
         await InvoiceSettledFinancialGuard.EnsurePurchaseHasNoSettlementAsync(db.Context, invoice.Key, invoice.InvoiceNumber);

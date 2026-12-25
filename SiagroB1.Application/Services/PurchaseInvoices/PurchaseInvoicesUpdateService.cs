@@ -3,6 +3,7 @@ using SiagroB1.Application.Services.StorageCustody;
 using SiagroB1.Application.Services.StorageDeposits;
 using SiagroB1.Application.Services.Nfe;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
@@ -30,7 +31,8 @@ public class PurchaseInvoicesUpdateService(
     PurchaseInvoicesTaxApplyService taxApply,
     AccountingAssignmentValidator? dimensionValidator = null,
     AccountingAssignmentDefaultsResolver? dimensionDefaults = null,
-    IPurchaseInvoiceErpDocument? erp = null)
+    IPurchaseInvoiceErpDocument? erp = null,
+    IConfiguration? configuration = null)
 {
     /// <summary>
     /// Revisão final BE-M4 (GAC-1226 fatia 3): com uma tentativa de lançamento da nota de entrada ainda pendente no SAP (ex.:
@@ -272,8 +274,9 @@ public class PurchaseInvoicesUpdateService(
         if (removed.Count > 0)
         {
             // GAC-1226 A1: linha com vínculo de cobertura de compra (qualquer situação) não sai: FK Restrict.
+            // Com a chave ligada, a conciliação antiga: convertida sai junto, não convertida recusa (revisão final I3).
             await PurchaseCoverageDeleteGuard.EnsureLinesDeletableAsync(
-                db.Context, removed.Where(l => l.Key != null).Select(l => l.Key!.Value).ToList());
+                db.Context, removed.Where(l => l.Key != null).Select(l => l.Key!.Value).ToList(), configuration);
 
             PurchaseInvoiceNfeLock.EnsureLinesRemovable(existing);
             await PurchaseInvoiceCounterNote.EnsureLinesNotReferencedAsync(db.Context, removed);

@@ -21,9 +21,11 @@ namespace SiagroB1.Application.Services.PurchaseCoverage;
 /// NF de produtor que fica no Siagro e ainda não tem contra-nota, plano de cobertura. A <c>Key</c> é preservada: o firme
 /// de hoje (<c>OriginKey</c> = chave antiga) passa a ser o do vínculo (e vai para o contrato dele). A tabela antiga não é
 /// apagada (fica como histórico).
-/// <para>Idempotente pela chave: candidata é a linha antiga cuja chave não está em <c>FISCAL_COVERAGE_LINKS</c> nem em
-/// <c>PURCHASE_COVERAGE_PLANS</c>. Todas as partes de uma linha antiga (rateio entre contratos) vão no mesmo SaveChanges,
-/// então a chave original gravada garante que as partes também foram.</para>
+/// <para>Idempotente pela MARCA da linha antiga (revisão final I2): candidata é a linha com <c>ConvertedAt</c> nulo, e a
+/// marca é gravada no MESMO SaveChanges que cria o vínculo (ou as partes do rateio, ou o plano). Não pela chave: o vínculo
+/// ou plano com a chave antiga pode sumir depois (o plano transferido para a contra-nota ganha vínculo de chave nova; o
+/// plano removido pelo usuário some) e a linha antiga voltaria a ser convertida. O anti-join pela chave continua como
+/// segunda trava, de graça: protege as linhas convertidas antes de a marca existir.</para>
 /// <para>Páginas de <see cref="BatchSize"/> linhas antigas, agrupadas pelo documento que carrega a cobertura (a NF, ou a
 /// contra-nota do produtor): por documento, a trava de emissão (a mesma do vínculo à mão e da confirmação, sem espera) e
 /// uma gravação, com o change tracker limpo no fim. Documento em uso → as linhas dele ficam para a próxima gravação da
@@ -41,6 +43,18 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
     private static readonly CultureInfo PtBr = CultureInfo.GetCultureInfo("pt-BR");
 
     private const string Unconverted = "Conversão da conciliação: NF {Document} × romaneio {Transaction} ficou sem converter";
+
+    // Motivos do resumo do fim da rodada (revisão final I3); o aviso de cada linha continua com o detalhe.
+    private const string NoContractReason = "sem contrato";
+    private const string KgExceededReason = "kg da linha já coberto";
+    private const string AmountCoveredReason = "valor da linha já coberto";
+    private const string BusyReason = "documento em uso";
+    private const string FailedReason = "recusa ou falha na validação/gravação";
+
+    /// <summary>Linhas antigas que ficaram sem converter nesta rodada, por motivo (só o que a gravação confirmou).</summary>
+    private readonly Dictionary<string, int> _unconverted = new(StringComparer.Ordinal);
+
+    private void Tally(string reason) => _unconverted[reason] = _unconverted.GetValueOrDefault(reason) + 1;
 
     /// <summary>A linha antiga com o rótulo do log (NF e romaneio), lido antes da trava.</summary>
     private sealed record OldRow(PurchaseFiscalReconciliation Old, string Document, string Transaction);
@@ -89,16 +103,25 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
         if (converted > 0)
             logger?.LogInformation("Conversão da conciliação: {Count} linha(s) da conciliação antiga convertida(s).", converted);
 
+        // Revisão final I3: uma linha de resumo do que ficou para trás, por motivo (os avisos por linha já foram).
+        if (_unconverted.Count > 0)
+            logger?.LogInformation(
+                "Conversão da conciliação: {Count} linha(s) da conciliação antiga ficaram sem converter ({Reasons}); a próxima gravação da configuração tenta de novo.",
+                _unconverted.Values.Sum(),
+                string.Join("; ", _unconverted.OrderBy(r => r.Key, StringComparer.Ordinal).Select(r => $"{r.Key}: {r.Value}")));
+        _unconverted.Clear();
+
         return converted;
     }
 
     /// <summary>
-    /// Página de linhas antigas ainda sem vínculo nem plano com a mesma chave, em ordem de chave. Só LINQ traduzível:
-    /// dois NOT EXISTS por chave e OFFSET/FETCH.
+    /// Página de linhas antigas ainda não convertidas (<c>ConvertedAt</c> nulo) e — segunda trava — sem vínculo nem plano
+    /// com a mesma chave, em ordem de chave. Só LINQ traduzível: IS NULL, dois NOT EXISTS por chave e OFFSET/FETCH.
     /// </summary>
     internal static IQueryable<PurchaseFiscalReconciliation> Candidates(AppDbContext context, int skip) =>
         context.PurchaseFiscalReconciliations.AsNoTracking()
-            .Where(r => !context.FiscalCoverageLinks.Any(l => l.Key == r.Key)
+            .Where(r => r.ConvertedAt == null
+                        && !context.FiscalCoverageLinks.Any(l => l.Key == r.Key)
                         && !context.PurchaseCoveragePlans.Any(p => p.Key == r.Key))
             .OrderBy(r => r.Key)
             .Skip(skip)
@@ -133,6 +156,7 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
         catch (Exception e) when (e is not OperationCanceledException)
         {
             logger?.LogWarning(e, Unconverted + ". {Reason}", document, transaction, e.Message);
+            Tally(FailedReason);
             return null;
         }
     }
@@ -148,8 +172,11 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
         catch (DefaultException)
         {
             foreach (var row in rows)
+            {
                 logger?.LogWarning(Unconverted + ": o documento está em uso por outra operação; a próxima gravação da configuração tenta de novo.",
                     row.Document, row.Transaction);
+                Tally(BusyReason);
+            }
             return 0;
         }
 
@@ -187,7 +214,10 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
         catch (Exception e) when (e is not OperationCanceledException)
         {
             if (rows.Count == 1)
+            {
                 logger?.LogWarning(e, Unconverted + ". {Reason}", rows[0].Document, rows[0].Transaction, e.Message);
+                Tally(FailedReason);
+            }
             return null;
         }
         finally
@@ -215,6 +245,7 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
             notes.Add(() => logger?.LogWarning(
                 Unconverted + ": o romaneio não está alocado em contrato (com volume líquido positivo) e a linha não tem contrato.",
                 document, transaction));
+            notes.Add(() => Tally(NoContractReason));
             return false;
         }
 
@@ -281,6 +312,7 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
                 notes.Add(() => logger?.LogWarning(
                     Unconverted + ": {Kg} kg passariam do kg da linha ({LineKg} kg, {UsedKg} kg já cobertos).",
                     document, transaction, kgText, lineKgText, usedKgText));
+                notes.Add(() => Tally(KgExceededReason));
                 return false;
             }
 
@@ -290,6 +322,7 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
                 notes.Add(() => logger?.LogWarning(
                     Unconverted + ": o valor da linha (R$ {LineAmount}) já está todo coberto.",
                     document, transaction, lineAmountText));
+                notes.Add(() => Tally(AmountCoveredReason));
                 return false;
             }
 
@@ -325,6 +358,7 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
 
             // Regra de hoje: o firme da NF do produtor sem contranota é desfeito (composto ou baixado recusa).
             PurchaseFirmPayableRules.CancelLooseFirms(context, [row.Key], PurchaseCoverageRules.ConversionUser);
+            MarkConverted(row);
             notes.Add(() => logger?.LogInformation(
                 "Conversão da conciliação: NF de produtor {Document} × romaneio {Transaction} sem contra-nota virou plano de cobertura; o firme foi cancelado.",
                 document, transaction));
@@ -345,7 +379,8 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
                 Quantity = shares[i].Quantity,
                 Amount = shares[i].Amount,
                 Kind = FiscalCoverageKind.Invoice,
-                // Fora do índice único da compra (Origin = 0): um par repetido da conciliação antiga não derruba a conversão.
+                // System = 0 ESTÁ no índice único da compra ([Side] = 1 AND [Status] <> 2 AND [Origin] = 0): um par repetido
+                // (linha, romaneio, contrato) vivo derruba a gravação, que é refeita linha a linha e deixa a repetida no log.
                 Origin = FiscalCoverageOrigin.System,
                 Status = state == CoverageDocumentState.Pending ? FiscalCoverageStatus.Pending : FiscalCoverageStatus.Active,
                 CreatedAt = row.CreatedAt,
@@ -363,7 +398,20 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
         foreach (var link in links.Where(l => l.Status != FiscalCoverageStatus.Pending))
             await firmSync.EnqueueCoverageSyncAsync(link, PurchaseCoverageRules.ConversionUser);
 
+        MarkConverted(row);
         return true;
+    }
+
+    /// <summary>
+    /// Marca a linha antiga como convertida no MESMO SaveChanges do vínculo/plano (revisão final I2). A linha veio sem
+    /// rastreio (e pode ter sido marcada numa tentativa que falhou, antes do <c>ChangeTracker.Clear</c>): anexa e marca a
+    /// propriedade como alterada explicitamente, para o UPDATE sair mesmo com o valor em memória já preenchido.
+    /// </summary>
+    private void MarkConverted(PurchaseFiscalReconciliation row)
+    {
+        var entry = context.PurchaseFiscalReconciliations.Attach(row);
+        entry.Property(r => r.ConvertedAt).CurrentValue = DateTime.Now;
+        entry.Property(r => r.ConvertedAt).IsModified = true;
     }
 
     /// <summary>Kg e R$ vivos da linha que esta gravação já enfileirou (vínculos e planos ainda não gravados).</summary>

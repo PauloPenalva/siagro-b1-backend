@@ -1,5 +1,6 @@
 using SiagroB1.Application.Services.StorageCustody;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using SiagroB1.Application.Services.Taxes;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
@@ -11,7 +12,8 @@ namespace SiagroB1.Application.Services.PurchaseInvoices;
 /// Exclui uma linha do documento de entrada. Só com o documento pai PENDENTE — ver
 /// <see cref="PurchaseInvoiceLineGuard"/>.
 /// </summary>
-public class PurchaseInvoicesItemsDeleteService(IUnitOfWork db, PurchaseInvoicesTaxApplyService taxApply)
+public class PurchaseInvoicesItemsDeleteService(IUnitOfWork db, PurchaseInvoicesTaxApplyService taxApply,
+    IConfiguration? configuration = null)
 {
     public async Task ExecuteAsync(Guid key)
     {
@@ -21,8 +23,9 @@ public class PurchaseInvoicesItemsDeleteService(IUnitOfWork db, PurchaseInvoices
 
         await PurchaseInvoiceLineGuard.EnsureParentIsPendingAsync(db, item.PurchaseInvoiceKey);
 
-        // GAC-1226 A1: a linha (ou a linha da contranota que aponta para ela) com vínculo não sai: FK Restrict.
-        await PurchaseCoverageDeleteGuard.EnsureLineDeletableAsync(db.Context, item.Key!.Value);
+        // GAC-1226 A1: a linha (ou a linha da contranota que aponta para ela) com vínculo não sai: FK Restrict. Com a chave
+        // ligada, a conciliação antiga da linha: convertida sai junto, não convertida recusa (revisão final I3).
+        await PurchaseCoverageDeleteGuard.EnsureLineDeletableAsync(db.Context, item.Key!.Value, configuration);
 
         var invoice = await db.Context.PurchaseInvoices.FirstAsync(x => x.Key == item.PurchaseInvoiceKey);
         PurchaseInvoiceSapLock.EnsureNoCounterNoteInSap(invoice);

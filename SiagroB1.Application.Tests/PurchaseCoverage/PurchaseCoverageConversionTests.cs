@@ -461,7 +461,7 @@ public class PurchaseCoverageConversionTests
         await OldFirmAsync(s, row);
 
         Assert.Equal(1, await Conversion(s).ExecuteAsync());
-        // Só o anti-join garante isto: a chave gravada tira a linha antiga das candidatas.
+        // A marca ConvertedAt (gravada com o vínculo) tira a linha antiga das candidatas.
         await AssertNoCandidatesAsync(s.Seed);
         var logger = new TestLogger<PurchaseCoverageConversionService>();
         Assert.Equal(0, await Conversion(s, logger: logger).ExecuteAsync());
@@ -475,6 +475,107 @@ public class PurchaseCoverageConversionTests
     {
         await using var fresh = seed.FreshContext();
         Assert.Empty(await PurchaseCoverageConversionService.Candidates(fresh, 0).ToListAsync());
+    }
+
+    // ---------- revisão final I2: idempotência pela marca da linha antiga ----------
+
+    private static async Task<DateTime?> ConvertedAtAsync(PurchaseCoverageSeed seed, Guid key)
+    {
+        await using var fresh = seed.FreshContext();
+        return (await fresh.PurchaseFiscalReconciliations.AsNoTracking().SingleAsync(r => r.Key == key)).ConvertedAt;
+    }
+
+    [Fact]
+    public async Task Conversion_marks_the_old_row_as_converted()
+    {
+        var s = await ScenarioAsync();
+        var tx = await s.Seed.AddTransactionAsync(s.Seed.Contract1, 10_000m);
+        var row = await OldRowAsync(s.Seed, s.Line, tx, 10_000m);
+        var unconvertible = await OldRowAsync(s.Seed, s.Line, await s.Seed.AddTransactionAsync(null, 100m), 100m);
+        s.Line.PurchaseContractKey = null;
+        await s.Seed.Db.SaveChangesAsync();
+
+        Assert.Equal(1, await Conversion(s).ExecuteAsync());
+
+        Assert.NotNull(await ConvertedAtAsync(s.Seed, row.Key));
+        Assert.Null(await ConvertedAtAsync(s.Seed, unconvertible.Key));
+    }
+
+    /// <summary>
+    /// Cenário do revisor: a linha antiga virou plano, o plano virou vínculo da contra-nota (chave NOVA) e o plano sumiu.
+    /// Na gravação seguinte da configuração a linha antiga não pode voltar a ser candidata: daria um segundo vínculo (e um
+    /// segundo firme ao autorizar) com a chave antiga.
+    /// </summary>
+    [Fact]
+    public async Task Plan_transferred_to_the_counter_note_is_not_converted_again()
+    {
+        var (s, _, _, _) = await ProducerScenarioAsync();
+        Assert.Equal(1, await Conversion(s, producer: true).ExecuteAsync());
+        var (_, noteLine) = await s.Seed.AddCounterNoteAsync(s.Invoice, s.Line, InvoiceStatus.Pending, NfeStatus.None);
+        var producer = await s.Seed.Db.Context.PurchaseInvoices.AsNoTracking().Include(i => i.Items)
+            .SingleAsync(i => i.Key == s.Invoice.Key);
+        s.Seed.Db.Context.ChangeTracker.Clear();
+        await PurchaseCoveragePlanTransfer.EnqueueAsync(s.Seed.Db.Context, producer, [noteLine], "carla", s.Seed.Settings);
+        await s.Seed.Db.SaveChangesAsync();
+        var transferred = Assert.Single(await s.Seed.ReadLinksAsync());
+        Assert.Empty(await ReadPlansAsync(s.Seed));
+
+        Assert.Equal(0, await Conversion(s, producer: true).ExecuteAsync());
+
+        Assert.Equal(transferred.Key, Assert.Single(await s.Seed.ReadLinksAsync()).Key);
+        Assert.Empty(await ReadPlansAsync(s.Seed));
+        Assert.Single(Firms(s.Seed));
+    }
+
+    /// <summary>Cenário do revisor: o usuário remove o plano convertido; a gravação seguinte não pode recriá-lo.</summary>
+    [Fact]
+    public async Task Removed_converted_plan_is_not_recreated()
+    {
+        var (s, _, _, _) = await ProducerScenarioAsync();
+        Assert.Equal(1, await Conversion(s, producer: true).ExecuteAsync());
+        var plan = Assert.Single(await ReadPlansAsync(s.Seed));
+        s.Seed.Db.Context.ChangeTracker.Clear();
+        s.Seed.Db.Context.PurchaseCoveragePlans.Remove(plan);
+        await s.Seed.Db.SaveChangesAsync();
+
+        Assert.Equal(0, await Conversion(s, producer: true).ExecuteAsync());
+
+        Assert.Empty(await ReadPlansAsync(s.Seed));
+        Assert.Empty(await s.Seed.ReadLinksAsync());
+    }
+
+    [Fact]
+    public void Candidates_filter_by_the_converted_marker_in_sql_server()
+    {
+        var options = new DbContextOptionsBuilder<AppDbContext>()
+            .UseSqlServer("Server=.;Database=x;Trusted_Connection=True;TrustServerCertificate=True").Options;
+        using var ctx = new AppDbContext(options);
+
+        var sql = PurchaseCoverageConversionService.Candidates(ctx, 50).ToQueryString();
+
+        Assert.Contains("[ConvertedAt] IS NULL", sql, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // ---------- revisão final I3: resumo do que ficou sem converter ----------
+
+    [Fact]
+    public async Task Run_ends_with_one_summary_line_of_the_unconverted_rows_by_reason()
+    {
+        var s = await ScenarioAsync(lineContract: false);
+        var tx = await s.Seed.AddTransactionAsync(s.Seed.Contract1, 10_000m);
+        await OldRowAsync(s.Seed, s.Line, tx, 10_000m);
+        for (var i = 0; i < 2; i++)
+            await OldRowAsync(s.Seed, s.Line, await s.Seed.AddTransactionAsync(null, 100m), 100m);
+        var logger = new TestLogger<PurchaseCoverageConversionService>();
+
+        Assert.Equal(1, await Conversion(s, logger: logger).ExecuteAsync());
+
+        // Os avisos por linha continuam; o resumo é uma linha só, no fim.
+        Assert.Equal(2, logger.Entries.Count(e => e.Level == LogLevel.Warning));
+        var summary = Assert.Single(logger.Entries, e => e.Message.Contains("ficaram sem converter"));
+        Assert.Equal(logger.Entries[^1], summary);
+        Assert.Contains("2 linha(s) da conciliação antiga ficaram sem converter", summary.Message);
+        Assert.Contains("sem contrato: 2", summary.Message);
     }
 
     // ---------- teto da linha e trava do documento ----------

@@ -28,4 +28,12 @@ public class PurchaseFiscalReconciliation
 
     [Column(TypeName = "VARCHAR(100)")]
     public string? CreatedBy { get; set; }
+
+    /// <summary>
+    /// GAC-1226 A1 (revisão final I2): quando a conversão para a cobertura fiscal de compra levou esta linha (vínculo ou
+    /// plano), gravado no MESMO SaveChanges. Nulo = ainda não convertida. É a marca de idempotência da conversão: o vínculo
+    /// ou plano com a chave desta linha pode sumir depois (plano transferido para a contra-nota, plano removido) sem que
+    /// ela volte a ser convertida.
+    /// </summary>
+    public DateTime? ConvertedAt { get; set; }
 }
