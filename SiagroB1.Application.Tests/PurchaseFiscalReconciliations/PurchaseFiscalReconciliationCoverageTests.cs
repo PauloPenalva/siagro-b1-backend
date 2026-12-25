@@ -360,6 +360,54 @@ public class PurchaseFiscalReconciliationCoverageTests
         Assert.Equal([3m, 3m], created.Select(l => l.Amount));
     }
 
+    /// <summary>
+    /// Fix 2: uma linha (112 kg, R$ 9,70) cobrindo 9 romaneios numa só gravação. O preço encadeado (saldo da linha menos o que
+    /// a gravação já pôs) dá R$ 2,84 aos 33 kg do 8º par; contra o banco sozinho o validador esperaria R$ 2,86 e recusaria.
+    /// O validador agora vê o mesmo estado do preço: aceita, cada vínculo positivo e Σ R$ = total da linha.
+    /// </summary>
+    [Fact]
+    public async Task Many_pairs_on_one_line_in_one_save_are_accepted_and_close_the_line_amount()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, line) = await InvoiceAsync(seed, quantity: 112m);
+        line.UnitPrice = 0.0866m;
+        await seed.Db.SaveChangesAsync();
+        decimal[] weights = [4m, 32m, 19m, 12m, 7m, 3m, 1m, 33m, 1m];
+        var pairs = new List<FiscalReconciliationPairDto>();
+        foreach (var kg in weights)
+            pairs.Add(Pair(line, await seed.AddTransactionAsync(seed.Contract1, kg), kg));
+
+        await Service(seed).SaveAsync(pairs, "ana");
+
+        var links = await seed.ReadLinksAsync();
+        Assert.Equal(9, links.Count);
+        Assert.All(links, l => Assert.True(l.Amount > 0m));
+        Assert.Equal(112m, links.Sum(l => l.Quantity));
+        Assert.Equal(9.70m, links.Sum(l => l.Amount));
+    }
+
+    /// <summary>
+    /// Fix 2: linha já consumida em R$ (vínculos anteriores levaram mais que a proporção) com kg sobrando: o vínculo novo
+    /// sairia com R$ 0 (saldo zero) ou negativo. Recusa com mensagem de negócio e não grava nada.
+    /// </summary>
+    [Theory]
+    [InlineData(10.00)]
+    [InlineData(10.50)]
+    public async Task Line_without_amount_balance_refuses_and_nothing_is_written(double takenAmount)
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var line = await ThreeKgLineAsync(seed);
+        var t1 = await seed.AddTransactionAsync(seed.Contract1, 1m);
+        var t2 = await seed.AddTransactionAsync(seed.Contract1, 1m);
+        var existing = await seed.AddLinkAsync(line, seed.Contract1, 1m, (decimal)takenAmount, t1);
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => Service(seed).SaveAsync([Pair(line, t2, 1m)], "ana"));
+
+        Assert.StartsWith("Não há saldo em R$ na linha", ex.Message);
+        var link = Assert.Single(await seed.ReadLinksAsync());
+        Assert.Equal((existing.Key, FiscalCoverageStatus.Active), (link.Key, link.Status));
+    }
+
     [Fact]
     public async Task Composed_firm_refuses_the_save_and_nothing_is_written()
     {

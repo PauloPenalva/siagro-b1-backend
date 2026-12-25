@@ -388,6 +388,9 @@ public class PurchaseFiscalReconciliationService(IUnitOfWork db, FinancialDocume
     /// pôs na linha. Regras e teto de cada um por <see cref="PurchaseCoverageLinkRules.EnsureAsync"/> e o teto conjunto da linha.
     /// Preço próprio (proporcional à linha inteira) divergiria do validador quando um vínculo vivo não é exatamente
     /// proporcional (resíduo da conversão, preço alterado depois) e recusaria "O valor informado…" sem o usuário digitar valor.
+    /// O validador recebe o que esta gravação já pôs na linha (<c>staged</c>): sem isso conferiria contra o banco sozinho e,
+    /// com muitos pares numa linha, o arredondamento encadeado passaria de 1 centavo. Linha sem saldo em R$ (vínculos
+    /// anteriores levaram mais que a proporção) recusa: vínculo com R$ zero ou negativo não existe.
     /// </summary>
     private async Task PriceAndEnsureAsync(PurchaseInvoiceItem line, PurchaseInvoice invoice, List<FiscalCoverageLink> links,
         IReadOnlyCollection<Guid> reversedKeys, PurchaseCoverageSettings settings)
@@ -404,10 +407,12 @@ public class PurchaseFiscalReconciliationService(IUnitOfWork db, FinancialDocume
         foreach (var link in links)
         {
             link.Amount = FiscalCoverageRules.ProportionalAmount(lineKg, lineAmount, kgSoFar, amountSoFar, link.Quantity);
+            if (link.Amount <= 0m)
+                throw new DefaultException(NoAmountBalanceMessage(invoice, link.Quantity, amountSoFar, lineAmount));
 
             await PurchaseCoverageLinkRules.EnsureAsync(context, invoice, line,
                 new PurchaseCoverageLinkRequest(lineKey, link.PurchaseContractKey!.Value, link.StorageTransactionKey, link.Quantity, link.Amount),
-                settings, ignoreLinkKeys: reversedKeys);
+                settings, ignoreLinkKeys: reversedKeys, staged: (kgSoFar - usedKg, amountSoFar - usedAmount));
 
             kgSoFar += link.Quantity;
             amountSoFar += link.Amount;
@@ -415,6 +420,14 @@ public class PurchaseFiscalReconciliationService(IUnitOfWork db, FinancialDocume
 
         FiscalCoverageRules.EnsureWithinLine(lineKg, lineAmount, usedKg, usedAmount, kgSoFar - usedKg, amountSoFar - usedAmount);
     }
+
+    private static readonly System.Globalization.CultureInfo PtBr = new("pt-BR");
+
+    internal static string NoAmountBalanceMessage(PurchaseInvoice invoice, decimal kg, decimal covered, decimal lineAmount) =>
+        $"Não há saldo em R$ na linha da NF " +
+        $"{PurchaseFiscalReconciliationRules.TaxDocument(invoice.TaxDocumentNumber, invoice.TaxDocumentSeries, invoice.InvoiceNumber)} " +
+        $"para vincular {kg.ToString("#,##0.###", PtBr)} kg: os vínculos atuais já cobrem R$ {covered.ToString("N2", PtBr)} " +
+        $"de R$ {lineAmount.ToString("N2", PtBr)}. Corrija os vínculos da linha pelo Documento de Entrada.";
 
     /// <summary>
     /// Contrato do vínculo (plano, "Decisões"): o da linha se o romaneio está alocado nele; senão a única alocação do

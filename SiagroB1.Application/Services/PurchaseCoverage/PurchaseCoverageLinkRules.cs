@@ -21,10 +21,12 @@ internal static class PurchaseCoverageLinkRules
     /// <paramref name="ignoreLinkKeys"/> deixa de fora os vínculos que a mesma gravação substitui ou estorna (o distribuído, os
     /// pares da Conciliação Fiscal de Compras) e <paramref name="ignorePlanKey"/>, o plano que está sendo regravado (mesma
     /// linha, contrato e romaneio): sem isso o vínculo ou o plano antigo contaria duas vezes no teto.
+    /// <paramref name="staged"/>: o que a mesma gravação já pôs nesta linha e ainda não está no banco (kg, R$), somado ao que
+    /// <see cref="UsedAsync"/> lê — o validador vê o mesmo estado de quem precificou (vários pares numa linha, uma gravação).
     /// </summary>
     public static async Task EnsureAsync(AppDbContext context, PurchaseInvoice invoice, PurchaseInvoiceItem line,
         PurchaseCoverageLinkRequest request, PurchaseCoverageSettings settings, IReadOnlyCollection<Guid>? ignoreLinkKeys = null,
-        Guid? ignorePlanKey = null)
+        Guid? ignorePlanKey = null, (decimal Kg, decimal Amount) staged = default)
     {
         var doc = PurchaseFiscalReconciliationRules.TaxDocument(invoice.TaxDocumentNumber, invoice.TaxDocumentSeries, invoice.InvoiceNumber);
 
@@ -51,7 +53,8 @@ internal static class PurchaseCoverageLinkRules
                      ?? throw new DefaultException(FiscalCoverageRules.MissingKgFactorMessage(line.ItemCode ?? "", line.UnitOfMeasureCode ?? ""));
         var lineAmount = PurchaseCoverageRules.LineAmount(line);
 
-        var (usedKg, usedAmount) = await UsedAsync(context, request.PurchaseInvoiceItemKey, ignoreLinkKeys, ignorePlanKey);
+        var (dbKg, dbAmount) = await UsedAsync(context, request.PurchaseInvoiceItemKey, ignoreLinkKeys, ignorePlanKey);
+        var (usedKg, usedAmount) = (dbKg + staged.Kg, dbAmount + staged.Amount);
 
         FiscalCoverageRules.EnsureWithinLine(lineKg, lineAmount, usedKg, usedAmount, request.Quantity, request.Amount);
         FiscalCoverageRules.EnsureProportional(lineKg, lineAmount, usedKg, usedAmount, request.Quantity, request.Amount);
