@@ -11,7 +11,8 @@ public class PurchaseCoverageLinkRulesTests
         PurchaseContract contract, StorageTransaction? tx, decimal kg, decimal amount, Guid? ignore = null)
     {
         var request = new PurchaseCoverageLinkRequest(line.Key!.Value, contract.Key, tx?.Key, kg, amount);
-        return PurchaseCoverageLinkRules.EnsureAsync(seed.Db.Context, invoice, line, request, seed.Settings, ignore);
+        return PurchaseCoverageLinkRules.EnsureAsync(seed.Db.Context, invoice, line, request, seed.Settings,
+            ignore is { } key ? [key] : null);
     }
 
     private static async Task<string> RefusalAsync(Task action) => (await Assert.ThrowsAsync<DefaultException>(() => action)).Message;

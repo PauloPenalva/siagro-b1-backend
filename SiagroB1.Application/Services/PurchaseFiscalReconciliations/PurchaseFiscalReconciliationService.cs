@@ -35,7 +35,14 @@ public class PurchaseFiscalReconciliationService(IUnitOfWork db, FinancialDocume
     /// <summary>Cobertura de compra ligada? Sem configuração, desligada ou STANDALONE: não (e sem consulta no STANDALONE).</summary>
     public async Task<bool> CoverageEnabledAsync() => await CoverageAsync() is not null;
 
-    private Task<PurchaseCoverageSettings?> CoverageAsync() => PurchaseCoverageSettings.TryReadAsync(db.Context, configuration);
+    private Task<PurchaseCoverageSettings?>? _coverage;
+
+    /// <summary>
+    /// A chave é lida uma vez por instância (scoped = uma por requisição): o controller pergunta antes da permissão e a
+    /// gravação reusa a mesma leitura. Única leitora da chave na conciliação.
+    /// </summary>
+    private Task<PurchaseCoverageSettings?> CoverageAsync() =>
+        _coverage ??= PurchaseCoverageSettings.TryReadAsync(db.Context, configuration);
 
     public async Task<List<FiscalReconciliationTransactionDto>> ListTransactionsAsync(FiscalReconciliationFilter filter)
     {
@@ -375,9 +382,12 @@ public class PurchaseFiscalReconciliationService(IUnitOfWork db, FinancialDocume
     }
 
     /// <summary>
-    /// R$ de cada vínculo novo da linha (kg × R$ da linha ÷ kg da linha, 2 casas ToEven; o que completa a linha leva o
-    /// resto do R$), regras e teto de cada um por <see cref="PurchaseCoverageLinkRules.EnsureAsync"/> e o teto conjunto da
-    /// linha. Os vínculos que esta gravação estorna não contam no que a linha já cobre.
+    /// R$ de cada vínculo novo da linha pelo MESMO cálculo que o validador confere
+    /// (<see cref="FiscalCoverageRules.ProportionalAmount"/>: saldo R$ × kg ÷ saldo kg; o que completa a linha leva o saldo
+    /// inteiro), sobre o que a linha já cobre no banco (sem os vínculos que esta gravação estorna) mais o que esta gravação já
+    /// pôs na linha. Regras e teto de cada um por <see cref="PurchaseCoverageLinkRules.EnsureAsync"/> e o teto conjunto da linha.
+    /// Preço próprio (proporcional à linha inteira) divergiria do validador quando um vínculo vivo não é exatamente
+    /// proporcional (resíduo da conversão, preço alterado depois) e recusaria "O valor informado…" sem o usuário digitar valor.
     /// </summary>
     private async Task PriceAndEnsureAsync(PurchaseInvoiceItem line, PurchaseInvoice invoice, List<FiscalCoverageLink> links,
         IReadOnlyCollection<Guid> reversedKeys, PurchaseCoverageSettings settings)
@@ -393,9 +403,7 @@ public class PurchaseFiscalReconciliationService(IUnitOfWork db, FinancialDocume
         decimal kgSoFar = usedKg, amountSoFar = usedAmount;
         foreach (var link in links)
         {
-            link.Amount = Math.Abs(lineKg - kgSoFar - link.Quantity) <= FiscalCoverageRules.QuantityTolerance
-                ? lineAmount - amountSoFar
-                : decimal.Round(link.Quantity * lineAmount / lineKg, 2, MidpointRounding.ToEven);
+            link.Amount = FiscalCoverageRules.ProportionalAmount(lineKg, lineAmount, kgSoFar, amountSoFar, link.Quantity);
 
             await PurchaseCoverageLinkRules.EnsureAsync(context, invoice, line,
                 new PurchaseCoverageLinkRequest(lineKey, link.PurchaseContractKey!.Value, link.StorageTransactionKey, link.Quantity, link.Amount),

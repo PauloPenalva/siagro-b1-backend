@@ -18,13 +18,13 @@ internal static class PurchaseCoverageLinkRules
     /// <summary>
     /// Ordem: contrato (fornecedor, aprovado, produto) → romaneio (tipo, cancelado, estorno de troca, sentido, produto,
     /// alocação NO CONTRATO DO PEDIDO) → kg da linha → teto (vínculos vivos + planos da linha) → proporção.
-    /// <paramref name="ignoreLinkKey"/> deixa de fora o vínculo que está sendo substituído e <paramref name="ignorePlanKey"/>,
-    /// o plano que está sendo regravado (mesma linha, contrato e romaneio): sem isso o plano antigo contaria duas vezes no teto.
-    /// <paramref name="ignoreLinkKeys"/>: os vínculos que a mesma gravação estorna (Conciliação Fiscal de Compras, vários pares).
+    /// <paramref name="ignoreLinkKeys"/> deixa de fora os vínculos que a mesma gravação substitui ou estorna (o distribuído, os
+    /// pares da Conciliação Fiscal de Compras) e <paramref name="ignorePlanKey"/>, o plano que está sendo regravado (mesma
+    /// linha, contrato e romaneio): sem isso o vínculo ou o plano antigo contaria duas vezes no teto.
     /// </summary>
     public static async Task EnsureAsync(AppDbContext context, PurchaseInvoice invoice, PurchaseInvoiceItem line,
-        PurchaseCoverageLinkRequest request, PurchaseCoverageSettings settings, Guid? ignoreLinkKey = null, Guid? ignorePlanKey = null,
-        IReadOnlyCollection<Guid>? ignoreLinkKeys = null)
+        PurchaseCoverageLinkRequest request, PurchaseCoverageSettings settings, IReadOnlyCollection<Guid>? ignoreLinkKeys = null,
+        Guid? ignorePlanKey = null)
     {
         var doc = PurchaseFiscalReconciliationRules.TaxDocument(invoice.TaxDocumentNumber, invoice.TaxDocumentSeries, invoice.InvoiceNumber);
 
@@ -51,8 +51,7 @@ internal static class PurchaseCoverageLinkRules
                      ?? throw new DefaultException(FiscalCoverageRules.MissingKgFactorMessage(line.ItemCode ?? "", line.UnitOfMeasureCode ?? ""));
         var lineAmount = PurchaseCoverageRules.LineAmount(line);
 
-        var (usedKg, usedAmount) = await UsedAsync(context, request.PurchaseInvoiceItemKey, ignoreLinkKey, ignorePlanKey,
-            ignoreLinkKeys: ignoreLinkKeys);
+        var (usedKg, usedAmount) = await UsedAsync(context, request.PurchaseInvoiceItemKey, ignoreLinkKeys, ignorePlanKey);
 
         FiscalCoverageRules.EnsureWithinLine(lineKg, lineAmount, usedKg, usedAmount, request.Quantity, request.Amount);
         FiscalCoverageRules.EnsureProportional(lineKg, lineAmount, usedKg, usedAmount, request.Quantity, request.Amount);
@@ -63,12 +62,10 @@ internal static class PurchaseCoverageLinkRules
     /// conciliação antiga. Lê só o gravado (<c>AsNoTracking</c>): o que está pendente no change tracker é de quem chama.
     /// </summary>
     public static async Task<(decimal Kg, decimal Amount)> UsedAsync(AppDbContext context, Guid lineKey,
-        Guid? ignoreLinkKey = null, Guid? ignorePlanKey = null, CancellationToken ct = default,
-        IReadOnlyCollection<Guid>? ignoreLinkKeys = null)
+        IReadOnlyCollection<Guid>? ignoreLinkKeys = null, Guid? ignorePlanKey = null, CancellationToken ct = default)
     {
-        var links = PurchaseCoverageRules.Live(context)
-            .Where(l => l.PurchaseInvoiceItemKey == lineKey && (ignoreLinkKey == null || l.Key != ignoreLinkKey));
-        // Só com chaves a ignorar: a consulta dos demais chamadores fica como era.
+        var links = PurchaseCoverageRules.Live(context).Where(l => l.PurchaseInvoiceItemKey == lineKey);
+        // Só com chaves a ignorar: sem elas, a consulta é a de sempre.
         if (ignoreLinkKeys is { Count: > 0 })
         {
             var ignored = ignoreLinkKeys.ToList();

@@ -81,7 +81,7 @@ public class PurchaseCoverageDistributeService(AppDbContext context, IConfigurat
         for (var i = 0; i < parts.Count; i++)
             await PurchaseCoverageLinkRules.EnsureAsync(context, invoice, line,
                 new PurchaseCoverageLinkRequest(lineKey, contractKey, parts[i].StorageTransactionKey, split[i].Quantity, split[i].Amount),
-                settings, ignoreLinkKey: link.Key);
+                settings, ignoreLinkKeys: [link.Key]);
 
         var now = DateTime.Now;
         var created = split.Select(s => new FiscalCoverageLink

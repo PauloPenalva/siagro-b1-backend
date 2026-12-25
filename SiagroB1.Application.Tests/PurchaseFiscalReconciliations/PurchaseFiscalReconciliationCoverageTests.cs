@@ -306,6 +306,114 @@ public class PurchaseFiscalReconciliationCoverageTests
         Assert.Equal(contractOnly.Key, Assert.Single(await seed.ReadLinksAsync()).Key);
     }
 
+    /// <summary>Linha de 3 kg a R$ 10,00 (preço 3,335 → total 10,005 → 10,00 ToEven).</summary>
+    private static async Task<PurchaseInvoiceItem> ThreeKgLineAsync(PurchaseCoverageSeed seed)
+    {
+        var (_, line) = await InvoiceAsync(seed, quantity: 3m);
+        line.UnitPrice = 3.335m;
+        await seed.Db.SaveChangesAsync();
+        return line;
+    }
+
+    /// <summary>
+    /// Fix 1: o R$ do vínculo novo é o que o validador espera (<see cref="FiscalCoverageRules.ProportionalAmount"/> sobre o
+    /// SALDO da linha), não o proporcional à linha inteira: com um vínculo vivo de 1 kg a R$ 3,34 (resíduo de 1 centavo),
+    /// o parcial leva R$ 3,33 e o que completa a linha leva o resto — a soma bate com o total da linha.
+    /// </summary>
+    [Fact]
+    public async Task Partial_save_next_to_a_link_with_a_cent_residue_prices_by_the_balance_and_closes_the_line()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var line = await ThreeKgLineAsync(seed);
+        var t1 = await seed.AddTransactionAsync(seed.Contract1, 1m);
+        var t2 = await seed.AddTransactionAsync(seed.Contract1, 1m);
+        var t3 = await seed.AddTransactionAsync(seed.Contract1, 1m);
+        await seed.AddLinkAsync(line, seed.Contract1, 1m, 3.34m, t1);
+
+        await Service(seed).SaveAsync([Pair(line, t2, 1m)], "ana");
+        Assert.Equal(FiscalCoverageRules.ProportionalAmount(3m, 10m, 1m, 3.34m, 1m),
+            Assert.Single(await seed.ReadLinksAsync(), l => l.StorageTransactionKey == t2.Key).Amount);
+
+        await Service(seed).SaveAsync([Pair(line, t3, 1m)], "ana");
+        var live = (await seed.ReadLinksAsync()).Where(l => l.Status != FiscalCoverageStatus.Reversed).ToList();
+        Assert.Equal(10m, live.Sum(l => l.Amount));
+    }
+
+    /// <summary>
+    /// Fix 1: vínculo vivo fora da proporção da linha (ex.: documento pendente cujo preço mudou depois): 1 kg a R$ 4,00 numa
+    /// linha de 3 kg a R$ 10,00. Gravar os 2 kg restantes em dois pares leva R$ 3,00 cada (saldo R$ 6,00 ÷ 2 kg), sem a
+    /// recusa "O valor informado … não corresponde" numa tela em que o usuário não digita valor.
+    /// </summary>
+    [Fact]
+    public async Task Save_next_to_an_off_proportion_link_prices_by_the_balance_without_refusal()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var line = await ThreeKgLineAsync(seed);
+        var t1 = await seed.AddTransactionAsync(seed.Contract1, 1m);
+        var t2 = await seed.AddTransactionAsync(seed.Contract1, 1m);
+        var t3 = await seed.AddTransactionAsync(seed.Contract1, 1m);
+        await seed.AddLinkAsync(line, seed.Contract1, 1m, 4m, t1);
+
+        await Service(seed).SaveAsync([Pair(line, t2, 1m), Pair(line, t3, 1m)], "ana");
+
+        var created = (await seed.ReadLinksAsync()).Where(l => l.StorageTransactionKey != t1.Key).ToList();
+        Assert.Equal([3m, 3m], created.Select(l => l.Amount));
+    }
+
+    [Fact]
+    public async Task Composed_firm_refuses_the_save_and_nothing_is_written()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, line) = await InvoiceAsync(seed);
+        var tx = await seed.AddTransactionAsync(seed.Contract1, 10_000m);
+        await Service(seed).SaveAsync([Pair(line, tx, 10_000m)], "ana");
+        var firm = Assert.Single(await FirmsAsync(seed));
+        seed.Db.Context.FinancialDocuments.Add(new FinancialDocument
+        {
+            Key = Guid.NewGuid(), Code = "FN-PROV-1", CardCode = PurchaseCoverageSeed.Supplier,
+            Direction = FinancialDirection.Payable, Nature = FinancialDocumentNature.Provisional,
+            Status = FinancialDocumentStatus.Open, DueDate = new DateTime(2026, 12, 31), NetAmount = 100_000m,
+            OriginType = FinancialDocumentOrigin.PurchaseContractPriceFixation, OriginKey = Guid.NewGuid(),
+            OriginDocNumber = seed.Contract1.Code, PurchaseContractKey = seed.Contract1.Key, BranchCode = "01",
+            Currency = CurrencyType.Brl,
+        });
+        await seed.Db.SaveChangesAsync();
+        var provisional = await seed.Db.Context.FinancialDocuments.SingleAsync(d => d.Code == "FN-PROV-1");
+        seed.Db.Context.FinancialDocumentCompositions.Add(new FinancialDocumentComposition
+            { Key = Guid.NewGuid(), ProvisionalDocumentKey = provisional.Key, ComposedDocumentKey = firm.Key, Amount = firm.NetAmount });
+        await seed.Db.SaveChangesAsync();
+        seed.Db.Context.ChangeTracker.Clear();
+        var before = Assert.Single(await seed.ReadLinksAsync());
+
+        await Assert.ThrowsAsync<DefaultException>(() => Service(seed).SaveAsync([Pair(line, tx, 8_000m)], "bia"));
+
+        var after = Assert.Single(await seed.ReadLinksAsync());
+        Assert.Equal((before.Key, FiscalCoverageStatus.Active, 10_000m), (after.Key, after.Status, after.Quantity));
+        Assert.Equal(firm.Key, Assert.Single(await FirmsAsync(seed)).Key);
+    }
+
+    [Fact]
+    public async Task New_quantity_on_a_pair_split_by_the_conversion_refuses_and_both_links_stay_live()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, line) = await InvoiceAsync(seed);
+        var tx = await seed.AddTransactionAsync(seed.Contract1, 10_000m);
+        seed.Db.Context.PurchaseContractsAllocations.Add(new PurchaseContractAllocation
+            { Key = Guid.NewGuid(), PurchaseContractKey = seed.Contract2.Key, StorageTransactionKey = tx.Key, Volume = 0m });
+        await seed.Db.SaveChangesAsync();
+        await seed.AddLinkAsync(line, seed.Contract1, 6_000m, 12_000m, tx);
+        await seed.AddLinkAsync(line, seed.Contract2, 4_000m, 8_000m, tx);
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => Service(seed).SaveAsync([Pair(line, tx, 9_000m)], "ana"));
+
+        Assert.Equal(
+            $"O romaneio {tx.Code} está alocado em mais de um contrato: vincule pelo Documento de Entrada, escolhendo o contrato.",
+            ex.Message);
+        var links = await seed.ReadLinksAsync();
+        Assert.Equal(2, links.Count);
+        Assert.All(links, l => Assert.Equal((FiscalCoverageStatus.Active, FiscalCoverageOrigin.System), (l.Status, l.Origin)));
+    }
+
     // ------------------------------------------------------------------ contrato do vínculo
 
     [Fact]
