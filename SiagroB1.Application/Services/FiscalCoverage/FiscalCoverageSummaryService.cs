@@ -114,7 +114,10 @@ public class FiscalCoverageSummaryService(
         // de vínculo usa), não da cobertura de venda. STANDALONE devolve nulo sem consulta.
         var purchaseEnabled = await PurchaseCoverageSettings.TryReadAsync(context, configuration) is not null;
         if (coverage is null)
-            return new FiscalCoverageOptionsDto { PurchaseEnabled = purchaseEnabled };
+            // As ações da compra usam a mesma permissão da venda: sem a venda ligada, só a compra mostra os botões.
+            return purchaseEnabled
+                ? new FiscalCoverageOptionsDto { PurchaseEnabled = true, CanManage = await CanManageAsync(userName) }
+                : new FiscalCoverageOptionsDto();
 
         var canManage = await CanManageAsync(userName);
 

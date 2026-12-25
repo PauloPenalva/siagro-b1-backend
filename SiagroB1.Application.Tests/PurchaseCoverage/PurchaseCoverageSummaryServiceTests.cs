@@ -48,8 +48,49 @@ public class PurchaseCoverageSummaryServiceTests
 
     // ---------------------------------------------------------------- opções (a chave de compra)
 
-    private static FiscalCoverageSummaryService Coverage(PurchaseCoverageSeed seed, string erp) =>
-        new(seed.FreshContext(), new SalesContractsFixedVolumeService(seed.FreshContext()), TestConfiguration.Erp(erp), new FakeUserPermissions());
+    private static FiscalCoverageSummaryService Coverage(PurchaseCoverageSeed seed, string erp, IUserPermissions? permissions = null) =>
+        new(seed.FreshContext(), new SalesContractsFixedVolumeService(seed.FreshContext()), TestConfiguration.Erp(erp),
+            permissions ?? new FakeUserPermissions());
+
+    /// <summary>Só o papel ADMIN, e conta as consultas de permissão feitas.</summary>
+    private sealed class CountingAdminRole : IUserPermissions
+    {
+        public int Lookups { get; private set; }
+        public Task<bool> HasAsync(string username, string permissionCode) { Lookups++; return Task.FromResult(false); }
+        public Task<List<string>> GetAsync(string username) { Lookups++; return Task.FromResult(new List<string>()); }
+        public Task<bool> HasRoleAsync(string username, string roleCode) { Lookups++; return Task.FromResult(roleCode == SiagroB1.Domain.Constants.Roles.Admin); }
+    }
+
+    [Fact]
+    public async Task Options_can_manage_with_only_the_purchase_side_on_follows_the_coverage_permission()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync(); // venda sem data de início, compra ligada
+
+        var granted = new FakeUserPermissions(PermissionCodes.FiscalCoverageManage);
+        var withPermission = await Coverage(seed, "SAPB1", granted).OptionsAsync("ana");
+        Assert.True(withPermission.CanManage);
+        Assert.True(withPermission.PurchaseEnabled);
+        // O resto do lado da venda segue no padrão.
+        Assert.Equal((false, false, (DateTime?)null, false, false), (withPermission.Enabled, withPermission.AdvanceBillingEnabled,
+            withPermission.StartDate, withPermission.AdjustmentsEnabled, withPermission.CanManageAdjustments));
+
+        Assert.False((await Coverage(seed, "SAPB1").OptionsAsync("ana")).CanManage);
+        Assert.True((await Coverage(seed, "SAPB1", new CountingAdminRole()).OptionsAsync("ana")).CanManage);
+    }
+
+    [Fact]
+    public async Task Options_with_both_sides_off_do_not_look_up_permissions()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        await SettingsAsync(seed, s => s.PurchaseCoverageEnabled = false);
+        var counter = new CountingAdminRole();
+
+        var options = await Coverage(seed, "SAPB1", counter).OptionsAsync("ana");
+        var standalone = await Coverage(seed, "STANDALONE", counter).OptionsAsync("ana");
+
+        Assert.False(options.CanManage || standalone.CanManage);
+        Assert.Equal(0, counter.Lookups);
+    }
 
     [Fact]
     public async Task Options_expose_the_purchase_flag_only_with_the_switch_on_in_SAPB1()
