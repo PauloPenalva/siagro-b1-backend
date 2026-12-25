@@ -345,7 +345,8 @@ public static class PurchaseFiscalReconciliationQuery
     /// já tem contranota válida — pelo dado, sem ler o SAP (mesmo critério de <c>PurchaseInvoiceCounterNote.FindValidAsync</c>);
     /// a NF de produtor sem contranota aparece e o gravar recusa pelo resolvedor. Documento morto (NF-e cancelada, denegada
     /// ou inutilizada) não entra. Documento próprio pendente entra: o vínculo nasce Pending. <c>Linked</c> = Σ kg dos
-    /// vínculos vivos da linha (inclusive os só de contrato, que também consomem a linha).
+    /// vínculos vivos da linha (inclusive os só de contrato, que também consomem a linha) + Σ kg dos planos de cobertura da
+    /// linha do produtor (revisão final I1: o plano conta no teto da linha).
     /// </summary>
     private static IQueryable<InvoiceLineRow> CoverageInvoiceLinesBase(AppDbContext ctx, FiscalReconciliationFilter f,
         IReadOnlyCollection<string> issuers)
@@ -381,10 +382,13 @@ public static class PurchaseFiscalReconciliationQuery
             ContractCode = l.PurchaseContract!.Code,
             UnitOfMeasureCode = l.UnitOfMeasureCode,
             Quantity = l.Quantity,
-            Linked = ctx.FiscalCoverageLinks
-                .Where(r => r.Side == FiscalCoverageSide.Purchase && r.Status != FiscalCoverageStatus.Reversed &&
-                            r.PurchaseInvoiceItemKey == l.Key)
-                .Sum(r => (decimal?)r.Quantity) ?? 0m,
+            Linked = (ctx.FiscalCoverageLinks
+                          .Where(r => r.Side == FiscalCoverageSide.Purchase && r.Status != FiscalCoverageStatus.Reversed &&
+                                      r.PurchaseInvoiceItemKey == l.Key)
+                          .Sum(r => (decimal?)r.Quantity) ?? 0m)
+                     + (ctx.PurchaseCoveragePlans
+                          .Where(p => p.PurchaseInvoiceItemKey == l.Key)
+                          .Sum(p => (decimal?)p.Quantity) ?? 0m),
         });
     }
 

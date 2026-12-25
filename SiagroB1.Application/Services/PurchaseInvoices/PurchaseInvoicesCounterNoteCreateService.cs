@@ -182,7 +182,9 @@ public class PurchaseInvoicesCounterNoteCreateService(
         // Planos de cobertura da NF do produtor (GAC-1226 A1 §7.5): viram vínculos Pending da contra-nota e somem, no MESMO
         // SaveChanges que insere o documento (o primeiro do create). Decide pelo dado: sem plano, nada muda. Se a criação
         // falhar, o enfileirado é desfeito para nenhuma gravação posterior do contexto apagar plano sem criar a contra-nota.
-        var transferred = await PurchaseCoveragePlanTransfer.EnqueueAsync(db.Context, producer, note.Items.ToList(), userName);
+        // Revisão final I1: cada plano é revalidado como vínculo na linha da contranota; plano que não cabe recusa a criação.
+        var transferred = await PurchaseCoveragePlanTransfer.EnqueueAsync(db.Context, producer, note.Items.ToList(), userName,
+            await PurchaseCoverageSettings.TryReadAsync(db.Context, configuration));
         try
         {
             await createService.ExecuteAsync(note, userName, counterNote: true);

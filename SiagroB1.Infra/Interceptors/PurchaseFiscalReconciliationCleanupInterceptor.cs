@@ -245,6 +245,8 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
 
         CancelValueComplementFirms(context, undoneInvoices);
 
+        DeletePlansOfCancelledInvoices(context, coverage.CancelledInvoiceUsers.Keys);
+
         if (reversals.Count == 0)
             return;
 
@@ -267,6 +269,23 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
             .Where(k => !cancelledTransactions.Contains(k))
             .Distinct()
             .ToList());
+    }
+
+    /// <summary>
+    /// Revisão final I1: a NF do produtor cancelada (ou excluída) leva os planos de cobertura das linhas dela. Sem isso o
+    /// plano ficaria para sempre, travando a exclusão do contrato e o desligamento da chave até alguém removê-lo à mão.
+    /// </summary>
+    private static void DeletePlansOfCancelledInvoices(DbContext context, IEnumerable<Guid> cancelledInvoices)
+    {
+        var invoiceKeys = cancelledInvoices.ToList();
+        if (invoiceKeys.Count == 0)
+            return;
+
+        var plans = context.Set<PurchaseCoveragePlan>()
+            .Where(p => p.PurchaseInvoiceItem!.PurchaseInvoiceKey != null &&
+                        invoiceKeys.Contains(p.PurchaseInvoiceItem.PurchaseInvoiceKey.Value))
+            .ToList();
+        context.Set<PurchaseCoveragePlan>().RemoveRange(plans);
     }
 
     /// <summary>Linha excluída com qualquer vínculo de compra, em qualquer situação: recusa.</summary>
@@ -355,6 +374,8 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
     /// <summary>
     /// R2/R3: produto trocado, quantidade abaixo do vinculado ou unidade sem fator com vínculo vivo na linha ou, sendo ela
     /// a linha do produtor, nas linhas de contranota que apontam para ela. Mesma ordem do caminho antigo.
+    /// Revisão final I1: o plano de cobertura da linha do produtor conta no teto de kg junto dos vínculos vivos (o plano
+    /// vira vínculo na contranota com o kg que tem); a troca de produto continua olhando só os vínculos.
     /// </summary>
     private static void EnsureLineEditKeepsCoverage(DbContext context, EntityEntry<PurchaseInvoiceItem> entry, HashSet<Guid> leaving)
     {
@@ -368,14 +389,25 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
             .ToList()
             .Where(l => !leaving.Contains(l.Key))
             .ToList();
-        if (live.Count == 0)
+        // Os planos que esta mesma gravação apaga não contam.
+        var removedPlans = context.ChangeTracker.Entries<PurchaseCoveragePlan>()
+            .Where(e => e.State == EntityState.Deleted)
+            .Select(e => e.Entity.Key)
+            .ToHashSet();
+        var planned = context.Set<PurchaseCoveragePlan>().AsNoTracking()
+            .Where(p => p.PurchaseInvoiceItemKey == key)
+            .Select(p => new { p.Key, p.Quantity })
+            .ToList()
+            .Where(p => !removedPlans.Contains(p.Key))
+            .Sum(p => p.Quantity);
+        if (live.Count == 0 && planned == 0m)
             return;
 
-        if (ProductChanged(entry))
+        if (live.Count > 0 && ProductChanged(entry))
             throw new DefaultException(
                 "A linha da NF tem vínculo de cobertura fiscal; estorne os vínculos antes de trocar o produto.");
 
-        var linked = live.Sum(l => l.Quantity);
+        var linked = live.Sum(l => l.Quantity) + planned;
         if (!CoversKg(KgFactorOf(context, entry.Entity), entry.Entity, linked))
             throw new DefaultException(CoverageQuantityRefusal(linked));
     }

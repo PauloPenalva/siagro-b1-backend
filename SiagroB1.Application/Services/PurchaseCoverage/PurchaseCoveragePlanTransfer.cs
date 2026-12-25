@@ -4,6 +4,7 @@ using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra.Context;
+using SiagroB1.Infra.FiscalCoverage;
 
 namespace SiagroB1.Application.Services.PurchaseCoverage;
 
@@ -11,8 +12,10 @@ namespace SiagroB1.Application.Services.PurchaseCoverage;
 /// "Gerar contra-nota" (GAC-1226 A1, desenho §7.5): os planos de cobertura da NF do produtor viram vínculos Pending
 /// (Origin Manual) nas linhas da contranota que apontam a mesma linha do produtor (<c>ProducerInvoiceItemKey</c>), e os
 /// planos são apagados. Só ENFILEIRA no change tracker: quem grava é o <c>SaveChanges</c> do create da contranota, o
-/// mesmo que insere o documento. Kg, R$, contrato e romaneio são copiados como estão: não passa pela validação do vínculo
-/// (o plano já conta no teto da linha e a validação enxergaria plano + vínculo).
+/// mesmo que insere o documento. Kg, R$, contrato e romaneio são copiados como estão, mas ANTES cada plano passa pelas
+/// mesmas regras do vínculo (<see cref="PurchaseCoverageLinkRules.EnsureAsync"/>) contra a linha da contranota que o recebe
+/// (revisão final I1): entre a gravação do plano e a contranota a linha do produtor pode ter mudado e o romaneio pode ter sido
+/// cancelado ou perdido a alocação. O plano que não cabe mais recusa a criação inteira, sem nada enfileirado.
 /// </summary>
 internal static class PurchaseCoveragePlanTransfer
 {
@@ -23,7 +26,7 @@ internal static class PurchaseCoveragePlanTransfer
     }
 
     public static async Task<Batch> EnqueueAsync(AppDbContext context, PurchaseInvoice producer,
-        IReadOnlyList<PurchaseInvoiceItem> counterLines, string userName)
+        IReadOnlyList<PurchaseInvoiceItem> counterLines, string userName, PurchaseCoverageSettings? settings)
     {
         var producerLines = NfeItemNumbering.Ordered(producer.Items);
         var producerKeys = producerLines.Select(l => l.Key!.Value).ToList();
@@ -47,6 +50,34 @@ internal static class PurchaseCoveragePlanTransfer
                 throw new DefaultException(
                     $"O plano de cobertura da linha {number} não tem linha correspondente na contra-nota.");
             }
+        }
+
+        // Plano só nasce com a chave ligada, e a chave não desliga enquanto houver plano: sem configuração aqui, não há
+        // com que validar — recusa em vez de transferir às cegas.
+        if (settings is null)
+            throw new DefaultException(PurchaseCoverageCreateLinkService.DisabledMessage);
+
+        // Cada plano com as regras do vínculo, na linha da contranota que o recebe. O teto dessa linha (nova, sem nada no
+        // banco) soma os planos já validados nesta transferência (staged); os planos da linha do produtor não contam.
+        var staged = new Dictionary<Guid, (decimal Kg, decimal Amount)>();
+        foreach (var plan in plans.OrderBy(p => p.CreatedAt).ThenBy(p => p.Key))
+        {
+            var counterLine = counterByProducerLine[plan.PurchaseInvoiceItemKey];
+            var counterKey = counterLine.Key!.Value;
+            var already = staged.GetValueOrDefault(counterKey);
+            var request = new PurchaseCoverageLinkRequest(counterKey, plan.PurchaseContractKey, plan.StorageTransactionKey,
+                plan.Quantity, plan.Amount);
+            try
+            {
+                await PurchaseCoverageLinkRules.EnsureAsync(context, producer, counterLine, request, settings, staged: already);
+            }
+            catch (DefaultException e)
+            {
+                var number = producerLines.ToList().FindIndex(l => l.Key == plan.PurchaseInvoiceItemKey) + 1;
+                throw new DefaultException($"Plano de cobertura da linha {number}: {e.Message}");
+            }
+
+            staged[counterKey] = (already.Kg + plan.Quantity, already.Amount + plan.Amount);
         }
 
         var links = new List<FiscalCoverageLink>();

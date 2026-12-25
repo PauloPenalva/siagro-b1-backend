@@ -164,6 +164,24 @@ public class PurchaseCoverageInterceptorTests
         await db.SaveChangesAsync();
     }
 
+    /// <summary>Revisão final I1: o plano de cobertura conta no teto de kg da linha do produtor, junto dos vínculos vivos.</summary>
+    [Fact]
+    public async Task Reducing_quantity_below_the_planned_kg_is_refused()
+    {
+        var (seed, _, line, _) = await ScenarioAsync();
+        await seed.AddPlanAsync(line, seed.Contract1, 12_000m, 24_000m);
+        await seed.AddPlanAsync(line, seed.Contract2, 8_000m, 16_000m);
+
+        var db = seed.NewDb();
+        (await LineIn(db, line.Key)).Quantity = 19_999m;
+        Assert.Equal(QuantityMessage(20_000m), (await Assert.ThrowsAsync<DefaultException>(() => db.SaveChangesAsync())).Message);
+
+        // Até o planejado passa.
+        db = seed.NewDb();
+        (await LineIn(db, line.Key)).Quantity = 20_000m;
+        await db.SaveChangesAsync();
+    }
+
     // ---------- R4: contrato da linha ----------
 
     [Fact]
@@ -519,6 +537,42 @@ public class PurchaseCoverageInterceptorTests
         var reversed = await h.S.Db.Context.FiscalCoverageLinks.AsNoTracking().SingleAsync(l => l.Key == link.Key);
         Assert.Equal((FiscalCoverageStatus.Reversed, FiscalCoverageRules.CancelledReason, SapInvoiceSyncService.SyncUser),
             (reversed.Status, reversed.ReversalReason, reversed.ReversedBy));
+    }
+
+    // ---------- revisão final I1: NF do produtor cancelada leva os planos ----------
+
+    [Fact]
+    public async Task Cancelling_the_document_deletes_its_plans_only()
+    {
+        var (seed, invoice, line, _) = await ScenarioAsync();
+        await seed.AddPlanAsync(line, seed.Contract1, 12_000m, 24_000m);
+        var (_, otherLine) = await seed.AddThirdPartyInvoiceAsync();
+        var kept = await seed.AddPlanAsync(otherLine, seed.Contract1, 5_000m, 10_000m);
+        seed.Db.Context.ChangeTracker.Clear();
+
+        var db = seed.NewDb();
+        (await InvoiceIn(db, invoice.Key)).InvoiceStatus = InvoiceStatus.Cancelled;
+        await db.SaveChangesAsync();
+
+        await using var fresh = seed.FreshContext();
+        Assert.Equal(kept.Key, (await fresh.PurchaseCoveragePlans.AsNoTracking().SingleAsync()).Key);
+    }
+
+    [Fact]
+    public async Task Key_off_keeps_the_plans_on_cancel()
+    {
+        var (seed, invoice, line, _) = await ScenarioAsync();
+        await seed.AddPlanAsync(line, seed.Contract1, 12_000m, 24_000m);
+        (await seed.Db.Context.SapIntegrationSettings.SingleAsync()).PurchaseCoverageEnabled = false;
+        await seed.Db.SaveChangesAsync();
+        seed.Db.Context.ChangeTracker.Clear();
+
+        var db = seed.NewDb();
+        (await InvoiceIn(db, invoice.Key)).InvoiceStatus = InvoiceStatus.Cancelled;
+        await db.SaveChangesAsync();
+
+        await using var fresh = seed.FreshContext();
+        Assert.Single(fresh.PurchaseCoveragePlans.AsNoTracking());
     }
 
     // ---------- exclusão da linha ----------

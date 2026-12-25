@@ -643,6 +643,35 @@ public class PurchaseFiscalReconciliationCoverageTests
         Assert.Equal(13_000m, Assert.Single(lines, l => l.PurchaseInvoiceItemKey == line.Key).LinkedQuantity);
     }
 
+    /// <summary>
+    /// Revisão final I1: o plano de cobertura conta no teto da linha do produtor; o "vinculado" da lista de NFs (e da linha
+    /// "NF livre" do relatório, que lê a mesma consulta) conta os planos junto dos vínculos vivos.
+    /// </summary>
+    [Fact]
+    public async Task Invoice_lines_count_the_plans_of_the_producer_line_as_linked()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, producerLine) = await seed.AddProducerInvoiceAsync();
+        await seed.AddPlanAsync(producerLine, seed.Contract1, 12_000m, 24_000m);
+        await seed.AddPlanAsync(producerLine, seed.Contract2, 3_000m, 6_000m);
+
+        var lines = await Service(seed).ListInvoiceLinesAsync(Filter());
+
+        Assert.Equal(15_000m, Assert.Single(lines, l => l.PurchaseInvoiceItemKey == producerLine.Key).LinkedQuantity);
+    }
+
+    [Fact]
+    public void Coverage_invoice_lines_sum_the_plans_in_the_database()
+    {
+        using var ctx = new SiagroB1.Infra.Context.AppDbContext(new DbContextOptionsBuilder<SiagroB1.Infra.Context.AppDbContext>()
+            .UseSqlServer("Server=model-inspection-only;Database=none").Options);
+
+        var lines = SiagroB1.Infra.Queries.PurchaseFiscalReconciliationQuery.InvoiceLinesBase(ctx, Filter(), ["F0001"], coverage: true)
+            .ToQueryString();
+
+        Assert.Contains("PURCHASE_COVERAGE_PLANS", lines);
+    }
+
     [Fact]
     public async Task Invoice_lines_hide_the_producer_note_with_a_valid_counter_note_and_show_the_counter_note()
     {

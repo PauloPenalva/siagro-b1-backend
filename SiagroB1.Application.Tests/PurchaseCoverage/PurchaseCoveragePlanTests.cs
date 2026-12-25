@@ -314,15 +314,20 @@ public class PurchaseCoveragePlanTests
             TransactionDate = new DateTime(2026, 11, 29), GrossWeight = 300m, NetWeight = 300m,
         };
         context.StorageTransactions.Add(tx);
+        // Revisão final I1: o plano é revalidado na transferência como vínculo — o romaneio precisa estar alocado no PC-1.
+        context.PurchaseContractsAllocations.Add(new PurchaseContractAllocation
+            { Key = Guid.NewGuid(), PurchaseContractKey = c1.Key, StorageTransactionKey = tx.Key, Volume = 300m });
         await s.Db.SaveChangesAsync();
         var line = (await s.LoadAsync(s.ProducerKey)).Items.Single();
         context.ChangeTracker.Clear();
         return (s, line, c1, c2, tx);
     }
 
+    /// <summary>Plano gravado direto. Plano só existe com a cobertura de compra ligada (revisão final I1): liga a chave antes.</summary>
     private static async Task AddPlanAsync(CounterNoteSapScenario s, Guid lineKey, Guid contractKey, decimal kg, decimal amount,
         Guid? transactionKey = null)
     {
+        await SwitchAsync(s, true);
         s.Db.Context.PurchaseCoveragePlans.Add(new PurchaseCoveragePlan
         {
             Key = Guid.NewGuid(), PurchaseInvoiceItemKey = lineKey, PurchaseContractKey = contractKey,
@@ -530,7 +535,7 @@ public class PurchaseCoveragePlanTests
         var strayLine = new PurchaseInvoiceItem { Key = Guid.NewGuid(), ProducerInvoiceItemKey = Guid.NewGuid() };
 
         var ex = await Assert.ThrowsAsync<DefaultException>(() =>
-            PurchaseCoveragePlanTransfer.EnqueueAsync(s.Db.Context, producer, [strayLine], "carla"));
+            PurchaseCoveragePlanTransfer.EnqueueAsync(s.Db.Context, producer, [strayLine], "carla", settings: null));
 
         Assert.Equal("O plano de cobertura da linha 1 não tem linha correspondente na contra-nota.", ex.Message);
         Assert.DoesNotContain(s.Db.Context.ChangeTracker.Entries(),
@@ -559,5 +564,85 @@ public class PurchaseCoveragePlanTests
         var firm = Assert.Single(await s.Db.Context.FinancialDocuments.AsNoTracking()
             .Where(d => d.OriginType == FinancialDocumentOrigin.PurchaseFiscalReconciliation).ToListAsync());
         Assert.Equal((link.Key, s.ProducerKey, c1.Key), (firm.OriginKey, firm.PurchaseInvoiceKey, firm.PurchaseContractKey));
+    }
+
+    // ---------- revisão final I1: o plano é revalidado na transferência ----------
+
+    private const string PlanRefusalPrefix = "Plano de cobertura da linha 1: ";
+
+    /// <summary>A contra-nota não foi criada e os planos ficaram como estavam.</summary>
+    private static async Task AssertNothingTransferredAsync(CounterNoteSapScenario s, int plans)
+    {
+        var (links, saved) = await ReadAsync(s);
+        Assert.Empty(links);
+        Assert.Equal(plans, saved.Count);
+        Assert.False(await s.Db.Context.PurchaseInvoices.AnyAsync(i => i.ProducerInvoiceKey == s.ProducerKey));
+    }
+
+    /// <summary>
+    /// Cenário A do revisor: o plano de 500 kg ficou maior que a linha do produtor, editada para 400 kg sem passar pelo
+    /// interceptor (ex.: antes desta correção). Sem a revalidação, o vínculo de 500 kg nasceria numa linha de 400 kg e o
+    /// firme, ao autorizar, seria 500 × total ÷ 400 = 125% da nota.
+    /// </summary>
+    [Fact]
+    public async Task Counter_note_creation_refuses_a_plan_larger_than_the_line_and_writes_nothing()
+    {
+        var (s, producerLine, c1, _, tx) = await ScenarioAsync();
+        await AddPlanAsync(s, producerLine.Key!.Value, c1.Key, 500m, 62_500m, tx.Key);
+        await s.UpdateProducerAsync(p => p.Items.Single().Quantity = 400m);
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => s.Service().ExecuteAsync(s.ProducerKey, "carla"));
+
+        Assert.Equal(PlanRefusalPrefix + "O vínculo passa do saldo da NF. Disponível: 400,000 kg e R$ 50.000,00.", ex.Message);
+        await AssertNothingTransferredAsync(s, plans: 1);
+    }
+
+    /// <summary>Dois planos que cabem cada um, mas não juntos: o segundo vê o primeiro (staged) e recusa.</summary>
+    [Fact]
+    public async Task Counter_note_creation_counts_the_plans_already_transferred_in_the_same_creation()
+    {
+        var (s, producerLine, c1, c2, tx) = await ScenarioAsync();
+        await AddPlanAsync(s, producerLine.Key!.Value, c1.Key, 300m, 37_500m, tx.Key);
+        await AddPlanAsync(s, producerLine.Key!.Value, c2.Key, 200m, 25_000m);
+        await s.UpdateProducerAsync(p => p.Items.Single().Quantity = 450m);
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => s.Service().ExecuteAsync(s.ProducerKey, "carla"));
+
+        Assert.StartsWith(PlanRefusalPrefix + "O vínculo passa do saldo da NF. Disponível: 150,000 kg", ex.Message);
+        await AssertNothingTransferredAsync(s, plans: 2);
+    }
+
+    /// <summary>Cenário B do revisor: o romaneio do plano foi cancelado depois de o plano ser gravado.</summary>
+    [Fact]
+    public async Task Counter_note_creation_refuses_a_plan_whose_romaneio_was_cancelled()
+    {
+        var (s, producerLine, c1, _, tx) = await ScenarioAsync();
+        await AddPlanAsync(s, producerLine.Key!.Value, c1.Key, 300m, 37_500m, tx.Key);
+        var row = await s.Db.Context.StorageTransactions.SingleAsync(t => t.Key == tx.Key);
+        row.TransactionStatus = StorageTransactionsStatus.Cancelled;
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => s.Service().ExecuteAsync(s.ProducerKey, "carla"));
+
+        Assert.Equal(PlanRefusalPrefix + "O romaneio RM-PLAN-1 está cancelado.", ex.Message);
+        await AssertNothingTransferredAsync(s, plans: 1);
+    }
+
+    /// <summary>Cenário B do revisor: o romaneio do plano perdeu a alocação no contrato do plano.</summary>
+    [Fact]
+    public async Task Counter_note_creation_refuses_a_plan_whose_romaneio_lost_the_allocation()
+    {
+        var (s, producerLine, c1, _, tx) = await ScenarioAsync();
+        await AddPlanAsync(s, producerLine.Key!.Value, c1.Key, 300m, 37_500m, tx.Key);
+        s.Db.Context.PurchaseContractsAllocations.RemoveRange(
+            await s.Db.Context.PurchaseContractsAllocations.Where(a => a.StorageTransactionKey == tx.Key).ToListAsync());
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => s.Service().ExecuteAsync(s.ProducerKey, "carla"));
+
+        Assert.Equal(PlanRefusalPrefix + "O romaneio RM-PLAN-1 não está alocado no contrato PC-1.", ex.Message);
+        await AssertNothingTransferredAsync(s, plans: 1);
     }
 }
