@@ -2,6 +2,7 @@ using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.FiscalCoverage;
+using SiagroB1.Application.Services.PurchaseCoverage;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
@@ -17,7 +18,8 @@ namespace SiagroB1.Application.Services.SAP;
 public class SapIntegrationSettingsService(
     IUnitOfWork db,
     ILogger<SapIntegrationSettingsService>? logger = null,
-    ILogger<FiscalCoverageBackfillService>? backfillLogger = null)
+    ILogger<FiscalCoverageBackfillService>? backfillLogger = null,
+    PurchaseCoverageConversionService? conversion = null)
 {
     private const int SingleKey = 1;
     public const int MaxWarningTextLength = 1000;
@@ -61,7 +63,28 @@ public class SapIntegrationSettingsService(
         if (row.FiscalCoverageEnabled && (!wasEnabled || row.FiscalCoverageStartDate != oldStartDate))
             await BackfillCoverageAsync();
 
+        // GAC-1226 A1 (desenho §9): com a cobertura de compra ligada, toda gravação converte o que restar da conciliação
+        // antiga (idempotente; sem nada a converter, só a leitura da chave e uma consulta de candidatas).
+        if (row.PurchaseCoverageEnabled)
+            await ConvertReconciliationAsync();
+
         return ToModel(row);
+    }
+
+    /// <summary>Depois da configuração gravada: falha aqui nunca desfaz a gravação nem chega ao usuário — só ao log.</summary>
+    private async Task ConvertReconciliationAsync()
+    {
+        if (conversion is null) return;
+
+        try
+        {
+            await conversion.ExecuteAsync();
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            logger?.LogError(e,
+                "Cobertura fiscal de compra ligada, mas a conversão da conciliação falhou; grave a configuração de novo para tentar outra vez.");
+        }
     }
 
     /// <summary>

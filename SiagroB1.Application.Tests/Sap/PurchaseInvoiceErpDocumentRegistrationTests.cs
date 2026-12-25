@@ -160,6 +160,28 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
             scope.ServiceProvider));
     }
 
+    /// <summary>
+    /// GAC-1226 A1, tarefa 13: a conversão da conciliação antiga monta nos dois modos e chega à gravação da configuração
+    /// (parâmetro opcional: sem o registro, o DI passaria nulo e a conversão nunca rodaria).
+    /// </summary>
+    [Theory]
+    [InlineData("STANDALONE")]
+    [InlineData("SAPB1")]
+    public void Settings_service_receives_the_purchase_coverage_conversion_in_both_modes(string erp)
+    {
+        using var provider = BuildProvider(erp, s =>
+        {
+            if (erp == "SAPB1") s.AddSapServices().AddSapPurchaseInvoiceDocument();
+            else s.AddStandAloneServices();
+        });
+        using var scope = provider.CreateScope();
+
+        var conversion = scope.ServiceProvider
+            .GetRequiredService<SiagroB1.Application.Services.PurchaseCoverage.PurchaseCoverageConversionService>();
+        var settings = scope.ServiceProvider.GetRequiredService<SapIntegrationSettingsService>();
+        Assert.Same(conversion, Field<SiagroB1.Application.Services.PurchaseCoverage.PurchaseCoverageConversionService>(settings));
+    }
+
     private static object? Collaborator(PurchaseInvoicesCounterNoteCreateService service, Type type) =>
         typeof(PurchaseInvoicesCounterNoteCreateService).GetFields(System.Reflection.BindingFlags.Instance |
                 System.Reflection.BindingFlags.NonPublic).SingleOrDefault(f => f.FieldType == type)?.GetValue(service);
