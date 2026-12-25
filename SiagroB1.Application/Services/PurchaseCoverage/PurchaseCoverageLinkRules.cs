@@ -23,10 +23,16 @@ internal static class PurchaseCoverageLinkRules
     /// linha, contrato e romaneio): sem isso o vínculo ou o plano antigo contaria duas vezes no teto.
     /// <paramref name="staged"/>: o que a mesma gravação já pôs nesta linha e ainda não está no banco (kg, R$), somado ao que
     /// <see cref="UsedAsync"/> lê — o validador vê o mesmo estado de quem precificou (vários pares numa linha, uma gravação).
+    /// <paramref name="existingPlan"/>: revalidação de um plano JÁ validado ao nascer (gravado ou convertido), na transferência
+    /// para a contranota. Revalida só o que pode ter mudado por baixo dele: contrato existe (fornecedor, produto), romaneio
+    /// (tipo, cancelado, alocação no contrato do plano) e o teto de kg e R$ da linha que recebe (R$ com folga de
+    /// <see cref="FiscalCoverageRules.ProportionTolerance"/>). NÃO revalida a aprovação do contrato (encerrar o contrato depois
+    /// da entrega é normal) nem a proporção kg×R$ pelo saldo (a conversão precifica pela linha inteira e o Split pela linha
+    /// antiga; o último plano ficaria 0,02 fora e travaria a contranota inteira).
     /// </summary>
     public static async Task EnsureAsync(AppDbContext context, PurchaseInvoice invoice, PurchaseInvoiceItem line,
         PurchaseCoverageLinkRequest request, PurchaseCoverageSettings settings, IReadOnlyCollection<Guid>? ignoreLinkKeys = null,
-        Guid? ignorePlanKey = null, (decimal Kg, decimal Amount) staged = default)
+        Guid? ignorePlanKey = null, (decimal Kg, decimal Amount) staged = default, bool existingPlan = false)
     {
         var doc = PurchaseFiscalReconciliationRules.TaxDocument(invoice.TaxDocumentNumber, invoice.TaxDocumentSeries, invoice.InvoiceNumber);
 
@@ -38,7 +44,7 @@ internal static class PurchaseCoverageLinkRules
         if (!owners.Contains(contract.CardCode))
             throw new DefaultException($"O contrato {contract.Code} é de outro fornecedor.");
 
-        if (contract.Status != ContractStatus.Approved)
+        if (!existingPlan && contract.Status != ContractStatus.Approved)
             throw new DefaultException($"O contrato {contract.Code} não está aprovado.");
 
         if (settings.RequireSameItem && !string.Equals(contract.ItemCode, line.ItemCode, StringComparison.OrdinalIgnoreCase))
@@ -55,6 +61,13 @@ internal static class PurchaseCoverageLinkRules
 
         var (dbKg, dbAmount) = await UsedAsync(context, request.PurchaseInvoiceItemKey, ignoreLinkKeys, ignorePlanKey);
         var (usedKg, usedAmount) = (dbKg + staged.Kg, dbAmount + staged.Amount);
+
+        if (existingPlan)
+        {
+            FiscalCoverageRules.EnsureWithinLine(lineKg, lineAmount, usedKg, usedAmount, request.Quantity, request.Amount,
+                FiscalCoverageRules.ProportionTolerance);
+            return;
+        }
 
         FiscalCoverageRules.EnsureWithinLine(lineKg, lineAmount, usedKg, usedAmount, request.Quantity, request.Amount);
         FiscalCoverageRules.EnsureProportional(lineKg, lineAmount, usedKg, usedAmount, request.Quantity, request.Amount);

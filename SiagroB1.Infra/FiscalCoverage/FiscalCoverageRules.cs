@@ -189,13 +189,17 @@ public static class FiscalCoverageRules
             $"Com este rateio: {(linkedKg + newKg).ToString("N3", PtBr)} kg e R$ {(linkedAmount + newAmount).ToString("N2", PtBr)}.");
     }
 
-    /// <summary>Exige os dois saldos: kg acima de 0,001 ou qualquer centavo a mais recusa. Devolução (negativa) compara em módulo.</summary>
+    /// <summary>
+    /// Exige os dois saldos: kg acima de 0,001 ou qualquer centavo a mais recusa. Devolução (negativa) compara em módulo.
+    /// <paramref name="amountTolerance"/>: folga de R$ (padrão zero); só a revalidação do plano existente usa
+    /// <see cref="ProportionTolerance"/>.
+    /// </summary>
     public static void EnsureWithinLine(decimal lineKg, decimal lineAmount, decimal linkedKg, decimal linkedAmount,
-        decimal newKg, decimal newAmount)
+        decimal newKg, decimal newAmount, decimal amountTolerance = 0m)
     {
         var availableKg = Math.Abs(lineKg) - Math.Abs(linkedKg);
         var availableAmount = Math.Abs(lineAmount) - Math.Abs(linkedAmount);
-        if (Math.Abs(newKg) - availableKg > QuantityTolerance || Math.Abs(newAmount) > availableAmount)
+        if (Math.Abs(newKg) - availableKg > QuantityTolerance || Math.Abs(newAmount) - availableAmount > amountTolerance)
             throw new DefaultException(
                 $"O vínculo passa do saldo da NF. Disponível: {availableKg.ToString("N3", PtBr)} kg e R$ {availableAmount.ToString("N2", PtBr)}.");
     }

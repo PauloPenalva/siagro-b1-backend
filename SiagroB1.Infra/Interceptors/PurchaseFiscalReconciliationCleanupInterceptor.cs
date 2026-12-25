@@ -348,8 +348,9 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
         return result;
     }
 
-    private static string CoverageQuantityRefusal(decimal linkedKg) =>
-        $"A linha da NF tem {linkedKg:N3} KG vinculados; estorne vínculos antes de reduzir a quantidade ou trocar a unidade.";
+    /// <summary>Kg cobertos por vínculos vivos e/ou planos de cobertura da linha (re-revisão: a linha pode ter só plano).</summary>
+    private static string CoverageQuantityRefusal(decimal coveredKg) =>
+        $"A linha da NF tem {coveredKg:N3} KG em vínculos ou planos de cobertura; estorne os vínculos ou remova os planos antes de reduzir a quantidade ou trocar a unidade.";
 
     /// <summary>
     /// R1: tipo ou emitente trocado com vínculo vivo numa linha do documento ou, sendo ele a NF do produtor, numa linha de

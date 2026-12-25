@@ -12,10 +12,12 @@ namespace SiagroB1.Application.Services.PurchaseCoverage;
 /// "Gerar contra-nota" (GAC-1226 A1, desenho §7.5): os planos de cobertura da NF do produtor viram vínculos Pending
 /// (Origin Manual) nas linhas da contranota que apontam a mesma linha do produtor (<c>ProducerInvoiceItemKey</c>), e os
 /// planos são apagados. Só ENFILEIRA no change tracker: quem grava é o <c>SaveChanges</c> do create da contranota, o
-/// mesmo que insere o documento. Kg, R$, contrato e romaneio são copiados como estão, mas ANTES cada plano passa pelas
-/// mesmas regras do vínculo (<see cref="PurchaseCoverageLinkRules.EnsureAsync"/>) contra a linha da contranota que o recebe
-/// (revisão final I1): entre a gravação do plano e a contranota a linha do produtor pode ter mudado e o romaneio pode ter sido
-/// cancelado ou perdido a alocação. O plano que não cabe mais recusa a criação inteira, sem nada enfileirado.
+/// mesmo que insere o documento. Kg, R$, contrato e romaneio são copiados como estão, mas ANTES cada plano é revalidado
+/// contra a linha da contranota que o recebe (revisão final I1, no modo de plano existente de
+/// <see cref="PurchaseCoverageLinkRules.EnsureAsync"/>): entre a gravação do plano e a contranota a linha do produtor pode ter
+/// mudado e o romaneio pode ter sido cancelado ou perdido a alocação. Só isso e o teto de kg/R$ são revalidados — a
+/// aprovação do contrato e a proporção kg×R$ não (re-revisão: recusavam planos convertidos válidos por R$ 0,02 e planos de
+/// contrato encerrado). O plano que não cabe mais recusa a criação inteira, sem nada enfileirado.
 /// </summary>
 internal static class PurchaseCoveragePlanTransfer
 {
@@ -57,8 +59,8 @@ internal static class PurchaseCoveragePlanTransfer
         if (settings is null)
             throw new DefaultException(PurchaseCoverageCreateLinkService.DisabledMessage);
 
-        // Cada plano com as regras do vínculo, na linha da contranota que o recebe. O teto dessa linha (nova, sem nada no
-        // banco) soma os planos já validados nesta transferência (staged); os planos da linha do produtor não contam.
+        // Cada plano revalidado na linha da contranota que o recebe, em ordem fixa (CreatedAt, Key). O teto dessa linha (nova,
+        // sem nada no banco) soma os planos já validados nesta transferência (staged); os planos da linha do produtor não contam.
         var staged = new Dictionary<Guid, (decimal Kg, decimal Amount)>();
         foreach (var plan in plans.OrderBy(p => p.CreatedAt).ThenBy(p => p.Key))
         {
@@ -69,7 +71,8 @@ internal static class PurchaseCoveragePlanTransfer
                 plan.Quantity, plan.Amount);
             try
             {
-                await PurchaseCoverageLinkRules.EnsureAsync(context, producer, counterLine, request, settings, staged: already);
+                await PurchaseCoverageLinkRules.EnsureAsync(context, producer, counterLine, request, settings, staged: already,
+                    existingPlan: true);
             }
             catch (DefaultException e)
             {

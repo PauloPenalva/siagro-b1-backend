@@ -29,7 +29,7 @@ public class PurchaseCoverageInterceptorTests
         "A linha da NF tem vínculo de cobertura fiscal; estorne os vínculos antes de trocar o produto.";
 
     private static string QuantityMessage(decimal kg) =>
-        $"A linha da NF tem {kg:N3} KG vinculados; estorne vínculos antes de reduzir a quantidade ou trocar a unidade.";
+        $"A linha da NF tem {kg:N3} KG em vínculos ou planos de cobertura; estorne os vínculos ou remova os planos antes de reduzir a quantidade ou trocar a unidade.";
 
     // ---------- montagem ----------
 

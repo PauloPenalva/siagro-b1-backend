@@ -551,6 +551,15 @@ correção:
   contra-nota, conversão no `SapIntegrationSettingsService`, regra do produtor no `PurchaseCoverageCarrierResolver`,
   `AppDbContext` na aba Entregas. O `PurchaseCoverageActionsController` já deixava a `InvalidOperationException` virar 500.
 
+- **Ajuste do I1 após a re-revisão.** Validar o plano com todas as regras do vínculo na transferência recusava planos
+  válidos: a conversão precifica cada plano pela linha inteira (6 × 1.000 kg numa linha de 6.000 kg / R$ 20.000,00 dá
+  R$ 3.333,33 cada) e a proporção pelo saldo esperava R$ 3.333,35 no último (0,02 fora), travando a contra-nota inteira;
+  e contrato encerrado depois da entrega também travava. Na transferência o plano agora revalida só o que pode ter mudado
+  por baixo dele: teto de kg e de R$ da linha que recebe (R$ com folga de 0,01), contrato existente, produto, romaneio
+  (cancelado, alocação no contrato do plano). Proporção e aprovação do contrato não. Os seis vínculos do exemplo somam
+  **R$ 19.999,98**, não R$ 20.000,00 (arredondamento da conversão, não alterado). A recusa de reduzir a quantidade abaixo
+  do coberto passou a dizer "vínculos ou planos de cobertura".
+
 Estas correções foram verificadas **só pela suíte InMemory** (`SiagroB1.Application.Tests`) e pelo build: **não** passaram
 pelo SQL Server real nem pelo navegador. No SQL Server falta conferir: a migration nova, as consultas novas (lista no
 relatório da onda, `final-fix-be-report.md`) e a exclusão com linha antiga (FK Restrict) de ponta a ponta.

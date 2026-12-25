@@ -646,6 +646,135 @@ public class PurchaseCoveragePlanTests
         await AssertNothingTransferredAsync(s, plans: 1);
     }
 
+    // ---------- re-revisão: na transferência o plano revalida só teto e romaneio ----------
+
+    /// <summary>Plano gravado direto com criação e chave dadas (ordem da transferência: CreatedAt, depois Key).</summary>
+    private static async Task AddPlanAtAsync(CounterNoteSapScenario s, Guid lineKey, Guid contractKey, decimal kg, decimal amount,
+        DateTime createdAt, Guid key)
+    {
+        await SwitchAsync(s, true);
+        s.Db.Context.PurchaseCoveragePlans.Add(new PurchaseCoveragePlan
+        {
+            Key = key, PurchaseInvoiceItemKey = lineKey, PurchaseContractKey = contractKey,
+            Quantity = kg, Amount = amount, CreatedAt = createdAt, CreatedBy = "conversao",
+        });
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+    }
+
+    private static Guid OrderedKey(byte first) => new([first, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, first]);
+
+    /// <summary>Linha do produtor do exemplo do revisor: 6.000 kg, R$ 20.000,00.</summary>
+    private static Task SixThousandKgLineAsync(CounterNoteSapScenario s) => s.UpdateProducerAsync(p =>
+    {
+        var line = p.Items.Single();
+        line.Quantity = 6_000m;
+        line.UnitPrice = 20_000m / 6_000m;
+    });
+
+    /// <summary>
+    /// Exemplo do revisor (I-A): seis linhas antigas de 1.000 kg convertidas em planos numa linha de 6.000 kg / R$ 20.000,00.
+    /// Os valores são os da conversão (kg × total ÷ kg da linha, 2 casas, limitado ao que resta): R$ 3.333,33 cada, R$ 19.999,98
+    /// no total. A proporção pelo SALDO esperaria R$ 3.333,35 no sexto (diferença de 0,02) e recusava a contra-nota inteira.
+    /// </summary>
+    [Fact]
+    public async Task Converted_plans_priced_on_the_whole_line_transfer_as_six_pending_links()
+    {
+        var (s, producerLine, c1, _, _) = await ScenarioAsync();
+        await SixThousandKgLineAsync(s);
+        var amount = decimal.Round(1_000m * 20_000m / 6_000m, 2, MidpointRounding.ToEven);
+        for (var i = 0; i < 6; i++)
+            await AddPlanAtAsync(s, producerLine.Key!.Value, c1.Key, 1_000m, amount, new DateTime(2026, 12, 20, 8, 0, i), Guid.NewGuid());
+
+        var note = await s.Service().ExecuteAsync(s.ProducerKey, "carla");
+
+        var (links, plans) = await ReadAsync(s);
+        Assert.Empty(plans);
+        Assert.Equal(6, links.Count);
+        Assert.All(links, l => Assert.Equal((FiscalCoverageStatus.Pending, 1_000m, 3_333.33m), (l.Status, l.Quantity, l.Amount)));
+        // Não somam o total da linha: R$ 19.999,98 (arredondamento da conversão, fora desta correção).
+        Assert.Equal(19_999.98m, links.Sum(l => l.Amount));
+        Assert.Equal(20_000m, note.Items.Single().Total);
+    }
+
+    /// <summary>
+    /// Partes do Split da última linha antiga: mesma criação, ordem decidida pela chave. Com a proporção pelo saldo, uma
+    /// das duas ordens (ou as duas) recusava por 0,02; agora qualquer ordem passa.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Split_shares_of_a_converted_row_transfer_in_any_order(bool largerFirst)
+    {
+        var (s, producerLine, c1, c2, _) = await ScenarioAsync();
+        await SixThousandKgLineAsync(s);
+        for (var i = 0; i < 5; i++)
+            await AddPlanAtAsync(s, producerLine.Key!.Value, c1.Key, 1_000m, 3_333.33m, new DateTime(2026, 12, 20, 8, 0, i), Guid.NewGuid());
+        var at = new DateTime(2026, 12, 20, 9, 0, 0);
+        await AddPlanAtAsync(s, producerLine.Key!.Value, c1.Key, 500m, 1_666.67m, at, OrderedKey(largerFirst ? (byte)1 : (byte)2));
+        await AddPlanAtAsync(s, producerLine.Key!.Value, c2.Key, 500m, 1_666.66m, at, OrderedKey(largerFirst ? (byte)2 : (byte)1));
+
+        await s.Service().ExecuteAsync(s.ProducerKey, "carla");
+
+        var (links, plans) = await ReadAsync(s);
+        Assert.Empty(plans);
+        Assert.Equal(7, links.Count);
+        Assert.Equal(19_999.98m, links.Sum(l => l.Amount));
+    }
+
+    /// <summary>I-B: contrato encerrado depois da entrega não trava a contra-nota (o plano foi validado ao nascer).</summary>
+    [Fact]
+    public async Task Plan_whose_contract_was_finished_transfers()
+    {
+        var (s, producerLine, c1, _, tx) = await ScenarioAsync();
+        await AddPlanAsync(s, producerLine.Key!.Value, c1.Key, 300m, 37_500m, tx.Key);
+        (await s.Db.Context.PurchaseContracts.SingleAsync(c => c.Key == c1.Key)).Status = ContractStatus.Finished;
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+
+        await s.Service().ExecuteAsync(s.ProducerKey, "carla");
+
+        var (links, plans) = await ReadAsync(s);
+        Assert.Empty(plans);
+        var link = Assert.Single(links);
+        Assert.Equal((c1.Key, tx.Key, 300m, 37_500m), (link.PurchaseContractKey, link.StorageTransactionKey, link.Quantity, link.Amount));
+    }
+
+    /// <summary>Teto de R$ da linha (R$ 62.500,00): um centavo a mais é tolerado; dois centavos recusam sem gravar nada.</summary>
+    [Theory]
+    [InlineData("25000.01", true)]
+    [InlineData("25000.02", false)]
+    public async Task Amount_ceiling_of_the_receiving_line_allows_one_cent(string secondAmount, bool passes)
+    {
+        var (s, producerLine, c1, c2, tx) = await ScenarioAsync();
+        await AddPlanAsync(s, producerLine.Key!.Value, c1.Key, 300m, 37_500m, tx.Key);
+        await AddPlanAsync(s, producerLine.Key!.Value, c2.Key, 200m, decimal.Parse(secondAmount, System.Globalization.CultureInfo.InvariantCulture));
+
+        if (passes)
+        {
+            await s.Service().ExecuteAsync(s.ProducerKey, "carla");
+            Assert.Equal(2, (await ReadAsync(s)).Links.Count);
+            return;
+        }
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => s.Service().ExecuteAsync(s.ProducerKey, "carla"));
+        Assert.StartsWith(PlanRefusalPrefix + "O vínculo passa do saldo da NF.", ex.Message);
+        await AssertNothingTransferredAsync(s, plans: 2);
+    }
+
+    /// <summary>Contrato do plano apagado: recusa (o contrato precisa existir).</summary>
+    [Fact]
+    public async Task Plan_whose_contract_no_longer_exists_is_refused()
+    {
+        var (s, producerLine, _, _, _) = await ScenarioAsync();
+        await AddPlanAsync(s, producerLine.Key!.Value, Guid.NewGuid(), 300m, 37_500m);
+
+        var ex = await Assert.ThrowsAsync<DefaultException>(() => s.Service().ExecuteAsync(s.ProducerKey, "carla"));
+
+        Assert.Equal(PlanRefusalPrefix + "Contrato não encontrado.", ex.Message);
+        await AssertNothingTransferredAsync(s, plans: 1);
+    }
+
     // ---------- revisão final: dependência que falta não degrada em silêncio ----------
 
     [Fact]
