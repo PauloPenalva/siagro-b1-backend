@@ -725,6 +725,54 @@ public static class ODataConfigurations
         fiscalCoverageLinkable.Parameter<Guid>("Key");
         fiscalCoverageLinkable.ReturnsCollection<FiscalCoverageDeliveryDto>();
 
+        // Cobertura fiscal da compra (GAC-1226 A1): a seção do Documento de Entrada, os contratos e as entregas que a linha pode
+        // cobrir e a visão do contrato. Leitura liberada; as quatro ações exigem FISCAL_COVERAGE_MANAGE ou ADMIN (conferido no
+        // controller). Kg e R$ como double (o OData recusa decimal como string); o romaneio do vínculo é opcional (só de
+        // contrato). Estorno: a ação FiscalCoverageReverseLink, que já trata o vínculo de compra.
+        modelBuilder.ComplexType<PurchaseCoverageLinkDto>();
+        modelBuilder.ComplexType<PurchaseCoveragePlanDto>();
+        modelBuilder.ComplexType<PurchaseCoverageLineDto>();
+        modelBuilder.ComplexType<PurchaseCoverageInvoiceDto>();
+        modelBuilder.ComplexType<PurchaseCoverageContractOptionDto>();
+        modelBuilder.ComplexType<PurchaseCoverageDeliveryDto>();
+        modelBuilder.ComplexType<PurchaseCoverageContractDto>();
+
+        var purchaseCoverageForInvoice = modelBuilder.Function("PurchaseCoverageForInvoice");
+        purchaseCoverageForInvoice.Parameter<Guid>("Key");
+        purchaseCoverageForInvoice.Returns<PurchaseCoverageInvoiceDto>();
+
+        var purchaseCoverageLinkableContracts = modelBuilder.Function("PurchaseCoverageLinkableContracts");
+        purchaseCoverageLinkableContracts.Parameter<Guid>("Key");
+        purchaseCoverageLinkableContracts.ReturnsCollection<PurchaseCoverageContractOptionDto>();
+
+        var purchaseCoverageLinkableDeliveries = modelBuilder.Function("PurchaseCoverageLinkableDeliveries");
+        purchaseCoverageLinkableDeliveries.Parameter<Guid>("Key");
+        purchaseCoverageLinkableDeliveries.Parameter<Guid>("PurchaseContractKey");
+        purchaseCoverageLinkableDeliveries.ReturnsCollection<PurchaseCoverageDeliveryDto>();
+
+        var purchaseCoverageForContract = modelBuilder.Function("PurchaseCoverageForContract");
+        purchaseCoverageForContract.Parameter<Guid>("Key");
+        purchaseCoverageForContract.Returns<PurchaseCoverageContractDto>();
+
+        foreach (var name in new[] { "PurchaseCoverageCreateLink", "PurchaseCoveragePlanSave" })
+        {
+            var purchaseCoverageLink = modelBuilder.Action(name);
+            purchaseCoverageLink.Parameter<Guid>("PurchaseInvoiceItemKey");
+            purchaseCoverageLink.Parameter<Guid>("PurchaseContractKey");
+            purchaseCoverageLink.Parameter<Guid?>("StorageTransactionKey").Optional();
+            purchaseCoverageLink.Parameter<double>("Quantity");
+            purchaseCoverageLink.Parameter<double>("Amount");
+            purchaseCoverageLink.Returns<Guid>();
+        }
+
+        var purchaseCoverageDistribute = modelBuilder.Action("PurchaseCoverageDistribute");
+        purchaseCoverageDistribute.Parameter<Guid>("Key");
+        purchaseCoverageDistribute.CollectionParameter<Guid>("StorageTransactionKeys");
+        purchaseCoverageDistribute.CollectionParameter<double>("Quantities");
+
+        var purchaseCoveragePlanRemove = modelBuilder.Action("PurchaseCoveragePlanRemove");
+        purchaseCoveragePlanRemove.Parameter<Guid>("Key");
+
         // Ajustes fiscais de venda (GAC-1226 §9): criar, ratear, lista e busca de entregas. Permissão conferida no controller;
         // kg e R$ como double (o OData recusa decimal como string) e rateio em coleções paralelas. O ODataParameterReader
         // recusa o payload que não traga todo parâmetro não opcional: o que o controller tolera ausente é Optional.

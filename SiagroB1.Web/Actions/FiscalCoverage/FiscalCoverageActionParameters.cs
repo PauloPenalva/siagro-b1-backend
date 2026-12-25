@@ -115,6 +115,28 @@ internal static class FiscalCoverageActionParameters
         return (result, null);
     }
 
+    /// <summary>
+    /// "Distribuir nas entregas" da compra: as coleções paralelas StorageTransactionKeys e Quantities (kg como double). Ausentes =
+    /// vazio (o serviço recusa). Erro (mensagem para o 400) quando os tamanhos diferem ou um valor não é válido.
+    /// </summary>
+    public static (List<(Guid StorageTransactionKey, decimal Quantity)> Parts, string? Error) Distribution(ODataActionParameters? parameters)
+    {
+        var transactions = Items(parameters, "StorageTransactionKeys");
+        var quantities = Items(parameters, "Quantities");
+        if (transactions.Count != quantities.Count)
+            return ([], "As listas de romaneios e quantidades têm tamanhos diferentes.");
+
+        var parts = new List<(Guid, decimal)>(transactions.Count);
+        for (var i = 0; i < transactions.Count; i++)
+        {
+            if (ToGuid(transactions[i]) is not { } transaction || ToDecimal(quantities[i]) is not { } quantity)
+                return ([], $"Distribuição inválida na linha {i + 1}.");
+            parts.Add((transaction, quantity));
+        }
+
+        return (parts, null);
+    }
+
     private static List<object?> Items(ODataActionParameters? parameters, string name) =>
         parameters is not null && parameters.TryGetValue(name, out var value) && value is System.Collections.IEnumerable items and not string
             ? items.Cast<object?>().ToList()

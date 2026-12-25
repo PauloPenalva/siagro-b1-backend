@@ -695,6 +695,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<SiagroB1.Application.Services.PurchaseCoverage.PurchaseCoverageCreateLinkService>();
         services.AddScoped<SiagroB1.Application.Services.PurchaseCoverage.PurchaseCoverageDistributeService>();
         services.AddScoped<SiagroB1.Application.Services.PurchaseCoverage.PurchaseCoveragePlanService>();
+        services.AddScoped<SiagroB1.Application.Services.PurchaseCoverage.PurchaseCoverageSummaryService>();
         // Conversão da conciliação antiga ao gravar a configuração com a cobertura de compra ligada. Nos dois modos (o
         // SapIntegrationSettingsService a recebe opcional); fora do SAPB1 a leitura da chave dá nula e ela não faz nada.
         services.AddScoped<SiagroB1.Application.Services.PurchaseCoverage.PurchaseCoverageConversionService>();

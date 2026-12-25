@@ -1,0 +1,102 @@
+using Microsoft.EntityFrameworkCore;
+using SiagroB1.Application.Services.PurchaseCoverage;
+using SiagroB1.Domain.Enums;
+using SiagroB1.Infra.Context;
+
+namespace SiagroB1.Application.Tests.PurchaseCoverage;
+
+/// <summary>
+/// As consultas da leitura da cobertura de compra (Tarefa 15) traduzem para SQL Server. O InMemory avalia LINQ que o SQL Server
+/// recusaria; aqui o provedor real monta o SQL (<c>ToQueryString</c>) sem abrir conexão. Cada teste cobre uma consulta do
+/// <see cref="PurchaseCoverageSummaryService"/> e confere que o filtro de lado, de situação e de chave foi para o SQL.
+/// </summary>
+public class PurchaseCoverageSummarySqlTranslationTests
+{
+    private static readonly List<Guid> Keys = [Guid.NewGuid(), Guid.NewGuid()];
+
+    private static AppDbContext SqlServer() => new(new DbContextOptionsBuilder<AppDbContext>()
+        .UseSqlServer("Server=.;Database=none;Trusted_Connection=True").Options);
+
+    [Fact]
+    public void Links_of_lines_and_of_the_contract_translate_with_the_side_filter_and_the_joins()
+    {
+        using var ctx = SqlServer();
+
+        var ofLines = PurchaseCoverageSummaryService.LinksOfLines(ctx, Keys).ToQueryString();
+        var ofContract = PurchaseCoverageSummaryService.LinksOfContract(ctx, Guid.NewGuid()).ToQueryString();
+        var ofDeliveries = PurchaseCoverageSummaryService.LiveLinksOfDeliveries(ctx, Guid.NewGuid(), Keys).ToQueryString();
+
+        foreach (var sql in new[] { ofLines, ofContract, ofDeliveries })
+        {
+            Assert.Contains("FISCAL_COVERAGE_LINKS", sql);
+            Assert.Contains("[Side]", sql);
+            Assert.Contains("PURCHASE_INVOICES", sql);
+            Assert.Contains("PURCHASE_CONTRACTS", sql);
+            Assert.Contains("STORAGE_TRANSACTIONS", sql);
+        }
+
+        Assert.Contains("[Status]", ofDeliveries);
+    }
+
+    [Fact]
+    public void Line_totals_are_grouped_by_line_in_the_database()
+    {
+        using var ctx = SqlServer();
+
+        var linked = PurchaseCoverageSummaryService.LinkedByLine(ctx, Keys).ToQueryString();
+        var planned = PurchaseCoverageSummaryService.PlannedByLine(ctx, Keys).ToQueryString();
+        var plans = PurchaseCoverageSummaryService.PlansOfLines(ctx, Keys).ToQueryString();
+
+        Assert.Contains("GROUP BY", linked);
+        Assert.Contains("SUM(", linked);
+        Assert.Contains("[Status]", linked);
+        Assert.Contains("PURCHASE_COVERAGE_PLANS", planned);
+        Assert.Contains("GROUP BY", planned);
+        Assert.Contains("PURCHASE_COVERAGE_PLANS", plans);
+    }
+
+    [Fact]
+    public void Firms_of_links_are_filtered_by_origin_and_status_in_the_database()
+    {
+        using var ctx = SqlServer();
+
+        var sql = PurchaseCoverageSummaryService.FirmsOfLinks(ctx, Keys).ToQueryString();
+
+        Assert.Contains("[OriginType]", sql);
+        Assert.Contains("[OriginKey]", sql);
+        Assert.Contains("[Status]", sql);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Offered_contracts_translate_with_and_without_the_same_item(bool requireSameItem)
+    {
+        using var ctx = SqlServer();
+
+        var sql = PurchaseCoverageSummaryService.OfferedContracts(ctx, ["F0001", "F0002"], "SOJA", requireSameItem).ToQueryString();
+
+        Assert.Contains("PURCHASE_CONTRACTS", sql);
+        Assert.Contains("[CardCode]", sql);
+        Assert.Contains("[Status]", sql);
+        Assert.Equal(requireSameItem, sql.Contains("[ItemCode] = @", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Allocations_translate_with_and_without_the_linkable_filter()
+    {
+        using var ctx = SqlServer();
+        var contract = Guid.NewGuid();
+
+        var all = PurchaseCoverageSummaryService.AllocationRows(ctx, contract).ToQueryString();
+        var linkable = PurchaseCoverageSummaryService.AllocationRows(ctx, contract,
+            [StorageTransactionType.Purchase, StorageTransactionType.PurchaseDischargeGain], "SOJA").ToQueryString();
+
+        Assert.Contains("PURCHASE_CONTRACTS_ALLOCATIONS", all, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("[PurchaseTransactionChangeKey]", all);
+        Assert.Contains("[PurchaseTransactionChangeKey]", linkable);
+        Assert.Contains("[TransactionStatus]", linkable);
+        Assert.Contains("[TransactionType]", linkable);
+        Assert.Contains("[ItemCode]", linkable);
+    }
+}
