@@ -81,7 +81,7 @@ public class PurchaseCoverageSwapGuardTests
 
         Assert.Equal(PurchaseCoverageRules.SwapRefusal(tx.Code!, DocOf(invoice), "PC-1"), error.Message);
         Assert.Equal(
-            $"O romaneio {tx.Code} tem a NF {DocOf(invoice)} vinculada ao contrato PC-1. Estorne o vínculo de cobertura antes de trocar.",
+            $"O romaneio {tx.Code} tem a NF {DocOf(invoice)} vinculada ao contrato PC-1. Estorne o vínculo de cobertura antes de continuar.",
             error.Message);
     }
 

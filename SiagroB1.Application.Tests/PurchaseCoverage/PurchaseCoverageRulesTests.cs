@@ -113,6 +113,6 @@ public class PurchaseCoverageRulesTests
     [Fact]
     public void Swap_refusal_has_the_exact_text() =>
         Assert.Equal(
-            "O romaneio RM1 tem a NF 123-1 vinculada ao contrato PC-1. Estorne o vínculo de cobertura antes de trocar.",
+            "O romaneio RM1 tem a NF 123-1 vinculada ao contrato PC-1. Estorne o vínculo de cobertura antes de continuar.",
             PurchaseCoverageRules.SwapRefusal("RM1", "123-1", "PC-1"));
 }

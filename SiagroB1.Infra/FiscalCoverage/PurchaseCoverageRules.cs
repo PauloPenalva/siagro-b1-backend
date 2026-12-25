@@ -56,5 +56,5 @@ public static class PurchaseCoverageRules
     }
 
     public static string SwapRefusal(string transactionCode, string taxDocument, string contractCode) =>
-        $"O romaneio {transactionCode} tem a NF {taxDocument} vinculada ao contrato {contractCode}. Estorne o vínculo de cobertura antes de trocar.";
+        $"O romaneio {transactionCode} tem a NF {taxDocument} vinculada ao contrato {contractCode}. Estorne o vínculo de cobertura antes de continuar.";
 }
