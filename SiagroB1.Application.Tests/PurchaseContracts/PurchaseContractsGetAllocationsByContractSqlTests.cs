@@ -29,6 +29,8 @@ public class PurchaseContractsGetAllocationsByContractSqlTests
     [InlineData("LinksSql")]
     [InlineData("TransshipmentExitsSql")]
     [InlineData("TransshipmentOriginPurchasesSql")]
+    [InlineData("CoverageSql")]
+    [InlineData("CoverageLinksSql")]
     public void Every_table_reference_has_nolock_hint(string field)
     {
         var sql = StripComments(ReadSql(field));
@@ -170,5 +172,50 @@ public class PurchaseContractsGetAllocationsByContractSqlTests
         Assert.Contains("PA.PurchaseContractKey = SR.PurchaseContractKey", sql);
         Assert.Contains("P.TransactionStatus <> 2", sql);
         Assert.Contains("ST.TransactionType IN (7, 12, 13)", sql);
+    }
+
+    /// <summary>
+    /// GAC-1226 A1: com a cobertura de compra ligada, o fiscal da aba vem dos vínculos de compra vivos DO CONTRATO DA LINHA
+    /// (FISCAL_COVERAGE_LINKS, Side = 1, Status ≠ 2) e não da conciliação antiga; o resto da consulta é o mesmo.
+    /// </summary>
+    [Fact]
+    public void Coverage_main_query_reads_the_live_purchase_links_of_the_contract()
+    {
+        var legacy = Regex.Replace(StripComments(ReadSql("SQL")), @"\s+", " ");
+        var sql = Regex.Replace(StripComments(ReadSql("CoverageSql")), @"\s+", " ");
+
+        Assert.DoesNotContain("PURCHASE_FISCAL_RECONCILIATIONS", sql);
+        Assert.Contains("FROM FISCAL_COVERAGE_LINKS FCL WITH (NOLOCK)", sql);
+        Assert.Contains("FCL.StorageTransactionKey = ST.[Key]", sql);
+        Assert.Contains("FCL.Side = 1 AND FCL.Status <> 2 AND FCL.PurchaseContractKey = PA.PurchaseContractKey", sql);
+        Assert.Contains("SUM(FCL.Quantity) AS FiscalQuantity", sql);
+        Assert.Contains("PURCHASE_FISCAL_RECONCILIATIONS PFR WITH (NOLOCK)", legacy);
+        // Fora o bloco do fiscal, as duas variantes são a mesma consulta.
+        Assert.Equal(legacy[..legacy.IndexOf("OUTER APPLY ( SELECT SUM(", StringComparison.Ordinal)],
+            sql[..sql.IndexOf("OUTER APPLY ( SELECT SUM(", StringComparison.Ordinal)]);
+        Assert.Equal(legacy[legacy.IndexOf(") FIS", StringComparison.Ordinal)..], sql[sql.IndexOf(") FIS", StringComparison.Ordinal)..]);
+    }
+
+    [Fact]
+    public void Coverage_links_query_lists_the_invoices_of_the_live_purchase_links_with_transaction_of_the_contract()
+    {
+        var sql = Regex.Replace(StripComments(ReadSql("CoverageLinksSql")), @"\s+", " ");
+
+        Assert.DoesNotContain("PURCHASE_FISCAL_RECONCILIATIONS", sql);
+        Assert.Contains("FROM FISCAL_COVERAGE_LINKS FCL WITH (NOLOCK)", sql);
+        Assert.Contains("FCL.Side = 1 AND FCL.Status <> 2 AND FCL.PurchaseContractKey = @purchaseContractKey", sql);
+        Assert.Contains("FCL.StorageTransactionKey IS NOT NULL", sql);
+        Assert.Contains("PII.[Key] = FCL.PurchaseInvoiceItemKey", sql);
+    }
+
+    [Fact]
+    public void Variant_follows_the_purchase_coverage_settings()
+    {
+        var on = PurchaseContractsGetAllocationsByContractService.Queries(
+            new SiagroB1.Infra.FiscalCoverage.PurchaseCoverageSettings(new DateTime(2026, 12, 1), true));
+        var off = PurchaseContractsGetAllocationsByContractService.Queries(null);
+
+        Assert.Equal((ReadSql("CoverageSql"), ReadSql("CoverageLinksSql")), on);
+        Assert.Equal((ReadSql("SQL"), ReadSql("LinksSql")), off);
     }
 }

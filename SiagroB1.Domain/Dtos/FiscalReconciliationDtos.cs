@@ -59,6 +59,15 @@ public class FiscalReconciliationLinkDto
     /// <summary>"Solto", "Composto" ou "Cancelado" (PurchaseFirmPayableRules.SituationName).</summary>
     [JsonPropertyName("FirmSituation")]
     public string? FirmSituation { get; set; }
+    /// <summary>GAC-1226 A1: R$ do vínculo de cobertura de compra; nulo com a cobertura de compra desligada.</summary>
+    [JsonPropertyName("Amount")]
+    public decimal? Amount { get; set; }
+    /// <summary>GAC-1226 A1: "Pendente" ou "Ativo" (vínculo de cobertura de compra); nulo com a chave desligada.</summary>
+    [JsonPropertyName("Status")]
+    public string? Status { get; set; }
+    /// <summary>GAC-1226 A1: contrato do vínculo de cobertura de compra; nulo com a chave desligada.</summary>
+    [JsonPropertyName("ContractCode")]
+    public string? ContractCode { get; set; }
 }
 
 public class FiscalReconciliationTransactionDto

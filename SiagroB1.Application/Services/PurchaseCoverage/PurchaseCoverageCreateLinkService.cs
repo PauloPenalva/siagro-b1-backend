@@ -48,14 +48,7 @@ public class PurchaseCoverageCreateLinkService(AppDbContext context, IConfigurat
         var invoice = await context.PurchaseInvoices.AsNoTracking().FirstOrDefaultAsync(i => i.Key == invoiceKey)
                       ?? throw new NotFoundException("Documento de entrada não encontrado.");
 
-        var carrier = await carriers.ResolveAsync(invoice);
-        switch (carrier.Kind)
-        {
-            case PurchaseCoverageCarrierKind.CounterNote:
-                throw new DefaultException($"A cobertura desta NF fica na contra-nota {carrier.CounterNoteNumber}: vincule por ela.");
-            case PurchaseCoverageCarrierKind.Plan:
-                throw new DefaultException("Esta NF de produtor ainda não tem contra-nota: registre o plano de cobertura.");
-        }
+        EnsureCarriesItself(await carriers.ResolveAsync(invoice));
 
         var rounded = request with { Quantity = quantity, Amount = amount };
         await PurchaseCoverageLinkRules.EnsureAsync(context, invoice, line, rounded, settings);
@@ -89,5 +82,20 @@ public class PurchaseCoverageCreateLinkService(AppDbContext context, IConfigurat
         }
 
         return link.Key;
+    }
+
+    /// <summary>
+    /// Só a linha que carrega a si mesma recebe vínculo: a NF do produtor com contranota vincula pela contranota; sem ela,
+    /// registra o plano de cobertura. Compartilhada com a Conciliação Fiscal de Compras (chave ligada).
+    /// </summary>
+    internal static void EnsureCarriesItself(PurchaseCoverageCarrier carrier)
+    {
+        switch (carrier.Kind)
+        {
+            case PurchaseCoverageCarrierKind.CounterNote:
+                throw new DefaultException($"A cobertura desta NF fica na contra-nota {carrier.CounterNoteNumber}: vincule por ela.");
+            case PurchaseCoverageCarrierKind.Plan:
+                throw new DefaultException("Esta NF de produtor ainda não tem contra-nota: registre o plano de cobertura.");
+        }
     }
 }

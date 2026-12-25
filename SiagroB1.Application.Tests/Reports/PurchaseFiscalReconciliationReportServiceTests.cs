@@ -1,3 +1,4 @@
+using SiagroB1.Application.Tests.PurchaseCoverage;
 using SiagroB1.Application.Tests.PurchaseFiscalReconciliations;
 using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Entities;
@@ -82,5 +83,45 @@ public class PurchaseFiscalReconciliationReportServiceTests
 
         Assert.DoesNotContain(await Service(seed).BuildRowsAsync(request), r => r.Kind == "Romaneio");
         Assert.Equal("Sem contrato", Assert.Single(await Service(seed).BuildRowsAsync(Request())).Group);
+    }
+    /// <summary>
+    /// GAC-1226 A1: com a cobertura de compra ligada, o relatório soma o fiscal pelos vínculos de compra vivos com romaneio
+    /// (como a tela), e não pela conciliação antiga; a NF com saldo livre desconta o que está vinculado na estrutura nova.
+    /// </summary>
+    [Fact]
+    public async Task Switch_on_sums_the_fiscal_over_the_coverage_links()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var tx = await seed.AddTransactionAsync(seed.Contract1, 29_820m);
+        var (_, line) = await seed.AddThirdPartyInvoiceAsync();
+        await seed.AddLinkAsync(line, seed.Contract1, 20_000m, 40_000m, tx);
+        await seed.AddLinkAsync(line, seed.Contract1, 5_000m, 10_000m, tx, FiscalCoverageStatus.Reversed);
+        await seed.AddReconciliationAsync(line, tx, 30_000m); // tabela antiga: ignorada com a chave ligada
+        var service = new PurchaseFiscalReconciliationReportService(seed.Db, new RecordingFastReportService(), TestConfiguration.Erp("SAPB1"));
+
+        var rows = await service.BuildRowsAsync(Request());
+
+        var head = Assert.Single(rows, r => r.Kind == "Romaneio");
+        Assert.Equal(("29.820,000", "20.000,000", "Parcial"), (head.PhysicalText, head.FiscalText, head.Status));
+        Assert.Equal("20.000,000", Assert.Single(rows, r => r.Kind == "NF").FiscalText);
+        Assert.Equal("Livre: 10.000,000", Assert.Single(rows, r => r.Kind == "NF livre").Status);
+    }
+
+    [Fact]
+    public async Task Switch_off_keeps_reading_the_old_table()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var settings = seed.Db.Context.SapIntegrationSettings.Single();
+        settings.PurchaseCoverageEnabled = false;
+        await seed.Db.SaveChangesAsync();
+        var tx = await seed.AddTransactionAsync(seed.Contract1, 29_820m);
+        var (_, line) = await seed.AddThirdPartyInvoiceAsync();
+        await seed.AddLinkAsync(line, seed.Contract1, 20_000m, 40_000m, tx);
+        await seed.AddReconciliationAsync(line, tx, 30_000m);
+        var service = new PurchaseFiscalReconciliationReportService(seed.Db, new RecordingFastReportService(), TestConfiguration.Erp("SAPB1"));
+
+        var head = Assert.Single(await service.BuildRowsAsync(Request()), r => r.Kind == "Romaneio");
+
+        Assert.Equal("30.000,000", head.FiscalText);
     }
 }

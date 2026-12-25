@@ -2,6 +2,7 @@ using System.Globalization;
 using SiagroB1.Domain.Dtos;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Infra;
+using SiagroB1.Infra.FiscalCoverage;
 using SiagroB1.Infra.Queries;
 using SiagroB1.Reports.Dtos;
 using SiagroB1.Reports.Helpers;
@@ -13,8 +14,11 @@ namespace SiagroB1.Reports.Services;
 /// "Entregas × NF do Fornecedor" (spec 2026-10-13 §8). Lê pela <see cref="PurchaseFiscalReconciliationQuery"/>, a mesma
 /// consulta da tela — os números batem por construção. Agrupado por contrato; romaneio rateado aparece em cada contrato
 /// e conta uma vez no total geral; NFs com quantidade não vinculada no fim.
+/// GAC-1226 A1: lê a chave da cobertura de compra como a tela (<see cref="PurchaseCoverageSettings"/>, pelo <c>Erp</c> do
+/// próprio Reports): ligada, o fiscal vem dos vínculos de compra vivos com romaneio; desligada, da conciliação antiga.
 /// </summary>
-public class PurchaseFiscalReconciliationReportService(IUnitOfWork db, IFastReportService reportService)
+public class PurchaseFiscalReconciliationReportService(IUnitOfWork db, IFastReportService reportService,
+    IConfiguration? configuration = null)
 {
     public const string UnlinkedGroup = "NFs do fornecedor com quantidade não vinculada";
     public const string NoContractGroup = "Sem contrato";
@@ -28,7 +32,8 @@ public class PurchaseFiscalReconciliationReportService(IUnitOfWork db, IFastRepo
             DateFrom = request.FromDate, DateTo = request.ToDate,
         };
 
-        var transactions = await PurchaseFiscalReconciliationQuery.LoadTransactionsAsync(db.Context, filter);
+        var coverage = await PurchaseCoverageSettings.TryReadAsync(db.Context, configuration) is not null;
+        var transactions = await PurchaseFiscalReconciliationQuery.LoadTransactionsAsync(db.Context, filter, coverage);
         if (request.Statuses.Count > 0)
             transactions = transactions.Where(t => request.Statuses.Contains((int)t.Status)).ToList();
 
@@ -68,7 +73,7 @@ public class PurchaseFiscalReconciliationReportService(IUnitOfWork db, IFastRepo
         }
 
         filter.IncludeFullyLinked = false;
-        var unlinked = await PurchaseFiscalReconciliationQuery.LoadInvoiceLinesAsync(db.Context, filter);
+        var unlinked = await PurchaseFiscalReconciliationQuery.LoadInvoiceLinesAsync(db.Context, filter, coverage);
         rows.AddRange(unlinked.Select(line => new PurchaseFiscalReconciliationRowDto
         {
             Group = UnlinkedGroup, Kind = PurchaseFiscalReconciliationRowKind.Unlinked, Document = line.TaxDocument,

@@ -1,10 +1,15 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using SiagroB1.Application.Services.Financials;
+using SiagroB1.Application.Services.FiscalCoverage;
+using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.PurchaseCoverage;
 using SiagroB1.Domain.Dtos;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
+using SiagroB1.Infra.FiscalCoverage;
 using SiagroB1.Infra.Queries;
 using R = SiagroB1.Infra.Queries.PurchaseFiscalReconciliationRules;
 
@@ -14,23 +19,61 @@ namespace SiagroB1.Application.Services.PurchaseFiscalReconciliations;
 /// Conciliação Fiscal de Compras (spec 2026-10-13): vínculo linha de NF do fornecedor × romaneio de compra, N:N com
 /// quantidade em KG, posterior e SEM efeito em saldo. As travas de §4 moram aqui (toda gravação passa por
 /// <see cref="SaveAsync"/>); a limpeza automática é do <c>PurchaseFiscalReconciliationCleanupInterceptor</c>.
+/// <para>
+/// GAC-1226 A1 (desenho §9/§15.3): com a cobertura fiscal de compra ligada (<see cref="PurchaseCoverageSettings"/>, só
+/// SAPB1), as mesmas rotas leem e gravam os vínculos de compra (FISCAL_COVERAGE_LINKS, Side = Purchase) COM romaneio:
+/// gravar cria vínculo manual, quantidade diferente estorna ("Removido na conciliação") e recria com
+/// <c>ReplacesLinkKey</c>, zero e remover estornam; tudo sob a trava dos documentos, relido depois dela, num único
+/// <c>SaveChanges</c>. Desligada (sem configuração, chave desligada ou STANDALONE), o caminho de antes, na tabela antiga.
+/// As dependências novas são opcionais só para os testes da chave desligada: ligada, faltar uma é erro de montagem.
+/// </para>
 /// </summary>
-public class PurchaseFiscalReconciliationService(IUnitOfWork db, FinancialDocumentsFirmSyncService firmSync)
+public class PurchaseFiscalReconciliationService(IUnitOfWork db, FinancialDocumentsFirmSyncService firmSync,
+    IConfiguration? configuration = null, NfeNumberReservationService? reservation = null,
+    PurchaseCoverageCarrierResolver? carriers = null)
 {
-    public Task<List<FiscalReconciliationTransactionDto>> ListTransactionsAsync(FiscalReconciliationFilter filter)
+    /// <summary>Cobertura de compra ligada? Sem configuração, desligada ou STANDALONE: não (e sem consulta no STANDALONE).</summary>
+    public async Task<bool> CoverageEnabledAsync() => await CoverageAsync() is not null;
+
+    private Task<PurchaseCoverageSettings?> CoverageAsync() => PurchaseCoverageSettings.TryReadAsync(db.Context, configuration);
+
+    public async Task<List<FiscalReconciliationTransactionDto>> ListTransactionsAsync(FiscalReconciliationFilter filter)
     {
         EnsureFilter(filter);
-        return PurchaseFiscalReconciliationQuery.LoadTransactionsAsync(db.Context, filter);
+        return await PurchaseFiscalReconciliationQuery.LoadTransactionsAsync(db.Context, filter, await CoverageEnabledAsync());
     }
 
-    public Task<List<FiscalReconciliationInvoiceLineDto>> ListInvoiceLinesAsync(FiscalReconciliationFilter filter)
+    public async Task<List<FiscalReconciliationInvoiceLineDto>> ListInvoiceLinesAsync(FiscalReconciliationFilter filter)
     {
         EnsureFilter(filter);
-        return PurchaseFiscalReconciliationQuery.LoadInvoiceLinesAsync(db.Context, filter);
+        return await PurchaseFiscalReconciliationQuery.LoadInvoiceLinesAsync(db.Context, filter, await CoverageEnabledAsync());
     }
 
-    public Task<List<FiscalReconciliationLinkDto>> ListLinksAsync(Guid transactionKey) =>
-        PurchaseFiscalReconciliationQuery.LoadLinksAsync(db.Context, [transactionKey]);
+    public async Task<List<FiscalReconciliationLinkDto>> ListLinksAsync(Guid transactionKey) =>
+        await PurchaseFiscalReconciliationQuery.LoadLinksAsync(db.Context, [transactionKey], await CoverageEnabledAsync());
+
+    /// <summary>Kg vinculado de um par linha × romaneio (romaneio nulo: vínculo só de contrato, que consome a linha).</summary>
+    private sealed record LinkedQuantity(Guid PurchaseInvoiceItemKey, Guid? StorageTransactionKey, decimal Quantity);
+
+    private async Task<List<LinkedQuantity>> LinkedQuantitiesAsync(IReadOnlyList<Guid> invoiceItemKeys, IReadOnlyList<Guid> transactionKeys)
+    {
+        if (!await CoverageEnabledAsync())
+            return (await PurchaseFiscalReconciliationQuery.ActiveLinks(db.Context)
+                    .Where(l => invoiceItemKeys.Contains(l.PurchaseInvoiceItemKey) || transactionKeys.Contains(l.StorageTransactionKey))
+                    .ToListAsync())
+                .Select(l => new LinkedQuantity(l.PurchaseInvoiceItemKey, l.StorageTransactionKey, l.Quantity))
+                .ToList();
+
+        var lineKeys = invoiceItemKeys.Select(k => (Guid?)k).ToList();
+        var txKeys = transactionKeys.Select(k => (Guid?)k).ToList();
+        return (await PurchaseCoverageRules.Live(db.Context).AsNoTracking()
+                .Where(l => lineKeys.Contains(l.PurchaseInvoiceItemKey) ||
+                            (l.StorageTransactionKey != null && txKeys.Contains(l.StorageTransactionKey)))
+                .Select(l => new { Line = l.PurchaseInvoiceItemKey!.Value, l.StorageTransactionKey, l.Quantity })
+                .ToListAsync())
+            .Select(l => new LinkedQuantity(l.Line, l.StorageTransactionKey, l.Quantity))
+            .ToList();
+    }
 
     public async Task<List<FiscalReconciliationPairDto>> SuggestAsync(IReadOnlyList<Guid> invoiceItemKeys, IReadOnlyList<Guid> transactionKeys)
     {
@@ -39,9 +82,7 @@ public class PurchaseFiscalReconciliationService(IUnitOfWork db, FinancialDocume
 
         var lines = await LoadLinesAsync(invoiceItemKeys.Distinct().ToList());
         var transactions = await LoadTransactionsAsync(transactionKeys.Distinct().ToList());
-        var links = await PurchaseFiscalReconciliationQuery.ActiveLinks(db.Context)
-            .Where(l => invoiceItemKeys.Contains(l.PurchaseInvoiceItemKey) || transactionKeys.Contains(l.StorageTransactionKey))
-            .ToListAsync();
+        var links = await LinkedQuantitiesAsync(invoiceItemKeys, transactionKeys);
 
         var plannerLines = lines.Select(l => new PlannerLine(
             l.Key, l.InvoiceType, l.IssueDate, l.TaxDocument,
@@ -83,6 +124,12 @@ public class PurchaseFiscalReconciliationService(IUnitOfWork db, FinancialDocume
 
         if (pairs.GroupBy(p => (p.PurchaseInvoiceItemKey, p.StorageTransactionKey)).Any(g => g.Count() > 1))
             throw new DefaultException("O mesmo par NF × romaneio aparece mais de uma vez.");
+
+        if (await CoverageAsync() is { } settings)
+        {
+            await SaveCoverageAsync(pairs, userName, settings);
+            return;
+        }
 
         var lineKeys = pairs.Select(p => p.PurchaseInvoiceItemKey).Distinct().ToList();
         var transactionKeys = pairs.Select(p => p.StorageTransactionKey).Distinct().ToList();
@@ -167,6 +214,12 @@ public class PurchaseFiscalReconciliationService(IUnitOfWork db, FinancialDocume
 
     public async Task RemoveAsync(Guid linkKey, string userName)
     {
+        if (await CoverageEnabledAsync())
+        {
+            await RemoveCoverageAsync(linkKey, userName);
+            return;
+        }
+
         var link = await db.Context.PurchaseFiscalReconciliations.FirstOrDefaultAsync(l => l.Key == linkKey)
                    ?? throw new NotFoundException("Vínculo não encontrado.");
 
@@ -179,7 +232,11 @@ public class PurchaseFiscalReconciliationService(IUnitOfWork db, FinancialDocume
     public async Task ConfirmAsync(Guid transactionKey, string userName)
     {
         var tx = await TrackedTransactionAsync(transactionKey);
-        if (!await PurchaseFiscalReconciliationQuery.ActiveLinks(db.Context).AnyAsync(l => l.StorageTransactionKey == transactionKey))
+        // GAC-1226 A1: com a cobertura de compra ligada, o vínculo que conta é o de compra vivo (a tabela antiga não recebe mais escrita).
+        var linked = await CoverageEnabledAsync()
+            ? await PurchaseFiscalReconciliationQuery.CoverageLinks(db.Context).AnyAsync(l => l.StorageTransactionKey == transactionKey)
+            : await PurchaseFiscalReconciliationQuery.ActiveLinks(db.Context).AnyAsync(l => l.StorageTransactionKey == transactionKey);
+        if (!linked)
             throw new DefaultException("Vincule ao menos uma NF antes de marcar o romaneio como conciliado.");
 
         tx.FiscalReconciledAt = DateTime.Now;
@@ -193,6 +250,220 @@ public class PurchaseFiscalReconciliationService(IUnitOfWork db, FinancialDocume
         tx.FiscalReconciledAt = null;
         tx.FiscalReconciledBy = null;
         await db.SaveChangesAsync();
+    }
+
+    // ---------- GAC-1226 A1: cobertura de compra ligada ----------
+
+    private (NfeNumberReservationService Reservation, PurchaseCoverageCarrierResolver Carriers) CoverageDependencies() =>
+        (reservation ?? throw new InvalidOperationException(
+             "Cobertura de compra ligada sem a trava de emissão (NfeNumberReservationService): erro de montagem."),
+         carriers ?? throw new InvalidOperationException(
+             "Cobertura de compra ligada sem o PurchaseCoverageCarrierResolver: erro de montagem."));
+
+    /// <summary>
+    /// Gravar com a cobertura de compra ligada (desenho §9). Trava de emissão de TODOS os documentos das linhas (na ordem
+    /// das chaves, sem espera) antes de qualquer leitura de validação; relê tudo depois dela. Por par: quantidade igual à
+    /// dos vínculos vivos não toca; diferente estorna os vivos ("Removido na conciliação", manual) e cria um vínculo manual
+    /// com <c>ReplacesLinkKey</c>; zero só estorna. Contrato pela regra de "Decisões"; R$ proporcional à linha; validação e
+    /// teto por <see cref="PurchaseCoverageLinkRules.EnsureAsync"/> (ignorando os que esta gravação estorna) mais o teto
+    /// conjunto da linha (vários pares na mesma linha). Firme de cada vínculo pelo sync da cobertura; um SaveChanges.
+    /// </summary>
+    private async Task SaveCoverageAsync(IReadOnlyList<FiscalReconciliationPairDto> pairs, string userName, PurchaseCoverageSettings settings)
+    {
+        var (lockService, resolver) = CoverageDependencies();
+        var context = db.Context;
+        var lineKeys = pairs.Select(p => p.PurchaseInvoiceItemKey).Distinct().ToList();
+        var transactionKeys = pairs.Select(p => p.StorageTransactionKey).Distinct().ToList();
+
+        var documentKeys = await context.PurchaseInvoicesItems.AsNoTracking()
+            .Where(l => lineKeys.Contains(l.Key!.Value))
+            .Select(l => l.PurchaseInvoiceKey)
+            .ToListAsync();
+        if (documentKeys.Count != lineKeys.Count || documentKeys.Any(k => k == null))
+            throw new NotFoundException("Linha de documento de entrada não encontrada.");
+
+        await using var documentLocks = await FiscalCoverageManualGuard.LockAsync(lockService,
+            documentKeys.Select(k => k!.Value).Distinct().ToArray());
+
+        // Daqui em diante, só o banco depois da trava.
+        var lines = await context.PurchaseInvoicesItems.AsNoTracking()
+            .Where(l => lineKeys.Contains(l.Key!.Value))
+            .ToDictionaryAsync(l => l.Key!.Value);
+        if (lines.Count != lineKeys.Count)
+            throw new NotFoundException("Linha de documento de entrada não encontrada.");
+        var invoiceKeys = lines.Values.Select(l => l.PurchaseInvoiceKey!.Value).Distinct().ToList();
+        var invoices = await context.PurchaseInvoices.AsNoTracking()
+            .Where(i => invoiceKeys.Contains(i.Key))
+            .ToDictionaryAsync(i => i.Key);
+        var transactions = (await LoadTransactionsAsync(transactionKeys)).ToDictionary(t => t.Key);
+        var allocations = (await context.PurchaseContractsAllocations.AsNoTracking()
+                .Where(a => transactionKeys.Contains(a.StorageTransactionKey))
+                .Select(a => new { a.StorageTransactionKey, a.PurchaseContractKey })
+                .ToListAsync())
+            .ToLookup(a => a.StorageTransactionKey, a => a.PurchaseContractKey);
+
+        // Vivos dos pares (pode haver mais de um por par: a conversão rateou entre contratos), recarregados para gravar.
+        var nullableLines = lineKeys.Select(k => (Guid?)k).ToList();
+        var nullableTransactions = transactionKeys.Select(k => (Guid?)k).ToList();
+        var liveKeys = await PurchaseCoverageRules.Live(context).AsNoTracking()
+            .Where(l => nullableLines.Contains(l.PurchaseInvoiceItemKey) && nullableTransactions.Contains(l.StorageTransactionKey))
+            .Select(l => l.Key)
+            .ToListAsync();
+        var live = new List<FiscalCoverageLink>();
+        foreach (var key in liveKeys)
+            if (await FiscalCoverageManualGuard.FreshLinkAsync(context, key) is { Status: not FiscalCoverageStatus.Reversed } fresh)
+                live.Add(fresh);
+
+        var now = DateTime.Now;
+        var reversed = new List<FiscalCoverageLink>();
+        var created = new List<FiscalCoverageLink>();
+        var resolved = new HashSet<Guid>();
+
+        foreach (var pair in pairs)
+        {
+            var current = live
+                .Where(l => l.PurchaseInvoiceItemKey == pair.PurchaseInvoiceItemKey && l.StorageTransactionKey == pair.StorageTransactionKey)
+                .ToList();
+            var quantity = decimal.Round(pair.Quantity, 3, MidpointRounding.ToEven);
+            if (quantity == current.Sum(l => l.Quantity))
+                continue;
+
+            reversed.AddRange(current);
+            if (quantity == 0m)
+                continue;
+
+            var line = lines[pair.PurchaseInvoiceItemKey];
+            var invoice = invoices[line.PurchaseInvoiceKey!.Value];
+            if (resolved.Add(invoice.Key))
+                PurchaseCoverageCreateLinkService.EnsureCarriesItself(await resolver.ResolveAsync(invoice));
+
+            var tx = transactions[pair.StorageTransactionKey];
+            var (state, _) = PurchaseCoverageRules.StateOf(invoice);
+            created.Add(new FiscalCoverageLink
+            {
+                Key = Guid.NewGuid(),
+                Side = FiscalCoverageSide.Purchase,
+                PurchaseInvoiceItemKey = line.Key,
+                PurchaseContractKey = ContractOf(line, tx, allocations[tx.Key]),
+                StorageTransactionKey = tx.Key,
+                Quantity = quantity,
+                Kind = FiscalCoverageKind.Invoice,
+                Origin = FiscalCoverageOrigin.Manual,
+                Status = state == CoverageDocumentState.Active ? FiscalCoverageStatus.Active : FiscalCoverageStatus.Pending,
+                ReplacesLinkKey = current.OrderByDescending(l => l.Quantity).FirstOrDefault()?.Key,
+                CreatedAt = now,
+                CreatedBy = userName,
+            });
+        }
+
+        var reversedKeys = reversed.Select(l => l.Key).ToList();
+        foreach (var group in created.GroupBy(l => l.PurchaseInvoiceItemKey!.Value))
+            await PriceAndEnsureAsync(lines[group.Key], invoices[lines[group.Key].PurchaseInvoiceKey!.Value], group.ToList(),
+                reversedKeys, settings);
+
+        foreach (var link in reversed)
+            PurchaseCoverageRules.Reverse(link, now, userName, PurchaseCoverageRules.RemovedInReconciliationReason, manually: true);
+        context.FiscalCoverageLinks.AddRange(created);
+
+        // O firme segue o vínculo, no mesmo SaveChanges: o estornado cancela o solto (composto/baixado recusa tudo).
+        foreach (var link in reversed.Concat(created))
+            await firmSync.EnqueueCoverageSyncAsync(link, userName);
+
+        // Como no caminho de antes: gravar limpa a marca de conciliado dos romaneios do pedido.
+        await ClearConfirmationAsync(transactionKeys);
+        await SaveCoverageChangesAsync();
+    }
+
+    /// <summary>
+    /// R$ de cada vínculo novo da linha (kg × R$ da linha ÷ kg da linha, 2 casas ToEven; o que completa a linha leva o
+    /// resto do R$), regras e teto de cada um por <see cref="PurchaseCoverageLinkRules.EnsureAsync"/> e o teto conjunto da
+    /// linha. Os vínculos que esta gravação estorna não contam no que a linha já cobre.
+    /// </summary>
+    private async Task PriceAndEnsureAsync(PurchaseInvoiceItem line, PurchaseInvoice invoice, List<FiscalCoverageLink> links,
+        IReadOnlyCollection<Guid> reversedKeys, PurchaseCoverageSettings settings)
+    {
+        var context = db.Context;
+        var lineKey = line.Key!.Value;
+        var complement = await context.ItemComplements.AsNoTracking().FirstOrDefaultAsync(c => c.ItemCode == line.ItemCode);
+        var lineKg = PurchaseCoverageRules.LineKg(line, complement)
+                     ?? throw new DefaultException(FiscalCoverageRules.MissingKgFactorMessage(line.ItemCode ?? "", line.UnitOfMeasureCode ?? ""));
+        var lineAmount = PurchaseCoverageRules.LineAmount(line);
+        var (usedKg, usedAmount) = await PurchaseCoverageLinkRules.UsedAsync(context, lineKey, ignoreLinkKeys: reversedKeys);
+
+        decimal kgSoFar = usedKg, amountSoFar = usedAmount;
+        foreach (var link in links)
+        {
+            link.Amount = Math.Abs(lineKg - kgSoFar - link.Quantity) <= FiscalCoverageRules.QuantityTolerance
+                ? lineAmount - amountSoFar
+                : decimal.Round(link.Quantity * lineAmount / lineKg, 2, MidpointRounding.ToEven);
+
+            await PurchaseCoverageLinkRules.EnsureAsync(context, invoice, line,
+                new PurchaseCoverageLinkRequest(lineKey, link.PurchaseContractKey!.Value, link.StorageTransactionKey, link.Quantity, link.Amount),
+                settings, ignoreLinkKeys: reversedKeys);
+
+            kgSoFar += link.Quantity;
+            amountSoFar += link.Amount;
+        }
+
+        FiscalCoverageRules.EnsureWithinLine(lineKg, lineAmount, usedKg, usedAmount, kgSoFar - usedKg, amountSoFar - usedAmount);
+    }
+
+    /// <summary>
+    /// Contrato do vínculo (plano, "Decisões"): o da linha se o romaneio está alocado nele; senão a única alocação do
+    /// romaneio; com mais de uma, recusa. Sem alocação, o da linha (a validação recusa) ou recusa.
+    /// </summary>
+    private static Guid ContractOf(PurchaseInvoiceItem line, StorageTransaction tx, IEnumerable<Guid> allocated)
+    {
+        var contracts = allocated.Distinct().ToList();
+        if (line.PurchaseContractKey is { } lineContract && (contracts.Contains(lineContract) || contracts.Count == 0))
+            return lineContract;
+
+        return contracts.Count switch
+        {
+            1 => contracts[0],
+            0 => throw new DefaultException($"O romaneio {tx.Code} não está alocado em nenhum contrato."),
+            _ => throw new DefaultException(
+                $"O romaneio {tx.Code} está alocado em mais de um contrato: vincule pelo Documento de Entrada, escolhendo o contrato."),
+        };
+    }
+
+    /// <summary>
+    /// Remover com a cobertura de compra ligada: estorna o vínculo vivo COM romaneio ("Removido na conciliação", manual),
+    /// cancela o firme solto e limpa a marca de conciliado do romaneio, sob a trava do documento. Vínculo só de contrato
+    /// não é desta tela: não encontrado.
+    /// </summary>
+    private async Task RemoveCoverageAsync(Guid linkKey, string userName)
+    {
+        var (lockService, _) = CoverageDependencies();
+        var invoiceKey = await PurchaseFiscalReconciliationQuery.CoverageLinks(db.Context)
+                             .Where(l => l.Key == linkKey)
+                             .Select(l => l.PurchaseInvoiceItem!.PurchaseInvoiceKey)
+                             .FirstOrDefaultAsync()
+                         ?? throw new NotFoundException("Vínculo não encontrado.");
+
+        await using var documentLock = await FiscalCoverageManualGuard.LockAsync(lockService, invoiceKey);
+
+        var link = await FiscalCoverageManualGuard.FreshLinkAsync(db.Context, linkKey);
+        if (link is not { Side: FiscalCoverageSide.Purchase, StorageTransactionKey: { } transactionKey } ||
+            link.Status == FiscalCoverageStatus.Reversed)
+            throw new NotFoundException("Vínculo não encontrado.");
+
+        PurchaseCoverageRules.Reverse(link, DateTime.Now, userName, PurchaseCoverageRules.RemovedInReconciliationReason, manually: true);
+        await firmSync.EnqueueCoverageSyncAsync(link, userName);
+        await ClearConfirmationAsync([transactionKey]);
+        await SaveCoverageChangesAsync();
+    }
+
+    private async Task SaveCoverageChangesAsync()
+    {
+        try
+        {
+            await db.SaveChangesAsync();
+        }
+        catch (Exception e) when (FiscalCoverageManualGuard.IsConcurrencyConflict(e))
+        {
+            throw new DefaultException(FiscalCoverageManualGuard.ConcurrencyConflictMessage);
+        }
     }
 
     private sealed record LineData(

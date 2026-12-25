@@ -1,16 +1,20 @@
 ﻿using System.Data;
 using Dapper;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using SiagroB1.Domain.Dtos;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra.Queries;
 using SiagroB1.Infra.Context;
+using SiagroB1.Infra.FiscalCoverage;
 
 namespace SiagroB1.Application.Services.PurchaseContracts;
 
 public class PurchaseContractsGetAllocationsByContractService(
     IBusinessPartnerService businessPartnerService,
-    IDbConnection dbConnection
+    IDbConnection dbConnection,
+    IConfiguration? configuration = null,
+    AppDbContext? context = null
     )
 {
     // Leitura de exibição: o banco roda READ COMMITTED com RCSI desligado, então sem WITH (NOLOCK) em TODAS as
@@ -170,6 +174,56 @@ public class PurchaseContractsGetAllocationsByContractService(
         """;
 
     /// <summary>
+    /// GAC-1226 A1: o bloco do fiscal de <see cref="SQL"/> como está lá, para a variante da cobertura trocá-lo (a consulta
+    /// principal fica, byte a byte, como era).
+    /// </summary>
+    private static readonly string LegacyFiscalApply = """
+        OUTER APPLY (
+            SELECT SUM(PFR.Quantity) AS FiscalQuantity,
+                   COUNT(*) AS LinkCount
+            FROM PURCHASE_FISCAL_RECONCILIATIONS PFR WITH (NOLOCK)
+            JOIN PURCHASE_INVOICES_ITEMS PII WITH (NOLOCK) ON PII.[Key] = PFR.PurchaseInvoiceItemKey
+            JOIN PURCHASE_INVOICES PI WITH (NOLOCK) ON PI.[Key] = PII.PurchaseInvoiceKey
+            WHERE PFR.StorageTransactionKey = ST.[Key] AND PI.InvoiceStatus <> 2
+        ) FIS
+        """;
+
+    /// <summary>
+    /// GAC-1226 A1, cobertura de compra ligada: o fiscal é o dos vínculos de compra vivos (Side = 1, Status ≠ 2) do romaneio
+    /// NO CONTRATO DA LINHA. NF cancelada não precisa de filtro: o vínculo dela é estornado (Status = 2).
+    /// </summary>
+    private static readonly string CoverageFiscalApply = """
+        OUTER APPLY (
+            SELECT SUM(FCL.Quantity) AS FiscalQuantity,
+                   COUNT(*) AS LinkCount
+            FROM FISCAL_COVERAGE_LINKS FCL WITH (NOLOCK)
+            WHERE FCL.StorageTransactionKey = ST.[Key]
+              AND FCL.Side = 1 AND FCL.Status <> 2 AND FCL.PurchaseContractKey = PA.PurchaseContractKey
+        ) FIS
+        """;
+
+    /// <summary>GAC-1226 A1: <see cref="SQL"/> com o fiscal pelos vínculos de compra (cobertura de compra ligada).</summary>
+    private static readonly string CoverageSql = SQL.Contains(LegacyFiscalApply, StringComparison.Ordinal)
+        ? SQL.Replace(LegacyFiscalApply, CoverageFiscalApply, StringComparison.Ordinal)
+        : throw new InvalidOperationException("Bloco do fiscal da aba Entregas não encontrado na consulta principal.");
+
+    /// <summary>
+    /// GAC-1226 A1, cobertura de compra ligada: NFs dos vínculos de compra vivos COM romaneio do contrato (o vínculo só de
+    /// contrato não tem romaneio e não entra na coluna).
+    /// </summary>
+    private static readonly string CoverageLinksSql = """
+        SELECT DISTINCT FCL.StorageTransactionKey AS StorageTransactionKey,
+               PI.TaxDocumentNumber AS TaxDocumentNumber,
+               PI.TaxDocumentSeries AS TaxDocumentSeries,
+               PI.InvoiceNumber AS InvoiceNumber
+        FROM FISCAL_COVERAGE_LINKS FCL WITH (NOLOCK)
+        JOIN PURCHASE_INVOICES_ITEMS PII WITH (NOLOCK) ON PII.[Key] = FCL.PurchaseInvoiceItemKey
+        JOIN PURCHASE_INVOICES PI WITH (NOLOCK) ON PI.[Key] = PII.PurchaseInvoiceKey
+        WHERE FCL.Side = 1 AND FCL.Status <> 2 AND FCL.PurchaseContractKey = @purchaseContractKey
+          AND FCL.StorageTransactionKey IS NOT NULL
+        """;
+
+    /// <summary>
     /// GAC-1233: romaneios que consomem liberações de TRANSBORDO do contrato (Origin = 3). Eles não debitam
     /// o contrato — o volume já foi baixado pela Compra(8) na saída do fornecedor — e por isso não têm linha
     /// no ledger; sem esta consulta somem da aba e a conferência com o armazém não fecha. São linhas só de
@@ -306,15 +360,22 @@ public class PurchaseContractsGetAllocationsByContractService(
         return $"{prefix}{generator} — {netWeight.ToString("#,##0.###", PtBr)}{unit}";
     }
 
+    /// <summary>GAC-1226 A1: variante das consultas do fiscal pela chave da cobertura de compra (nula = desligada).</summary>
+    public static (string Main, string Links) Queries(PurchaseCoverageSettings? coverage) =>
+        coverage is null ? (SQL, LinksSql) : (CoverageSql, CoverageLinksSql);
+
     public async Task<ICollection<PurchaseContractAllocationsByContractDto>> ExecuteAsync(Guid purchaseContractKey)
     {
         var allocations = new List<PurchaseContractAllocationsByContractDto>();
-        
+
+        // GAC-1226 A1: sem contexto (ou STANDALONE) a chave conta como desligada, sem consulta.
+        var (mainSql, linksSql) = Queries(context is null ? null : await PurchaseCoverageSettings.TryReadAsync(context, configuration));
+
         var contractAllocations = 
-            dbConnection.Query(SQL,  new { purchaseContractKey })
+            dbConnection.Query(mainSql,  new { purchaseContractKey })
             .ToList();
 
-        var invoiceNumbers = dbConnection.Query(LinksSql, new { purchaseContractKey })
+        var invoiceNumbers = dbConnection.Query(linksSql, new { purchaseContractKey })
             .GroupBy(l => (Guid)l.StorageTransactionKey)
             .ToDictionary(
                 g => g.Key,
