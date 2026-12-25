@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using SiagroB1.Application.Services.PurchaseContracts;
+using SiagroB1.Application.Services.PurchaseDischarges;
 using SiagroB1.Application.Services.ShipmentReleases;
 using SiagroB1.Application.Services.ShippingTransactions;
 using SiagroB1.Application.Services.StorageAddresses;
@@ -272,6 +273,52 @@ public class PurchaseCoverageSwapGuardTests
     private sealed class FixedBalance(decimal balance) : IStorageAddressBalanceReader
     {
         public decimal GetBalance(string storageAddressCode) => balance;
+    }
+
+    [Fact]
+    public async Task A_discharge_plan_with_a_link_on_its_second_transaction_is_refused_before_the_first_is_cancelled()
+    {
+        // PurchaseDischargeTransactionsSyncService.ApplyAsync cancela e grava romaneio por romaneio (CommitMode.Auto):
+        // sem a pré-checagem do plano inteiro, o primeiro já estaria cancelado quando a guarda recusasse o segundo.
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (invoice, line) = await seed.AddThirdPartyInvoiceAsync(type: PurchaseInvoiceType.Return);
+        var first = await seed.AddTransactionAsync(seed.Contract1, 10_000m, StorageTransactionType.PurchaseDischargeLoss);
+        var second = await seed.AddTransactionAsync(seed.Contract1, 10_000m, StorageTransactionType.PurchaseDischargeLoss);
+        await seed.AddLinkAsync(line, seed.Contract1, 10_000m, 20_000m, second);
+        var plan = new PurchaseDischargeSyncPlan
+        {
+            SalesInvoiceItemKey = Guid.NewGuid(), TransactionsToCancel = [first.Key, second.Key], NewLines = [],
+            InvoiceNumber = "NF-1", LoadCode = "CG-1",
+        };
+
+        var error = await Assert.ThrowsAsync<DefaultException>(() =>
+            PurchaseDischargeTestServices.Sync(seed.Db).ApplyAsync(plan, "tester"));
+
+        Assert.Equal(PurchaseCoverageRules.SwapRefusal(second.Code!, DocOf(invoice), "PC-1"), error.Message);
+        Assert.Equal(StorageTransactionsStatus.Confirmed, await StatusAsync(seed, first.Key));
+        Assert.Equal(1, await AllocationCountAsync(seed, first.Key));
+        Assert.Equal(StorageTransactionsStatus.Confirmed, await StatusAsync(seed, second.Key));
+        Assert.Equal(1, await AllocationCountAsync(seed, second.Key));
+    }
+
+    [Fact]
+    public async Task The_set_guard_names_the_first_link_by_creation_date_among_all_the_transactions()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, line) = await seed.AddThirdPartyInvoiceAsync(quantity: 60_000m);
+        var a = await seed.AddTransactionAsync(seed.Contract1);
+        var b = await seed.AddTransactionAsync(seed.Contract2);
+        var linkA = await seed.AddLinkAsync(line, seed.Contract1, 30_000m, 60_000m, a);
+        var linkB = await seed.AddLinkAsync(line, seed.Contract2, 30_000m, 60_000m, b);
+        linkA.CreatedAt = new DateTime(2026, 12, 10);
+        linkB.CreatedAt = new DateTime(2026, 12, 2);
+        await seed.Db.SaveChangesAsync();
+
+        var error = await Assert.ThrowsAsync<DefaultException>(() =>
+            PurchaseCoverageSwapGuard.EnsureNoLiveLinkAsync(seed.Db.Context, [a.Key, b.Key]));
+
+        Assert.Contains(b.Code!, error.Message);
+        await PurchaseCoverageSwapGuard.EnsureNoLiveLinkAsync(seed.Db.Context, []);
     }
 
     // ───────────────────────── firme: a tabela antiga ─────────────────────────

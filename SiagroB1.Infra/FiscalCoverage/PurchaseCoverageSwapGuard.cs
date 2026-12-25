@@ -16,10 +16,22 @@ public static class PurchaseCoverageSwapGuard
     /// Recusa com <see cref="PurchaseCoverageRules.SwapRefusal"/> do primeiro vínculo vivo (por data de criação) do romaneio e,
     /// quando <paramref name="purchaseContractKey"/> vem, só dos vínculos daquele contrato. Vínculo estornado nunca recusa.
     /// </summary>
-    public static async Task EnsureNoLiveLinkAsync(DbContext context, Guid storageTransactionKey, Guid? purchaseContractKey = null)
+    public static Task EnsureNoLiveLinkAsync(DbContext context, Guid storageTransactionKey, Guid? purchaseContractKey = null) =>
+        EnsureNoLiveLinkAsync(context, [storageTransactionKey], purchaseContractKey);
+
+    /// <summary>
+    /// Mesma regra para um CONJUNTO de romaneios numa consulta só (quem cancela vários antes da primeira escrita): recusa
+    /// com o primeiro vínculo vivo por data de criação entre todos eles.
+    /// </summary>
+    public static async Task EnsureNoLiveLinkAsync(
+        DbContext context, IReadOnlyCollection<Guid> storageTransactionKeys, Guid? purchaseContractKey = null)
     {
+        if (storageTransactionKeys.Count == 0)
+            return;
+
+        var keys = storageTransactionKeys.Select(k => (Guid?)k).ToList();
         var live = PurchaseCoverageRules.Live(context).AsNoTracking()
-            .Where(l => l.StorageTransactionKey == storageTransactionKey);
+            .Where(l => keys.Contains(l.StorageTransactionKey));
 
         if (purchaseContractKey is { } contractKey)
             live = live.Where(l => l.PurchaseContractKey == contractKey);

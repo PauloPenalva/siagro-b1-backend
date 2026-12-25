@@ -8,6 +8,7 @@ using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
 using SiagroB1.Infra.FiscalCoverage;
+using SiagroB1.Infra.Queries;
 
 namespace SiagroB1.Application.Services.StorageTransactions;
 
@@ -122,7 +123,8 @@ public class StorageTransactionsCancelService(
 
         // GAC-1226 A1, RE8: romaneio com NF vinculada (vínculo de compra vivo) não é cancelado até o vínculo ser estornado. Pelo dado,
         // antes de qualquer escrita; vem antes da recusa por alocação porque diz o caminho certo (estornar o vínculo).
-        await PurchaseCoverageSwapGuard.EnsureNoLiveLinkAsync(db.Context, doc.Key);
+        if (PurchaseFiscalReconciliationRules.IsLinkable(doc.TransactionType))
+            await PurchaseCoverageSwapGuard.EnsureNoLiveLinkAsync(db.Context, doc.Key);
 
         var hasAllocations = await db.Context.PurchaseContractsAllocations
             .AnyAsync(x => x.StorageTransactionKey == key);

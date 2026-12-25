@@ -6,6 +6,7 @@ using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
 using SiagroB1.Infra.Enums;
+using SiagroB1.Infra.FiscalCoverage;
 
 namespace SiagroB1.Application.Services.PurchaseDischarges;
 
@@ -127,6 +128,10 @@ public class PurchaseDischargeTransactionsSyncService(
     public async Task ApplyAsync(PurchaseDischargeSyncPlan plan, string userName)
     {
         var ctx = db.Context;
+
+        // GAC-1226 A1, RE8: com NF vinculada a qualquer romaneio do plano, recusa ANTES da primeira escrita — o laço abaixo
+        // cancela e grava romaneio por romaneio (CommitMode.Auto), e a guarda por alocação pegaria só o N-ésimo.
+        await PurchaseCoverageSwapGuard.EnsureNoLiveLinkAsync(ctx, plan.TransactionsToCancel);
 
         foreach (var key in plan.TransactionsToCancel)
         {
