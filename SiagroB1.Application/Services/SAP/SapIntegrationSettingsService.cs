@@ -1,5 +1,6 @@
 using System.Globalization;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.PurchaseCoverage;
@@ -19,7 +20,8 @@ public class SapIntegrationSettingsService(
     IUnitOfWork db,
     ILogger<SapIntegrationSettingsService>? logger = null,
     ILogger<FiscalCoverageBackfillService>? backfillLogger = null,
-    PurchaseCoverageConversionService? conversion = null)
+    PurchaseCoverageConversionService? conversion = null,
+    IConfiguration? configuration = null)
 {
     private const int SingleKey = 1;
     public const int MaxWarningTextLength = 1000;
@@ -51,6 +53,12 @@ public class SapIntegrationSettingsService(
         var oldStartDate = row.FiscalCoverageStartDate;
 
         await ApplyCoverageAsync(row, model);
+
+        // Revisão final: em SAPB1 a conversão sempre é registrada; ligar a compra sem ela deixaria a conciliação antiga sem
+        // converter em silêncio. Falha alto, antes de gravar. Sem IConfiguration (testes), o modo não é lido.
+        if (row.PurchaseCoverageEnabled && conversion is null && ErpMode.IsSapB1(configuration))
+            throw new InvalidOperationException(
+                "Cobertura fiscal de compra ligada em SAPB1 sem a conversão da conciliação (PurchaseCoverageConversionService): erro de montagem.");
 
         row.InvoiceSyncEnabled = model.InvoiceSyncEnabled;
         row.InvoiceSyncIntervalMinutes = model.InvoiceSyncIntervalMinutes;

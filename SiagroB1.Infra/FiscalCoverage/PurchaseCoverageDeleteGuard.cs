@@ -41,8 +41,7 @@ public static class PurchaseCoverageDeleteGuard
         if (linked)
             throw new DefaultException(DocumentMessage);
 
-        await SettleOldReconciliationAsync(context, configuration,
-            context.Set<PurchaseFiscalReconciliation>().Where(r => r.PurchaseInvoiceItem!.PurchaseInvoiceKey == invoiceKey));
+        await SettleOldReconciliationAsync(context, configuration, OldRowsOfInvoice(context, invoiceKey));
     }
 
     /// <summary>
@@ -66,10 +65,16 @@ public static class PurchaseCoverageDeleteGuard
         if (linked)
             throw new DefaultException(LineMessage);
 
-        var lines = lineKeys.ToList();
-        await SettleOldReconciliationAsync(context, configuration,
-            context.Set<PurchaseFiscalReconciliation>().Where(r => lines.Contains(r.PurchaseInvoiceItemKey)));
+        await SettleOldReconciliationAsync(context, configuration, OldRowsOfLines(context, lineKeys.ToList()));
     }
+
+    /// <summary>Linhas da conciliação antiga das linhas do documento. Só LINQ traduzível.</summary>
+    internal static IQueryable<PurchaseFiscalReconciliation> OldRowsOfInvoice(DbContext context, Guid invoiceKey) =>
+        context.Set<PurchaseFiscalReconciliation>().Where(r => r.PurchaseInvoiceItem!.PurchaseInvoiceKey == invoiceKey);
+
+    /// <summary>Linhas da conciliação antiga das linhas dadas. Só LINQ traduzível.</summary>
+    internal static IQueryable<PurchaseFiscalReconciliation> OldRowsOfLines(DbContext context, List<Guid> lineKeys) =>
+        context.Set<PurchaseFiscalReconciliation>().Where(r => lineKeys.Contains(r.PurchaseInvoiceItemKey));
 
     /// <summary>
     /// Revisão final I3, só com a chave ligada: linha antiga não convertida recusa; as convertidas são ENFILEIRADAS para

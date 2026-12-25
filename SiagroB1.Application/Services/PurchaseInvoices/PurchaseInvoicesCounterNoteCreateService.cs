@@ -59,10 +59,12 @@ public class PurchaseInvoicesCounterNoteCreateService(
 
     private async Task<IAsyncDisposable> LockProducerAsync(Guid producerInvoiceKey)
     {
-        if (reservation is null || await PurchaseCoverageSettings.TryReadAsync(db.Context, configuration) is null)
+        if (await PurchaseCoverageSettings.TryReadAsync(db.Context, configuration) is null)
             return NoLock.Instance;
 
-        return await FiscalCoverageManualGuard.LockAsync(reservation, producerInvoiceKey);
+        // Revisão final: chave ligada sem a trava registrada não pode seguir sem trava em silêncio.
+        return await FiscalCoverageManualGuard.LockAsync(reservation ?? throw new InvalidOperationException(
+            "Cobertura de compra ligada sem a trava de emissão (NfeNumberReservationService): erro de montagem."), producerInvoiceKey);
     }
 
     private sealed class NoLock : IAsyncDisposable

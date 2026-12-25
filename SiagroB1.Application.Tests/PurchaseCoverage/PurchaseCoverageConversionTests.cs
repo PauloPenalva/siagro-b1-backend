@@ -811,4 +811,21 @@ public class PurchaseCoverageConversionTests
             "Cobertura fiscal de compra ligada, mas a conversão da conciliação falhou; grave a configuração de novo para tentar outra vez.",
             entry.Message);
     }
+
+    // ---------- revisão final: dependência que falta não degrada em silêncio ----------
+
+    [Fact]
+    public async Task Saving_the_switch_on_in_sapb1_without_the_conversion_fails_loudly_and_saves_nothing()
+    {
+        var s = await ScenarioAsync();
+        (await s.Seed.Db.Context.SapIntegrationSettings.SingleAsync()).PurchaseCoverageEnabled = false;
+        await s.Seed.Db.SaveChangesAsync();
+        s.Seed.Db.Context.ChangeTracker.Clear();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            new SapIntegrationSettingsService(s.Seed.Db, configuration: TestConfiguration.Erp("SAPB1")).SaveAsync(PurchaseOn()));
+
+        await using var fresh = s.Seed.FreshContext();
+        Assert.False((await fresh.SapIntegrationSettings.AsNoTracking().SingleAsync()).PurchaseCoverageEnabled);
+    }
 }

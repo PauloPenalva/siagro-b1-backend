@@ -69,7 +69,8 @@ public class FiscalCoverageReverseLinkService(AppDbContext context, IConfigurati
     /// <summary>
     /// Estorno do vínculo de COMPRA (GAC-1226 A1): mesmo texto e limite de motivo da venda; trava o Documento de Entrada que
     /// carrega a cobertura antes de reler o vínculo; estorna e cancela o firme solto no mesmo <c>SaveChanges</c>
-    /// (firme composto ou baixado recusa e nada é gravado). A permissão é conferida no controller.
+    /// (firme composto ou baixado recusa e nada é gravado). O romaneio do vínculo perde a marca de "conciliado", como na
+    /// tela de conciliação (revisão final I4). A permissão é conferida no controller.
     /// </summary>
     private async Task ReversePurchaseAsync(Guid linkKey, string? reason, string userName)
     {
@@ -97,6 +98,8 @@ public class FiscalCoverageReverseLinkService(AppDbContext context, IConfigurati
         // O firme primeiro: composto ou baixado recusa antes de o vínculo mudar.
         PurchaseFirmPayableRules.CancelLooseFirms(context, [link.Key], userName);
         PurchaseCoverageRules.Reverse(link, DateTime.Now, userName, text, manually: true);
+        if (link.StorageTransactionKey is { } transactionKey)
+            await PurchaseReconciledStamp.ClearAsync(context, [transactionKey]);
 
         try
         {

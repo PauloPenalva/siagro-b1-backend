@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using SiagroB1.Domain.Dtos;
 using SiagroB1.Domain.Interfaces;
+using SiagroB1.Infra;
 using SiagroB1.Infra.Queries;
 using SiagroB1.Infra.Context;
 using SiagroB1.Infra.FiscalCoverage;
@@ -368,7 +369,11 @@ public class PurchaseContractsGetAllocationsByContractService(
     {
         var allocations = new List<PurchaseContractAllocationsByContractDto>();
 
-        // GAC-1226 A1: sem contexto (ou STANDALONE) a chave conta como desligada, sem consulta.
+        // GAC-1226 A1: STANDALONE (ou sem configuração) a chave conta como desligada, sem consulta. Em SAPB1 o contexto é
+        // obrigatório (revisão final): sem ele a chave daria "desligada" em silêncio e a aba mostraria a conciliação antiga.
+        if (context is null && ErpMode.IsSapB1(configuration))
+            throw new InvalidOperationException(
+                "Aba Entregas em SAPB1 sem o AppDbContext para ler a cobertura fiscal de compra: erro de montagem.");
         var (mainSql, linksSql) = Queries(context is null ? null : await PurchaseCoverageSettings.TryReadAsync(context, configuration));
 
         var contractAllocations = 

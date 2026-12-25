@@ -1,3 +1,4 @@
+using SiagroB1.Application.Tests.Support;
 using Microsoft.Extensions.Logging.Abstractions;
 using SiagroB1.Application.Services.PurchaseCoverage;
 using SiagroB1.Application.Services.SAP;
@@ -149,5 +150,21 @@ public class PurchaseCoverageCarrierResolverTests
         var ex = await Assert.ThrowsAsync<DefaultException>(() => Resolver(seed, producer: false).ResolveAsync(invoice));
 
         Assert.Equal($"O documento de entrada {Doc(invoice)} está cancelado e não pode ser conciliado.", ex.Message);
+    }
+
+    /// <summary>
+    /// Revisão final: em SAPB1 a regra do produtor rural sempre é registrada; sem ela o resolvedor responderia "a própria
+    /// linha" para a NF de produtor. Falha alto em vez de responder errado. Fora do SAPB1 (ou sem configuração), segue Self.
+    /// </summary>
+    [Fact]
+    public async Task Missing_producer_rule_in_sapb1_fails_loudly()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (invoice, _) = await seed.AddThirdPartyInvoiceAsync();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            new PurchaseCoverageCarrierResolver(seed.Db, null, TestConfiguration.Erp("SAPB1")).ResolveAsync(invoice));
+        Assert.Equal(PurchaseCoverageCarrierKind.Self,
+            (await new PurchaseCoverageCarrierResolver(seed.Db, null, TestConfiguration.Erp("STANDALONE")).ResolveAsync(invoice)).Kind);
     }
 }

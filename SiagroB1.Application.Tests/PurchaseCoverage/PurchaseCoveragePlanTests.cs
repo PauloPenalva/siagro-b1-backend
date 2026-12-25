@@ -645,4 +645,28 @@ public class PurchaseCoveragePlanTests
         Assert.Equal(PlanRefusalPrefix + "O romaneio RM-PLAN-1 não está alocado no contrato PC-1.", ex.Message);
         await AssertNothingTransferredAsync(s, plans: 1);
     }
+
+    // ---------- revisão final: dependência que falta não degrada em silêncio ----------
+
+    [Fact]
+    public async Task Counter_note_creation_with_the_switch_on_and_no_lock_service_fails_loudly()
+    {
+        var (s, _, _, _, _) = await ScenarioAsync();
+        await SwitchAsync(s, true);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            s.Service(withoutReservation: true).ExecuteAsync(s.ProducerKey, "carla"));
+
+        Assert.False(await s.Db.Context.PurchaseInvoices.AnyAsync(i => i.ProducerInvoiceKey == s.ProducerKey));
+    }
+
+    [Fact]
+    public async Task Counter_note_creation_with_the_switch_off_and_no_lock_service_works_as_before()
+    {
+        var (s, _, _, _, _) = await ScenarioAsync();
+
+        await s.Service(withoutReservation: true).ExecuteAsync(s.ProducerKey, "carla");
+
+        Assert.True(await s.Db.Context.PurchaseInvoices.AnyAsync(i => i.ProducerInvoiceKey == s.ProducerKey));
+    }
 }

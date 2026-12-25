@@ -557,16 +557,8 @@ public class PurchaseFiscalReconciliationService(IUnitOfWork db, FinancialDocume
         _ = QuantityKg(line);
     }
 
-    private async Task ClearConfirmationAsync(IReadOnlyCollection<Guid> transactionKeys)
-    {
-        var tracked = await db.Context.StorageTransactions
-            .Where(t => transactionKeys.Contains(t.Key) && t.FiscalReconciledAt != null).ToListAsync();
-        foreach (var tx in tracked)
-        {
-            tx.FiscalReconciledAt = null;
-            tx.FiscalReconciledBy = null;
-        }
-    }
+    private Task ClearConfirmationAsync(IReadOnlyCollection<Guid> transactionKeys) =>
+        PurchaseReconciledStamp.ClearAsync(db.Context, transactionKeys);
 
     private async Task<StorageTransaction> TrackedTransactionAsync(Guid key) =>
         await db.Context.StorageTransactions.FirstOrDefaultAsync(t => t.Key == key)

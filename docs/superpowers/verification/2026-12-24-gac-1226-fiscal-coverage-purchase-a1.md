@@ -119,9 +119,11 @@ Notas: na `main` o `yarn test` estourou o tempo de espera duas vezes (o `ui5-tes
 mesma linha com `--start-timeout 120000`. O runner não consegue matar o `ui5 serve` (`spawn wmic ENOENT`: o Windows 11 não
 tem `wmic`); matei cada um pelo PID.
 
-**Nota:** depois das correções da §7 (backend `5058cdf8`, frontend `3ca1330`) as suítes inteiras **não** foram rodadas de
-novo segundo os relatórios; as correções vieram com testes próprios (o commit do frontend inclui teste de
-`purchaseReverseDescription`; o do backend ajusta `PurchaseCoverageRulesTests`) e a reconferência no navegador (§7).
+**Nota (corrigida na revisão final):** depois das correções da §7 (backend `5058cdf8`, frontend `3ca1330`) a suíte do
+backend (`SiagroB1.Application.Tests`, 12.532) e os testes unitários do frontend (1.149/1.150) **foram** rodados de novo; o
+que não se repetiu foi a passada no SQL Server real (§4). As correções vieram com testes próprios (o commit do frontend
+inclui teste de `purchaseReverseDescription`; o do backend ajusta `PurchaseCoverageRulesTests`) e a reconferência no
+navegador (§7).
 
 ## 4. Passo 2 — SQL Server real
 
@@ -368,8 +370,8 @@ recusas esperadas); O9 (tempos: confirmar com SAP falso 2–3 s, contra-nota 2,2
   dois contratos (não existe na base).
 - STANDALONE: tela de conciliação filtrada e home com erro (não investigada); o resto só confere a ausência de recursos
   novos.
-- Suíte inteira (build, `Application.Tests`, `Fiscal.Tests`, `yarn test`) **depois** das correções da §7: não rodada de
-  novo segundo os relatórios.
+- Passada no SQL Server real **depois** das correções da §7 (as suítes do backend, 12.532, e os testes unitários do
+  frontend, 1.149/1.150, foram rodados de novo depois delas).
 - Ramo de ativação da confirmação com firme composto/baixado em contrato diferente do vínculo convertido (ver §10).
 - Visual de 1366×768 com a chave desligada além da aba Entregas,.
 - Excluir/ alterar contrato com NF vinculada pela tela (a guarda de contrato foi provada só por teste de serviço).
@@ -521,3 +523,34 @@ relê em `route match`; modo misto (linhas com e sem `Amount`) cai no "Remover" 
    Documento de Entrada.** *Observado:* não exercitado pela tela (não há romaneio dividido na base); coberto por testes.
 8. **A seção "Cobertura fiscal" aparece só no detalhe do Documento de Entrada, não na criação** (a criação pelo XML é da
    A2). *Observado:* conferido no detalhe; D3 (releitura) foi corrigido.
+
+## Correções da revisão final
+
+Depois da revisão final do branch inteiro (backend `096e5a01`), numa onda só, com teste que reproduzia cada achado antes da
+correção:
+
+- **I1 — plano vira vínculo sem revalidação.** "Gerar contra-nota" passa cada plano pelas regras do vínculo
+  (`PurchaseCoverageLinkRules.EnsureAsync`) contra a linha da contra-nota que o recebe, somando os planos já transferidos
+  na mesma criação; plano que não cabe recusa a criação com "Plano de cobertura da linha {n}: " + a recusa da regra, sem
+  gravar nada. Reproduzido antes: plano de 500 kg numa linha editada para 400 kg virava vínculo de 500 kg e o firme saía
+  R$ 62.500,00 sobre uma linha de R$ 50.000,00 (125%). O interceptor conta os planos no teto de kg da linha do produtor;
+  NF do produtor cancelada (chave ligada) apaga os planos dela; o "vinculado" da lista de NFs da conciliação e da linha
+  "NF livre" do relatório soma os planos.
+- **I2 — conversão reconvertia linha antiga cujo plano sumiu.** `PURCHASE_FISCAL_RECONCILIATIONS.ConvertedAt` (migration
+  **`AddPurchaseReconciliationConvertedAt`**, só a coluna, anulável) é gravado no mesmo SaveChanges do vínculo/plano;
+  candidata = `ConvertedAt` nulo (o anti-join pela chave ficou como segunda trava). Corrigido o comentário errado sobre o
+  índice único (`System = 0` está nele).
+- **I3 (parcial, por decisão) — conciliação antiga órfã.** Com a chave ligada, excluir linha ou documento (serviços de
+  exclusão e edição do Documento de Entrada) leva junto as linhas antigas já convertidas e recusa, se houver alguma não
+  convertida, com "Esta NF tem conciliação antiga ainda não convertida para a cobertura fiscal. Grave a Integração SAP
+  para converter e tente de novo." A conversão termina com uma linha de resumo do que ficou sem converter, por motivo.
+  Fica em aberto (dono do projeto): o firme das linhas antigas não convertidas e qualquer tela para o resultado da conversão.
+- **I4 — estorno manual não limpava "conciliado".** Estornar vínculo de compra com romaneio pela NF ou pelo contrato limpa
+  `FiscalReconciledAt/By`, pelo mesmo helper (`PurchaseReconciledStamp`) usado pela conciliação e pelo interceptor.
+- **Dependências opcionais falham alto em SAPB1/chave ligada** (`InvalidOperationException`): trava de emissão na criação da
+  contra-nota, conversão no `SapIntegrationSettingsService`, regra do produtor no `PurchaseCoverageCarrierResolver`,
+  `AppDbContext` na aba Entregas. O `PurchaseCoverageActionsController` já deixava a `InvalidOperationException` virar 500.
+
+Estas correções foram verificadas **só pela suíte InMemory** (`SiagroB1.Application.Tests`) e pelo build: **não** passaram
+pelo SQL Server real nem pelo navegador. No SQL Server falta conferir: a migration nova, as consultas novas (lista no
+relatório da onda, `final-fix-be-report.md`) e a exclusão com linha antiga (FK Restrict) de ponta a ponta.

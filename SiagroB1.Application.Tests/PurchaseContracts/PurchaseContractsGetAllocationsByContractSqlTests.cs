@@ -218,4 +218,17 @@ public class PurchaseContractsGetAllocationsByContractSqlTests
         Assert.Equal((ReadSql("CoverageSql"), ReadSql("CoverageLinksSql")), on);
         Assert.Equal((ReadSql("SQL"), ReadSql("LinksSql")), off);
     }
+
+    /// <summary>
+    /// Revisão final: em SAPB1 sem o AppDbContext a leitura da chave da compra dava "desligada" em silêncio e a aba Entregas
+    /// mostraria a conciliação antiga com a cobertura ligada. Falha alto antes de qualquer SQL.
+    /// </summary>
+    [Fact]
+    public async Task Sapb1_without_the_context_fails_loudly_before_any_sql()
+    {
+        var service = new PurchaseContractsGetAllocationsByContractService(null!, null!,
+            SiagroB1.Application.Tests.Support.TestConfiguration.Erp("SAPB1"), context: null);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.ExecuteAsync(Guid.NewGuid()));
+    }
 }

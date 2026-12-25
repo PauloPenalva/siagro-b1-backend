@@ -156,17 +156,8 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
     }
 
     /// <summary>Limpa a confirmação manual da conciliação (FiscalReconciledAt/By) dos romaneios dados que a têm.</summary>
-    private static void ClearReconciledStamps(DbContext context, List<Guid> transactionKeys)
-    {
-        if (transactionKeys.Count == 0)
-            return;
-
-        foreach (var tx in context.Set<StorageTransaction>().Where(t => transactionKeys.Contains(t.Key) && t.FiscalReconciledAt != null).ToList())
-        {
-            tx.FiscalReconciledAt = null;
-            tx.FiscalReconciledBy = null;
-        }
-    }
+    private static void ClearReconciledStamps(DbContext context, List<Guid> transactionKeys) =>
+        PurchaseReconciledStamp.Clear(context, transactionKeys);
 
     /// <summary>D11: o firme do complemento de valor segue o documento (cancelado, excluído ou com a confirmação estornada).</summary>
     private static void CancelValueComplementFirms(DbContext context, Dictionary<Guid, string> undoneInvoices)
@@ -281,12 +272,18 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
         if (invoiceKeys.Count == 0)
             return;
 
-        var plans = context.Set<PurchaseCoveragePlan>()
-            .Where(p => p.PurchaseInvoiceItem!.PurchaseInvoiceKey != null &&
-                        invoiceKeys.Contains(p.PurchaseInvoiceItem.PurchaseInvoiceKey.Value))
-            .ToList();
-        context.Set<PurchaseCoveragePlan>().RemoveRange(plans);
+        context.Set<PurchaseCoveragePlan>().RemoveRange(PlansOfInvoices(context, invoiceKeys).ToList());
     }
+
+    /// <summary>Planos de cobertura da linha (sem rastreio). Só LINQ traduzível.</summary>
+    internal static IQueryable<PurchaseCoveragePlan> PlansOfLine(DbContext context, Guid lineKey) =>
+        context.Set<PurchaseCoveragePlan>().AsNoTracking().Where(p => p.PurchaseInvoiceItemKey == lineKey);
+
+    /// <summary>Planos de cobertura das linhas dos documentos, RASTREADOS (para remover). Só LINQ traduzível.</summary>
+    internal static IQueryable<PurchaseCoveragePlan> PlansOfInvoices(DbContext context, List<Guid> invoiceKeys) =>
+        context.Set<PurchaseCoveragePlan>()
+            .Where(p => p.PurchaseInvoiceItem!.PurchaseInvoiceKey != null &&
+                        invoiceKeys.Contains(p.PurchaseInvoiceItem.PurchaseInvoiceKey.Value));
 
     /// <summary>Linha excluída com qualquer vínculo de compra, em qualquer situação: recusa.</summary>
     private static void EnsureDeletedLinesHaveNoLinks(DbContext context, HashSet<Guid> deletedLines)
@@ -394,8 +391,7 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
             .Where(e => e.State == EntityState.Deleted)
             .Select(e => e.Entity.Key)
             .ToHashSet();
-        var planned = context.Set<PurchaseCoveragePlan>().AsNoTracking()
-            .Where(p => p.PurchaseInvoiceItemKey == key)
+        var planned = PlansOfLine(context, key)
             .Select(p => new { p.Key, p.Quantity })
             .ToList()
             .Where(p => !removedPlans.Contains(p.Key))

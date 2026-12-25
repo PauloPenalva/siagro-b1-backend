@@ -196,4 +196,26 @@ public class PurchaseCoverageReverseTests
 
         Assert.Equal(FiscalCoverageStatus.Reversed, Assert.Single(await seed.ReadLinksAsync()).Status);
     }
+
+    /// <summary>
+    /// Revisão final I4: estornar o vínculo pela NF ou pelo contrato limpa a marca de "conciliado" do romaneio, como a tela de
+    /// conciliação. O banco do teste não tem o interceptor: quem limpa é o serviço.
+    /// </summary>
+    [Fact]
+    public async Task Reverse_clears_the_reconciled_stamp_of_the_romaneio()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, link) = await LinkWithFirmAsync(seed);
+        var stamped = await seed.Db.Context.StorageTransactions.SingleAsync(t => t.Key == link.StorageTransactionKey);
+        stamped.FiscalReconciledAt = new DateTime(2026, 12, 20);
+        stamped.FiscalReconciledBy = "ana";
+        await seed.Db.SaveChangesAsync();
+        seed.Db.Context.ChangeTracker.Clear();
+
+        await Service(seed).ExecuteAsync(link.Key, "motivo", "maria");
+
+        await using var fresh = seed.FreshContext();
+        var cleared = await fresh.StorageTransactions.AsNoTracking().SingleAsync(t => t.Key == link.StorageTransactionKey);
+        Assert.Equal((null, null), (cleared.FiscalReconciledAt, cleared.FiscalReconciledBy));
+    }
 }

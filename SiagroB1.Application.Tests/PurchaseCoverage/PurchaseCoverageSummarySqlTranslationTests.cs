@@ -99,4 +99,30 @@ public class PurchaseCoverageSummarySqlTranslationTests
         Assert.Contains("[TransactionType]", linkable);
         Assert.Contains("[ItemCode]", linkable);
     }
+
+    /// <summary>Revisão final (I1, I4): consultas novas do interceptor e da marca de "conciliado" traduzem para SQL Server.</summary>
+    [Fact]
+    public void Review_fix_queries_translate_to_sql_server()
+    {
+        using var ctx = SqlServer();
+
+        var planOfLine = SiagroB1.Infra.Interceptors.PurchaseFiscalReconciliationCleanupInterceptor.PlansOfLine(ctx, Guid.NewGuid())
+            .Select(p => new { p.Key, p.Quantity }).ToQueryString();
+        var plansOfInvoices = SiagroB1.Infra.Interceptors.PurchaseFiscalReconciliationCleanupInterceptor.PlansOfInvoices(ctx, Keys)
+            .ToQueryString();
+        var stamped = SiagroB1.Infra.FiscalCoverage.PurchaseReconciledStamp.Stamped(ctx, Keys).ToQueryString();
+
+        Assert.Contains("PURCHASE_COVERAGE_PLANS", planOfLine);
+        Assert.Contains("PURCHASE_COVERAGE_PLANS", plansOfInvoices);
+        Assert.Contains("PURCHASE_INVOICES_ITEMS", plansOfInvoices, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("[FiscalReconciledAt] IS NOT NULL", stamped);
+
+        var oldOfInvoice = SiagroB1.Infra.FiscalCoverage.PurchaseCoverageDeleteGuard.OldRowsOfInvoice(ctx, Guid.NewGuid())
+            .Select(r => new { r.Key, r.ConvertedAt }).ToQueryString();
+        var oldOfLines = SiagroB1.Infra.FiscalCoverage.PurchaseCoverageDeleteGuard.OldRowsOfLines(ctx, Keys)
+            .Select(r => new { r.Key, r.ConvertedAt }).ToQueryString();
+        Assert.Contains("PURCHASE_FISCAL_RECONCILIATIONS", oldOfInvoice);
+        Assert.Contains("[ConvertedAt]", oldOfInvoice);
+        Assert.Contains("PURCHASE_FISCAL_RECONCILIATIONS", oldOfLines);
+    }
 }
