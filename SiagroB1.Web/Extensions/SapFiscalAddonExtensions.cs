@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.SAP;
+using SiagroB1.Application.Services.SAP.ReceivedDocuments;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra.Context;
@@ -69,6 +70,14 @@ public static class SapFiscalAddonExtensions
             services.AddScoped<ISalesInvoiceNfeCanceller, UnavailableSalesInvoiceNfeCanceller>();
             services.AddScoped<IPurchaseInvoiceNfeCanceller, UnavailablePurchaseInvoiceNfeCanceller>();
         }
+
+        // NF-e recebidas no banco do add-on (GAC-1226): não depende de SAPB1:FiscalAddon — a Yokotobi usa TaxPlusApi e lê
+        // a caixa do banco do add-on mesmo assim.
+        var addonConnection = configuration.GetConnectionString("SapFiscalAddonDB");
+        if (!string.IsNullOrWhiteSpace(addonConnection))
+            services.AddScoped<ISapReceivedDocumentSource>(_ => new SapAddonReceivedDocumentSource(addonConnection));
+        else
+            services.AddScoped<ISapReceivedDocumentSource, UnavailableSapReceivedDocumentSource>();
 
         return services;
     }
