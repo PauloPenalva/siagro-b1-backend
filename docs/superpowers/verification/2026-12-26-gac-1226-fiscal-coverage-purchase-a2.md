@@ -417,6 +417,7 @@ Reprodução:
 - As migrations do App e do Common precisam ser aplicadas antes de subir a Web.
 - Se for preciso desfazer as migrations do App depois de a cópia ter rodado, apagar antes as linhas com `Source=1` (defeito 1).
 - Escolher a data de início com cuidado: ela define quantas rodadas a carga inicial leva (observação B).
+- Não reverter a migration `AddSapReceivedDocuments` com documentos adotados: sem a coluna `SapAdopted` o código antigo trataria a nota do fiscal como lançada pelo Siagro.
 
 ## 10. Correções após a 12a
 
@@ -487,5 +488,27 @@ o da varredura crescia com a tabela.
 
 - Aplicar também `AddReceivedDfeInboxIndexes` (App) antes de subir a Web. Ela vale para todos os bancos, inclusive STANDALONE.
 - Desfazer as migrations do App não exige mais apagar linhas à mão. As notas do add-on voltam com a cópia, mas o vínculo com o
-  documento de entrada já criado não volta.
+  documento de entrada já criado não volta. **Corrigido depois (§11, I1): a cópia religa a linha ao documento.**
 - "Já existe uma atualização em andamento." vem no campo novo `Message` do resultado; a tela atual só mostra `Error`.
+
+## 11. Correções após a revisão final
+
+| Item | Commit | Como ficou |
+|---|---|---|
+| I1. NF-e copiada depois de o documento de entrada existir ficava "sem entrada" | backend `0349d9dc` | A cópia procura o documento por filial e chave (fora os cancelados), uma consulta por lote, e liga a linha. A cobertura é calculada na mesma rodada. |
+| I2. Emissão no Excel com o dia seguinte | frontend `8b08af0` | Coluna em `EdmType.DateTime` com `utc: false`. Só o `utc: false` não bastava: o UI5 o descarta em `EdmType.Date`. |
+| I3. Contra-nota digitada no SAP oferecida para adoção | backend `2a2bdbf1` | Produtor rural com nota viva no SAP: a prévia bloqueia com a mensagem própria e a adoção recusa. |
+| M1. Releitura e cobertura fora do tempo da rodada | backend `c8520c4c` | A releitura para no tempo e continua do cursor. A cobertura vai das entradas mais novas para as mais antigas: o "Atualizar agora" para no tempo dele, o job sempre termina. |
+| M2. Consulta a mais, sem filtro, a cada volta à caixa | frontend `8b08af0` | As linhas são soltas na primeira instrução do evento da rota. A causa vem da leitura do código, não de medição. |
+| M3. Nome do banco do SAP na mensagem de erro | backend `c8520c4c` | Só no log. |
+| M4. XML de linha do add-on com a cobertura de compra desligada | backend `c8520c4c` | Recusado. Linha da SEFAZ não muda. |
+| M5. "Ver entrada" sem mensagem na falha de rede | frontend `8b08af0` | Mostra a mensagem de erro. |
+
+Conferido só com testes automáticos (InMemory e tradução para SQL Server, QUnit). Nada desta seção rodou em SQL Server real nem no
+navegador.
+
+### 11.1 A conferir no navegador
+
+- I2: exportar uma nota emitida depois das 21h e comparar o dia com o da tela.
+- M2: abrir a caixa, ir a "Documentos de Entrada", voltar e olhar o `$batch`: não pode haver `GET SapReceivedDfes` sem `$filter`.
+- M5: "Ver entrada" com a rede cortada mostra a mensagem e libera a tela.

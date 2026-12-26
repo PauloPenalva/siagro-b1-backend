@@ -387,7 +387,7 @@ Documento: `docs/superpowers/verification/2026-12-26-gac-1226-fiscal-coverage-pu
 1. A entrada de NF não lançada usa a tela de inclusão de hoje (produto, unidade e utilização conferidos à mão), não a montagem automática com conversão a kg do §7.1.
 2. NF-e cancelada na SEFAZ depois da entrada só avisa no documento; não cancela nem estorna vínculo sozinha.
 3. Contranota já emitida à mão no SAP pelo fiscal continua recusando "Gerar contra-nota" (adoção de contranota ficou fora).
-4. Devolver à caixa uma NF adotada são dois passos: Estornar e excluir o documento Pendente.
+4. Devolver à caixa uma NF adotada são dois passos: Estornar e depois excluir **ou cancelar** o documento Pendente (documento que já teve vínculo de cobertura não pode ser excluído; cancelar libera a NF-e).
 5. Situação do vínculo na caixa atualiza a cada 10 minutos ou no "Atualizar agora".
 6. Com a chave de compra ligada, gravar a Integração SAP passa a exigir a conexão `SapFiscalAddonDB`.
 7. Item de menu "NF-e recebidas" em Compras, só para ADMIN até liberar nos perfis.
