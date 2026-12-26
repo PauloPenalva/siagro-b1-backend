@@ -7,7 +7,7 @@ NF-e recebidas do add-on fiscal, caixa "NF-e recebidas" e "Dar entrada").
 |---|---|---|
 | 12a | SQL Server local, com add-on e SAP de mentira | **feito** (este documento) |
 | 12b | Add-on real, só leitura | a preencher |
-| 12c | Navegador | a preencher |
+| 12c | Navegador, com add-on e SAP de mentira | **feito** (§6): 11 PASS, 1 FAIL |
 | 12d | Só com autorização do mantenedor | a preencher |
 
 ## 1. Escopo e estado
@@ -258,9 +258,88 @@ a preencher
 
 ## 6. Passos 12c e 12d
 
-**12c — navegador:** a preencher
+### 12c — navegador
 
-**12d — com autorização:** a preencher
+**Resultado: 11 cenários PASS e 1 FAIL (cenário 2: data errada no Excel), de 12.** Backend `5d4d6a9b`, frontend `878eec4`. Nenhum
+código foi alterado; os defeitos estão relatados abaixo, sem correção.
+
+#### Ambiente
+
+| Peça | Endereço | Como |
+|---|---|---|
+| Web | `localhost:50810` | binário compilado do worktree, `Erp` por variável de ambiente (`SAPB1` ou `STANDALONE`) |
+| Gateway | `localhost:50820` | idem |
+| Service Layer e TaxPlus de mentira | `localhost:50850` | programa local que registra cada pedido em log |
+| Tela | `localhost:50880` | `ui5 serve` (sem build), navegador pelo Playwright, 1366×768 |
+
+- **Bancos:** `IDX_SIAGRO_DEV_GAC1226A2` e `IDX_SIAGRO_COMMON_GAC1226A2` (cópias), `SAP_FAKE_GAC1226A2`, `ADDON_FAKE_GAC1226A2` e
+  `INVONE_FAKE_GAC1226A2C` (criado agora, vazio). As cópias do App e do SAP foram restauradas antes do teste e o
+  add-on de mentira foi refeito: **os dados de volume do 12a não existem mais nele**.
+- **Segurança:** o lançador aborta se algum destino não for local. A cópia não tem certificado digital nem e-mail configurado.
+  Nada foi à SEFAZ, ao SAP, ao add-on real ou à produção.
+- **Usuários:** dois de teste, criados só na cópia do Common e apagados no fim: um com o papel ADMIN e um sem
+  `FISCAL_COVERAGE_MANAGE`.
+- **Dados:** 47 notas confirmadas na filial 3 e 8 na filial 7, com um número de NF-e por caso (8001 a 8403).
+- **Imagens:** `C:\Users\Penalva\AppData\Local\Temp\claude\s\907668927193\scratchpad\a2-verify\shots\` (pasta temporária, fora do git).
+
+#### Cenários
+
+| # | O que foi feito e visto | Resultado | Imagens |
+|---|---|---|---|
+| 1 | "NF-e recebidas" aparece em Compras e abre com 47 linhas (igual à contagem feita à mão), `$count`, ordem por emissão decrescente e "Última atualização em …". Voltei à rota duas vezes sem erro. | PASS | 01, 02 |
+| 2 | **Filtros, todos certos:** filial; emissão de/até (nota das 23:45 do último dia entra, a de 00:00 do dia seguinte não); fornecedor por nome com acento, CNPJ com e sem máscara e código; número; chave com espaços; vínculo com mais de uma opção; lançada Sim/Não; canceladas. **XML:** baixa; nota só com resumo mostra a recusa. **Excel:** 48 linhas e soma de R$ 1.566.110,00 iguais ao banco, mas **data errada** (defeito 1). | **FAIL** | 03 a 07 |
+| 3 | Nota nova no add-on aparece depois de "Atualizar agora". Dois cliques rápidos geram um só pedido. Com a trava segura por outra sessão: "Já existe uma atualização em andamento.". Empresa sem filial: faixa de aviso com a quantidade 1. | PASS | 08 a 10 |
+| 4 | Adoção de nota de 1 linha, de nota de 3 linhas sem chave no SAP e de nota que o add-on não sabia lançada. A pergunta traz o número do SAP; "Não" não faz nada. O documento abre Confirmado, com "Nota no SAP: n" e "Lançada pelo fiscal". Item, quantidade, preço, unidade e natureza iguais aos do SAP. **Nenhuma escrita na Service Layer.** Na caixa: "Ver entrada", e "Dar entrada" desabilitado. | PASS | 11, 13, 14 |
+| 5 | Vínculo de 4.000 kg e depois do restante: a caixa passa a Parcial e a Concluído após atualizar. "Cancelar Documento" não aparece; a chamada direta é recusada com a mensagem prevista. "Estornar" não fala em cancelar no SAP, volta a Pendente, estorna os vínculos e nada vai à Service Layer. Confirmar de novo é recusado, porque a nota já está no SAP. Cancelado o Pendente, a linha fica livre e foi adotada outra vez. | PASS | 15 a 22 |
+| 6 | Cada bloqueio com a sua mensagem: cancelada na SEFAZ (mudada só no add-on, depois da cópia); indicada como lançada e não achada; duas notas ativas; nota de outro fornecedor no DocEntry indicado (**não foi adotada**). Também: só resumo, emitente sem cadastro, nota de outra filial e total divergente. Nenhum documento sobrou das recusas. | PASS | 23, 24 |
+| 7 | Nota fora do SAP abre a inclusão preenchida pelo XML; "Cancelar" volta à caixa. Salvar e confirmar gerou rascunho e nota na Service Layer de mentira, com 10.000 kg, preço e chave certos; a linha ganhou a entrada. Com a sessão na filial 3, a nota da filial 7 abriu e foi salva na 7. Rascunho no SAP: o aviso aparece antes. | PASS | 25 a 31 |
+| 8 | Produtor: depois de salvar aparece "Confirmar e gerar contra-nota". Ele confirma, cria a contra-nota e abre o documento dela; o plano de 10.000 kg virou vínculo Pendente. Emitida e autorizada no serviço de mentira, o vínculo ficou Ativo e a caixa mostrou Concluído. Contra-nota recusada: "Documento confirmado. A contra-nota não foi gerada: …", e o documento ficou Confirmado. | PASS | 32 a 37 |
+| 9 | Chave desligada: a mensagem prevista, botões desabilitados e nenhum pedido da lista. Ligar sem a conexão do add-on é recusado, citando `SapFiscalAddonDB`. Ligar com a conexão funciona e a caixa abre sem recarregar. | PASS | 39 a 41 |
+| 10 | Sem a permissão: lista visível e "Dar entrada" desabilitado. Prévia, adoção e "confirmar e gerar contra-nota" chamadas direto respondem 403. "Atualizar agora" e o XML continuam liberados, como o código documenta para o primeiro. | PASS | 46 |
+| 11 | Add-on de mentira fora do ar: XML, inclusão e adoção mostram "Não foi possível consultar o banco do add-on fiscal. Tente novamente em instantes.", e a adoção não deixa documento. "Atualizar agora" mostra "Falha ao ler o banco do add-on fiscal.", sem servidor, banco ou login. | PASS | 42 a 45 |
+| 12 | `Erp=STANDALONE`: a aplicação sobe sem erro, o item "NF-e recebidas" não aparece e as ações do SAP respondem 404. Em "Manifestação do Destinatário", "Dar entrada" abre a inclusão, "Cancelar" volta para lá e salvar registra o documento. | PASS | 47 a 50 |
+
+Preparação que não veio da tela: no cenário 9 a chave foi desligada por SQL, porque a tela recusa desligar quando já existem
+vínculos ("A cobertura fiscal de compra não pode ser desligada: já existem vínculos de compra."). No cenário 12, o fornecedor e as
+duas notas da SEFAZ foram inseridos por SQL.
+
+#### Defeitos encontrados no 12c
+
+| # | Severidade | Defeito | Onde |
+|---|---|---|---|
+| 1 | Média | **O Excel mostra o dia seguinte para nota emitida a partir das 21h.** A 8401, de 20/12 às 23:45, sai como 21/12 na planilha e 20/12 na tela. A planilha grava a hora em UTC. | `sapReceivedDfes/Main.controller.ts` (coluna "Emissão" do Excel, sem `utc: false`; `salesInvoices/BaseController.ts:473` já tem essa correção) |
+| 2 | Média, **anterior ao A2** | **Escolher o produto troca a unidade do XML pela unidade comercial do cadastro, sem mudar quantidade nem preço.** 10.000 KG viraram 10.000 SC, e a cobertura passou a mostrar 600.000 kg. O Confirmar barra antes do SAP, mas a mensagem manda ajustar quantidade e preço, quando só a unidade está errada. Na nota de produtor, o documento é confirmado com SC e só a contra-nota é recusada. | `common/CommonController.ts:542` (já está na `main`) |
+| 3 | Baixa | **Cada volta à caixa faz uma consulta a mais**, sem filtro, sem `$select` e de todas as filiais (até 131 linhas; 47 KB com 58 notas). O resultado não aparece na tela. | `sapReceivedDfes/Main.controller.ts` (`routeMatched`/`loadRows`); causa não isolada |
+| 4 | Baixa, **anterior ao A2** | Erro no console ao abrir e ao cancelar a inclusão vinda do XML: `Request canceled: POST PurchaseInvoices`. Sem efeito visível; ocorre também em STANDALONE. | `purchaseInvoices/Add.controller.ts` (`resetChanges`) |
+
+Reprodução:
+
+1. Caixa com uma nota emitida entre 21:00 e 23:59, "Exportar Excel", comparar a coluna Emissão com a tela.
+2. "Dar entrada" numa nota em KG fora do SAP e escolher um produto cujo complemento tenha unidade comercial SC (P026031).
+3. Abrir a caixa, ir a "Documentos de Entrada", voltar e olhar o `$batch`: `GET SapReceivedDfes?$skip=0&$top=131`.
+4. O mesmo "Dar entrada" do item 2, com o console aberto.
+
+**Observações:**
+
+- **Chave desligada com outra sessão aberta:** a tela lê a opção uma vez por sessão. Quem já estava dentro vê "Nenhuma NF-e
+  encontrada." em vez do aviso, até recarregar.
+- **Add-on fora do ar em nota fora do SAP:** depois da mensagem, o usuário fica numa inclusão vazia, e não na caixa.
+- **Nota lançada pelo próprio Siagro** segue com "Lançada no SAP" em branco enquanto o add-on não informar o lançamento.
+- **Tela a 1366×768 com o menu aberto:** as colunas do SAP, do vínculo e da entrada exigem rolagem horizontal, o rótulo do filtro de
+  fornecedor fica cortado e "Lançada no SAP" começa em branco em vez de "Todas". Filial vazia mostra lista vazia sem explicar.
+
+#### Não verificado no 12c
+
+- **Confirmar em STANDALONE:** só salvei o documento, para não correr o risco de consultar a SEFAZ.
+- **Contra-nota recusada pela Service Layer:** a recusa testada foi a do próprio Siagro (unidade diferente).
+- **Frontend gerado por `yarn build`:** usei o servidor de desenvolvimento.
+- **Volume real na tela** e **sincronização de usuários do SAP** (o banco de mentira não tem a tabela `OUSR`; fora o add-on desligado de propósito, é o único erro no
+  log da Web).
+- **Painel inicial em STANDALONE:** mostrou erro ao carregar uma vez, com o serviço de relatórios desligado; a causa não foi apurada.
+
+### 12d — com autorização
+
+a preencher
 
 ## 7. Defeitos encontrados
 
@@ -303,11 +382,13 @@ Reprodução:
 - **Add-on real:** densidade dos Ids, tempo pela rede, índices além da PK e formato do XML. Fica para o 12b.
 - **SAP real:** nomes das colunas `Price`, `unitMsr` e `Dscription` em PCH1, índices da OPCH e tempo da busca pela chave. No banco de
   mentira, essas colunas foram criadas por mim.
-- **`PurchaseInvoicesConfirmWithCounterNote`** (confirmar e gerar contra-nota do produtor): não foi rodado em SQL Server.
-- **Situação do vínculo do produtor pela contra-nota:** a consulta traduz e roda, mas não havia dados para conferir o valor.
+- **`PurchaseInvoicesConfirmWithCounterNote`** (confirmar e gerar contra-nota do produtor): não foi rodado em SQL Server no 12a;
+  coberto no 12c (§6, cenário 8).
+- **Situação do vínculo do produtor pela contra-nota:** a consulta traduz e roda, mas não havia dados no 12a para
+  conferir o valor; conferido no 12c (§6, cenário 8).
 - **Filial inativa** e **mais de 10.000 eventos por rodada em regime:** não testados à parte.
 - **Tarefa agendada pelo Hangfire:** o serviço foi chamado direto; o agendamento e o `DisableConcurrentExecution` não rodaram.
-- **Tela:** nada foi visto no navegador. Fica para o 12c.
+- **Tela:** ver o 12c (§6).
 
 ## 9. Para o deploy
 
