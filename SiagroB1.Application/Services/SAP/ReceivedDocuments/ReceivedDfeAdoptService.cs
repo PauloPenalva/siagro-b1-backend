@@ -61,7 +61,7 @@ public class ReceivedDfeAdoptService(IUnitOfWork db, ReceivedDfeEntryPreviewServ
 
         // Todas as leituras antes de criar: uma falha delas não deixa documento para trás.
         var sapLines = await preview.ReadSapAsync(() => reader.ReadAdoptableLinesAsync(docEntry, ct));
-        var lines = sapLines.Where(l => !string.IsNullOrWhiteSpace(l.ItemCode)).ToList();
+        var lines = sapLines.Where(l => SapPurchaseInvoiceReadBack.HasDocumentLine(l.ItemCode)).ToList();
         var header = await ReadHeaderAsync(row, ct);
         await EnsureTotalAsync(note, sapLines, header.Total, ct);
         if (lines.Count == 0)
@@ -69,8 +69,8 @@ public class ReceivedDfeAdoptService(IUnitOfWork db, ReceivedDfeEntryPreviewServ
 
         var uoms = await preview.ReadSapAsync(() =>
             reader.InventoryUomsAsync(lines.Select(l => l.ItemCode!.Trim()).ToList(), ct));
-        var taxes = (await preview.ReadSapAsync(() => reader.ReadLineTaxesAsync(docEntry, ct)))
-            .Where(t => !string.IsNullOrWhiteSpace(t.ItemCode)).ToList();
+        var taxes = SapPurchaseInvoiceReadBack.DocumentLines(
+            await preview.ReadSapAsync(() => reader.ReadLineTaxesAsync(docEntry, ct)));
         var otherNotes = (await preview.LiveNotesAsync(cardCodes, row, ct)).Where(n => n.DocEntry != docEntry).ToList();
 
         var invoice = Build(documentKey, row, note, header, lines, uoms);

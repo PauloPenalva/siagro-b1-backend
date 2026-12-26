@@ -166,6 +166,7 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
     internal static async Task<string?> AnotherDocumentRefusalAsync(AppDbContext db, int docEntry, int docNum,
         Guid documentKey, CancellationToken ct = default)
     {
+        // Projeção com a linha inteira: documento sem número interno (nulo) continua sendo "outro documento" (H3).
         var linked = await LinkedToAnotherDocumentQuery(db, docEntry, documentKey)
             .Select(p => new { p.InvoiceNumber }).FirstOrDefaultAsync(ct);
         return linked is null
@@ -376,16 +377,12 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
     private async Task<string?> AdoptionRefusalAsync(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> ordered,
         SapPurchaseInvoiceRef note)
     {
-        string? otherDocument;
+        string? refusal;
         IReadOnlySet<int> freeOfCharge;
         IReadOnlyList<SapPurchaseLineAmount> sapLines;
         try
         {
-            // Projeção com a linha inteira: documento sem número interno (nulo) continua sendo "outro documento" (H3).
-            otherDocument = (await LinkedToAnotherDocumentQuery(db.Context, note.DocEntry, invoice.Key)
-                .Select(p => new { p.InvoiceNumber }).FirstOrDefaultAsync()) is { } linked
-                ? string.IsNullOrWhiteSpace(linked.InvoiceNumber) ? "sem número" : linked.InvoiceNumber.Trim()
-                : null;
+            refusal = await AnotherDocumentRefusalAsync(db.Context, note.DocEntry, note.DocNum, invoice.Key);
             freeOfCharge = await _cycle.FreeOfChargeAsync(ordered);
             sapLines = await reader.ReadLineAmountsAsync(note.DocEntry);
         }
@@ -396,13 +393,12 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
             throw new DefaultException(UnconfirmedMessage);
         }
 
-        if (otherDocument is not null)
+        if (refusal is not null)
         {
-            var refusal = string.Format(NoteOfAnotherDocumentMessage, note.DocNum, otherDocument);
             // BE-M6: a sincronização repete a conferência a cada rodada; o alerta só quando o aviso ainda não diz isso.
             logger.Log(AlreadyWarned(invoice, refusal) ? LogLevel.Debug : LogLevel.Error,
-                "Nota de entrada {DocEntry} da tentativa anterior do documento {Key} já é do documento {Other}.",
-                note.DocEntry, invoice.Key, otherDocument);
+                "Nota de entrada {DocEntry} da tentativa anterior do documento {Key} recusada: {Reason}",
+                note.DocEntry, invoice.Key, refusal);
             return refusal;
         }
 

@@ -102,7 +102,9 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
     private CompanyInfo _company = null!;
 
     /// <summary>Confirmado com nota no SAP, como a rodada o lê.</summary>
-    /// <param name="MissingTax">Alguma linha sem o código de imposto do SAP (a leitura de volta falhou na confirmação).</param>
+    /// <param name="MissingTax">Alguma linha sem o código de imposto do SAP (a leitura de volta falhou na confirmação). Nunca
+    /// no documento adotado do fiscal (<c>SapAdopted</c>): a nota digitada no SAP pode não ter o código, e a adoção que não
+    /// leu o imposto sempre deixa aviso — sem aviso, o nulo é o valor da nota. O aviso que sai relê o que está nulo.</param>
     /// <param name="CardCode">Fornecedor do documento: a linha de OPCH só é a nota dele com o mesmo fornecedor (K4).</param>
     internal sealed record ConfirmedRow(Guid Key, int DocEntry, int? SapDocNum, string? SapPendingReason, bool MissingTax,
         string? CardCode = null, DateTime? SapPendingAt = null);
@@ -119,7 +121,8 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
                         && (key == null || p.Key == key))
             .OrderBy(p => p.SapDocEntry)
             .Select(p => new ConfirmedRow(p.Key, p.SapDocEntry!.Value, p.SapDocNum, p.SapPendingReason,
-                db.PurchaseInvoicesItems.Any(l => l.PurchaseInvoiceKey == p.Key && l.SapTaxCode == null), p.CardCode,
+                !p.SapAdopted && db.PurchaseInvoicesItems.Any(l => l.PurchaseInvoiceKey == p.Key && l.SapTaxCode == null),
+                p.CardCode,
                 p.SapPendingAt));
 
     /// <summary>
@@ -383,12 +386,19 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
         IReadOnlyList<SapPurchaseLineTaxes> taxes;
         try
         {
-            taxes = await reader.ReadLineTaxesAsync(invoice.SapDocEntry!.Value, ct);
+            // Sem as linhas do SAP que o documento adotado não tem; na nota lançada pelo Siagro, todas têm.
+            taxes = SapPurchaseInvoiceReadBack.DocumentLines(
+                await reader.ReadLineTaxesAsync(invoice.SapDocEntry!.Value, ct));
         }
         catch (Exception e) when (e is DbException or TimeoutException)
         {
             logger.LogWarning(e, "Imposto da nota de entrada {DocEntry} do documento {Key} não relido.", invoice.SapDocEntry,
                 invoice.Key);
+            // O adotado só é relido por um aviso (ConfirmedRow.MissingTax): se o que o trouxe aqui acabou de sair, o do imposto
+            // fica no lugar até a leitura dar certo.
+            if (invoice is { SapAdopted: true, SapPendingReason: null })
+                PurchaseInvoiceSapTracking.SetPending(invoice, SapPurchaseInvoicePostService.TaxReadFailedMessage,
+                    clock.GetLocalNow().DateTime);
             return;
         }
 

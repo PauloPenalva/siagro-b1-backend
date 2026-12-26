@@ -256,6 +256,7 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[PURCHASE_INVOICES]", all, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("[SapDocEntry] IS NOT NULL", all);
         Assert.Contains("[SapTaxCode] IS NULL", all);
+        Assert.Contains("[SapAdopted]", all);
         Assert.Contains("EXISTS", all);
         Assert.Contains("ORDER BY", all);
         Assert.Contains("[Key] = @", one);

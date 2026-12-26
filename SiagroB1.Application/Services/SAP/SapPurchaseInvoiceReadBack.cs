@@ -33,6 +33,19 @@ internal static class SapPurchaseInvoiceReadBack
     private const decimal AmountLimit = 10_000_000_000_000_000m;
 
     /// <summary>
+    /// Linha da nota do SAP que tem linha no documento: a que tem produto. A nota que o fiscal lançou (adoção, GAC-1226 A2)
+    /// pode ter linhas sem produto (serviço, texto), que o documento não traz; a que o Siagro lança nunca tem.
+    /// </summary>
+    internal static bool HasDocumentLine(string? sapItemCode) => !string.IsNullOrWhiteSpace(sapItemCode);
+
+    /// <summary>
+    /// O imposto só das linhas que têm linha no documento (<see cref="HasDocumentLine"/>), para <see cref="TryApplyTaxes"/>.
+    /// Usado pela adoção e pela releitura da sincronização: as duas têm de casar as mesmas linhas.
+    /// </summary>
+    internal static IReadOnlyList<SapPurchaseLineTaxes> DocumentLines(IReadOnlyList<SapPurchaseLineTaxes> taxes) =>
+        taxes.Where(t => HasDocumentLine(t.ItemCode)).ToList();
+
+    /// <summary>
     /// Linha do SAP casada pela posição (LineNum = posição em <c>Ordered</c>) conferindo o item ou, sem ela, pelo conteúdo
     /// (item, quantidade e total — BE-I3b); sem casar todas, nada é gravado. Texto que não cabe na coluna fica vazio e o
     /// resultado é false (BE-C1). Também a releitura do imposto pela sincronização (<see cref="SapPurchaseInvoiceSyncService"/>).

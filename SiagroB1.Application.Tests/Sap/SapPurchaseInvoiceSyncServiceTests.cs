@@ -431,6 +431,157 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
         Assert.Equal(("1102-F01", "1102", "00", 180m), (line.SapTaxCode, line.Cfop, line.CstIcms, line.IcmsValue));
     }
 
+    // ---------- nota adotada do fiscal (GAC-1226 A2): linhas sem produto e sem código de imposto ----------
+
+    /// <summary>
+    /// Documento adotado (<c>SapAdopted</c>) de uma nota com a linha do produto e uma linha sem produto (frete/serviço), que o
+    /// documento não tem.
+    /// </summary>
+    private static async Task<PurchaseInvoiceSapScenario> AdoptedWithItemlessLineAsync(string? sapTaxCode = "1102-F01",
+        bool itemlessFirst = false)
+    {
+        var s = await PurchaseInvoicesReverseSapTests.ConfirmedAsync();
+        var product = s.SapDb.SapPurchaseInvoiceLines.Single(l => l.DocEntry == DocEntry);
+        if (itemlessFirst)
+        {
+            // Produto na LineNum 1: a posição não casa, o conteúdo sim.
+            var taxes = s.SapDb.SapPurchaseInvoiceLineTaxes.Where(t => t.DocEntry == DocEntry).ToList();
+            s.SapDb.RemoveRange(taxes);
+            s.SapDb.Remove(product);
+            await s.SapDb.SaveChangesAsync();
+            s.AddLine(DocEntry, 0, null!, 100m, 0m);
+            s.AddLine(DocEntry, 1, "TRIGO", 1500m);
+        }
+        else
+        {
+            product.TaxCode = sapTaxCode;
+            s.AddLine(DocEntry, 1, null!, 100m, 0m);
+        }
+
+        await s.SapDb.SaveChangesAsync();
+        await s.UpdateAsync(d => d.SapAdopted = true);
+        return s;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Adopted_note_with_itemless_line_has_its_tax_warning_cleared(bool itemlessFirst)
+    {
+        var s = await AdoptedWithItemlessLineAsync(itemlessFirst: itemlessFirst);
+        await s.UpdateAsync(d =>
+        {
+            var line = d.Items.Single();
+            (line.SapTaxCode, line.Cfop, line.CstIcms, line.IcmsValue) = (null, null, null, 0m);
+            PurchaseInvoiceSapTracking.SetPending(d, SapPurchaseInvoicePostService.TaxReadFailedMessage, DateTime.Now);
+        });
+
+        await new Harness(s).SyncAsync();
+
+        var saved = await s.LoadAsync();
+        Assert.Null(saved.SapPendingReason);
+        var line = saved.Items.Single();
+        Assert.Equal(("1102-F01", "1102", "00", 180m), (line.SapTaxCode, line.Cfop, line.CstIcms, line.IcmsValue));
+    }
+
+    [Fact]
+    public async Task Clean_adopted_note_without_tax_code_gets_no_warning_and_no_lock()
+    {
+        var s = await AdoptedWithItemlessLineAsync(sapTaxCode: null);
+        await s.UpdateAsync(d => d.Items.Single().SapTaxCode = null);
+        var h = new Harness(s);
+        var locks = s.Lock.LockAttempts;
+
+        await h.SyncAsync();
+        await h.SyncAsync();
+
+        Assert.Null((await s.LoadAsync()).SapPendingReason);
+        Assert.Equal(locks, s.Lock.LockAttempts);
+    }
+
+    [Fact]
+    public async Task Adopted_note_without_tax_code_stays_clean_after_the_two_notes_warning_leaves()
+    {
+        var s = await AdoptedWithItemlessLineAsync(sapTaxCode: null);
+        await s.UpdateAsync(d =>
+        {
+            d.Items.Single().SapTaxCode = null;
+            PurchaseInvoiceSapTracking.SetPending(d, TwoLiveNotes(5500), DateTime.Now); // a 5500 já não existe no SAP
+        });
+        var h = new Harness(s);
+
+        await h.SyncAsync();
+        Assert.Null((await s.LoadAsync()).SapPendingReason);
+
+        var locks = s.Lock.LockAttempts;
+        await h.SyncAsync();
+        Assert.Null((await s.LoadAsync()).SapPendingReason);
+        Assert.Equal(locks, s.Lock.LockAttempts);
+    }
+
+    /// <summary>O aviso de nota não achada pode ter coberto o do imposto: quando ele sai, o imposto que falta é relido.</summary>
+    [Fact]
+    public async Task Adopted_note_reads_the_missing_tax_when_the_not_found_warning_leaves()
+    {
+        var s = await AdoptedWithItemlessLineAsync();
+        await s.UpdateAsync(d =>
+        {
+            var line = d.Items.Single();
+            (line.SapTaxCode, line.Cfop) = (null, null);
+            PurchaseInvoiceSapTracking.SetPending(d,
+                string.Format(SapPurchaseInvoiceSyncService.NoteNotFoundMessage, DocNum), DateTime.Now);
+        });
+
+        await new Harness(s).SyncAsync();
+
+        var saved = await s.LoadAsync();
+        Assert.Null(saved.SapPendingReason);
+        Assert.Equal(("1102-F01", "1102"), (saved.Items.Single().SapTaxCode, saved.Items.Single().Cfop));
+    }
+
+    /// <summary>
+    /// O aviso saiu e o banco do SAP caiu na releitura: sem o aviso do imposto, o documento adotado nunca mais seria relido.
+    /// </summary>
+    [Fact]
+    public async Task Adopted_note_whose_reread_fails_keeps_a_warning_until_the_tax_is_read()
+    {
+        var s = await AdoptedWithItemlessLineAsync();
+        await s.UpdateAsync(d =>
+        {
+            d.Items.Single().SapTaxCode = null;
+            PurchaseInvoiceSapTracking.SetPending(d,
+                string.Format(SapPurchaseInvoiceSyncService.NoteNotFoundMessage, DocNum), DateTime.Now);
+        });
+        var h = new Harness(s);
+
+        await h.Service(reader: new TaxTimeoutReader(s.SapDb)).SyncAllAsync(CancellationToken.None);
+        Assert.Equal(SapPurchaseInvoicePostService.TaxReadFailedMessage, (await s.LoadAsync()).SapPendingReason);
+
+        await h.SyncAsync();
+        var saved = await s.LoadAsync();
+        Assert.Null(saved.SapPendingReason);
+        Assert.Equal("1102-F01", saved.Items.Single().SapTaxCode);
+    }
+
+    private sealed class TaxTimeoutReader(SapErpDbContext sap) : SapPurchaseInvoiceReader(sap)
+    {
+        public override Task<IReadOnlyList<SapPurchaseLineTaxes>> ReadLineTaxesAsync(int docEntry,
+            CancellationToken ct = default) => throw new TimeoutException("SAP lento");
+    }
+
+    /// <summary>O documento lançado pelo Siagro continua como sempre: sem código de imposto, é relido mesmo sem aviso.</summary>
+    [Fact]
+    public async Task Note_posted_by_siagro_without_tax_code_is_still_read_again_without_a_warning()
+    {
+        var s = await PurchaseInvoicesReverseSapTests.ConfirmedAsync();
+        await s.UpdateAsync(d => (d.Items.Single().SapTaxCode, d.Items.Single().Cfop) = (null, null));
+
+        await new Harness(s).SyncAsync();
+
+        var line = (await s.LoadAsync()).Items.Single();
+        Assert.Equal(("1102-F01", "1102"), (line.SapTaxCode, line.Cfop));
+    }
+
     // ---------- B: Pendente com nota viva de uma tentativa anterior ----------
 
     [Fact]

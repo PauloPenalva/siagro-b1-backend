@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.OData.Formatter;
 using Microsoft.AspNetCore.OData.Results;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using SiagroB1.Application.Services.Accounting.Postings;
 using SiagroB1.Application.Services.FiscalCoverage;
@@ -43,6 +44,7 @@ public class ReceivedDfeAdoptServiceTests
     private FakeBusinessPartnerService _partners = PurchaseNfeTestSeed.Partners();
     private IAccountingPostingService? _accounting;
     private Func<SapAdoptableNote, SapAdoptableNote?> _reread = note => note;
+    private readonly TestLogger<ReceivedDfeAdoptService> _logger = new();
     private int _id;
 
     // ---------- montagem ----------
@@ -121,7 +123,7 @@ public class ReceivedDfeAdoptServiceTests
             new PurchaseInvoicesCreateService(db, _partners, new FakeItemService(),
                 TaxTestServices.PurchaseApply(db, _partners, "SAPB1"), new FakeDocNumberSequenceService()),
             TaxTestServices.PurchaseConfirm(db, "SAPB1", _partners, accounting: _accounting, erpDocument: erp),
-            new PurchaseInvoicesDeleteService(db, erp), _locks, _s.Clock, NullLogger<ReceivedDfeAdoptService>.Instance);
+            new PurchaseInvoicesDeleteService(db, erp), _locks, _s.Clock, _logger);
     }
 
     private Task<Guid> AdoptAsync() => Service().ExecuteAsync(_id, "ana");
@@ -537,6 +539,16 @@ public class ReceivedDfeAdoptServiceTests
         };
 
         Assert.Equal("LP 650 com erro.", (await Assert.ThrowsAsync<DefaultException>(AdoptAsync)).Message);
+
+        // O que sobra é o documento Pendente vinculado à caixa, sem a nota do SAP, e o log diz qual é.
+        _s.Db.Context.ChangeTracker.Clear();
+        var left = await _s.Db.Context.PurchaseInvoices.AsNoTracking().SingleAsync(x => x.ChaveNFe == AccessKey);
+        Assert.Equal((InvoiceStatus.Pending, (int?)null, false), (left.InvoiceStatus, left.SapDocEntry, left.SapAdopted));
+        Assert.Equal(RowId, (await RowAsync()).PurchaseInvoiceDocEntry);
+        var error = Assert.Single(_logger.Entries, e => e.Level == LogLevel.Error);
+        Assert.Equal($"O documento de entrada {left.Key} de uma adoção que falhou não pôde ser apagado.", error.Message);
+        Assert.Equal("queda ao apagar", _logger.Exceptions[_logger.Entries.IndexOf(error)]?.Message);
+        Assert.Equal(0, _locks.LocksHeld);
     }
 
     // ---------- controller ----------
