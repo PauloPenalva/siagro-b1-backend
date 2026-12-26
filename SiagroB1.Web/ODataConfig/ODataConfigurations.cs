@@ -3,6 +3,7 @@ using SiagroB1.Application.Services.FreightOrders;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.OData.ModelBuilder;
 using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.SAP.ReceivedDocuments;
 using SiagroB1.Domain.Dtos;
 using SiagroB1.Domain.Dtos.Common;
 using SiagroB1.Domain.Dtos.Email;
@@ -659,6 +660,12 @@ public static class ODataConfigurations
         var receivedDfesXml = modelBuilder.Function("ReceivedDfesXml");
         receivedDfesXml.Parameter<int>("Id");
         receivedDfesXml.Returns<ReceivedDfeXmlDto>();
+
+        // Caixa "NF-e recebidas" do SAPB1 (GAC-1226): segundo conjunto do mesmo ReceivedDfe (o Ignore dos XMLs vale para
+        // os dois), o estado da cópia e o "Atualizar".
+        modelBuilder.EntitySet<ReceivedDfe>("SapReceivedDfes");
+        modelBuilder.Function("SapReceivedDfesSyncStatus").Returns<SapReceivedDfeSyncStatusDto>();
+        modelBuilder.Action("SapReceivedDfesSyncNow").Returns<SapReceivedSyncResult>();
 
         // Remetente de e-mail da empresa (STANDALONE, ADMIN). A senha só entra; nunca sai.
         var emailSettingsGet = modelBuilder.Function("EmailSettingsGet");

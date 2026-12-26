@@ -13,4 +13,4 @@ public class ReceivedDfesGetService(IUnitOfWork db)
 }
 
 /// <summary>Conteúdo do XML do DF-e para a tela (download e importação no Documento de Entrada).</summary>
-public sealed record ReceivedDfeXmlDto(string XmlContent, string FileName);
+public sealed record ReceivedDfeXmlDto(string XmlContent, string FileName, string? BranchCode = null);

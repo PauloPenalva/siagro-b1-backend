@@ -381,6 +381,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ReceivedDfeManifestService>();
         services.AddScoped<ReceivedDfeXmlService>();
         services.AddScoped<ReceivedDfesGetService>();
+        services.AddScoped<SiagroB1.Application.Services.SAP.ReceivedDocuments.SapReceivedDfesQueryService>();
 
         // purchase contracts
         services.AddScoped<PurchaseContractsRecalculateBalanceService>();

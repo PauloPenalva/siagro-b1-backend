@@ -2,8 +2,10 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.OData.Formatter;
 using Microsoft.AspNetCore.OData.Routing.Controllers;
 using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.SAP.ReceivedDocuments;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Fiscal.Nfe;
+using SiagroB1.Infra;
 
 namespace SiagroB1.Web.Actions.Nfe;
 
@@ -15,7 +17,9 @@ namespace SiagroB1.Web.Actions.Nfe;
 public class ReceivedDfesActionsController(
     ReceivedDfeSyncService sync,
     ReceivedDfeManifestService manifest,
-    ReceivedDfeXmlService xml) : ODataController
+    ReceivedDfeXmlService xml,
+    SapReceivedDfesQueryService sapInbox,
+    IConfiguration configuration) : ODataController
 {
     [HttpPost("odata/ReceivedDfesSync")]
     public async Task<IActionResult> SyncAsync(ODataActionParameters? parameters, CancellationToken ct)
@@ -63,14 +67,30 @@ public class ReceivedDfesActionsController(
     [HttpGet("odata/ReceivedDfesXml(Id={id})")]
     public async Task<IActionResult> XmlAsync([FromRoute] int id, CancellationToken ct)
     {
-        try
-        {
-            var (content, fileName) = await xml.GetAsync(id, ct);
-            return Ok(new ReceivedDfeXmlDto(System.Text.Encoding.UTF8.GetString(content), fileName));
-        }
+        try { return Ok(await xml.GetDtoAsync(id, ct)); }
         catch (NotFoundException e) { return NotFound(e.Message); }
         catch (DefaultException e) { return BadRequest(e.Message); }
         catch (NfeCommunicationException e) { return BadRequest($"Sem resposta da SEFAZ: {e.Message}"); }
+    }
+
+    [HttpGet("odata/SapReceivedDfesSyncStatus()")]
+    public async Task<IActionResult> SapReceivedSyncStatusAsync(CancellationToken ct) =>
+        Ok(await sapInbox.StatusAsync(ct));
+
+    /// <summary>"Atualizar" da caixa do SAPB1: roda a cópia na hora, para qualquer usuário da tela.</summary>
+    [HttpPost("odata/SapReceivedDfesSyncNow")]
+    public async Task<IActionResult> SapReceivedSyncNowAsync(CancellationToken ct)
+    {
+        if (!ErpMode.IsSapB1(configuration)) return NotFound();
+
+        var copy = HttpContext.RequestServices.GetService<SapReceivedDocumentSyncService>();
+        if (copy is null) return NotFound();
+
+        // Desligada, a cópia não faria nada e devolveria zeros como se tivesse rodado.
+        try { await sapInbox.EnsureEnabledAsync(ct); }
+        catch (DefaultException e) { return BadRequest(e.Message); }
+
+        return Ok(await copy.ExecuteAsync(ct));
     }
 
     private static string? Text(ODataActionParameters? parameters, string name) =>
