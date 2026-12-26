@@ -57,6 +57,28 @@ public class PurchaseInvoicesUpdateTests
     private static PurchaseInvoicesUpdateService Service(UnitOfWork db) =>
         new(db, Partners(), Catalog(), TaxTestServices.InactivePurchaseApply(db));
 
+    /// <summary>A chave digitada na alteração também disputa o índice único com outra gravação.</summary>
+    [Fact]
+    public async Task Concurrent_duplicate_key_on_update_is_refused_like_the_previous_check()
+    {
+        const string chave = "35260800000000000000550010000000011000000017";
+        var name = Guid.NewGuid().ToString();
+        var seed = TestDb.CreateUnitOfWork(name);
+        var saved = new PurchaseInvoice { Key = Guid.NewGuid(), CardCode = "F0001", InvoiceNumber = "DE000007" };
+        saved.AddItem(new PurchaseInvoiceItem
+            { Key = Guid.NewGuid(), UnitOfMeasureCode = "KG", ItemCode = "SOJA", Quantity = 10m, UnitPrice = 1m });
+        seed.Context.PurchaseInvoices.Add(saved);
+        await seed.SaveChangesAsync();
+        var db = TestDb.CreateUnitOfWork(name, new ThrowOnSaveInterceptor(_ => true, new DbUpdateException("x",
+            SqlExceptions.Create(2601, "Cannot insert duplicate key row with unique index 'IX_PURCHASE_INVOICES_ChaveNFe'."))));
+        var incoming = Incoming(saved.Items.Single().Key);
+        incoming.ChaveNFe = chave;
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service(db).ExecuteAsync(saved.Key, incoming, "tester"));
+
+        Assert.Equal($"Já existe documento de entrada com a chave de acesso {chave}.", e.Message);
+    }
+
     private static PurchaseInvoice Incoming(Guid? lineKey, Guid? originKey = null)
     {
         var incoming = new PurchaseInvoice { CardCode = "F0001" };

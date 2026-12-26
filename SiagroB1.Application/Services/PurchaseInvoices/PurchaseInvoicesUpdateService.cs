@@ -238,7 +238,7 @@ public class PurchaseInvoicesUpdateService(
         if (PurchaseInvoiceDeclaredTotal.AppliesTo(existing) && await taxApply.IsBranchActiveAsync(existing.BranchCode))
             PurchaseInvoiceDeclaredTotal.Apply(existing, existing.Items);
 
-        await db.SaveChangesAsync();
+        await PurchaseInvoiceChaveNFe.SaveAsync(db, existing.ChaveNFe);
     }
 
     /// <summary>Chave sem espaços (a colada do DANFE vem em grupos de 4); em branco e nula são a mesma coisa.</summary>

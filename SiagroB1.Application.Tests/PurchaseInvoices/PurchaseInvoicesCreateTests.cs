@@ -47,6 +47,32 @@ public class PurchaseInvoicesCreateTests
         await Assert.ThrowsAsync<DefaultException>(() => Service(db).ExecuteAsync(empty, "tester"));
     }
 
+    /// <summary>
+    /// Duas digitações da mesma NF-e ao mesmo tempo: a conferência prévia passa nas duas e o índice único barra a segunda.
+    /// </summary>
+    [Fact]
+    public async Task Concurrent_duplicate_key_is_refused_like_the_previous_check()
+    {
+        var db = TestDb.CreateUnitOfWork(new ThrowOnSaveInterceptor(e => e.Entity is PurchaseInvoice,
+            new DbUpdateException("An error occurred while saving the entity changes.", SqlExceptions.Create(2601,
+                "Cannot insert duplicate key row in object 'dbo.PURCHASE_INVOICES' with unique index 'IX_PURCHASE_INVOICES_ChaveNFe'."))));
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => Service(db).ExecuteAsync(NewInvoice(), "tester"));
+
+        Assert.Equal($"Já existe documento de entrada com a chave de acesso {Chave}.", e.Message);
+    }
+
+    [Theory]
+    [InlineData(2601, "unique index 'IX_PURCHASE_INVOICES_Other'")]
+    [InlineData(547, "IX_PURCHASE_INVOICES_ChaveNFe")]
+    public async Task Any_other_save_failure_surfaces_as_it_is(int number, string message)
+    {
+        var failure = new DbUpdateException("x", SqlExceptions.Create(number, message));
+        var db = TestDb.CreateUnitOfWork(new ThrowOnSaveInterceptor(e => e.Entity is PurchaseInvoice, failure));
+
+        Assert.Same(failure, await Assert.ThrowsAsync<DbUpdateException>(() => Service(db).ExecuteAsync(NewInvoice(), "tester")));
+    }
+
     [Theory]
     [InlineData(DocumentIssuerType.ThirdParty)]
     [InlineData(DocumentIssuerType.Own)]

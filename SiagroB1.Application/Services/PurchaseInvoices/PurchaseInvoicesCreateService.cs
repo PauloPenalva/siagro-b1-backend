@@ -193,7 +193,7 @@ public class PurchaseInvoicesCreateService(
             await PurchaseInvoiceTransportedDocuments.SeedFromXmlAsync(db.Context, invoice);
 
         await db.Context.PurchaseInvoices.AddAsync(invoice);
-        await db.SaveChangesAsync();
+        await PurchaseInvoiceChaveNFe.SaveAsync(db, invoice.ChaveNFe);
 
         // Entrada vinda da manifestação do destinatário: o DF-e da mesma filial e chave passa a apontar para o documento.
         // Depois do primeiro save porque o número (RowId) nasce no banco. A chave duplicada já foi recusada acima.
