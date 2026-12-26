@@ -160,7 +160,9 @@ public class ReceivedDfeEntryPreviewService(IUnitOfWork db, IConfiguration confi
                     reader.FindLiveBySupplierNoteAsync(cardCode, number, row.Series ?? "", ct)));
         }
 
-        return notes.DistinctBy(n => n.DocEntry).OrderBy(n => n.DocEntry).ToList();
+        // A de mesmo número com outra chave é outra NF-e: não se adota nem conta como duplicidade.
+        return notes.Where(n => MatchesIdentity(row, n.CardCode, n.AccessKey, n.Serial, n.SeriesStr, cardCodes))
+            .DistinctBy(n => n.DocEntry).OrderBy(n => n.DocEntry).ToList();
     }
 
     /// <summary>Falha do banco do SAP é recusa: nunca decide às cegas.</summary>
@@ -181,17 +183,21 @@ public class ReceivedDfeEntryPreviewService(IUnitOfWork db, IConfiguration confi
     /// A nota do SAP é a desta NF-e? Fornecedor entre os parceiros do emitente e a mesma chave de acesso; nota sem chave,
     /// o mesmo número e série. Não diz se a nota está viva: quem chama confere <see cref="SapAdoptableNote.IsLive"/>.
     /// </summary>
-    public static bool MatchesIdentity(ReceivedDfe row, SapAdoptableNote note, IReadOnlyCollection<string> issuerCardCodes)
+    public static bool MatchesIdentity(ReceivedDfe row, SapAdoptableNote note, IReadOnlyCollection<string> issuerCardCodes) =>
+        MatchesIdentity(row, note.CardCode, note.AccessKey, note.Serial, note.SeriesStr, issuerCardCodes);
+
+    private static bool MatchesIdentity(ReceivedDfe row, string? cardCode, string? accessKey, int? serial, string? series,
+        IReadOnlyCollection<string> issuerCardCodes)
     {
-        if (!issuerCardCodes.Any(c => string.Equals(c.Trim(), note.CardCode?.Trim(), StringComparison.OrdinalIgnoreCase)))
+        if (!issuerCardCodes.Any(c => string.Equals(c.Trim(), cardCode?.Trim(), StringComparison.OrdinalIgnoreCase)))
             return false;
 
-        var key = string.Concat((note.AccessKey ?? string.Empty).Where(c => !char.IsWhiteSpace(c)));
+        var key = string.Concat((accessKey ?? string.Empty).Where(c => !char.IsWhiteSpace(c)));
         if (key.Length > 0)
             return string.Equals(key, row.AccessKey, StringComparison.Ordinal);
 
-        return note.Serial == row.Number
-               && SapPurchaseInvoiceReader.NormalizeSeries(note.SeriesStr) == SapPurchaseInvoiceReader.NormalizeSeries(row.Series);
+        return serial == row.Number
+               && SapPurchaseInvoiceReader.NormalizeSeries(series) == SapPurchaseInvoiceReader.NormalizeSeries(row.Series);
     }
 
     private static ReceivedDfeEntryPreviewDto Blocked(int id, string message) =>

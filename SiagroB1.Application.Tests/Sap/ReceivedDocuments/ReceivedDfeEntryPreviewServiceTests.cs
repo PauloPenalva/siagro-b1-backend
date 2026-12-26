@@ -176,8 +176,29 @@ public class ReceivedDfeEntryPreviewServiceTests
         await NoteAsync(700, 4001, accessKey: OtherKey);
         await NoteAsync(701, 4002, number: 5, accessKey: AccessKey);
 
-        // Aceita a identidade da 700, a prévia a adotaria sem chegar a ver a 701.
-        AssertBlocked(await PreviewAsync(), string.Format(DuplicateInSap, "4001, 4002"));
+        // Aceita a identidade da 700, a prévia a adotaria; a de outra chave também não conta como segunda nota viva.
+        Assert.Equal(new ReceivedDfeEntryPreviewDto(_id, "Adopt", 701, 4002, null, null), await PreviewAsync());
+    }
+
+    [Fact]
+    public async Task Note_with_same_number_but_other_access_key_is_not_adopted()
+    {
+        await SeedAsync();
+        Addon();
+        await NoteAsync(701, 4002, accessKey: OtherKey);
+
+        Assert.Equal(new ReceivedDfeEntryPreviewDto(_id, "Post", null, null, null, null), await PreviewAsync());
+    }
+
+    [Fact]
+    public async Task Note_with_other_access_key_does_not_count_as_a_second_live_note()
+    {
+        await SeedAsync();
+        Addon();
+        await NoteAsync(701, 4002, accessKey: OtherKey);
+        await NoteAsync(702, 4003, accessKey: AccessKey);
+
+        Assert.Equal(new ReceivedDfeEntryPreviewDto(_id, "Adopt", 702, 4003, null, null), await PreviewAsync());
     }
 
     [Theory]
