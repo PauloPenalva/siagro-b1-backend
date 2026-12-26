@@ -169,6 +169,25 @@ public class ReceivedDfeAdoptServiceTests
         Assert.False(_s.Db.Context.SapDocumentRequests.Any());
     }
 
+    [Fact]
+    public async Task Adopt_refuses_producer_note_with_counter_note_in_sap()
+    {
+        await SeedAsync();
+        var context = _s.Db.Context;
+        var branch = await context.Branchs.SingleAsync(b => b.Code == "01");
+        branch.IssuesProducerCounterNote = true;
+        branch.SapNfSequenceCode = 3; // sem a sequência a filial não emite a contra-nota
+        (await context.SapIntegrationSettings.SingleAsync(x => x.Key == 1)).RuralProducerGroupCodes = "100";
+        await _s.Db.SaveChangesAsync();
+        context.ChangeTracker.Clear();
+        _s.SapDb.BusinessPartners.Add(new Domain.Entities.SAP.BusinessPartner
+            { CardCode = Supplier, CardName = "PRODUTOR", GroupCode = 100 });
+        await NoteAsync();
+
+        await AssertRefusesAsync("A contra-nota desta NF-e já está lançada no SAP. "
+                                 + "A adoção de contra-nota lançada no SAP não está disponível.");
+    }
+
     // ---------- adota ----------
 
     [Fact]

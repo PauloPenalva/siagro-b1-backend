@@ -39,6 +39,12 @@ public class ReceivedDfeEntryPreviewService(IUnitOfWork db, IConfiguration confi
         "Há mais de uma nota de entrada ativa no SAP para esta NF-e (nº {0}). Cancele no SAP a duplicada antes de dar entrada.";
     public const string PostedNoteNotFoundMessage =
         "O add-on fiscal indica que esta NF-e já foi lançada no SAP, mas a nota não foi localizada. Confira o lançamento no SAP.";
+    /// <summary>
+    /// A contra-nota digitada pelo fiscal leva a chave da NF do produtor e passaria por nota de terceiro; adotada assim, a NF
+    /// nunca receberia cobertura.
+    /// </summary>
+    public const string CounterNoteInSapMessage = "A contra-nota desta NF-e já está lançada no SAP. "
+                                                  + "A adoção de contra-nota lançada no SAP não está disponível.";
     public const string SummaryOnlyMessage = ReceivedDfeXmlService.SummaryOnlyMessage;
     public const string DraftWarning =
         "Existe um rascunho desta nota no SAP (nº {0}). Combine com o fiscal antes de lançar pelo Siagro.";
@@ -66,6 +72,11 @@ public class ReceivedDfeEntryPreviewService(IUnitOfWork db, IConfiguration confi
         if (cardCodes.Count == 0)
             return Blocked(id, string.Format(UnknownIssuerMessage, row.IssuerTaxId));
 
+        // O mesmo parceiro que a tela de inclusão escolhe ao importar o XML. Antes de procurar nota: com produtor rural, a nota
+        // viva do SAP é a contra-nota, que não se adota.
+        var producer = await ruralProducers.StaysInSiagroAsync(
+            new PurchaseInvoice { BranchCode = row.BranchCode, CardCode = cardCodes[0] });
+
         // Nota efetiva apontada pelo add-on. O DocEntry sozinho não basta (cada tabela do SAP tem a sua sequência): a
         // identidade é conferida. Nota cancelada não se adota.
         var posted = row is { SapDocEntry: not null, SapIsDraft: false };
@@ -75,12 +86,14 @@ public class ReceivedDfeEntryPreviewService(IUnitOfWork db, IConfiguration confi
         {
             identified = true;
             if (pointed.IsLive)
-                return await AdoptAsync(id, pointed.DocEntry, pointed.DocNum, ct);
+                return producer ? Blocked(id, CounterNoteInSapMessage) : await AdoptAsync(id, pointed.DocEntry, pointed.DocNum, ct);
         }
 
         // Pela chave e pelo número: acha a nota lançada à mão, fora do add-on. Todos os parceiros do CNPJ: o mesmo
         // emitente pode ser cliente e fornecedor.
         var live = await LiveNotesAsync(cardCodes, row, ct);
+        if (producer && live.Count > 0)
+            return Blocked(id, CounterNoteInSapMessage);
         if (live.Count > 1)
             return Blocked(id, string.Format(DuplicateLiveNotesMessage,
                 string.Join(", ", live.Select(n => n.DocNum).Order())));
@@ -90,10 +103,6 @@ public class ReceivedDfeEntryPreviewService(IUnitOfWork db, IConfiguration confi
         // O add-on diz que está lançada e a nota não apareceu: lançar de novo poderia duplicar.
         if (posted && !identified)
             return Blocked(id, PostedNoteNotFoundMessage);
-
-        // O mesmo parceiro que a tela de inclusão escolhe ao importar o XML.
-        var producer = await ruralProducers.StaysInSiagroAsync(
-            new PurchaseInvoice { BranchCode = row.BranchCode, CardCode = cardCodes[0] });
 
         // Sem a releitura (add-on fora do ar) não dá para saber: quem recusa é a busca do XML.
         if (document?.XmlTypeId == SapAddonReceivedCodes.XmlTypeNfeSummary)

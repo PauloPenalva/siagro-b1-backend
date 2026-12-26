@@ -367,6 +367,34 @@ public class ReceivedDfeEntryPreviewServiceTests
         Assert.Equal(new ReceivedDfeEntryPreviewDto(_id, "Producer", null, null, null, null), await PreviewAsync());
     }
 
+    /// <summary>A contra-nota digitada pelo fiscal no SAP leva a chave do produtor: não é nota de terceiro para adotar.</summary>
+    [Theory]
+    [InlineData(700, 1)] // apontada pelo add-on
+    [InlineData(null, 1)] // achada pela chave
+    [InlineData(null, 2)]
+    public async Task Producer_with_live_note_in_sap_is_blocked_not_adopted(int? addonDocEntry, int notes)
+    {
+        await SeedAsync();
+        Addon(docEntry: addonDocEntry);
+        await ProducerBranchAsync();
+        // Número da contra-nota, não o da NF do produtor: só a chave a identifica.
+        for (var i = 0; i < notes; i++) await NoteAsync(700 + i, 4001 + i, number: 5 + i, accessKey: AccessKey);
+
+        AssertBlocked(await PreviewAsync(), "A contra-nota desta NF-e já está lançada no SAP. "
+                                            + "A adoção de contra-nota lançada no SAP não está disponível.");
+    }
+
+    [Fact]
+    public async Task Producer_with_only_a_cancelled_note_in_sap_is_still_producer()
+    {
+        await SeedAsync();
+        Addon(docEntry: 700);
+        await ProducerBranchAsync();
+        await NoteAsync(700, 4001, "Y", accessKey: AccessKey);
+
+        Assert.Equal(new ReceivedDfeEntryPreviewDto(_id, "Producer", null, null, null, null), await PreviewAsync());
+    }
+
     // ---------- bloqueado ----------
 
     [Fact]
