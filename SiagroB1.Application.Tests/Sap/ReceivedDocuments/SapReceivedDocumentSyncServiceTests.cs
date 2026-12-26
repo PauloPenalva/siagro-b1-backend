@@ -1,5 +1,6 @@
 using System.Text;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
 using SiagroB1.Application.Services.SAP.ReceivedDocuments;
 using SiagroB1.Application.Services.Taxes;
@@ -29,7 +30,11 @@ public class SapReceivedDocumentSyncServiceTests
     private readonly FakeSapReceivedDocumentSource _source = new();
     private readonly ManualTimeProvider _clock = new(new DateTimeOffset(2026, 12, 26, 15, 0, 0, TimeSpan.Zero));
 
-    private sealed record SyncResult(int New, int Updated, int Skipped, string? Error);
+    private readonly FakeSapReceivedDocumentSyncLock _lock = new();
+    private readonly TestLogger<SapReceivedDocumentSyncService> _logger = new();
+    private readonly TestLogger<SapAddonFailureTranslatingSource> _sourceLogger = new();
+
+    private sealed record SyncResult(int New, int Updated, int Skipped, string? Error, string? Message = null);
 
     public SapReceivedDocumentSyncServiceTests()
     {
@@ -49,18 +54,20 @@ public class SapReceivedDocumentSyncServiceTests
     private AppDbContext Context() => new(TestDb.Options(_database));
 
     private async Task<SyncResult> RunAsync(string erp = "SAPB1", string company = "0001", bool withSource = true,
-        string? sapDatabase = SapDatabase)
+        string? sapDatabase = SapDatabase, bool now = false, IInterceptor? interceptor = null)
     {
         // A trava de filial inativa faz parte do contexto de produção.
-        var db = TestDb.CreateUnitOfWork(_database, new InactiveBranchGuardInterceptor());
+        var db = TestDb.CreateUnitOfWork(_database, interceptor ?? new InactiveBranchGuardInterceptor());
         var configuration = TestConfiguration.Erp(erp);
         var gate = new NfeIssuanceGate(db, configuration, new FakeCompanyContext(company), new FakeCompanyCatalog());
         var service = new SapReceivedDocumentSyncService(db.Context, configuration, gate, _clock,
-            NullLogger<SapReceivedDocumentSyncService>.Instance, withSource ? _source : null,
+            _logger, _lock,
+            // Como em produção: a falha do add-on chega traduzida.
+            withSource ? new SapAddonFailureTranslatingSource(_source, _sourceLogger) : null,
             new SapServiceLayerOptions(null, null, null, null, false, sapDatabase));
 
-        var result = await service.ExecuteAsync();
-        return new SyncResult(result.NewDocuments, result.UpdatedDocuments, result.Skipped, result.Error);
+        var result = now ? await service.ExecuteNowAsync() : await service.ExecuteAsync();
+        return new SyncResult(result.NewDocuments, result.UpdatedDocuments, result.Skipped, result.Error, result.Message);
     }
 
     private static string Key(long number, int series = 1) => $"3526121234567800019955{series:000}{number:000000000}1000000019";
@@ -517,7 +524,7 @@ public class SapReceivedDocumentSyncServiceTests
         Add(Document(1, addedAt: new DateTime(2026, 11, 20)));
         AddConfirmation(1, 1);
 
-        await RunAsync();
+        // A volta dos cursores e a releitura cabem na mesma rodada.
         await RunAsync();
 
         Assert.Equal(DfeManifestationStatus.Confirmed, Assert.Single(await RowsAsync()).ManifestationStatus);
@@ -614,7 +621,7 @@ public class SapReceivedDocumentSyncServiceTests
         var configuration = TestConfiguration.Erp("SAPB1");
         var result = await new SapReceivedDocumentSyncService(db.Context, configuration,
             new NfeIssuanceGate(db, configuration, new FakeCompanyContext(), new FakeCompanyCatalog()), _clock,
-            NullLogger<SapReceivedDocumentSyncService>.Instance, racing,
+            NullLogger<SapReceivedDocumentSyncService>.Instance, _lock, racing,
             new SapServiceLayerOptions(null, null, null, null, false, SapDatabase)).ExecuteAsync();
 
         Assert.Equal((1, null), (result.NewDocuments, result.Error));
@@ -645,9 +652,62 @@ public class SapReceivedDocumentSyncServiceTests
         public Task<byte[]?> XmlAsync(long id, CancellationToken ct) => inner.XmlAsync(id, ct);
     }
 
+    /// <summary>Com acúmulo, uma rodada só lê tudo: documentos, eventos e histórico.</summary>
+    [Fact]
+    public async Task One_run_drains_the_whole_backlog()
+    {
+        Add(Document(1));
+        for (var id = 2; id <= 10_600; id++) _source.Documents.Add(Document(id, company: 99));
+        for (var id = 1; id <= 10_600; id++) AddHistory(id, 99_999, 1);
+        for (var id = 1; id < 10_600; id++) AddConfirmation(id, 99_999, eventId: 1);
+        AddConfirmation(10_600, 1);
+
+        await RunAsync();
+
+        var state = await StateAsync();
+        Assert.Equal((10_600L, 10_600L, 10_600L), (state!.LastDocumentId, state.LastEventId, state.LastStatusHistoryId));
+        Assert.Equal(DfeManifestationStatus.Confirmed, Assert.Single(await RowsAsync()).ManifestationStatus);
+    }
+
+    /// <summary>Parada pelo tempo no meio dos eventos: o histórico espera, a rodada termina bem e a seguinte continua.</summary>
+    [Fact]
+    public async Task Run_out_of_time_in_the_events_resumes_from_the_saved_cursor()
+    {
+        Add(Document(1));
+        for (var id = 1; id < 1_200; id++) AddConfirmation(id, 99_999, eventId: 1);
+        AddConfirmation(1_200, 1);
+        AddHistory(1, 1, 1);
+        _source.OnRead = name => { if (name == nameof(_source.EventsAfterAsync)) _clock.Advance(TimeSpan.FromMinutes(2)); };
+
+        Assert.Null((await RunAsync()).Error);
+
+        var state = await StateAsync();
+        Assert.Equal((1_000L, 0L), (state!.LastEventId, state.LastStatusHistoryId));
+        Assert.NotNull(state.LastSuccessAt);
+
+        await RunAsync();
+        state = await StateAsync();
+        Assert.Equal((1_200L, 1L), (state!.LastEventId, state.LastStatusHistoryId));
+        Assert.Equal(DfeManifestationStatus.Confirmed, Assert.Single(await RowsAsync()).ManifestationStatus);
+    }
+
+    /// <summary>"Atualizar agora" responde antes do limite de 100 s do Gateway: tempo menor que o do job.</summary>
+    [Fact]
+    public async Task On_demand_run_has_a_shorter_time_budget()
+    {
+        for (var id = 1; id <= 5_000; id++) _source.Documents.Add(Document(id, company: 99));
+        _source.OnRead = name => { if (name == nameof(_source.DocumentsAfterAsync)) _clock.Advance(TimeSpan.FromSeconds(20)); };
+
+        await RunAsync(now: true);
+
+        Assert.Equal(1_500, (await StateAsync())!.LastDocumentId);
+    }
+
     [Fact]
     public async Task Events_wait_until_documents_are_drained()
     {
+        // 12 s por leitura de documentos: o tempo da rodada (4 min) acaba no 20º lote.
+        _source.OnRead = name => { if (name == nameof(_source.DocumentsAfterAsync)) _clock.Advance(TimeSpan.FromSeconds(12)); };
         // 21 lotes de 500, quase tudo de outro banco do SAP (pulado): só o avanço dos cursores interessa.
         Add(Document(1));
         for (var id = 2; id <= 10_500; id++) _source.Documents.Add(Document(id, company: 99));
@@ -931,13 +991,16 @@ public class SapReceivedDocumentSyncServiceTests
         await RunAsync();
         var success = (await StateAsync())!.LastSuccessAt;
         _clock.Advance(TimeSpan.FromMinutes(10));
-        _source.Failure = new TimeoutException(new string('x', 600));
+        const string raw = "Cannot open database \"DBInvOne\" requested by the login. Login failed for user 'sa'.";
+        _source.Failure = SqlExceptions.Create(4060, raw);
 
         var result = await RunAsync();
 
-        Assert.Equal(new string('x', 600), result.Error);
+        // A tela recebe o texto em português; o detalhe técnico só o log tem.
+        Assert.Equal("Falha ao ler o banco do add-on fiscal.", result.Error);
         var state = await StateAsync();
-        Assert.Equal(new string('x', 500), state!.LastError);
+        Assert.Equal("Falha ao ler o banco do add-on fiscal.", state!.LastError);
+        Assert.Same(_source.Failure, Assert.Single(_sourceLogger.Exceptions));
         Assert.Equal((success, success!.Value.AddMinutes(10)), (state.LastSuccessAt, state.LastRunAt));
         Assert.Equal(1, state.LastDocumentId);
 
@@ -945,6 +1008,123 @@ public class SapReceivedDocumentSyncServiceTests
         _source.Failure = null;
         await RunAsync();
         Assert.Null((await StateAsync())!.LastError);
+    }
+
+    [Fact]
+    public async Task Save_failure_records_a_readable_error()
+    {
+        Add(Document(1));
+        var failure = new DbUpdateException("An error occurred while saving the entity changes.",
+            SqlExceptions.Create(2601, "Cannot insert duplicate key row in object 'dbo.RECEIVED_DFES'"));
+
+        var result = await RunAsync(interceptor: new ThrowOnSaveInterceptor(e => e.Entity is ReceivedDfe, failure));
+
+        Assert.Equal("Falha ao gravar a cópia das NF-e recebidas.", result.Error);
+        Assert.Equal(result.Error, (await StateAsync())!.LastError);
+        Assert.Contains(failure, _logger.Exceptions);
+        Assert.False(_lock.Held);
+    }
+
+    [Fact]
+    public async Task Failure_that_cannot_even_be_recorded_still_answers()
+    {
+        Add(Document(1));
+
+        var result = await RunAsync(interceptor: new ThrowOnSaveInterceptor(_ => true));
+
+        Assert.Equal("Falha ao gravar a cópia das NF-e recebidas.", result.Error);
+        Assert.False(_lock.Held);
+    }
+
+    /// <summary>Add-on fora do ar não é XML ilegível: a empresa não pode ficar registrada sem filial por isso.</summary>
+    [Fact]
+    public async Task Addon_failure_while_resolving_the_branch_stops_the_run()
+    {
+        Add(Document(1));
+        _source.OnRead = name => { if (name == nameof(_source.XmlAsync)) throw new TimeoutException("Execution Timeout Expired."); };
+
+        Assert.Equal(Nothing with { Error = "Falha ao ler o banco do add-on fiscal." }, await RunAsync());
+
+        Assert.Equal(0, (await StateAsync())!.LastDocumentId);
+        await using var context = Context();
+        Assert.Empty(await context.SapAddonCompanies.ToListAsync());
+    }
+
+    // ---------- trava ----------
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Run_that_finds_another_in_progress_answers_without_touching_the_state(bool now)
+    {
+        Add(Document(1));
+        await RunAsync();
+        var before = await StateAsync();
+        _clock.Advance(TimeSpan.FromMinutes(10));
+        Add(Document(2));
+        _lock.Held = true;
+
+        Assert.Equal(Nothing with { Message = "Já existe uma atualização em andamento." }, await RunAsync(now: now));
+
+        Assert.Equivalent(before, await StateAsync());
+        Assert.Single(await RowsAsync());
+        Assert.True(_lock.Held); // a trava é da outra execução
+    }
+
+    [Fact]
+    public async Task Lock_is_held_during_the_run_and_released_after_it()
+    {
+        Add(Document(1));
+        var held = false;
+        _source.OnRead = _ => held = _lock.Held;
+
+        await RunAsync();
+
+        Assert.True(held);
+        Assert.False(_lock.Held);
+    }
+
+    [Fact]
+    public async Task Lock_out_of_reach_is_a_readable_error()
+    {
+        _lock.Failure = SqlExceptions.Create(-2, "Execution Timeout Expired.");
+
+        Assert.Equal(Nothing with { Error = "Falha ao gravar a cópia das NF-e recebidas." }, await RunAsync());
+        Assert.Null(await StateAsync());
+    }
+
+    // ---------- "Atualizar agora" ----------
+
+    [Fact]
+    public async Task On_demand_outside_the_default_company_explains_and_records_nothing()
+    {
+        Add(Document(1));
+
+        Assert.Equal(Nothing with { Error = "A cópia das NF-e recebidas roda só na empresa padrão desta instalação." },
+            await RunAsync(company: "0002", now: true));
+
+        await AssertUntouchedAsync(Nothing);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task On_demand_without_the_addon_connection_explains_and_records_nothing(bool registered)
+    {
+        _source.IsAvailable = false;
+
+        Assert.Equal(Nothing with { Error = "O banco do add-on fiscal (SapFiscalAddonDB) não está configurado." },
+            await RunAsync(withSource: registered, now: true));
+
+        await AssertUntouchedAsync(Nothing);
+    }
+
+    [Fact]
+    public async Task On_demand_copies_like_the_job()
+    {
+        Add(Document(1));
+
+        Assert.Equal(new SyncResult(1, 0, 0, null), await RunAsync(now: true));
     }
 
     // ---------- tradução para SQL Server ----------
@@ -957,11 +1137,14 @@ public class SapReceivedDocumentSyncServiceTests
 
         var recheck = SapReceivedDocumentSyncService.RecheckQuery(context, 10).ToQueryString();
         Assert.Contains("[AddonDocumentId] > @", recheck);
+        // Só as chaves: o índice cobre a consulta. Com o cabeçalho junto, o SQL Server prefere varrer a tabela.
+        Assert.DoesNotContain("[IssuerName]", recheck);
         // Os XMLs guardados na linha não são lidos por nenhuma rodada.
         foreach (var sql in new[]
                  {
                      recheck, SapReceivedDocumentSyncService.RowsByKey(context, ["01"], [Key(1)]).ToQueryString(),
                      SapReceivedDocumentSyncService.RowsByAddonId(context, [1, 2]).ToQueryString(),
+                     SapReceivedDocumentSyncService.RowsById(context, [1, 2]).ToQueryString(),
                      ReceivedDfeCoverageSituationCalculator.Rows(context, [1, 2]).ToQueryString(),
                  })
         {

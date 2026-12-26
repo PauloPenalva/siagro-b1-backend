@@ -92,7 +92,7 @@ public class ReceivedDfesActionsController(
         try { await sapInbox.EnsureEnabledAsync(ct); }
         catch (DefaultException e) { return BadRequest(e.Message); }
 
-        return Ok(await copy.ExecuteAsync(ct));
+        return Ok(await copy.ExecuteNowAsync(ct));
     }
 
     /// <summary>"Dar entrada" da caixa do SAPB1: o que vai acontecer com a NF-e. Exige FISCAL_COVERAGE_MANAGE ou ADMIN.</summary>

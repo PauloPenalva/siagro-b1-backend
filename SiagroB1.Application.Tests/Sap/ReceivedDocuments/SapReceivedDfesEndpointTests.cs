@@ -69,7 +69,7 @@ public class SapReceivedDfesEndpointTests
         var sync = model.SchemaElements.OfType<IEdmAction>().Single(a => a.Name == "SapReceivedDfesSyncNow");
         Assert.False(sync.IsBound);
         Assert.Empty(sync.Parameters);
-        Assert.Equal(["Error", "NewDocuments", "Skipped", "UpdatedDocuments"],
+        Assert.Equal(["Error", "Message", "NewDocuments", "Skipped", "UpdatedDocuments"],
             ((IEdmStructuredType)sync.ReturnType.Definition).StructuralProperties().Select(p => p.Name).OrderBy(n => n));
 
         var xml = model.SchemaElements.OfType<IEdmFunction>().Single(f => f.Name == "ReceivedDfesXml");
@@ -190,11 +190,11 @@ public class SapReceivedDfesEndpointTests
 
     // ---------- "Atualizar" ----------
 
-    private sealed class RecordingSync() : SapReceivedDocumentSyncService(null!, null!, null!, null!, null!)
+    private sealed class RecordingSync() : SapReceivedDocumentSyncService(null!, null!, null!, null!, null!, null!)
     {
         public int Runs { get; private set; }
 
-        public override Task<SapReceivedSyncResult> ExecuteAsync(CancellationToken ct = default)
+        public override Task<SapReceivedSyncResult> ExecuteNowAsync(CancellationToken ct = default)
         {
             Runs++;
             return Task.FromResult(new SapReceivedSyncResult(2, 1, 0, null));

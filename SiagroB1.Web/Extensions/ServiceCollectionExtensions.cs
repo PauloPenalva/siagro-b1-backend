@@ -379,6 +379,8 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ReceivedDfeSyncJob>();
         // Cópia das NF-e recebidas do add-on fiscal (GAC-1226). Nos dois modos: a fonte e a configuração do SAP só existem em
         // SAPB1 e chegam opcionais; sem elas o serviço não faz nada.
+        services.AddScoped<SiagroB1.Application.Services.SAP.ReceivedDocuments.ISapReceivedDocumentSyncLock,
+            SiagroB1.Application.Services.SAP.ReceivedDocuments.SqlServerSapReceivedDocumentSyncLock>();
         services.AddScoped<SiagroB1.Application.Services.SAP.ReceivedDocuments.SapReceivedDocumentSyncService>();
         services.AddScoped<SapReceivedDocumentSyncJob>();
         services.AddScoped<IDfeSyncLock, SqlServerDfeSyncLock>();

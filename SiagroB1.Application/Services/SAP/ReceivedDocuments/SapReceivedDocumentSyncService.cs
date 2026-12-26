@@ -16,8 +16,11 @@ using SiagroB1.Infra.Sap;
 
 namespace SiagroB1.Application.Services.SAP.ReceivedDocuments;
 
-/// <summary>Resultado de uma rodada. <c>Skipped</c> conta só os documentos novos do add-on que não entraram na cópia.</summary>
-public sealed record SapReceivedSyncResult(int NewDocuments, int UpdatedDocuments, int Skipped, string? Error);
+/// <summary>
+/// Resultado de uma rodada. <c>Skipped</c> conta só os documentos novos do add-on que não entraram na cópia. <c>Message</c> é
+/// aviso, não falha: a rodada não rodou porque outra está em andamento.
+/// </summary>
+public sealed record SapReceivedSyncResult(int NewDocuments, int UpdatedDocuments, int Skipped, string? Error, string? Message = null);
 
 /// <summary>
 /// Cópia incremental das NF-e recebidas do add-on fiscal para <see cref="ReceivedDfe"/> (GAC-1226 A2). Só em SAPB1, com a
@@ -26,6 +29,10 @@ public sealed record SapReceivedSyncResult(int NewDocuments, int UpdatedDocument
 /// Quatro cursores em <see cref="SapReceivedDocumentSyncState"/>: documentos, eventos de manifesto, histórico de situação e a
 /// releitura em rodízio. O histórico do add-on não registra o lançamento no SAP, por isso as notas ainda não lançadas são
 /// relidas por Id a cada rodada. Eventos e histórico só andam quando os documentos chegaram ao fim.
+/// </para>
+/// <para>
+/// Com acúmulo (carga inicial, volta dos cursores) a rodada lê até acabar ou até <see cref="RunBudget"/>; cada lote é gravado
+/// com o cursor dele e a rodada seguinte continua dali. Uma rodada por vez (<see cref="ISapReceivedDocumentSyncLock"/>).
 /// </para>
 /// <para>
 /// O cursor passa pelos documentos pulados. Os de empresa do add-on sem filial voltam: a empresa fica registrada sem filial
@@ -41,18 +48,30 @@ public sealed record SapReceivedSyncResult(int NewDocuments, int UpdatedDocument
 /// </para>
 /// </summary>
 public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration configuration, NfeIssuanceGate gate,
-    TimeProvider clock, ILogger<SapReceivedDocumentSyncService> logger, ISapReceivedDocumentSource? source = null,
-    SapServiceLayerOptions? sapOptions = null)
+    TimeProvider clock, ILogger<SapReceivedDocumentSyncService> logger, ISapReceivedDocumentSyncLock runLock,
+    ISapReceivedDocumentSource? source = null, SapServiceLayerOptions? sapOptions = null)
 {
     public const string MissingSapDatabaseMessage = "O banco do SAP não está configurado (ConnectionStrings:SapDB).";
     public const string NoAddonCompanyMessage = "Nenhuma empresa do add-on fiscal corresponde ao banco do SAP {0}.";
     public const string CancelledAtSefazMessage =
         "A NF-e foi cancelada na SEFAZ pelo emitente. Cancele o documento de entrada.";
 
-    private const int BatchSize = 500;
+    public const string BusyMessage = "Já existe uma atualização em andamento.";
+    public const string AddonReadFailedMessage = "Falha ao ler o banco do add-on fiscal.";
+    public const string SaveFailedMessage = "Falha ao gravar a cópia das NF-e recebidas.";
+    public const string OutsideDefaultCompanyMessage =
+        "A cópia das NF-e recebidas roda só na empresa padrão desta instalação.";
 
-    /// <summary>Teto de lotes por rodada de cada leitura; o resto fica para a próxima.</summary>
-    private const int MaxBatches = 20;
+    /// <summary>
+    /// Tempo de uma rodada do job para ler documentos, eventos e histórico; o resto fica para a próxima. Menor que o
+    /// intervalo do job (10 min).
+    /// </summary>
+    public static readonly TimeSpan RunBudget = TimeSpan.FromMinutes(4);
+
+    /// <summary>O do "Atualizar agora": o Gateway corta a resposta em 100 s, e a releitura ainda roda depois dele.</summary>
+    public static readonly TimeSpan OnDemandBudget = TimeSpan.FromMinutes(1);
+
+    private const int BatchSize = 500;
 
     private const int RecheckSize = 2000;
     private const int LastErrorMaxLength = 500;
@@ -72,13 +91,29 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
     /// <summary>Empresa antes sem filial foi resolvida: os documentos dela já pulados precisam ser lidos de novo.</summary>
     private bool _rewind;
 
+    /// <summary>Quando a rodada para de ler lotes novos.</summary>
+    private DateTimeOffset _deadline;
+
     /// <summary>Filiais ativas e o CNPJ delas (só dígitos).</summary>
     private Dictionary<string, string> _branchTaxIds = [];
 
     /// <summary>Empresa do add-on → filial, só as já resolvidas.</summary>
     private Dictionary<int, string> _companyBranches = [];
 
-    public virtual async Task<SapReceivedSyncResult> ExecuteAsync(CancellationToken ct = default)
+    /// <summary>A rodada do job: onde a cópia não se aplica, não faz nada nem avisa (ele passa por todas as empresas).</summary>
+    public virtual Task<SapReceivedSyncResult> ExecuteAsync(CancellationToken ct = default) => ExecuteAsync(RunBudget, ct);
+
+    /// <summary>"Atualizar agora": a mesma rodada, mas diz ao usuário por que não pode rodar. Isso não vai para o estado.</summary>
+    public virtual async Task<SapReceivedSyncResult> ExecuteNowAsync(CancellationToken ct = default)
+    {
+        if (!gate.IsDefaultCompany) return new SapReceivedSyncResult(0, 0, 0, OutsideDefaultCompanyMessage);
+        if (source is not { IsAvailable: true })
+            return new SapReceivedSyncResult(0, 0, 0, UnavailableSapReceivedDocumentSource.NotConfiguredMessage);
+
+        return await ExecuteAsync(OnDemandBudget, ct);
+    }
+
+    private async Task<SapReceivedSyncResult> ExecuteAsync(TimeSpan budget, CancellationToken ct)
     {
         _created.Clear();
         _updated.Clear();
@@ -89,6 +124,21 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
             || await PurchaseCoverageSettings.TryReadAsync(context, configuration) is not { } settings)
             return Result(null);
 
+        IAsyncDisposable? held;
+        try
+        {
+            held = await runLock.TryAcquireAsync(ct);
+        }
+        catch (Exception e) when (!ct.IsCancellationRequested)
+        {
+            logger.LogError(e, "Cópia das NF-e recebidas do add-on fiscal: trava indisponível.");
+            return Result(SaveFailedMessage);
+        }
+
+        // O estado é da execução que está rodando: nada é gravado aqui.
+        if (held is null) return Result(null) with { Message = BusyMessage };
+
+        _deadline = clock.GetUtcNow() + budget;
         try
         {
             await RunAsync(source, settings.StartDate, ct);
@@ -96,18 +146,55 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
         }
         catch (Exception e) when (!ct.IsCancellationRequested)
         {
-            // Sem relançar: a próxima rodada é a retentativa, e a tela mostra o erro gravado.
+            // Sem relançar: a próxima rodada é a retentativa, e a tela mostra o erro gravado. O texto técnico (servidor, banco,
+            // login) só vai para o log.
             logger.LogError(e, "Falha na cópia das NF-e recebidas do add-on fiscal.");
+            var message = e switch
+            {
+                SapAddonUnavailableException => AddonReadFailedMessage,
+                DefaultException => e.Message,
+                _ => SaveFailedMessage,
+            };
+            await RecordErrorAsync(message, ct);
+            return Result(message);
+        }
+        finally
+        {
+            await ReleaseAsync(held);
+        }
+    }
 
+    private async Task RecordErrorAsync(string message, CancellationToken ct)
+    {
+        try
+        {
             // O que ficou pela metade no contexto não pode ir junto com o erro.
             context.ChangeTracker.Clear();
             var state = await LoadStateAsync(ct);
             state.LastRunAt = Now();
-            state.LastError = Cut(e.Message, LastErrorMaxLength);
+            state.LastError = Cut(message, LastErrorMaxLength);
             await context.SaveChangesAsync(ct);
-            return Result(e.Message);
+        }
+        catch (Exception e) when (!ct.IsCancellationRequested)
+        {
+            logger.LogError(e, "O erro da cópia das NF-e recebidas não pôde ser gravado.");
         }
     }
+
+    private async Task ReleaseAsync(IAsyncDisposable held)
+    {
+        try
+        {
+            await held.DisposeAsync();
+        }
+        catch (Exception e)
+        {
+            // Conexão perdida no meio da rodada: a trava é da sessão e caiu com ela.
+            logger.LogWarning(e, "A trava da cópia das NF-e recebidas não pôde ser liberada.");
+        }
+    }
+
+    private bool HasTime => clock.GetUtcNow() < _deadline;
 
     private SapReceivedSyncResult Result(string? error) =>
         new(_created.Count, _updated.Except(_created).Count(), _skipped.Count, error);
@@ -135,8 +222,14 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
             await SaveAsync(state, ct);
         }
 
-        if (await CopyDocumentsAsync(addon, companyIds, state, ct) && await ApplyEventsAsync(addon, companyIds, state, ct))
+        while (await CopyDocumentsAsync(addon, companyIds, state, ct))
+        {
+            // Os cursores voltaram à data de início: lê de novo os documentos, ainda nesta rodada.
+            if (!await ApplyEventsAsync(addon, companyIds, state, ct)) continue;
+
             await ApplyStatusHistoryAsync(addon, state, ct);
+            break;
+        }
 
         await RecheckAsync(addon, state, ct);
         await RefreshCoverageAsync(state, ct);
@@ -164,11 +257,11 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
 
     // ---------- documentos ----------
 
-    /// <summary>Copia os documentos novos. True = chegou ao fim; false = parou no teto de lotes da rodada.</summary>
+    /// <summary>Copia os documentos novos. True = chegou ao fim; false = acabou o tempo da rodada.</summary>
     private async Task<bool> CopyDocumentsAsync(ISapReceivedDocumentSource addon, IReadOnlySet<int> companyIds,
         SapReceivedDocumentSyncState state, CancellationToken ct)
     {
-        for (var batch = 0; batch < MaxBatches; batch++)
+        while (HasTime)
         {
             var documents = await addon.DocumentsAfterAsync(state.LastDocumentId, BatchSize, ct);
             if (documents.Count > 0)
@@ -399,9 +492,9 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
             var taxId = NfeText.AlphaNumeric(infNfe.Element(ns + "dest")?.Element(ns + "CNPJ")?.Value);
             return taxId.Length == 14 ? taxId : null;
         }
-        catch (DefaultException e)
+        catch (DefaultException e) when (e is not SapAddonUnavailableException)
         {
-            // XML corrompido ou que não é NF-e: um documento ruim não pode parar a cópia.
+            // XML corrompido ou que não é NF-e: um documento ruim não pode parar a cópia. Add-on fora do ar para.
             logger.LogWarning(e, "XML do documento {Document} do add-on fiscal ilegível.", documentId);
             return null;
         }
@@ -413,7 +506,7 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
     private async Task<bool> ApplyEventsAsync(ISapReceivedDocumentSource addon, IReadOnlySet<int> companyIds,
         SapReceivedDocumentSyncState state, CancellationToken ct)
     {
-        for (var batch = 0; batch < MaxBatches; batch++)
+        while (HasTime)
         {
             var events = await addon.EventsAfterAsync(state.LastEventId, BatchSize, ct);
             if (events.Count == 0) return true;
@@ -450,7 +543,7 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
 
             if (_rewind)
             {
-                // Os documentos pulados da empresa que acabou de ser resolvida entram na próxima rodada.
+                // Os documentos pulados da empresa que acabou de ser resolvida precisam ser lidos.
                 await PositionCursorsAsync(addon, state, state.StartDate!.Value, ct);
                 await SaveAsync(state, ct);
                 return false;
@@ -468,7 +561,7 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
     private async Task ApplyStatusHistoryAsync(ISapReceivedDocumentSource addon, SapReceivedDocumentSyncState state,
         CancellationToken ct)
     {
-        for (var batch = 0; batch < MaxBatches; batch++)
+        while (HasTime)
         {
             var history = await addon.StatusHistoryAfterAsync(state.LastStatusHistoryId, BatchSize, ct);
             if (history.Count == 0) return;
@@ -488,10 +581,13 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
     /// </summary>
     private async Task RecheckAsync(ISapReceivedDocumentSource addon, SapReceivedDocumentSyncState state, CancellationToken ct)
     {
-        var rows = await TrackAsync(RecheckQuery(context, state.RecheckCursor), ct);
+        var keys = await RecheckQuery(context, state.RecheckCursor).ToListAsync(ct);
+        var rows = new List<ReceivedDfe>(keys.Count);
+        foreach (var chunk in keys.Chunk(BatchSize))
+            rows.AddRange(await TrackAsync(RowsById(context, chunk.Select(k => k.Id).ToList()), ct));
         await RereadAsync(addon, rows, ct);
 
-        state.RecheckCursor = rows.Count < RecheckSize ? 0 : rows[^1].AddonDocumentId!.Value;
+        state.RecheckCursor = keys.Count < RecheckSize ? 0 : keys[^1].AddonDocumentId;
         await SaveAsync(state, ct);
     }
 
@@ -566,12 +662,18 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
         context.ReceivedDfes.Where(x => x.Source == ReceivedDfeSource.SapAddon && x.AddonDocumentId != null
                                         && addonIds.Contains(x.AddonDocumentId.Value)).Select(Header);
 
-    internal static IQueryable<ReceivedDfe> RecheckQuery(AppDbContext context, long cursor) =>
+    internal static IQueryable<ReceivedDfe> RowsById(AppDbContext context, List<int> ids) =>
+        context.ReceivedDfes.Where(x => ids.Contains(x.Id)).Select(Header);
+
+    internal sealed record RecheckKey(int Id, long AddonDocumentId);
+
+    /// <summary>Só as chaves, que o índice cobre: com o cabeçalho junto, o SQL Server prefere varrer a tabela.</summary>
+    internal static IQueryable<RecheckKey> RecheckQuery(AppDbContext context, long cursor) =>
         context.ReceivedDfes
             .Where(x => x.AddonDocumentId > cursor && x.Source == ReceivedDfeSource.SapAddon
                         && (x.SapDocEntry == null || x.SapIsDraft) && x.PurchaseInvoiceDocEntry == null
                         && x.Situation != DfeInvoiceSituation.Cancelled)
-            .OrderBy(x => x.AddonDocumentId).Take(RecheckSize).Select(Header);
+            .OrderBy(x => x.AddonDocumentId).Take(RecheckSize).Select(x => new RecheckKey(x.Id, x.AddonDocumentId!.Value));
 
     internal static IQueryable<int> EnteredRowIds(AppDbContext context) =>
         context.ReceivedDfes.Where(x => x.Source == ReceivedDfeSource.SapAddon && x.PurchaseInvoiceDocEntry != null)

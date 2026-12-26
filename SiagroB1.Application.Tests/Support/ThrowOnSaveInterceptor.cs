@@ -9,9 +9,9 @@ namespace SiagroB1.Application.Tests.Support;
 /// no <c>SaveChanges</c> de duas criações/edições concorrentes disputando o índice filtrado
 /// <c>IX_WAREHOUSE_RECONCILIATIONS_OpenPerWarehouseItem</c>: o guard passou (nenhuma
 /// consulta prévia via <c>DbContext</c> enxerga a outra transação), e só o INSERT/UPDATE
-/// em si colide.
+/// em si colide. Com <c>failure</c>, lança a exceção informada.
 /// </summary>
-public sealed class ThrowOnSaveInterceptor(Func<EntityEntry, bool> shouldThrow) : SaveChangesInterceptor
+public sealed class ThrowOnSaveInterceptor(Func<EntityEntry, bool> shouldThrow, Exception? failure = null) : SaveChangesInterceptor
 {
     public override InterceptionResult<int> SavingChanges(DbContextEventData eventData, InterceptionResult<int> result)
     {
@@ -29,7 +29,7 @@ public sealed class ThrowOnSaveInterceptor(Func<EntityEntry, bool> shouldThrow) 
     private void ThrowIfMatched(DbContext? context)
     {
         if (context != null && context.ChangeTracker.Entries().Any(shouldThrow))
-            throw new DbUpdateException(
+            throw failure ?? new DbUpdateException(
                 "Simulated violation of IX_WAREHOUSE_RECONCILIATIONS_OpenPerWarehouseItem.");
     }
 }

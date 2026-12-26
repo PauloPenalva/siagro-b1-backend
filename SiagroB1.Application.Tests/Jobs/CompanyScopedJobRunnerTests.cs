@@ -76,7 +76,7 @@ public class CompanyScopedJobRunnerTests
     }
 
     private sealed class ProbeReceivedSync(ICompanyContext companyContext, List<string> seen)
-        : SapReceivedDocumentSyncService(null!, null!, null!, null!, null!)
+        : SapReceivedDocumentSyncService(null!, null!, null!, null!, null!, null!)
     {
         public override Task<SapReceivedSyncResult> ExecuteAsync(CancellationToken ct = default)
         {
