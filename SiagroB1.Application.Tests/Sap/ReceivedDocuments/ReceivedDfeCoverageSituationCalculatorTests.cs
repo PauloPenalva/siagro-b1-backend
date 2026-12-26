@@ -157,9 +157,33 @@ public class ReceivedDfeCoverageSituationCalculatorTests
         await ReceivedDfeCoverageSituationCalculator.RefreshAsync(context, [1, 2], CancellationToken.None);
 
         Assert.Equal(Complete, context.ReceivedDfes.Local.Single(x => x.PurchaseInvoiceDocEntry == 1).CoverageSituation);
-        Assert.Equal(None, context.ReceivedDfes.Local.Single(x => x.PurchaseInvoiceDocEntry == 2).CoverageSituation);
+        Assert.DoesNotContain(context.ReceivedDfes.Local, x => x.PurchaseInvoiceDocEntry == 2);
         await using var fresh = seed.FreshContext();
         Assert.All(await fresh.ReceivedDfes.AsNoTracking().ToListAsync(), x => Assert.Equal(None, x.CoverageSituation));
+    }
+
+    [Fact]
+    public async Task Coverage_refresh_writes_only_changed_rows()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (changed, line) = await seed.AddThirdPartyInvoiceAsync();
+        var (same, _) = await seed.AddThirdPartyInvoiceAsync();
+        (await LinkDfeAsync(seed, changed, 1)).Xml = "<xml/>";
+        await LinkDfeAsync(seed, same, 2);
+        await seed.AddLinkAsync(line, seed.Contract1, 30_000m, 60_000m);
+
+        await using var context = seed.FreshContext();
+        await ReceivedDfeCoverageSituationCalculator.RefreshAsync(context, [1, 2], CancellationToken.None);
+
+        // A linha que não muda nem chega ao contexto; na outra só a situação é gravada.
+        var entry = Assert.Single(context.ChangeTracker.Entries<ReceivedDfe>());
+        Assert.Equal(1, entry.Entity.PurchaseInvoiceDocEntry);
+        Assert.Equal([nameof(ReceivedDfe.CoverageSituation)], entry.Properties.Where(p => p.IsModified).Select(p => p.Metadata.Name));
+        await context.SaveChangesAsync();
+
+        await using var fresh = seed.FreshContext();
+        var saved = await fresh.ReceivedDfes.AsNoTracking().SingleAsync(x => x.PurchaseInvoiceDocEntry == 1);
+        Assert.Equal((Complete, "<xml/>"), (saved.CoverageSituation, saved.Xml));
     }
 
     [Fact]

@@ -3,8 +3,8 @@ using SiagroB1.Application.Services.SAP.ReceivedDocuments;
 namespace SiagroB1.Application.Tests.Support;
 
 /// <summary>
-/// Banco do add-on em memória (GAC-1226): o que for semeado em <see cref="Documents"/> já é NF-e (o filtro por tipo é do
-/// leitor real) e o XML já vem descompactado. Mesma ordem, faixa e limite do leitor real.
+/// Banco do add-on em memória (GAC-1226), com o XML já descompactado. Mesma ordem, faixa, limite e filtro de tipo (NF-e e
+/// resumo de NF-e) do leitor real.
 /// </summary>
 public sealed class FakeSapReceivedDocumentSource : ISapReceivedDocumentSource
 {
@@ -39,7 +39,7 @@ public sealed class FakeSapReceivedDocumentSource : ISapReceivedDocumentSource
 
     public Task<IReadOnlyList<SapReceivedDocumentRow>> DocumentsAfterAsync(long afterId, int take, CancellationToken ct) =>
         Answer<IReadOnlyList<SapReceivedDocumentRow>>(() =>
-            Documents.Where(d => d.Id > afterId).OrderBy(d => d.Id).Take(take).ToList());
+            Documents.Where(d => IsNfe(d) && d.Id > afterId).OrderBy(d => d.Id).Take(take).ToList());
 
     public Task<IReadOnlyList<SapReceivedEventRow>> EventsAfterAsync(long afterId, int take, CancellationToken ct) =>
         Answer<IReadOnlyList<SapReceivedEventRow>>(() =>
@@ -51,13 +51,16 @@ public sealed class FakeSapReceivedDocumentSource : ISapReceivedDocumentSource
 
     public Task<IReadOnlyList<SapReceivedDocumentRow>> DocumentsByIdAsync(IReadOnlyCollection<long> ids, CancellationToken ct) =>
         Answer<IReadOnlyList<SapReceivedDocumentRow>>(() =>
-            Documents.Where(d => ids.Contains(d.Id)).OrderBy(d => d.Id).ToList());
+            Documents.Where(d => IsNfe(d) && ids.Contains(d.Id)).OrderBy(d => d.Id).ToList());
 
     public Task<byte[]?> XmlAsync(long id, CancellationToken ct)
     {
         XmlCalls++;
         return Answer(() => Xmls.GetValueOrDefault(id));
     }
+
+    private static bool IsNfe(SapReceivedDocumentRow document) =>
+        document.XmlTypeId is SapAddonReceivedCodes.XmlTypeNfe or SapAddonReceivedCodes.XmlTypeNfeSummary;
 
     private static long FirstIdSince(IEnumerable<(long Id, DateTime? DateAdd)> rows, DateTime startDate)
     {

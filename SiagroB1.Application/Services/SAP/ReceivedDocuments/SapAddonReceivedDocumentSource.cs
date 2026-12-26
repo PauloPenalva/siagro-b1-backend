@@ -23,7 +23,7 @@ public sealed class SapAddonReceivedDocumentSource(string connectionString) : IS
 
     private const string DocumentColumns = """
         Id, KeyNfe, CompanyId, StatusId, [DateAdd], DateReceived, TaxId, CardCode, CardName, NomeParceiroXml, DocTotal,
-        Cfop, NatOp, DocTypeId, DocEntry, IsDraft, DataDeLancamentoSap, UsuarioLancamentoSap
+        Cfop, NatOp, DocTypeId, DocEntry, IsDraft, DataDeLancamentoSap, UsuarioLancamentoSap, XmlTypeId
         """;
 
     private const string CompanyIdsSql = ReadUncommitted + """
@@ -35,14 +35,14 @@ public sealed class SapAddonReceivedDocumentSource(string connectionString) : IS
     private const string DocumentsAfterSql = ReadUncommitted + $"""
         SELECT TOP (@take) {DocumentColumns}
         FROM DocReceived
-        WHERE Id > @after AND Id <= @after + @window AND XmlTypeId = @xmlType
+        WHERE Id > @after AND Id <= @after + @window AND XmlTypeId IN (@xmlNfe, @xmlSummary)
         ORDER BY Id;
         """;
 
     private const string DocumentsByIdSql = ReadUncommitted + $"""
         SELECT {DocumentColumns}
         FROM DocReceived
-        WHERE Id IN @ids AND XmlTypeId = @xmlType
+        WHERE Id IN @ids AND XmlTypeId IN (@xmlNfe, @xmlSummary)
         ORDER BY Id;
         """;
 
@@ -118,7 +118,11 @@ public sealed class SapAddonReceivedDocumentSource(string connectionString) : IS
         foreach (var batch in ids.Distinct().Order().Chunk(IdBatchSize))
         {
             var rows = await connection.QueryAsync<DocumentData>(Command(DocumentsByIdSql,
-                new { ids = batch.Select(ToDbId).ToArray(), xmlType = SapAddonReceivedCodes.XmlTypeNfe }, ct));
+                new
+                {
+                    ids = batch.Select(ToDbId).ToArray(),
+                    xmlNfe = SapAddonReceivedCodes.XmlTypeNfe, xmlSummary = SapAddonReceivedCodes.XmlTypeNfeSummary,
+                }, ct));
             result.AddRange(rows.Select(ToRow));
         }
 
@@ -194,7 +198,8 @@ public sealed class SapAddonReceivedDocumentSource(string connectionString) : IS
                 after = ToDbId(after),
                 window = Window,
                 take = take - result.Count,
-                xmlType = SapAddonReceivedCodes.XmlTypeNfe, // só a consulta de documentos usa
+                // Só a consulta de documentos usa os tipos.
+                xmlNfe = SapAddonReceivedCodes.XmlTypeNfe, xmlSummary = SapAddonReceivedCodes.XmlTypeNfeSummary,
             };
             result.AddRange(await connection.QueryAsync<T>(Command(sql, parameters, ct)));
         }
@@ -228,7 +233,7 @@ public sealed class SapAddonReceivedDocumentSource(string connectionString) : IS
         d.Id, d.KeyNfe, d.CompanyId, d.StatusId, d.DateAdd, d.DateReceived, d.TaxId,
         string.IsNullOrWhiteSpace(d.NomeParceiroXml) ? d.CardName : d.NomeParceiroXml,
         d.CardCode, d.DocTotal, d.Cfop, d.NatOp, d.DocTypeId, d.DocEntry, d.IsDraft ?? false,
-        d.DataDeLancamentoSap, d.UsuarioLancamentoSap);
+        d.DataDeLancamentoSap, d.UsuarioLancamentoSap, d.XmlTypeId);
 
     // Linhas como o Dapper as lê (nomes das colunas do add-on, tudo anulável fora a PK).
     private sealed class DocumentData
@@ -251,6 +256,7 @@ public sealed class SapAddonReceivedDocumentSource(string connectionString) : IS
         public bool? IsDraft { get; set; }
         public DateTime? DataDeLancamentoSap { get; set; }
         public string? UsuarioLancamentoSap { get; set; }
+        public int? XmlTypeId { get; set; }
     }
 
     private sealed class HistoryData

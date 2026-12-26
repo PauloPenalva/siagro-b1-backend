@@ -20,7 +20,12 @@ internal static class ReceivedDfeCoverageSituationCalculator
 
     internal sealed record LinkRow(Guid? LineKey, decimal Quantity);
 
-    /// <summary>Recalcula as linhas da caixa das notas informadas (<c>PurchaseInvoice.RowId</c>). Não salva.</summary>
+    internal sealed record SituationRow(int Id, int InvoiceRowId, ReceivedDfeCoverageSituation Situation);
+
+    /// <summary>
+    /// Recalcula as linhas da caixa das notas informadas (<c>PurchaseInvoice.RowId</c>). Só carrega (rastreadas, com o XML) as
+    /// linhas cuja situação muda. Não salva.
+    /// </summary>
     public static async Task RefreshAsync(AppDbContext context, IReadOnlyCollection<int> purchaseInvoiceRowIds, CancellationToken ct)
     {
         if (purchaseInvoiceRowIds.Count == 0) return;
@@ -35,16 +40,23 @@ internal static class ReceivedDfeCoverageSituationCalculator
         var factors = await FiscalCoverageSummaryService.KgFactorsAsync(context,
             lines.SelectMany(g => g).Select(l => (l.ItemCode ?? string.Empty, l.Unit ?? string.Empty)));
 
+        var changed = new Dictionary<int, ReceivedDfeCoverageSituation>();
         foreach (var row in rows)
         {
-            var ofInvoice = lines[row.PurchaseInvoiceDocEntry!.Value].ToList();
+            var ofInvoice = lines[row.InvoiceRowId].ToList();
 
-            row.CoverageSituation =
-                !ofInvoice.Any(l => covered.ContainsKey(l.LineKey!.Value)) ? ReceivedDfeCoverageSituation.None
+            var situation = !ofInvoice.Any(l => covered.ContainsKey(l.LineKey!.Value)) ? ReceivedDfeCoverageSituation.None
                 : ofInvoice.All(l => IsCovered(l, factors[(l.ItemCode ?? string.Empty, l.Unit ?? string.Empty)],
                     covered.GetValueOrDefault(l.LineKey!.Value))) ? ReceivedDfeCoverageSituation.Complete
                 : ReceivedDfeCoverageSituation.Partial;
+            if (situation != row.Situation) changed[row.Id] = situation;
         }
+
+        if (changed.Count == 0) return;
+
+        var ids = changed.Keys.ToList();
+        foreach (var entity in await context.ReceivedDfes.Where(x => ids.Contains(x.Id)).ToListAsync(ct))
+            entity.CoverageSituation = changed[entity.Id];
     }
 
     /// <summary>Sem fator para kg a linha não tem como ser conferida: o documento nunca fica completo.</summary>
@@ -53,9 +65,10 @@ internal static class ReceivedDfeCoverageSituationCalculator
 
     // As consultas são separadas para o teste de tradução para SQL Server.
 
-    internal static IQueryable<ReceivedDfe> Rows(AppDbContext context, IReadOnlyCollection<int> rowIds) =>
+    internal static IQueryable<SituationRow> Rows(AppDbContext context, IReadOnlyCollection<int> rowIds) =>
         context.ReceivedDfes.Where(x => x.Source == ReceivedDfeSource.SapAddon && x.PurchaseInvoiceDocEntry != null
-                                        && rowIds.Contains(x.PurchaseInvoiceDocEntry.Value));
+                                        && rowIds.Contains(x.PurchaseInvoiceDocEntry.Value))
+            .Select(x => new SituationRow(x.Id, x.PurchaseInvoiceDocEntry!.Value, x.CoverageSituation));
 
     internal static IQueryable<LineRow> Lines(AppDbContext context, IReadOnlyCollection<int> rowIds) =>
         from line in context.PurchaseInvoicesItems

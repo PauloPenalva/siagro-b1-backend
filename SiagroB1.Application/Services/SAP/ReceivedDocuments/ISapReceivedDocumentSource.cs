@@ -6,8 +6,11 @@ namespace SiagroB1.Application.Services.SAP.ReceivedDocuments;
 /// </summary>
 public static class SapAddonReceivedCodes
 {
-    /// <summary>XmlTypeId da NF-e 4.00, a única que a caixa lê (8 = resumo, 12 = CT-e).</summary>
+    /// <summary>XmlTypeId da NF-e 4.00 (12 = CT-e, que a caixa não lê).</summary>
     public const int XmlTypeNfe = 6;
+
+    /// <summary>Resumo da NF-e: a SEFAZ costuma liberar o XML completo só depois da manifestação.</summary>
+    public const int XmlTypeNfeSummary = 8;
 
     public const int StatusCancelledAtSefaz = 8;
 
@@ -38,7 +41,8 @@ public sealed record SapReceivedDocumentRow(
     int? DocEntry,
     bool IsDraft,
     DateTime? SapPostedAt,
-    string? SapPostedBy);
+    string? SapPostedBy,
+    int? XmlTypeId);
 
 /// <summary>Evento de manifesto (DocReceivedEventHist).</summary>
 public sealed record SapReceivedEventRow(long Id, long DocumentId, int? EventId, int? StatusId, DateTime? DateAdd);
@@ -69,14 +73,14 @@ public interface ISapReceivedDocumentSource
     /// <inheritdoc cref="FirstDocumentIdSinceAsync"/>
     Task<long> FirstStatusHistoryIdSinceAsync(DateTime startDate, CancellationToken ct);
 
-    /// <summary>Até <paramref name="take"/> NF-e com Id maior que <paramref name="afterId"/>, em ordem de Id, sem o XML.</summary>
+    /// <summary>Até <paramref name="take"/> NF-e (ou resumos de NF-e) com Id maior que <paramref name="afterId"/>, em ordem de Id, sem o XML.</summary>
     Task<IReadOnlyList<SapReceivedDocumentRow>> DocumentsAfterAsync(long afterId, int take, CancellationToken ct);
 
     Task<IReadOnlyList<SapReceivedEventRow>> EventsAfterAsync(long afterId, int take, CancellationToken ct);
 
     Task<IReadOnlyList<SapReceivedStatusRow>> StatusHistoryAfterAsync(long afterId, int take, CancellationToken ct);
 
-    /// <summary>As NF-e entre os Ids informados, em ordem de Id; Id que não é NF-e não volta.</summary>
+    /// <summary>As NF-e (ou resumos) entre os Ids informados, em ordem de Id; Id de outro tipo de documento não volta.</summary>
     Task<IReadOnlyList<SapReceivedDocumentRow>> DocumentsByIdAsync(IReadOnlyCollection<long> ids, CancellationToken ct);
 
     /// <summary>XML do documento já descompactado, em UTF-8 sem BOM; null se não houver.</summary>
