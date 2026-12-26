@@ -23,7 +23,6 @@ public class ReceivedDfeXmlService(ReceivedDfeManifestService manifest, IUnitOfW
     ISapReceivedDocumentSource? source = null)
 {
     public const string SummaryOnlyMessage = "O add-on fiscal ainda não tem o XML completo desta NF-e (só o resumo).";
-    private const string SourceUnavailableMessage = "O banco do add-on fiscal (SapFiscalAddonDB) não está configurado.";
 
     /// <summary>O XML para a tela, com a filial da linha.</summary>
     public async Task<ReceivedDfeXmlDto> GetDtoAsync(int id, CancellationToken ct = default)
@@ -54,7 +53,7 @@ public class ReceivedDfeXmlService(ReceivedDfeManifestService manifest, IUnitOfW
     private async Task FetchFromAddonAsync(ReceivedDfe row, CancellationToken ct)
     {
         if (source is null)
-            throw new DefaultException(SourceUnavailableMessage);
+            throw new DefaultException(UnavailableSapReceivedDocumentSource.NotConfiguredMessage);
 
         var content = row.AddonDocumentId is { } documentId ? await source.XmlAsync(documentId, ct) : null;
 

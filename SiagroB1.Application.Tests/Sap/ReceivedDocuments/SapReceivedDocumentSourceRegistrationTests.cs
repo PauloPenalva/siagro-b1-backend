@@ -11,7 +11,7 @@ public class SapReceivedDocumentSourceRegistrationTests
     /// <summary>Só monta o container: nada abre conexão.</summary>
     private static ISapReceivedDocumentSource Resolve(string? addon, string? addonDb)
     {
-        var services = new ServiceCollection().AddSapFiscalAddon(TestConfiguration.With(
+        var services = new ServiceCollection().AddLogging().AddSapFiscalAddon(TestConfiguration.With(
             ("SAPB1:FiscalAddon", addon),
             ("SAPB1:CompanyDB", "SBO_X"),
             ("SAPB1:TaxPlusApi:Url", "http://taxplus.local:5000"),
@@ -32,7 +32,7 @@ public class SapReceivedDocumentSourceRegistrationTests
     {
         var source = Resolve(addon, "Server=x;Database=y");
 
-        Assert.IsType<SapAddonReceivedDocumentSource>(source);
+        Assert.IsType<SapAddonFailureTranslatingSource>(source);
         Assert.True(source.IsAvailable);
     }
 

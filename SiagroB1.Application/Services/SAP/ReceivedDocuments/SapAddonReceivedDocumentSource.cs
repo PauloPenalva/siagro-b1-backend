@@ -35,7 +35,7 @@ public sealed class SapAddonReceivedDocumentSource(string connectionString) : IS
     private const string DocumentsAfterSql = ReadUncommitted + $"""
         SELECT TOP (@take) {DocumentColumns}
         FROM DocReceived
-        WHERE Id > @after AND Id <= @after + @window AND XmlTypeId IN (@xmlNfe, @xmlSummary)
+        WHERE Id > @after AND Id <= @until AND XmlTypeId IN (@xmlNfe, @xmlSummary)
         ORDER BY Id;
         """;
 
@@ -49,14 +49,14 @@ public sealed class SapAddonReceivedDocumentSource(string connectionString) : IS
     private const string EventsAfterSql = ReadUncommitted + """
         SELECT TOP (@take) Id, DocReceivedId, EventId, StatusId, [DateAdd]
         FROM DocReceivedEventHist
-        WHERE Id > @after AND Id <= @after + @window
+        WHERE Id > @after AND Id <= @until
         ORDER BY Id;
         """;
 
     private const string StatusHistoryAfterSql = ReadUncommitted + """
         SELECT TOP (@take) Id, DocReceivedId, StatusId, [DateAdd]
         FROM DocReceivedHist
-        WHERE Id > @after AND Id <= @after + @window
+        WHERE Id > @after AND Id <= @until
         ORDER BY Id;
         """;
 
@@ -120,7 +120,7 @@ public sealed class SapAddonReceivedDocumentSource(string connectionString) : IS
             var rows = await connection.QueryAsync<DocumentData>(Command(DocumentsByIdSql,
                 new
                 {
-                    ids = batch.Select(ToDbId).ToArray(),
+                    ids = batch,
                     xmlNfe = SapAddonReceivedCodes.XmlTypeNfe, xmlSummary = SapAddonReceivedCodes.XmlTypeNfeSummary,
                 }, ct));
             result.AddRange(rows.Select(ToRow));
@@ -133,7 +133,7 @@ public sealed class SapAddonReceivedDocumentSource(string connectionString) : IS
     {
         await using var connection = await OpenAsync(ct);
 
-        var compressed = await connection.QueryFirstOrDefaultAsync<byte[]>(Command(XmlSql, new { id = ToDbId(id) }, ct));
+        var compressed = await connection.QueryFirstOrDefaultAsync<byte[]>(Command(XmlSql, new { id }, ct));
         return RawDeflateXml.Inflate(compressed);
     }
 
@@ -156,12 +156,12 @@ public sealed class SapAddonReceivedDocumentSource(string connectionString) : IS
                        + $"SELECT TOP 1 Id, [DateAdd] FROM {table} "
                        + "WHERE Id >= @mid AND Id <= @high AND [DateAdd] IS NOT NULL ORDER BY Id;";
 
-        long low = min, high = max, first = (long)max + 1;
+        long low = min, high = max, first = max + 1;
         while (low <= high)
         {
             var mid = low + (high - low) / 2;
             var probe = await connection.QueryFirstOrDefaultAsync<ProbeData>(
-                Command(probeSql, new { mid = ToDbId(mid), high = ToDbId(high) }, ct));
+                Command(probeSql, new { mid, high }, ct));
 
             if (probe is null)
                 high = mid - 1; // nada entre o meio e o topo
@@ -171,7 +171,7 @@ public sealed class SapAddonReceivedDocumentSource(string connectionString) : IS
                 high = mid - 1; // entre o meio e esta linha não há Id
             }
             else
-                low = (long)probe.Id + 1;
+                low = probe.Id + 1;
         }
 
         return first;
@@ -188,15 +188,15 @@ public sealed class SapAddonReceivedDocumentSource(string connectionString) : IS
 
         await using var connection = await OpenAsync(ct);
 
-        var max = await connection.ExecuteScalarAsync<int?>(Command(
+        var max = await connection.ExecuteScalarAsync<long?>(Command(
             ReadUncommitted + $"SELECT MAX(Id) FROM {table};", null, ct));
 
         for (var after = afterId; result.Count < take && after < max; after += Window)
         {
             var parameters = new
             {
-                after = ToDbId(after),
-                window = Window,
+                after,
+                until = after + Window,
                 take = take - result.Count,
                 // Só a consulta de documentos usa os tipos.
                 xmlNfe = SapAddonReceivedCodes.XmlTypeNfe, xmlSummary = SapAddonReceivedCodes.XmlTypeNfeSummary,
@@ -206,9 +206,6 @@ public sealed class SapAddonReceivedDocumentSource(string connectionString) : IS
 
         return result;
     }
-
-    /// <summary>Os Ids do add-on são int: o parâmetro no mesmo tipo mantém a busca pela PK.</summary>
-    private static int ToDbId(long id) => (int)Math.Clamp(id, int.MinValue, int.MaxValue);
 
     private async Task<SqlConnection> OpenAsync(CancellationToken ct)
     {
@@ -235,10 +232,11 @@ public sealed class SapAddonReceivedDocumentSource(string connectionString) : IS
         d.CardCode, d.DocTotal, d.Cfop, d.NatOp, d.DocTypeId, d.DocEntry, d.IsDraft ?? false,
         d.DataDeLancamentoSap, d.UsuarioLancamentoSap, d.XmlTypeId);
 
-    // Linhas como o Dapper as lê (nomes das colunas do add-on, tudo anulável fora a PK).
+    // Linhas como o Dapper as lê (nomes das colunas do add-on, tudo anulável fora a PK). Os Ids são int no add-on; aqui e nos
+    // parâmetros são long (bigint), para a conta da faixa não estourar. A busca pela PK continua sendo seek.
     private sealed class DocumentData
     {
-        public int Id { get; set; }
+        public long Id { get; set; }
         public string? KeyNfe { get; set; }
         public int? CompanyId { get; set; }
         public int? StatusId { get; set; }
@@ -261,8 +259,8 @@ public sealed class SapAddonReceivedDocumentSource(string connectionString) : IS
 
     private sealed class HistoryData
     {
-        public int Id { get; set; }
-        public int? DocReceivedId { get; set; }
+        public long Id { get; set; }
+        public long? DocReceivedId { get; set; }
         public int? EventId { get; set; }
         public int? StatusId { get; set; }
         public DateTime? DateAdd { get; set; }
@@ -270,13 +268,13 @@ public sealed class SapAddonReceivedDocumentSource(string connectionString) : IS
 
     private sealed class BoundsData
     {
-        public int? MinId { get; set; }
-        public int? MaxId { get; set; }
+        public long? MinId { get; set; }
+        public long? MaxId { get; set; }
     }
 
     private sealed class ProbeData
     {
-        public int Id { get; set; }
+        public long Id { get; set; }
         public DateTime DateAdd { get; set; }
     }
 }

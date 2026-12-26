@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using SiagroB1.Application.Services.SAP.ReceivedDocuments;
 
 namespace SiagroB1.Application.Tests.Support;
@@ -22,6 +23,9 @@ public sealed class FakeSapReceivedDocumentSource : ISapReceivedDocumentSource
 
     /// <summary>Quando preenchida, toda leitura falha com ela.</summary>
     public Exception? Failure { get; set; }
+
+    /// <summary>Chamado a cada leitura, com o nome dela, antes da resposta.</summary>
+    public Action<string>? OnRead { get; set; }
 
     public int XmlCalls { get; private set; }
 
@@ -71,6 +75,9 @@ public sealed class FakeSapReceivedDocumentSource : ISapReceivedDocumentSource
         return since.Count > 0 ? since.Min() : list.Max(r => r.Id) + 1;
     }
 
-    private Task<T> Answer<T>(Func<T> read) =>
-        Failure is null ? Task.FromResult(read()) : Task.FromException<T>(Failure);
+    private Task<T> Answer<T>(Func<T> read, [CallerMemberName] string name = "")
+    {
+        OnRead?.Invoke(name);
+        return Failure is null ? Task.FromResult(read()) : Task.FromException<T>(Failure);
+    }
 }

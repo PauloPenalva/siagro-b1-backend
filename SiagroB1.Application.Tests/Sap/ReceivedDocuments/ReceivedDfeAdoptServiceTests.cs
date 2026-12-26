@@ -106,6 +106,8 @@ public class ReceivedDfeAdoptServiceTests
 
     private ReceivedDfeAdoptService Service()
     {
+        // Como em produção: a falha do add-on chega traduzida.
+        var source = new SapAddonFailureTranslatingSource(_source, NullLogger<SapAddonFailureTranslatingSource>.Instance);
         var db = _s.Db;
         var configuration = TestConfiguration.Erp("SAPB1");
         var reader = new RereadingReader(_s, note => _reread(note));
@@ -116,10 +118,10 @@ public class ReceivedDfeAdoptServiceTests
         var preview = new ReceivedDfeEntryPreviewService(db, configuration, reader, _partners,
             new SapRuralProducerNoteRule(db, TaxTestServices.IssuanceGate(db, "SAPB1"), reader,
                 NullLogger<SapRuralProducerNoteRule>.Instance),
-            NullLogger<ReceivedDfeEntryPreviewService>.Instance, _source);
+            NullLogger<ReceivedDfeEntryPreviewService>.Instance, source);
         return new ReceivedDfeAdoptService(db, preview, reader,
             new ReceivedDfeXmlService(new ReceivedDfeManifestService(db, null!, null!,
-                NullLogger<ReceivedDfeManifestService>.Instance), db, _source),
+                NullLogger<ReceivedDfeManifestService>.Instance), db, source),
             new PurchaseInvoicesCreateService(db, _partners, new FakeItemService(),
                 TaxTestServices.PurchaseApply(db, _partners, "SAPB1"), new FakeDocNumberSequenceService()),
             TaxTestServices.PurchaseConfirm(db, "SAPB1", _partners, accounting: _accounting, erpDocument: erp),
@@ -462,6 +464,20 @@ public class ReceivedDfeAdoptServiceTests
         else _source.Xmls[AddonId] = Encoding.UTF8.GetBytes(xml == "outra" ? Xml(new string('1', 44), "1500.00") : xml);
 
         await AssertRefusesAsync(message);
+    }
+
+    /// <summary>A prévia segue com a cópia; quem precisa do XML recusa com a mensagem do add-on.</summary>
+    [Fact]
+    public async Task Addon_out_of_reach_refuses_with_a_readable_message()
+    {
+        await SeedAsync();
+        await NoteAsync();
+        _source.Failure = SqlExceptions.Create(4060, "Cannot open database");
+
+        var refusal = await Assert.ThrowsAnyAsync<DefaultException>(AdoptAsync);
+
+        Assert.Equal("Não foi possível consultar o banco do add-on fiscal. Tente novamente em instantes.", refusal.Message);
+        await AssertNothingLeftAsync();
     }
 
     [Fact]

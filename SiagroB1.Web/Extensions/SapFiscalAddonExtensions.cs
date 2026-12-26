@@ -75,7 +75,9 @@ public static class SapFiscalAddonExtensions
         // a caixa do banco do add-on mesmo assim.
         var addonConnection = configuration.GetConnectionString("SapFiscalAddonDB");
         if (!string.IsNullOrWhiteSpace(addonConnection))
-            services.AddScoped<ISapReceivedDocumentSource>(_ => new SapAddonReceivedDocumentSource(addonConnection));
+            services.AddScoped<ISapReceivedDocumentSource>(sp => new SapAddonFailureTranslatingSource(
+                new SapAddonReceivedDocumentSource(addonConnection),
+                sp.GetRequiredService<ILogger<SapAddonFailureTranslatingSource>>()));
         else
             services.AddScoped<ISapReceivedDocumentSource, UnavailableSapReceivedDocumentSource>();
 

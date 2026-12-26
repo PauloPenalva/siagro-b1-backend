@@ -132,6 +132,21 @@ public class ReceivedDfeXmlServiceTests
     }
 
     [Fact]
+    public async Task Addon_out_of_reach_refuses_with_a_readable_message_and_stores_nothing()
+    {
+        var s = await NfeTestSeed.SeedAsync();
+        var row = await SeedAddonAsync(s);
+        var source = Source(null);
+        source.Failure = SqlExceptions.Create(4060, "Cannot open database \"DBInvOne\" requested by the login.");
+
+        var e = await Assert.ThrowsAsync<SapAddonUnavailableException>(() => Service(s, new FakeNfeSefazClient(),
+            new SapAddonFailureTranslatingSource(source, new TestLogger<SapAddonFailureTranslatingSource>())).GetAsync(row.Id));
+
+        Assert.Equal("Não foi possível consultar o banco do add-on fiscal. Tente novamente em instantes.", e.Message);
+        Assert.Null((await ReloadAsync(s, row.Id)).Xml);
+    }
+
+    [Fact]
     public async Task Addon_row_without_a_source_refuses()
     {
         var s = await NfeTestSeed.SeedAsync();

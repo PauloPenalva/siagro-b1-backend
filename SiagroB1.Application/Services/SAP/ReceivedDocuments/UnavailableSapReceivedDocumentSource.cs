@@ -5,6 +5,8 @@ namespace SiagroB1.Application.Services.SAP.ReceivedDocuments;
 /// <summary>Instalação sem a connection string do banco do add-on fiscal: nada é lido.</summary>
 public sealed class UnavailableSapReceivedDocumentSource : ISapReceivedDocumentSource
 {
+    public const string NotConfiguredMessage = "O banco do add-on fiscal (SapFiscalAddonDB) não está configurado.";
+
     public bool IsAvailable => false;
 
     public Task<IReadOnlySet<int>> CompanyIdsAsync(string sapDatabase, CancellationToken ct) =>
@@ -31,5 +33,5 @@ public sealed class UnavailableSapReceivedDocumentSource : ISapReceivedDocumentS
     public Task<byte[]?> XmlAsync(long id, CancellationToken ct) => Refuse<byte[]?>();
 
     private static Task<T> Refuse<T>() => Task.FromException<T>(
-        new DefaultException("O banco do add-on fiscal (SapFiscalAddonDB) não está configurado."));
+        new DefaultException(NotConfiguredMessage));
 }
