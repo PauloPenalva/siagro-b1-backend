@@ -64,6 +64,31 @@ public class ReceivedDfeManifestServiceTests
         Assert.Equal(Now, request.EventAt);
     }
 
+    /// <summary>GAC-1226: a linha copiada do add-on fiscal do SAP é manifestada por lá.</summary>
+    [Theory]
+    [InlineData(NfeManifestationType.Acknowledgement)]
+    [InlineData(NfeManifestationType.Confirmation)]
+    [InlineData(NfeManifestationType.Unknown)]
+    [InlineData(NfeManifestationType.NotPerformed)]
+    public async Task Addon_row_is_refused_before_anything_is_sent(NfeManifestationType type)
+    {
+        var s = await NfeTestSeed.SeedAsync();
+        var row = await SeedAsync(s);
+        row.Source = ReceivedDfeSource.SapAddon;
+        await s.Db.SaveChangesAsync();
+        var sefaz = new FakeNfeSefazClient();
+        Registered(sefaz);
+        sefaz.EnqueueDistributionByKey(NotAvailableResult());
+
+        var e = await Assert.ThrowsAsync<DefaultException>(
+            () => Service(s, sefaz).ExecuteAsync(row.Id, type, "Operação não realizada pela filial."));
+
+        Assert.Equal("Esta NF-e veio do add-on fiscal do SAP. A manifestação é feita por lá.", e.Message);
+        Assert.Empty(sefaz.ManifestationRequests);
+        Assert.Empty(sefaz.DistributionByKeyCalls);
+        Assert.Equal(DfeManifestationStatus.None, row.ManifestationStatus);
+    }
+
     [Fact]
     public async Task Confirm_AfterConfirmed_IsRejected()
     {

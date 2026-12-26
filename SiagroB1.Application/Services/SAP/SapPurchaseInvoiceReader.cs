@@ -223,7 +223,7 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
     }
 
     /// <summary>
-    /// Nota VIVA (CANCELED = 'N') do fornecedor com a chave de acesso em <c>U_ChaveAcesso</c>, a de menor DocEntry, ou nulo.
+    /// Nota VIVA (CANCELED 'N' ou nulo) do fornecedor com a chave de acesso em <c>U_ChaveAcesso</c>, a de menor DocEntry, ou nulo.
     /// A contra-nota leva a chave da NF-e do produtor: achar uma é saber que a entrada já existe no SAP, digitada por fora
     /// do Siagro ou não. <paramref name="exceptDocEntry"/> fica de fora (a nota do próprio documento).
     /// </summary>
@@ -329,7 +329,7 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
     internal static IQueryable<SapPurchaseInvoiceRef> LiveByAccessKeyQuery(SapErpDbContext sap, string cardCode,
         string accessKey, int? exceptDocEntry) =>
         ToRef(sap.SapPurchaseInvoices.AsNoTracking()
-            .Where(i => i.CardCode == cardCode && i.Canceled == "N" && i.AccessKey == accessKey
+            .Where(i => i.CardCode == cardCode && (i.Canceled == null || i.Canceled == "N") && i.AccessKey == accessKey
                         && (exceptDocEntry == null || i.DocEntry != exceptDocEntry))
             .OrderBy(i => i.DocEntry));
 

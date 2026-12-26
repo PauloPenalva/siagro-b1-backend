@@ -17,7 +17,7 @@ public class SapPurchaseInvoiceReaderTests
     private const int PisType = 3;
     private const int CofinsType = 4;
 
-    private static SapPurchaseInvoice Note(int docEntry, string canceled = "N", string cardCode = Supplier,
+    private static SapPurchaseInvoice Note(int docEntry, string? canceled = "N", string cardCode = Supplier,
         int? serial = Number, string? seriesStr = "7", string? model = "39", int? draftKey = null, decimal? total = 1000m) =>
         new()
         {
@@ -139,7 +139,7 @@ public class SapPurchaseInvoiceReaderTests
 
     private const string ProducerKey = "35261112345678000199550010000003361000003361";
 
-    private static SapPurchaseInvoice Keyed(int docEntry, string canceled = "N", string cardCode = Supplier,
+    private static SapPurchaseInvoice Keyed(int docEntry, string? canceled = "N", string cardCode = Supplier,
         string? accessKey = ProducerKey)
     {
         var note = Note(docEntry, canceled, cardCode);
@@ -157,6 +157,17 @@ public class SapPurchaseInvoiceReaderTests
 
         Assert.NotNull(found);
         Assert.Equal((5003, 105003), (found.DocEntry, found.DocNum));
+    }
+
+    /// <summary>CANCELED nulo é nota viva, como no resto do leitor.</summary>
+    [Fact]
+    public async Task Note_with_null_canceled_and_the_access_key_is_live()
+    {
+        using var sap = await WithNotesAsync(Keyed(5001, canceled: null), Keyed(5002, canceled: "Y"), Keyed(5003));
+        var reader = new SapPurchaseInvoiceReader(sap);
+
+        Assert.Equal(5001, (await reader.LiveByAccessKeyAsync(Supplier, ProducerKey))?.DocEntry);
+        Assert.Equal([5001, 5003], (await reader.AllLiveByAccessKeyAsync(Supplier, ProducerKey)).Select(n => n.DocEntry));
     }
 
     [Fact]

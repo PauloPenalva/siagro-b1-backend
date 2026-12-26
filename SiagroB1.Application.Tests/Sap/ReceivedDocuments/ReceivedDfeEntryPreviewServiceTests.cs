@@ -39,6 +39,8 @@ public class ReceivedDfeEntryPreviewServiceTests
         PurchaseInvoiceSapScenario.Series, "000005");
 
     private readonly FakeSapReceivedDocumentSource _source = new();
+    /// <summary>A fonte como a produção a registra: falha do add-on já traduzida.</summary>
+    private bool _translated;
     private PurchaseInvoiceSapScenario _scenario = null!;
     private FakeBusinessPartnerService _partners = PurchaseNfeTestSeed.Partners();
     private int _id;
@@ -96,7 +98,9 @@ public class ReceivedDfeEntryPreviewServiceTests
         var gate = TaxTestServices.IssuanceGate(_scenario.Db, "SAPB1");
         return new ReceivedDfeEntryPreviewService(_scenario.Db, TestConfiguration.Erp("SAPB1"), reader, _partners,
             new SapRuralProducerNoteRule(_scenario.Db, gate, reader, NullLogger<SapRuralProducerNoteRule>.Instance),
-            NullLogger<ReceivedDfeEntryPreviewService>.Instance, _source);
+            NullLogger<ReceivedDfeEntryPreviewService>.Instance, _translated
+                ? new SapAddonFailureTranslatingSource(_source, NullLogger<SapAddonFailureTranslatingSource>.Instance)
+                : _source);
     }
 
     private Task<ReceivedDfeEntryPreviewDto> PreviewAsync() => Service().ExecuteAsync(_id);
@@ -260,6 +264,15 @@ public class ReceivedDfeEntryPreviewServiceTests
     }
 
     [Fact]
+    public void Note_without_key_and_number_does_not_match_a_row_without_number()
+    {
+        var row = new ReceivedDfe { BranchCode = "01", AccessKey = AccessKey };
+        var note = new SapAdoptableNote(700, 4001, "N", Supplier, 1, null, null, 1500m, null, null);
+
+        Assert.False(ReceivedDfeEntryPreviewService.MatchesIdentity(row, note, [Supplier]));
+    }
+
+    [Fact]
     public async Task Adopt_finds_the_note_under_another_partner_with_the_same_tax_id()
     {
         await SeedAsync();
@@ -291,6 +304,18 @@ public class ReceivedDfeEntryPreviewServiceTests
     {
         await SeedAsync(x => x.SapDocEntry = 700);
         _source.Failure = new InvalidOperationException("add-on fora do ar");
+        await NoteAsync(700, 4001);
+        await DecoyAsync();
+
+        Assert.Equal(new ReceivedDfeEntryPreviewDto(_id, "Adopt", 700, 4001, null, null), await PreviewAsync());
+    }
+
+    [Fact]
+    public async Task Preview_goes_on_with_the_copy_when_the_addon_failure_comes_translated()
+    {
+        await SeedAsync(x => x.SapDocEntry = 700);
+        _source.Failure = SqlExceptions.Create(4060, "Cannot open database");
+        _translated = true;
         await NoteAsync(700, 4001);
         await DecoyAsync();
 

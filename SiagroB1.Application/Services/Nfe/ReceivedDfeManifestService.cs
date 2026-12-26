@@ -21,6 +21,7 @@ public class ReceivedDfeManifestService(
     ILogger<ReceivedDfeManifestService> logger,
     Func<DateTimeOffset>? clock = null)
 {
+    public const string AddonRowMessage = "Esta NF-e veio do add-on fiscal do SAP. A manifestação é feita por lá.";
     public const int MinJustification = 15;
     public const int MaxJustification = 255;
 
@@ -29,6 +30,10 @@ public class ReceivedDfeManifestService(
     public async Task<ReceivedDfe> ExecuteAsync(int id, NfeManifestationType type, string? justification, CancellationToken ct = default)
     {
         var row = await LoadAsync(id, ct);
+
+        // Manifestada pelo add-on (GAC-1226): daqui seria um segundo evento na SEFAZ.
+        if (row.Source == ReceivedDfeSource.SapAddon)
+            throw new DefaultException(AddonRowMessage);
 
         Validate(row, type);
 

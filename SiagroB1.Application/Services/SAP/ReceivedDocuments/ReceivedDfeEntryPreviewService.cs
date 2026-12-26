@@ -193,7 +193,7 @@ public class ReceivedDfeEntryPreviewService(IUnitOfWork db, IConfiguration confi
         if (key.Length > 0)
             return string.Equals(key, row.AccessKey, StringComparison.Ordinal);
 
-        return serial == row.Number
+        return row.Number is { } number && serial == number
                && SapPurchaseInvoiceReader.NormalizeSeries(series) == SapPurchaseInvoiceReader.NormalizeSeries(row.Series);
     }
 
