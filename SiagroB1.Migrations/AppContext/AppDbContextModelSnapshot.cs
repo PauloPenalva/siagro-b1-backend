@@ -7038,10 +7038,21 @@ namespace SiagroB1.Migrations.AppContext
 
                     b.HasIndex("AddonDocumentId");
 
+                    SqlServerIndexBuilderExtensions.IncludeProperties(b.HasIndex("AddonDocumentId"), new[] { "Source", "SapDocEntry", "SapIsDraft", "PurchaseInvoiceDocEntry", "Situation" });
+
                     b.HasIndex("IssueDate");
+
+                    b.HasIndex("PurchaseInvoiceDocEntry");
+
+                    SqlServerIndexBuilderExtensions.IncludeProperties(b.HasIndex("PurchaseInvoiceDocEntry"), new[] { "Source", "CoverageSituation" });
 
                     b.HasIndex("BranchCode", "AccessKey")
                         .IsUnique();
+
+                    b.HasIndex("Source", "ManifestationStatus", "BranchCode", "IssueDate")
+                        .IsDescending(false, false, false, true);
+
+                    SqlServerIndexBuilderExtensions.IncludeProperties(b.HasIndex("Source", "ManifestationStatus", "BranchCode", "IssueDate"), new[] { "Situation" });
 
                     b.ToTable("RECEIVED_DFES");
                 });

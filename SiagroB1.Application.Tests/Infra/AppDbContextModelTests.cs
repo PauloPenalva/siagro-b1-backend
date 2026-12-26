@@ -242,11 +242,23 @@ public class AppDbContextModelTests
     public void ReceivedDfes_has_addon_columns_and_index()
     {
         using var context = ModelOnlyContext();
-        var entity = context.Model.FindEntityType(typeof(ReceivedDfe))!;
+        // O modelo de design: o de execução não guarda as colunas INCLUDE.
+        var entity = context.GetService<IDesignTimeModel>().Model.FindEntityType(typeof(ReceivedDfe))!;
 
-        var index = entity.GetIndexes().Single(i => i.Properties.Any(p => p.Name == nameof(ReceivedDfe.AddonDocumentId)));
-        Assert.Single(index.Properties);
-        Assert.False(index.IsUnique);
+        IIndex Index(params string[] columns) =>
+            entity.GetIndexes().Single(i => i.Properties.Select(p => p.Name).SequenceEqual(columns));
+
+        // O INCLUDE leva o filtro do rodízio; sem ele o SQL Server varre a tabela.
+        var index = Index(nameof(ReceivedDfe.AddonDocumentId));
+        Assert.Equal(["Source", "SapDocEntry", "SapIsDraft", "PurchaseInvoiceDocEntry", "Situation"], index.GetIncludeProperties());
+        // A caixa: a ordem da tela (emissão decrescente) sem Sort.
+        var inbox = Index("Source", "ManifestationStatus", "BranchCode", "IssueDate");
+        Assert.Equal([false, false, false, true], inbox.IsDescending);
+        Assert.Equal(["Situation"], inbox.GetIncludeProperties());
+        var entered = Index(nameof(ReceivedDfe.PurchaseInvoiceDocEntry));
+        Assert.Equal(["Source", "CoverageSituation"], entered.GetIncludeProperties());
+        // Índice filtrado exigiria QUOTED_IDENTIFIER de todo SQL cru que grave na tabela.
+        Assert.All([index, inbox, entered], i => Assert.True(!i.IsUnique && i.GetFilter() is null));
 
         // Os padrões deixam as linhas já existentes do STANDALONE como estão.
         Assert.Equal(ReceivedDfeSource.Sefaz, entity.FindProperty(nameof(ReceivedDfe.Source))!.GetDefaultValue());

@@ -138,6 +138,10 @@ namespace SiagroB1.Migrations.AppContext
         /// <inheritdoc />
         protected override void Down(MigrationBuilder migrationBuilder)
         {
+            // Sem a coluna Source, as linhas copiadas do add-on passariam por linhas da SEFAZ. São só cópia: num novo Up a
+            // sincronização as traz de volta. Nenhuma FK aponta para esta tabela.
+            migrationBuilder.Sql("DELETE FROM [RECEIVED_DFES] WHERE [Source] = 1;");
+
             migrationBuilder.DropTable(
                 name: "SAP_RECEIVED_DOCUMENT_SYNC_STATE");
 

@@ -954,8 +954,16 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         {
             e.HasIndex(x => new { x.BranchCode, x.AccessKey }).IsUnique();
             e.HasIndex(x => x.IssueDate);
-            // Cópia do add-on fiscal (SAPB1): não é único, o upsert é por filial + chave.
-            e.HasIndex(x => x.AddonDocumentId);
+            // Caixa do SAPB1: mesma ordem da tela (emissão decrescente e, no empate, o Id da PK); o INCLUDE serve à contagem.
+            e.HasIndex(x => new { x.Source, x.ManifestationStatus, x.BranchCode, x.IssueDate })
+                .IsDescending(false, false, false, true)
+                .IncludeProperties(x => x.Situation);
+            // Cópia do add-on fiscal (SAPB1): não é único, o upsert é por filial + chave. O INCLUDE leva o filtro do rodízio
+            // da releitura; sem ele o SQL Server prefere varrer a tabela.
+            e.HasIndex(x => x.AddonDocumentId).IncludeProperties(x => new
+                { x.Source, x.SapDocEntry, x.SapIsDraft, x.PurchaseInvoiceDocEntry, x.Situation });
+            // Linhas com documento de entrada, relidas a cada rodada da cópia para a situação da cobertura.
+            e.HasIndex(x => x.PurchaseInvoiceDocEntry).IncludeProperties(x => new { x.Source, x.CoverageSituation });
             e.Property(x => x.Source).HasDefaultValue(ReceivedDfeSource.Sefaz);
             e.Property(x => x.CoverageSituation).HasDefaultValue(ReceivedDfeCoverageSituation.None);
             e.Property(x => x.SapIsDraft).HasDefaultValue(false);
