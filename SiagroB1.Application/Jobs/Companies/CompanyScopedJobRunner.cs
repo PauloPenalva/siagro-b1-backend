@@ -28,6 +28,7 @@ public sealed class CompanyScopedJobRunner(
     public const string MarketDailyClose = "market-daily-close";
     public const string MarketLimitAlert = "market-limit-alert";
     public const string SapInvoiceSync = "sap-invoice-sync";
+    public const string SapReceivedDocumentsSync = "sap-received-documents-sync";
 
     private static readonly IReadOnlyDictionary<string, Func<IServiceProvider, CancellationToken, Task>> Jobs =
         new Dictionary<string, Func<IServiceProvider, CancellationToken, Task>>
@@ -41,6 +42,7 @@ public sealed class CompanyScopedJobRunner(
             [MarketDailyClose] = (sp, ct) => sp.GetRequiredService<MarketDailyCloseJob>().ExecuteAsync(ct),
             [MarketLimitAlert] = (sp, ct) => sp.GetRequiredService<MarketLimitAlertJob>().ExecuteAsync(ct),
             [SapInvoiceSync] = (sp, ct) => sp.GetRequiredService<SapInvoiceSyncJob>().ExecuteAsync(ct),
+            [SapReceivedDocumentsSync] = (sp, ct) => sp.GetRequiredService<SapReceivedDocumentSyncJob>().ExecuteAsync(ct),
         };
 
     /// <summary>
@@ -70,6 +72,15 @@ public sealed class CompanyScopedJobRunner(
     [DisableConcurrentExecution(timeoutInSeconds: 5)]
     [DisplayName("{0} (todas as empresas)")]
     public Task RunForAllCompaniesNonOverlappingAsync(string jobKey, CancellationToken ct) => RunForAllCompaniesAsync(jobKey, ct);
+
+    /// <summary>
+    /// NF-e recebidas do add-on fiscal (GAC-1226): sem retry e sem sobreposição. Método próprio porque a trava do Hangfire é
+    /// por método: em <see cref="RunForAllCompaniesNonOverlappingAsync"/> ela disputaria com a sincronização de cada minuto.
+    /// </summary>
+    [AutomaticRetry(Attempts = 0)]
+    [DisableConcurrentExecution(timeoutInSeconds: 5)]
+    [DisplayName("{0} (todas as empresas)")]
+    public Task RunSapReceivedDocumentsSyncAsync(string jobKey, CancellationToken ct) => RunForAllCompaniesAsync(jobKey, ct);
 
     [DisplayName("{0} (todas as empresas)")]
     public async Task RunForAllCompaniesAsync(string jobKey, CancellationToken ct)

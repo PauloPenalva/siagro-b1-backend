@@ -134,7 +134,8 @@ public sealed class SapAddonReceivedDocumentSource(string connectionString) : IS
     }
 
     /// <summary>
-    /// Busca binária na PK: as tabelas não têm índice por data. Cada passo lê a primeira linha a partir do meio da faixa.
+    /// Busca binária na PK: as tabelas não têm índice por data. Cada passo lê a primeira linha a partir do meio da
+    /// faixa, sem passar do topo dela: uma sequência de DateAdd nulo não pode levar a leitura até o fim da tabela.
     /// <paramref name="table"/> é sempre um nome fixo desta classe.
     /// </summary>
     private async Task<long> FirstIdSinceAsync(string table, DateTime startDate, CancellationToken ct)
@@ -148,16 +149,17 @@ public sealed class SapAddonReceivedDocumentSource(string connectionString) : IS
         if (bounds.MinId is not { } min || bounds.MaxId is not { } max) return 0;
 
         var probeSql = ReadUncommitted
-                       + $"SELECT TOP 1 Id, [DateAdd] FROM {table} WHERE Id >= @mid AND [DateAdd] IS NOT NULL ORDER BY Id;";
+                       + $"SELECT TOP 1 Id, [DateAdd] FROM {table} "
+                       + "WHERE Id >= @mid AND Id <= @high AND [DateAdd] IS NOT NULL ORDER BY Id;";
 
         long low = min, high = max, first = (long)max + 1;
         while (low <= high)
         {
             var mid = low + (high - low) / 2;
             var probe = await connection.QueryFirstOrDefaultAsync<ProbeData>(
-                Command(probeSql, new { mid = ToDbId(mid) }, ct));
+                Command(probeSql, new { mid = ToDbId(mid), high = ToDbId(high) }, ct));
 
-            if (probe is null || probe.Id > high)
+            if (probe is null)
                 high = mid - 1; // nada entre o meio e o topo
             else if (probe.DateAdd >= startDate)
             {

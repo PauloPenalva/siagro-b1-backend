@@ -8865,6 +8865,25 @@ namespace SiagroB1.Migrations.AppContext
                     b.ToTable("SALES_SHIPMENT_RELEASES");
                 });
 
+            modelBuilder.Entity("SiagroB1.Domain.Entities.SapAddonCompany", b =>
+                {
+                    b.Property<int>("CompanyId")
+                        .HasColumnType("int");
+
+                    b.Property<string>("BranchCode")
+                        .HasColumnType("VARCHAR(14)");
+
+                    b.Property<string>("RecipientTaxId")
+                        .HasColumnType("VARCHAR(14)");
+
+                    b.Property<DateTime>("ResolvedAt")
+                        .HasColumnType("datetime2");
+
+                    b.HasKey("CompanyId");
+
+                    b.ToTable("SAP_ADDON_COMPANIES");
+                });
+
             modelBuilder.Entity("SiagroB1.Domain.Entities.SapDocumentRequest", b =>
                 {
                     b.Property<Guid>("Key")
@@ -8993,6 +9012,9 @@ namespace SiagroB1.Migrations.AppContext
 
                     b.Property<DateTime?>("LastSuccessAt")
                         .HasColumnType("datetime2");
+
+                    b.Property<long>("RecheckCursor")
+                        .HasColumnType("bigint");
 
                     b.Property<DateTime?>("StartDate")
                         .HasColumnType("datetime2");

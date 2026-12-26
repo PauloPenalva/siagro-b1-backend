@@ -145,6 +145,11 @@ public class SapIntegrationSettingsService(
         if (purchase && !enabled)
             throw new DefaultException("A cobertura fiscal de compra exige a cobertura fiscal ligada.");
 
+        // A caixa das NF-e recebidas é lida do banco do add-on: sem a conexão, a compra ficaria ligada e vazia.
+        if (purchase && string.IsNullOrWhiteSpace(configuration?.GetConnectionString("SapFiscalAddonDB")))
+            throw new DefaultException(
+                "A cobertura fiscal de compra exige a conexão com o banco do add-on fiscal (SapFiscalAddonDB).");
+
         if (row.PurchaseCoverageEnabled && !purchase
             && (await db.Context.FiscalCoverageLinks.AnyAsync(l => l.Side == FiscalCoverageSide.Purchase)
                 || await db.Context.PurchaseCoveragePlans.AnyAsync()))

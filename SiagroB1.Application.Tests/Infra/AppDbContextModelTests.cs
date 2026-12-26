@@ -276,4 +276,18 @@ public class AppDbContextModelTests
         Assert.Equal(1, new SapReceivedDocumentSyncState().Key);
         Assert.NotNull(context.SapReceivedDocumentSyncStates);
     }
+
+    [Fact]
+    public void SapAddonCompany_is_mapped_with_the_addon_id_as_key()
+    {
+        using var context = ModelOnlyContext();
+        var entity = context.Model.FindEntityType(typeof(SapAddonCompany))!;
+
+        Assert.Equal("SAP_ADDON_COMPANIES", entity.GetTableName());
+        var key = entity.FindPrimaryKey()!.Properties.Single();
+        Assert.Equal(nameof(SapAddonCompany.CompanyId), key.Name);
+        Assert.Equal(ValueGenerated.Never, key.ValueGenerated);
+        Assert.Equal("VARCHAR(14)", entity.FindProperty(nameof(SapAddonCompany.BranchCode))!.GetColumnType());
+        Assert.Equal("VARCHAR(14)", entity.FindProperty(nameof(SapAddonCompany.RecipientTaxId))!.GetColumnType());
+    }
 }

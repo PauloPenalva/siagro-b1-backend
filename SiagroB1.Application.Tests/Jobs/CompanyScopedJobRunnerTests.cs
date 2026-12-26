@@ -1,6 +1,8 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using SiagroB1.Application.Jobs;
 using SiagroB1.Application.Jobs.Companies;
+using SiagroB1.Application.Services.SAP.ReceivedDocuments;
 using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra.Companies;
@@ -71,6 +73,44 @@ public class CompanyScopedJobRunnerTests
 
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
             runner.RunForAllCompaniesAsync("nao-existe", CancellationToken.None));
+    }
+
+    private sealed class ProbeReceivedSync(ICompanyContext companyContext, List<string> seen)
+        : SapReceivedDocumentSyncService(null!, null!, null!, null!, null!)
+    {
+        public override Task<SapReceivedSyncResult> ExecuteAsync(CancellationToken ct = default)
+        {
+            seen.Add(companyContext.CompanyCode);
+            return Task.FromResult(new SapReceivedSyncResult(0, 0, 0, null));
+        }
+    }
+
+    [Fact]
+    public async Task Sap_received_documents_sync_runs_once_per_company_through_its_own_entry_point()
+    {
+        var seen = new List<string>();
+        var services = new ServiceCollection();
+        services.AddSingleton<ICompanyCatalog>(new FakeCompanyCatalog(A, B));
+        services.AddScoped<ICompanyContext>(_ => new FakeCompanyContext());
+        services.AddScoped<SapReceivedDocumentSyncService>(sp => new ProbeReceivedSync(sp.GetRequiredService<ICompanyContext>(), seen));
+        services.AddScoped<SapReceivedDocumentSyncJob>();
+        await using var provider = services.BuildServiceProvider();
+        var runner = new CompanyScopedJobRunner(provider.GetRequiredService<ICompanyCatalog>(),
+            provider.GetRequiredService<IServiceScopeFactory>(), NullLogger<CompanyScopedJobRunner>.Instance);
+
+        await runner.RunSapReceivedDocumentsSyncAsync("sap-received-documents-sync", CancellationToken.None);
+
+        Assert.Equal(["0001", "0002"], seen);
+    }
+
+    [Fact]
+    public void Sap_received_documents_entry_point_has_no_retry_and_does_not_overlap()
+    {
+        var method = typeof(CompanyScopedJobRunner).GetMethod(nameof(CompanyScopedJobRunner.RunSapReceivedDocumentsSyncAsync))!;
+
+        Assert.Equal(0, method.GetCustomAttributes(typeof(Hangfire.AutomaticRetryAttribute), false)
+            .Cast<Hangfire.AutomaticRetryAttribute>().Single().Attempts);
+        Assert.Single(method.GetCustomAttributes(typeof(Hangfire.DisableConcurrentExecutionAttribute), false));
     }
 
     [Fact]

@@ -18,12 +18,16 @@ public class NfeIssuanceGate(IUnitOfWork db, IConfiguration configuration, IComp
 {
     public bool IsSapB1 => ErpMode.IsSapB1(configuration);
 
+    /// <summary>A empresa da execução é a padrão do deploy? As conexões com o SAP e com o add-on são uma por deploy.</summary>
+    public bool IsDefaultCompany =>
+        string.Equals(company.CompanyCode, catalog.DefaultCompanyCode, StringComparison.OrdinalIgnoreCase);
+
     public async Task<bool> IsActiveAsync(string? branchCode)
     {
         if (string.IsNullOrWhiteSpace(branchCode))
             return false;
 
-        if (IsSapB1 && !string.Equals(company.CompanyCode, catalog.DefaultCompanyCode, StringComparison.OrdinalIgnoreCase))
+        if (IsSapB1 && !IsDefaultCompany)
             return false;
 
         if (!IsSapB1 && !ErpMode.IsStandalone(configuration))
@@ -47,7 +51,7 @@ public class NfeIssuanceGate(IUnitOfWork db, IConfiguration configuration, IComp
         if (string.IsNullOrWhiteSpace(branchCode) || !IsSapB1)
             return false;
 
-        if (!string.Equals(company.CompanyCode, catalog.DefaultCompanyCode, StringComparison.OrdinalIgnoreCase))
+        if (!IsDefaultCompany)
             return false;
 
         return await ThirdPartyEntryBranches(db.Context.Branchs.AsNoTracking(), branchCode).AnyAsync();

@@ -1,0 +1,758 @@
+using System.Text;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+using SiagroB1.Application.Services.SAP.ReceivedDocuments;
+using SiagroB1.Application.Services.Taxes;
+using SiagroB1.Application.Tests.Support;
+using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
+using SiagroB1.Infra.Context;
+using SiagroB1.Infra.Interceptors;
+using SiagroB1.Infra.Sap;
+
+namespace SiagroB1.Application.Tests.Sap.ReceivedDocuments;
+
+/// <summary>
+/// GAC-1226 A2: cópia incremental das NF-e recebidas do add-on fiscal para RECEIVED_DFES, com a fonte em memória. Cada
+/// rodada usa um contexto novo sobre o mesmo banco, como o escopo do job.
+/// </summary>
+public class SapReceivedDocumentSyncServiceTests
+{
+    private const string SapDatabase = "SBO_X";
+    private const int Company = 7;
+    private const string BranchTaxId = "11222333000181";
+    private const string CancelledWarning = "A NF-e foi cancelada na SEFAZ pelo emitente. Cancele o documento de entrada.";
+    private static readonly DateTime Start = new(2026, 12, 1);
+    private static readonly SyncResult Nothing = new(0, 0, 0, null);
+
+    private readonly string _database = Guid.NewGuid().ToString();
+    private readonly FakeSapReceivedDocumentSource _source = new();
+    private readonly ManualTimeProvider _clock = new(new DateTimeOffset(2026, 12, 26, 15, 0, 0, TimeSpan.Zero));
+
+    private sealed record SyncResult(int New, int Updated, int Skipped, string? Error);
+
+    public SapReceivedDocumentSyncServiceTests()
+    {
+        using var context = Context();
+        context.Branchs.Add(new Branch { Code = "01", BranchName = "MATRIZ", ShortName = "MATRIZ", TaxId = BranchTaxId });
+        context.SapIntegrationSettings.Add(new SapIntegrationSettings
+        {
+            Key = 1, FiscalCoverageEnabled = true, FiscalCoverageStartDate = Start, PurchaseCoverageEnabled = true,
+            PurchaseCoverageStartDate = Start,
+        });
+        context.SaveChanges();
+        _source.Companies[SapDatabase] = [Company];
+    }
+
+    // ---------- montagem ----------
+
+    private AppDbContext Context() => new(TestDb.Options(_database));
+
+    private async Task<SyncResult> RunAsync(string erp = "SAPB1", string company = "0001", bool withSource = true,
+        string? sapDatabase = SapDatabase)
+    {
+        // A trava de filial inativa faz parte do contexto de produção.
+        var db = TestDb.CreateUnitOfWork(_database, new InactiveBranchGuardInterceptor());
+        var configuration = TestConfiguration.Erp(erp);
+        var gate = new NfeIssuanceGate(db, configuration, new FakeCompanyContext(company), new FakeCompanyCatalog());
+        var service = new SapReceivedDocumentSyncService(db.Context, configuration, gate, _clock,
+            NullLogger<SapReceivedDocumentSyncService>.Instance, withSource ? _source : null,
+            new SapServiceLayerOptions(null, null, null, null, false, sapDatabase));
+
+        var result = await service.ExecuteAsync();
+        return new SyncResult(result.NewDocuments, result.UpdatedDocuments, result.Skipped, result.Error);
+    }
+
+    private static string Key(long number, int series = 1) => $"3526121234567800019955{series:000}{number:000000000}1000000019";
+
+    private static byte[] Xml(string? recipientTaxId) => Encoding.UTF8.GetBytes(
+        "<nfeProc xmlns=\"http://www.portalfiscal.inf.br/nfe\"><NFe><infNFe Id=\"NFe" + Key(1) + "\">"
+        + (recipientTaxId is null ? string.Empty : $"<dest><CNPJ>{recipientTaxId}</CNPJ></dest>")
+        + "</infNFe></NFe></nfeProc>");
+
+    private static SapReceivedDocumentRow Document(long id, int company = Company, int? status = 1, string? key = null,
+        DateTime? addedAt = null) => new(
+        id, key ?? Key(id), company, status, addedAt ?? new DateTime(2026, 12, 10), new DateTime(2026, 12, 9, 8, 30, 0),
+        "12.345.678/0001-99", "FORNECEDOR LTDA", "F0001", 60_000m, "5102", "VENDA", 18, null, false, null, null);
+
+    /// <summary>Semeia o documento com o XML dele (destinatário = a filial).</summary>
+    private SapReceivedDocumentRow Add(SapReceivedDocumentRow document, string? recipientTaxId = BranchTaxId)
+    {
+        _source.Documents.Add(document);
+        _source.Xmls[document.Id] = Xml(recipientTaxId);
+        return document;
+    }
+
+    private void Change(long id, Func<SapReceivedDocumentRow, SapReceivedDocumentRow> change)
+    {
+        var index = _source.Documents.FindIndex(d => d.Id == id);
+        _source.Documents[index] = change(_source.Documents[index]);
+    }
+
+    private void AddHistory(long id, long documentId, int status) =>
+        _source.StatusHistory.Add(new SapReceivedStatusRow(id, documentId, status, new DateTime(2026, 12, 11)));
+
+    private void AddConfirmation(long id, long documentId, DateTime? at = null, int eventId = 2, int status = 13) =>
+        _source.Events.Add(new SapReceivedEventRow(id, documentId, eventId, status, at ?? new DateTime(2026, 12, 12, 9, 0, 0)));
+
+    private async Task<List<ReceivedDfe>> RowsAsync()
+    {
+        await using var context = Context();
+        return await context.ReceivedDfes.AsNoTracking().OrderBy(x => x.AddonDocumentId).ToListAsync();
+    }
+
+    private async Task<SapReceivedDocumentSyncState?> StateAsync()
+    {
+        await using var context = Context();
+        return await context.SapReceivedDocumentSyncStates.AsNoTracking().SingleOrDefaultAsync();
+    }
+
+    private async Task SeedAsync(params object[] entities)
+    {
+        await using var context = Context();
+        context.AddRange(entities);
+        await context.SaveChangesAsync();
+    }
+
+    private async Task EditRowAsync(long addonId, Action<ReceivedDfe> edit)
+    {
+        await using var context = Context();
+        edit(await context.ReceivedDfes.SingleAsync(x => x.AddonDocumentId == addonId));
+        await context.SaveChangesAsync();
+    }
+
+    // ---------- documentos ----------
+
+    [Fact]
+    public async Task Copies_nfe_headers_of_the_sap_company_and_resolves_branch_from_one_xml_per_addon_company()
+    {
+        await SeedAsync(new Branch { Code = "02", BranchName = "FILIAL", ShortName = "FILIAL", TaxId = "11.222.333/0002-62" });
+        _source.Companies[SapDatabase] = [Company, 8];
+        Add(Document(1) with { DocEntry = 900, SapPostedAt = new DateTime(2026, 12, 11, 7, 0, 0), SapPostedBy = "fiscal" });
+        Add(Document(2));
+        Add(Document(3, company: 8), "11222333000262");
+        Add(Document(4, company: 8), "11222333000262");
+
+        Assert.Equal(new SyncResult(4, 0, 0, null), await RunAsync());
+
+        Assert.Equal(2, _source.XmlCalls);
+        var rows = await RowsAsync();
+        Assert.Equal(["01", "01", "02", "02"], rows.Select(r => r.BranchCode));
+        var row = rows[0];
+        Assert.Equal(Key(1), row.AccessKey);
+        Assert.Equal(ReceivedDfeSource.SapAddon, row.Source);
+        Assert.Equal(0, row.Nsu);
+        Assert.Equal(1, row.AddonDocumentId);
+        Assert.Equal(1, row.AddonStatusId);
+        Assert.Equal("12345678000199", row.IssuerTaxId);
+        Assert.Equal("FORNECEDOR LTDA", row.IssuerName);
+        Assert.Equal(new DateTimeOffset(2026, 12, 9, 8, 30, 0, TimeSpan.FromHours(-3)), row.IssueDate);
+        Assert.Equal(60_000m, row.TotalValue);
+        Assert.Equal("5102", row.Cfop);
+        Assert.Equal("VENDA", row.OperationNature);
+        Assert.Equal("F0001", row.CardCode);
+        Assert.Equal((900, 18, false), (row.SapDocEntry, row.SapDocType, row.SapIsDraft));
+        Assert.Equal((new DateTime(2026, 12, 11, 7, 0, 0), "fiscal"), (row.SapPostedAt, row.SapPostedBy));
+        Assert.Equal(DfeInvoiceSituation.Authorized, row.Situation);
+        Assert.Equal(DfeManifestationStatus.None, row.ManifestationStatus);
+
+        await using var context = Context();
+        var companies = await context.SapAddonCompanies.AsNoTracking().OrderBy(x => x.CompanyId).ToListAsync();
+        Assert.Equal([(7, BranchTaxId, "01"), (8, "11222333000262", "02")],
+            companies.Select(c => (c.CompanyId, c.RecipientTaxId!, c.BranchCode!)));
+
+        var state = await StateAsync();
+        Assert.Equal((4L, Start), (state!.LastDocumentId, state.StartDate));
+        Assert.NotNull(state.LastRunAt);
+        Assert.Equal(state.LastRunAt, state.LastSuccessAt);
+        Assert.Null(state.LastError);
+
+        // Rodada seguinte: a filial já está resolvida, nenhum XML é lido.
+        Add(Document(5));
+        Assert.Equal(1, (await RunAsync()).New);
+        Assert.Equal(2, _source.XmlCalls);
+    }
+
+    [Fact]
+    public async Task Company_without_matching_branch_is_skipped_and_retried_next_run()
+    {
+        Add(Document(1), "99888777000166");
+
+        Assert.Equal(new SyncResult(0, 0, 1, null), await RunAsync());
+        Assert.Empty(await RowsAsync());
+
+        await SeedAsync(new Branch { Code = "03", BranchName = "NOVA", ShortName = "NOVA", TaxId = "99888777000166" });
+        Add(Document(2), "99888777000166");
+
+        Assert.Equal(new SyncResult(1, 0, 0, null), await RunAsync());
+        Assert.Equal("03", Assert.Single(await RowsAsync()).BranchCode);
+    }
+
+    [Theory]
+    [InlineData("<lixo")]
+    [InlineData("<nfeProc/>")]
+    [InlineData(null)]
+    public async Task Company_whose_xml_is_unreadable_is_skipped_without_failing_the_run(string? xml)
+    {
+        _source.Documents.Add(Document(1));
+        if (xml is not null) _source.Xmls[1] = Encoding.UTF8.GetBytes(xml);
+        _source.Companies[SapDatabase] = [Company, 8];
+        Add(Document(2, company: 8));
+
+        Assert.Equal(new SyncResult(1, 0, 1, null), await RunAsync());
+        Assert.Equal(2, Assert.Single(await RowsAsync()).AddonDocumentId);
+
+        // Um XML sem destinatário também não resolve; o próximo legível resolve.
+        Add(Document(3), null);
+        Assert.Equal(1, (await RunAsync()).Skipped);
+        Add(Document(4));
+        Assert.Equal(1, (await RunAsync()).New);
+    }
+
+    [Fact]
+    public async Task Inactive_branch_is_not_chosen_and_does_not_block_the_run()
+    {
+        Add(Document(1));
+        await RunAsync();
+        await using (var context = Context())
+        {
+            (await context.Branchs.SingleAsync()).Inactive = true;
+            await context.SaveChangesAsync();
+        }
+
+        Add(Document(2));
+
+        Assert.Equal(new SyncResult(0, 0, 1, null), await RunAsync());
+    }
+
+    [Fact]
+    public async Task Number_and_series_come_from_the_access_key()
+    {
+        Add(Document(1, key: Key(123_456_789, series: 1)));
+        Add(Document(2, key: Key(42, series: 890)));
+
+        await RunAsync();
+
+        var rows = await RowsAsync();
+        Assert.Equal([(123_456_789, "1"), (42, "890")], rows.Select(r => (r.Number!.Value, r.Series!)));
+    }
+
+    [Fact]
+    public async Task Skips_other_companies_documents_without_branch_and_invalid_keys_and_still_advances_cursor()
+    {
+        _source.Companies[SapDatabase] = [Company, 8];
+        Add(Document(1));
+        Add(Document(2, company: 99));
+        Add(Document(3, company: 8), "99888777000166");
+        Add(Document(4, key: "123"));
+        Add(Document(5) with { AccessKey = null });
+        Add(Document(6) with { CompanyId = null });
+
+        Assert.Equal(new SyncResult(1, 0, 5, null), await RunAsync());
+
+        Assert.Equal(1, Assert.Single(await RowsAsync()).AddonDocumentId);
+        Assert.Equal(6, (await StateAsync())!.LastDocumentId);
+        Assert.Equal(2, _source.XmlCalls); // a empresa 99 é de outro banco do SAP: nem o XML é lido
+    }
+
+    [Fact]
+    public async Task Long_texts_are_cut_to_the_column_size()
+    {
+        Add(Document(1) with
+        {
+            IssuerName = new string('N', 400), OperationNature = new string('O', 300), Cfop = new string('5', 12),
+            CardCode = new string('C', 80), SapPostedBy = new string('U', 200), IssuerTaxId = new string('1', 40),
+            Total = 10.129m,
+        });
+
+        await RunAsync();
+
+        var row = Assert.Single(await RowsAsync());
+        Assert.Equal((200, 200, 10, 15, 100, 14), (row.IssuerName!.Length, row.OperationNature!.Length, row.Cfop!.Length,
+            row.CardCode!.Length, row.SapPostedBy!.Length, row.IssuerTaxId!.Length));
+        Assert.Equal(10.13m, row.TotalValue);
+    }
+
+    [Fact]
+    public async Task Second_run_is_idempotent()
+    {
+        Add(Document(1) with { Total = 10.129m });
+        Add(Document(2, status: 8));
+        AddConfirmation(1, 1);
+        AddHistory(1, 1, 1);
+        await RunAsync();
+        await using (var context = Context())
+        {
+            // Relê tudo de novo: o upsert não pode duplicar nem contar como alterado.
+            var state = await context.SapReceivedDocumentSyncStates.SingleAsync();
+            (state.LastDocumentId, state.LastEventId, state.LastStatusHistoryId) = (0, 0, 0);
+            await context.SaveChangesAsync();
+        }
+
+        Assert.Equal(Nothing, await RunAsync());
+
+        Assert.Equal(2, (await RowsAsync()).Count);
+    }
+
+    [Fact]
+    public async Task Same_key_twice_in_the_batch_makes_one_row()
+    {
+        Add(Document(1));
+        Add(Document(2, key: Key(1)));
+
+        Assert.Equal(1, (await RunAsync()).New);
+
+        Assert.Equal(2, Assert.Single(await RowsAsync()).AddonDocumentId);
+    }
+
+    [Fact]
+    public async Task Never_touches_sefaz_rows()
+    {
+        await SeedAsync(new ReceivedDfe { BranchCode = "01", AccessKey = Key(1), Nsu = 55, IssuerName = "SEFAZ" });
+        Add(Document(1, status: 8));
+        AddConfirmation(1, 1);
+        AddHistory(1, 1, 8);
+
+        Assert.Equal(new SyncResult(0, 0, 1, null), await RunAsync());
+
+        var row = Assert.Single(await RowsAsync());
+        Assert.Equal((ReceivedDfeSource.Sefaz, 55L, "SEFAZ"), (row.Source, row.Nsu, row.IssuerName));
+        Assert.Null(row.AddonDocumentId);
+        Assert.Equal((DfeInvoiceSituation.Authorized, DfeManifestationStatus.None), (row.Situation, row.ManifestationStatus));
+    }
+
+    // ---------- eventos e histórico ----------
+
+    [Fact]
+    public async Task Confirmation_event_marks_row_confirmed()
+    {
+        Add(Document(1));
+        Add(Document(2));
+        Add(Document(3));
+        AddConfirmation(1, 1, new DateTime(2026, 12, 12, 9, 0, 0));
+        AddConfirmation(2, 2, eventId: 1);
+        AddConfirmation(3, 3, status: 12);
+
+        Assert.Equal(new SyncResult(3, 0, 0, null), await RunAsync());
+
+        var rows = await RowsAsync();
+        Assert.Equal(DfeManifestationStatus.Confirmed, rows[0].ManifestationStatus);
+        Assert.Equal(new DateTimeOffset(2026, 12, 12, 9, 0, 0, TimeSpan.FromHours(-3)), rows[0].OperationConfirmedAt);
+        Assert.All(rows.Skip(1), r => Assert.Equal(DfeManifestationStatus.None, r.ManifestationStatus));
+        Assert.Equal(3, (await StateAsync())!.LastEventId);
+    }
+
+    [Fact]
+    public async Task Confirmation_in_a_later_run_counts_as_an_update_and_survives_a_header_reread()
+    {
+        Add(Document(1));
+        await RunAsync();
+        AddConfirmation(1, 1);
+
+        Assert.Equal(new SyncResult(0, 1, 0, null), await RunAsync());
+
+        Change(1, d => d with { StatusId = 3 });
+        AddHistory(1, 1, 3);
+        await RunAsync();
+        var row = Assert.Single(await RowsAsync());
+        Assert.Equal((3, DfeManifestationStatus.Confirmed), (row.AddonStatusId, row.ManifestationStatus));
+    }
+
+    [Fact]
+    public async Task Event_for_unknown_document_is_ignored()
+    {
+        Add(Document(10));
+        AddConfirmation(1, 5);
+
+        Assert.Equal(new SyncResult(1, 0, 0, null), await RunAsync());
+
+        Assert.Equal(DfeManifestationStatus.None, Assert.Single(await RowsAsync()).ManifestationStatus);
+        Assert.Equal(1, (await StateAsync())!.LastEventId);
+    }
+
+    /// <summary>
+    /// O documento chega ao add-on, já confirmado, entre o fim da leitura dos documentos e a leitura dos eventos: o evento
+    /// não pode ser descartado, ou a NF nunca apareceria na caixa.
+    /// </summary>
+    [Fact]
+    public async Task Confirmation_of_a_document_newer_than_the_document_cursor_copies_the_document()
+    {
+        Add(Document(1));
+        await RunAsync();
+        // Reproduz a corrida: o cursor de documentos ainda está no 1 quando o evento do 2 é lido.
+        var late = Document(2);
+        _source.Xmls[2] = Xml(BranchTaxId);
+        _source.Events.Add(new SapReceivedEventRow(1, 2, 2, 13, new DateTime(2026, 12, 12)));
+        var racing = new RacingSource(_source, () => _source.Documents.Add(late));
+
+        var db = TestDb.CreateUnitOfWork(_database);
+        var configuration = TestConfiguration.Erp("SAPB1");
+        var result = await new SapReceivedDocumentSyncService(db.Context, configuration,
+            new NfeIssuanceGate(db, configuration, new FakeCompanyContext(), new FakeCompanyCatalog()), _clock,
+            NullLogger<SapReceivedDocumentSyncService>.Instance, racing,
+            new SapServiceLayerOptions(null, null, null, null, false, SapDatabase)).ExecuteAsync();
+
+        Assert.Equal((1, null), (result.NewDocuments, result.Error));
+        Assert.Equal(DfeManifestationStatus.Confirmed, (await RowsAsync())[1].ManifestationStatus);
+        Assert.Equal(1, (await StateAsync())!.LastDocumentId); // o cursor só anda pela leitura dos documentos
+
+        Assert.Equal(Nothing, await RunAsync());
+    }
+
+    /// <summary>Fonte em que algo acontece no add-on logo antes da leitura dos eventos.</summary>
+    private sealed class RacingSource(FakeSapReceivedDocumentSource inner, Action beforeEvents) : ISapReceivedDocumentSource
+    {
+        public bool IsAvailable => true;
+        public Task<IReadOnlySet<int>> CompanyIdsAsync(string sapDatabase, CancellationToken ct) => inner.CompanyIdsAsync(sapDatabase, ct);
+        public Task<long> FirstDocumentIdSinceAsync(DateTime startDate, CancellationToken ct) => inner.FirstDocumentIdSinceAsync(startDate, ct);
+        public Task<long> FirstEventIdSinceAsync(DateTime startDate, CancellationToken ct) => inner.FirstEventIdSinceAsync(startDate, ct);
+        public Task<long> FirstStatusHistoryIdSinceAsync(DateTime startDate, CancellationToken ct) => inner.FirstStatusHistoryIdSinceAsync(startDate, ct);
+        public Task<IReadOnlyList<SapReceivedDocumentRow>> DocumentsAfterAsync(long afterId, int take, CancellationToken ct) => inner.DocumentsAfterAsync(afterId, take, ct);
+
+        public Task<IReadOnlyList<SapReceivedEventRow>> EventsAfterAsync(long afterId, int take, CancellationToken ct)
+        {
+            beforeEvents();
+            return inner.EventsAfterAsync(afterId, take, ct);
+        }
+
+        public Task<IReadOnlyList<SapReceivedStatusRow>> StatusHistoryAfterAsync(long afterId, int take, CancellationToken ct) => inner.StatusHistoryAfterAsync(afterId, take, ct);
+        public Task<IReadOnlyList<SapReceivedDocumentRow>> DocumentsByIdAsync(IReadOnlyCollection<long> ids, CancellationToken ct) => inner.DocumentsByIdAsync(ids, ct);
+        public Task<byte[]?> XmlAsync(long id, CancellationToken ct) => inner.XmlAsync(id, ct);
+    }
+
+    [Fact]
+    public async Task Events_wait_until_documents_are_drained()
+    {
+        // 21 lotes de 500, quase tudo de outro banco do SAP (pulado): só o avanço dos cursores interessa.
+        Add(Document(1));
+        for (var id = 2; id <= 10_500; id++) _source.Documents.Add(Document(id, company: 99));
+        AddConfirmation(1, 1);
+        AddHistory(1, 1, 1);
+
+        await RunAsync();
+
+        var state = await StateAsync();
+        Assert.Equal((10_000L, 0L, 0L), (state!.LastDocumentId, state.LastEventId, state.LastStatusHistoryId));
+        Assert.Equal(DfeManifestationStatus.None, Assert.Single(await RowsAsync()).ManifestationStatus);
+
+        await RunAsync();
+
+        state = await StateAsync();
+        Assert.Equal((10_500L, 1L, 1L), (state!.LastDocumentId, state.LastEventId, state.LastStatusHistoryId));
+        Assert.Equal(DfeManifestationStatus.Confirmed, Assert.Single(await RowsAsync()).ManifestationStatus);
+    }
+
+    [Fact]
+    public async Task Status_history_updates_sap_doc_entry_and_draft_flag()
+    {
+        Add(Document(1));
+        await RunAsync();
+        // Com entrada, a releitura em rodízio não alcança a linha: só o histórico atualiza.
+        await EditRowAsync(1, r => r.PurchaseInvoiceDocEntry = 10);
+        Change(1, d => d with { StatusId = 6, DocEntry = 900, IsDraft = true });
+        AddHistory(1, 1, 6);
+
+        Assert.Equal(new SyncResult(0, 1, 0, null), await RunAsync());
+
+        var row = Assert.Single(await RowsAsync());
+        Assert.Equal((900, true, 6), (row.SapDocEntry, row.SapIsDraft, row.AddonStatusId));
+
+        // A nota sai do SAP: a cópia acompanha.
+        Change(1, d => d with { StatusId = 1, DocEntry = null, IsDraft = false });
+        AddHistory(2, 1, 1);
+        await RunAsync();
+        row = Assert.Single(await RowsAsync());
+        Assert.Equal((null, false), (row.SapDocEntry, row.SapIsDraft));
+        Assert.Equal(2, (await StateAsync())!.LastStatusHistoryId);
+    }
+
+    [Theory]
+    [InlineData(InvoiceStatus.Confirmed, true)]
+    [InlineData(InvoiceStatus.Pending, true)]
+    [InlineData(InvoiceStatus.Cancelled, false)]
+    public async Task Cancelled_at_sefaz_marks_row_and_warns_the_entered_document_without_cancelling_it(InvoiceStatus status, bool warns)
+    {
+        Add(Document(1));
+        await RunAsync();
+        await SeedAsync(new PurchaseInvoice
+            { Key = Guid.NewGuid(), RowId = 10, BranchCode = "01", CardCode = "F0001", InvoiceStatus = status });
+        await EditRowAsync(1, r => r.PurchaseInvoiceDocEntry = 10);
+        Change(1, d => d with { StatusId = 8 });
+        AddHistory(1, 1, 8);
+
+        Assert.Equal(new SyncResult(0, 1, 0, null), await RunAsync());
+
+        Assert.Equal(DfeInvoiceSituation.Cancelled, Assert.Single(await RowsAsync()).Situation);
+        await using (var context = Context())
+        {
+            var invoice = await context.PurchaseInvoices.AsNoTracking().SingleAsync();
+            Assert.Equal(status, invoice.InvoiceStatus);
+            Assert.Equal(warns ? CancelledWarning : null, invoice.SapPendingReason);
+            Assert.Equal(warns, invoice.SapPendingAt is not null);
+        }
+
+        // Situação que volta não desfaz o cancelamento.
+        Change(1, d => d with { StatusId = 1 });
+        AddHistory(2, 1, 1);
+        await RunAsync();
+        var row = Assert.Single(await RowsAsync());
+        Assert.Equal((DfeInvoiceSituation.Cancelled, 1), (row.Situation, row.AddonStatusId));
+    }
+
+    // ---------- releitura em rodízio ----------
+
+    [Fact]
+    public async Task Recheck_picks_up_a_note_posted_without_status_history()
+    {
+        Add(Document(1));
+        await RunAsync();
+        Change(1, d => d with { DocEntry = 900, SapPostedBy = "fiscal" });
+
+        Assert.Equal(new SyncResult(0, 1, 0, null), await RunAsync());
+
+        var row = Assert.Single(await RowsAsync());
+        Assert.Equal((900, "fiscal"), (row.SapDocEntry, row.SapPostedBy));
+    }
+
+    [Fact]
+    public async Task Recheck_rotates_and_wraps_around()
+    {
+        for (var id = 1; id <= 2_001; id++) _source.Documents.Add(Document(id));
+        _source.Xmls[1] = Xml(BranchTaxId);
+
+        await RunAsync();
+        Assert.Equal(2_000, (await StateAsync())!.RecheckCursor);
+
+        // As duas pontas mudam: a rodada seguinte só alcança a última e volta ao começo.
+        Change(1, d => d with { DocEntry = 901 });
+        Change(2_001, d => d with { DocEntry = 902 });
+        Assert.Equal(1, (await RunAsync()).Updated);
+        Assert.Equal(0, (await StateAsync())!.RecheckCursor);
+        Assert.Equal((null, 902), ((await RowsAsync())[0].SapDocEntry, (await RowsAsync())[^1].SapDocEntry));
+
+        Assert.Equal(1, (await RunAsync()).Updated);
+        Assert.Equal(901, (await RowsAsync())[0].SapDocEntry);
+    }
+
+    [Fact]
+    public async Task Recheck_skips_entered_cancelled_and_posted_rows()
+    {
+        Add(Document(1));
+        Add(Document(2, status: 8));
+        Add(Document(3) with { DocEntry = 900 });
+        Add(Document(4) with { DocEntry = 901, IsDraft = true });
+        await RunAsync();
+        await EditRowAsync(1, r => r.PurchaseInvoiceDocEntry = 10);
+        for (var id = 1; id <= 4; id++) Change(id, d => d with { DocEntry = 999, IsDraft = false });
+
+        Assert.Equal(new SyncResult(0, 1, 0, null), await RunAsync());
+
+        Assert.Equal([null, null, 900, 999], (await RowsAsync()).Select(r => r.SapDocEntry));
+    }
+
+    // ---------- cobertura ----------
+
+    [Fact]
+    public async Task Refreshes_the_coverage_situation_of_entered_rows()
+    {
+        Add(Document(1));
+        await RunAsync();
+        var invoice = new PurchaseInvoice { Key = Guid.NewGuid(), RowId = 10, BranchCode = "01", CardCode = "F0001" };
+        var line = new PurchaseInvoiceItem
+        {
+            Key = Guid.NewGuid(), PurchaseInvoiceKey = invoice.Key, ItemCode = "SOJA", ItemName = "SOJA", UnitOfMeasureCode = "KG",
+            Quantity = 100m, UnitPrice = 1m,
+        };
+        await SeedAsync(invoice, line, new FiscalCoverageLink
+        {
+            Key = Guid.NewGuid(), Side = FiscalCoverageSide.Purchase, PurchaseInvoiceItemKey = line.Key, Quantity = 100m,
+            Status = FiscalCoverageStatus.Active, CreatedBy = "t",
+        });
+        await EditRowAsync(1, r => r.PurchaseInvoiceDocEntry = 10);
+
+        await RunAsync();
+
+        Assert.Equal(ReceivedDfeCoverageSituation.Complete, Assert.Single(await RowsAsync()).CoverageSituation);
+    }
+
+    // ---------- estado, chave e falhas ----------
+
+    [Fact]
+    public async Task First_run_starts_at_the_start_date()
+    {
+        Add(Document(1, addedAt: new DateTime(2026, 11, 30)));
+        Add(Document(2, addedAt: Start));
+
+        await RunAsync();
+
+        Assert.Equal(2, Assert.Single(await RowsAsync()).AddonDocumentId);
+    }
+
+    [Fact]
+    public async Task Start_date_change_recomputes_cursors()
+    {
+        Add(Document(1, addedAt: new DateTime(2026, 11, 20)));
+        Add(Document(2));
+        _source.Events.Add(new SapReceivedEventRow(1, 1, 2, 13, new DateTime(2026, 11, 21)));
+        AddConfirmation(2, 2);
+        _source.StatusHistory.Add(new SapReceivedStatusRow(1, 1, 1, new DateTime(2026, 11, 21)));
+        AddHistory(2, 2, 1);
+        await RunAsync();
+        Assert.Equal(2, Assert.Single(await RowsAsync()).AddonDocumentId);
+        await using (var context = Context())
+        {
+            (await context.SapIntegrationSettings.SingleAsync()).PurchaseCoverageStartDate = new DateTime(2026, 11, 1);
+            await context.SaveChangesAsync();
+        }
+
+        Assert.Equal(new SyncResult(1, 0, 0, null), await RunAsync());
+
+        var rows = await RowsAsync();
+        Assert.Equal([1L, 2L], rows.Select(r => r.AddonDocumentId!.Value));
+        Assert.All(rows, r => Assert.Equal(DfeManifestationStatus.Confirmed, r.ManifestationStatus));
+        var state = await StateAsync();
+        Assert.Equal((2L, 2L, 2L, new DateTime(2026, 11, 1)),
+            (state!.LastDocumentId, state.LastEventId, state.LastStatusHistoryId, state.StartDate));
+    }
+
+    [Fact]
+    public async Task Empty_addon_tables_leave_the_cursors_at_zero()
+    {
+        Assert.Equal(Nothing, await RunAsync());
+
+        var state = await StateAsync();
+        Assert.Equal((0L, 0L, 0L, 0L), (state!.LastDocumentId, state.LastEventId, state.LastStatusHistoryId, state.RecheckCursor));
+    }
+
+    [Fact]
+    public async Task Does_nothing_with_the_key_off()
+    {
+        Add(Document(1));
+        await using (var context = Context())
+        {
+            (await context.SapIntegrationSettings.SingleAsync()).PurchaseCoverageEnabled = false;
+            await context.SaveChangesAsync();
+        }
+
+        await AssertUntouchedAsync(await RunAsync());
+    }
+
+    [Fact]
+    public async Task Does_nothing_in_standalone()
+    {
+        Add(Document(1));
+
+        await AssertUntouchedAsync(await RunAsync(erp: "STANDALONE"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Does_nothing_when_source_unavailable(bool registered)
+    {
+        Add(Document(1));
+        _source.IsAvailable = false;
+
+        await AssertUntouchedAsync(await RunAsync(withSource: registered));
+    }
+
+    [Fact]
+    public async Task Does_nothing_outside_default_company()
+    {
+        Add(Document(1));
+
+        await AssertUntouchedAsync(await RunAsync(company: "0002"));
+    }
+
+    private async Task AssertUntouchedAsync(SyncResult result)
+    {
+        Assert.Equal(Nothing, result);
+        Assert.Null(await StateAsync());
+        Assert.Empty(await RowsAsync());
+    }
+
+    [Fact]
+    public async Task Without_the_sap_database_records_the_error_and_does_nothing_else()
+    {
+        Add(Document(1));
+
+        var result = await RunAsync(sapDatabase: null);
+
+        const string message = "O banco do SAP não está configurado (ConnectionStrings:SapDB).";
+        Assert.Equal(Nothing with { Error = message }, result);
+        var state = await StateAsync();
+        Assert.Equal((message, null, 0L), (state!.LastError, state.StartDate, state.LastDocumentId));
+        Assert.Empty(await RowsAsync());
+    }
+
+    [Fact]
+    public async Task No_addon_company_for_the_sap_database_is_an_error()
+    {
+        Add(Document(1));
+        _source.Companies.Clear();
+
+        const string message = "Nenhuma empresa do add-on fiscal corresponde ao banco do SAP SBO_X.";
+        Assert.Equal(Nothing with { Error = message }, await RunAsync());
+
+        var state = await StateAsync();
+        Assert.Equal((message, 0L), (state!.LastError, state.LastDocumentId));
+        Assert.Empty(await RowsAsync());
+    }
+
+    [Fact]
+    public async Task Source_failure_records_LastError_and_does_not_throw()
+    {
+        Add(Document(1));
+        await RunAsync();
+        var success = (await StateAsync())!.LastSuccessAt;
+        _clock.Advance(TimeSpan.FromMinutes(10));
+        _source.Failure = new TimeoutException(new string('x', 600));
+
+        var result = await RunAsync();
+
+        Assert.Equal(new string('x', 600), result.Error);
+        var state = await StateAsync();
+        Assert.Equal(new string('x', 500), state!.LastError);
+        Assert.Equal((success, success!.Value.AddMinutes(10)), (state.LastSuccessAt, state.LastRunAt));
+        Assert.Equal(1, state.LastDocumentId);
+
+        // A rodada boa seguinte limpa o erro.
+        _source.Failure = null;
+        await RunAsync();
+        Assert.Null((await StateAsync())!.LastError);
+    }
+
+    // ---------- tradução para SQL Server ----------
+
+    [Fact]
+    public void Queries_translate_to_sql_server()
+    {
+        using var context = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+            .UseSqlServer("Server=.;Database=none;Trusted_Connection=True").Options);
+
+        var recheck = SapReceivedDocumentSyncService.RecheckQuery(context, 10).ToQueryString();
+        Assert.Contains("[AddonDocumentId] > @", recheck);
+        Assert.Contains("[SapDocEntry] IS NULL", recheck);
+        Assert.Contains("ORDER BY", recheck);
+        Assert.Contains("RECEIVED_DFES", SapReceivedDocumentSyncService.RowsByKey(context, ["01"], [Key(1)]).ToQueryString());
+        Assert.Contains("[AddonDocumentId] ", SapReceivedDocumentSyncService.RowsByAddonId(context, [1, 2]).ToQueryString());
+        Assert.Contains("[RowId]", SapReceivedDocumentSyncService.EnteredInvoices(context, [1, 2]).ToQueryString());
+        Assert.Contains("[PurchaseInvoiceDocEntry] IS NOT NULL", SapReceivedDocumentSyncService.EnteredRowIds(context).ToQueryString());
+
+        Assert.Contains("[PurchaseInvoiceDocEntry]", ReceivedDfeCoverageSituationCalculator.Rows(context, [1, 2]).ToQueryString());
+        Assert.Contains("PURCHASE_INVOICES", ReceivedDfeCoverageSituationCalculator.Lines(context, [1, 2]).ToQueryString());
+        foreach (var sql in new[]
+                 {
+                     ReceivedDfeCoverageSituationCalculator.OwnLinks(context, [1, 2]).ToQueryString(),
+                     ReceivedDfeCoverageSituationCalculator.CounterNoteLinks(context, [1, 2]).ToQueryString(),
+                 })
+        {
+            Assert.Contains("FISCAL_COVERAGE_LINKS", sql);
+            Assert.Contains("[Side]", sql);
+            Assert.Contains("[Status]", sql);
+        }
+
+        Assert.Contains("[ProducerInvoiceItemKey]",
+            ReceivedDfeCoverageSituationCalculator.CounterNoteLinks(context, [1, 2]).ToQueryString());
+    }
+}

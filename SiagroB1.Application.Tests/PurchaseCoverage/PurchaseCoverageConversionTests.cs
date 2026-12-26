@@ -779,7 +779,8 @@ public class PurchaseCoverageConversionTests
         var row = await OldRowAsync(s.Seed, s.Line, tx, 10_000m);
         var conversion = Conversion(s);
 
-        var saved = await new SapIntegrationSettingsService(s.Seed.Db, conversion: conversion).SaveAsync(PurchaseOn());
+        var saved = await new SapIntegrationSettingsService(s.Seed.Db, conversion: conversion,
+            configuration: TestConfiguration.With(("ConnectionStrings:SapFiscalAddonDB", "Server=fake;Database=fake"))).SaveAsync(PurchaseOn());
 
         Assert.True(saved.PurchaseCoverageEnabled);
         Assert.Equal(row.Key, Assert.Single(await s.Seed.ReadLinksAsync()).Key);
@@ -800,7 +801,8 @@ public class PurchaseCoverageConversionTests
             new FakeNfeNumberReservationService(), new PurchaseCoverageCarrierResolver(s.Seed.Db), FinancialDocumentTestServices.FirmSync(s.Seed.Db, s.Numbers, "SAPB1"));
         var logger = new TestLogger<SapIntegrationSettingsService>();
 
-        var saved = await new SapIntegrationSettingsService(s.Seed.Db, logger, conversion: conversion).SaveAsync(PurchaseOn());
+        var saved = await new SapIntegrationSettingsService(s.Seed.Db, logger, conversion: conversion,
+            configuration: TestConfiguration.With(("ConnectionStrings:SapFiscalAddonDB", "Server=fake;Database=fake"))).SaveAsync(PurchaseOn());
 
         Assert.True(saved.PurchaseCoverageEnabled);
         await using (var fresh = s.Seed.FreshContext())
@@ -823,7 +825,8 @@ public class PurchaseCoverageConversionTests
         s.Seed.Db.Context.ChangeTracker.Clear();
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            new SapIntegrationSettingsService(s.Seed.Db, configuration: TestConfiguration.Erp("SAPB1")).SaveAsync(PurchaseOn()));
+            new SapIntegrationSettingsService(s.Seed.Db, configuration: TestConfiguration.With(("Erp", "SAPB1"),
+                ("ConnectionStrings:SapFiscalAddonDB", "Server=fake;Database=fake"))).SaveAsync(PurchaseOn()));
 
         await using var fresh = s.Seed.FreshContext();
         Assert.False((await fresh.SapIntegrationSettings.AsNoTracking().SingleAsync()).PurchaseCoverageEnabled);

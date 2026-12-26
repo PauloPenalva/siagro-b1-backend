@@ -21,7 +21,8 @@ public class SapIntegrationSettingsControllerTests
     }
 
     private static SapIntegrationSettingsController Controller() =>
-        new(new SapIntegrationSettingsService(TestDb.CreateUnitOfWork()), null!, new Admin(), TestConfiguration.Erp("SAPB1"))
+        new(new SapIntegrationSettingsService(TestDb.CreateUnitOfWork(), configuration: TestConfiguration.With(
+            ("ConnectionStrings:SapFiscalAddonDB", "Server=fake;Database=fake"))), null!, new Admin(), TestConfiguration.Erp("SAPB1"))
         {
             ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
         };

@@ -109,6 +109,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<ReceivedDfe> ReceivedDfes { get; set; }
     public DbSet<BranchDfeSyncState> BranchDfeSyncStates { get; set; }
     public DbSet<SapReceivedDocumentSyncState> SapReceivedDocumentSyncStates { get; set; }
+    public DbSet<SapAddonCompany> SapAddonCompanies { get; set; }
     public DbSet<EmailSettings> EmailSettings { get; set; }
     public DbSet<SapIntegrationSettings> SapIntegrationSettings { get; set; }
     public DbSet<MarketInstrument> MarketInstruments { get; set; }

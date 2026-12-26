@@ -23,6 +23,11 @@ public class SapReceivedDocumentSyncState
     /// <summary>Último Id lido de DocReceivedHist.</summary>
     public long LastStatusHistoryId { get; set; }
 
+    /// <summary>
+    /// Último <see cref="ReceivedDfe.AddonDocumentId"/> da releitura em rodízio das notas ainda não lançadas; 0 = do começo.
+    /// </summary>
+    public long RecheckCursor { get; set; }
+
     /// <summary>Data de início usada para posicionar os cursores.</summary>
     public DateTime? StartDate { get; set; }
 

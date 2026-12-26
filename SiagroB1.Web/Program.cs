@@ -444,6 +444,20 @@ else
     RecurringJob.RemoveIfExists(CompanyScopedJobRunner.SapInvoiceSync);
 }
 
+// GAC-1226: cópia das NF-e recebidas do add-on fiscal, a cada 10 minutos. Só SAPB1; o serviço não faz nada com a
+// cobertura de compra desligada, sem a conexão do add-on ou fora da empresa padrão do deploy.
+if (ErpMode.IsSapB1(app.Configuration))
+{
+    RecurringJob.AddOrUpdate<CompanyScopedJobRunner>(
+        CompanyScopedJobRunner.SapReceivedDocumentsSync,
+        runner => runner.RunSapReceivedDocumentsSyncAsync(CompanyScopedJobRunner.SapReceivedDocumentsSync, CancellationToken.None),
+        SiagroB1.Application.Jobs.SapReceivedDocumentSyncJob.CronExpression);
+}
+else
+{
+    RecurringJob.RemoveIfExists(CompanyScopedJobRunner.SapReceivedDocumentsSync);
+}
+
 // Rede de segurança do webhook do D4Sign — só faz sentido rodar com a assinatura habilitada.
 if (app.Configuration.GetValue("Signature:Enabled", false))
 {

@@ -1,0 +1,176 @@
+using Microsoft.EntityFrameworkCore;
+using SiagroB1.Application.Services.SAP.ReceivedDocuments;
+using SiagroB1.Application.Tests.PurchaseCoverage;
+using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
+using static SiagroB1.Domain.Enums.ReceivedDfeCoverageSituation;
+
+namespace SiagroB1.Application.Tests.Sap.ReceivedDocuments;
+
+/// <summary>GAC-1226 A2: quanto da NF-e recebida já está coberto por vínculo de compra vivo.</summary>
+public class ReceivedDfeCoverageSituationCalculatorTests
+{
+    private const int RowId = 77;
+
+    /// <summary>Liga a NF à linha da caixa: o RowId é Identity no banco e o InMemory não o gera.</summary>
+    private static async Task<ReceivedDfe> LinkDfeAsync(PurchaseCoverageSeed seed, PurchaseInvoice invoice, int rowId = RowId,
+        ReceivedDfeSource source = ReceivedDfeSource.SapAddon)
+    {
+        invoice.RowId = rowId;
+        var dfe = new ReceivedDfe
+        {
+            BranchCode = "01", AccessKey = rowId.ToString().PadLeft(44, '1'), Source = source, PurchaseInvoiceDocEntry = rowId,
+        };
+        seed.Db.Context.ReceivedDfes.Add(dfe);
+        await seed.Db.SaveChangesAsync();
+        return dfe;
+    }
+
+    private static async Task<ReceivedDfeCoverageSituation> SituationAsync(PurchaseCoverageSeed seed, int rowId = RowId)
+    {
+        await using (var context = seed.FreshContext())
+        {
+            await ReceivedDfeCoverageSituationCalculator.RefreshAsync(context, [rowId], CancellationToken.None);
+            await context.SaveChangesAsync();
+        }
+
+        await using var fresh = seed.FreshContext();
+        return (await fresh.ReceivedDfes.AsNoTracking().SingleAsync(x => x.PurchaseInvoiceDocEntry == rowId)).CoverageSituation;
+    }
+
+    [Fact]
+    public async Task None_without_live_links()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (invoice, _) = await seed.AddThirdPartyInvoiceAsync();
+        var dfe = await LinkDfeAsync(seed, invoice);
+        dfe.CoverageSituation = Complete;
+        await seed.Db.SaveChangesAsync();
+
+        Assert.Equal(None, await SituationAsync(seed));
+    }
+
+    [Fact]
+    public async Task Partial_when_some_kg_uncovered()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (invoice, line) = await seed.AddThirdPartyInvoiceAsync();
+        await LinkDfeAsync(seed, invoice);
+        await seed.AddLinkAsync(line, seed.Contract1, 29_999.998m, 59_999.99m);
+
+        Assert.Equal(Partial, await SituationAsync(seed));
+    }
+
+    [Fact]
+    public async Task Partial_when_one_of_the_lines_has_no_link()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (invoice, line) = await seed.AddThirdPartyInvoiceAsync();
+        seed.Db.Context.PurchaseInvoicesItems.Add(new PurchaseInvoiceItem
+        {
+            Key = Guid.NewGuid(), PurchaseInvoiceKey = invoice.Key, ItemCode = PurchaseCoverageSeed.Product,
+            ItemName = "SOJA EM GRAOS", UnitOfMeasureCode = "KG", Quantity = 10m, UnitPrice = 2m,
+        });
+        await LinkDfeAsync(seed, invoice);
+        await seed.AddLinkAsync(line, seed.Contract1, 30_000m, 60_000m);
+
+        Assert.Equal(Partial, await SituationAsync(seed));
+    }
+
+    [Fact]
+    public async Task Complete_within_tolerance()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (invoice, line) = await seed.AddThirdPartyInvoiceAsync();
+        await LinkDfeAsync(seed, invoice);
+        await seed.AddLinkAsync(line, seed.Contract1, 20_000m, 40_000m);
+        await seed.AddLinkAsync(line, seed.Contract2, 9_999.999m, 20_000m);
+
+        Assert.Equal(Complete, await SituationAsync(seed));
+    }
+
+    [Fact]
+    public async Task Line_kg_uses_the_commercial_factor_of_the_product()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        seed.Db.Context.ItemComplements.Add(new ItemComplement
+            { ItemCode = PurchaseCoverageSeed.Product, CommercialUnitOfMeasureCode = "SC", CommercialFactor = 60m });
+        var (invoice, line) = await seed.AddThirdPartyInvoiceAsync(500m, "SC");
+        await LinkDfeAsync(seed, invoice);
+        await seed.AddLinkAsync(line, seed.Contract1, 500m, 1_000m);
+
+        Assert.Equal(Partial, await SituationAsync(seed));
+
+        await seed.AddLinkAsync(line, seed.Contract1, 29_500m, 59_000m);
+        Assert.Equal(Complete, await SituationAsync(seed));
+    }
+
+    [Fact]
+    public async Task Line_without_a_kg_factor_never_completes_the_document()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (invoice, line) = await seed.AddThirdPartyInvoiceAsync(500m, "SC");
+        await LinkDfeAsync(seed, invoice);
+        await seed.AddLinkAsync(line, seed.Contract1, 30_000m, 1_000m);
+
+        Assert.Equal(Partial, await SituationAsync(seed));
+    }
+
+    [Fact]
+    public async Task Producer_counts_counter_note_links_not_plans()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (producer, producerLine) = await seed.AddProducerInvoiceAsync();
+        await LinkDfeAsync(seed, producer);
+        await seed.AddPlanAsync(producerLine, seed.Contract1, 30_000m, 60_000m);
+
+        Assert.Equal(None, await SituationAsync(seed));
+
+        var (_, noteLine) = await seed.AddCounterNoteAsync(producer, producerLine);
+        await seed.AddLinkAsync(noteLine, seed.Contract1, 30_000m, 60_000m);
+
+        Assert.Equal(Complete, await SituationAsync(seed));
+    }
+
+    [Fact]
+    public async Task Reversed_links_do_not_count()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (invoice, line) = await seed.AddThirdPartyInvoiceAsync();
+        await LinkDfeAsync(seed, invoice);
+        await seed.AddLinkAsync(line, seed.Contract1, 30_000m, 60_000m, status: FiscalCoverageStatus.Reversed);
+
+        Assert.Equal(None, await SituationAsync(seed));
+    }
+
+    [Fact]
+    public async Task Each_document_is_computed_on_its_own_and_nothing_is_saved()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (first, firstLine) = await seed.AddThirdPartyInvoiceAsync();
+        var (second, _) = await seed.AddThirdPartyInvoiceAsync();
+        await LinkDfeAsync(seed, first, 1);
+        await LinkDfeAsync(seed, second, 2);
+        await seed.AddLinkAsync(firstLine, seed.Contract1, 30_000m, 60_000m);
+
+        await using var context = seed.FreshContext();
+        await ReceivedDfeCoverageSituationCalculator.RefreshAsync(context, [1, 2], CancellationToken.None);
+
+        Assert.Equal(Complete, context.ReceivedDfes.Local.Single(x => x.PurchaseInvoiceDocEntry == 1).CoverageSituation);
+        Assert.Equal(None, context.ReceivedDfes.Local.Single(x => x.PurchaseInvoiceDocEntry == 2).CoverageSituation);
+        await using var fresh = seed.FreshContext();
+        Assert.All(await fresh.ReceivedDfes.AsNoTracking().ToListAsync(), x => Assert.Equal(None, x.CoverageSituation));
+    }
+
+    [Fact]
+    public async Task Never_touches_sefaz_rows()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (invoice, line) = await seed.AddThirdPartyInvoiceAsync();
+        await LinkDfeAsync(seed, invoice, source: ReceivedDfeSource.Sefaz);
+        await seed.AddLinkAsync(line, seed.Contract1, 30_000m, 60_000m);
+
+        Assert.Equal(None, await SituationAsync(seed));
+    }
+
+}

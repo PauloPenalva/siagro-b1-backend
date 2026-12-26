@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Configuration;
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Entities;
@@ -268,7 +269,7 @@ public class SapIntegrationSettingsServiceTests
     [Fact]
     public async Task Turning_sale_coverage_off_with_purchase_on_is_refused()
     {
-        var service = new SapIntegrationSettingsService(TestDb.CreateUnitOfWork());
+        var service = new SapIntegrationSettingsService(TestDb.CreateUnitOfWork(), configuration: WithAddonConnection());
         var model = SaleOn();
         model.PurchaseCoverageEnabled = true;
         model.PurchaseCoverageStartDate = new DateTime(2026, 12, 1);
@@ -283,7 +284,7 @@ public class SapIntegrationSettingsServiceTests
     [Fact]
     public async Task Purchase_start_date_is_saved_without_time_and_null_keeps_it()
     {
-        var service = new SapIntegrationSettingsService(TestDb.CreateUnitOfWork());
+        var service = new SapIntegrationSettingsService(TestDb.CreateUnitOfWork(), configuration: WithAddonConnection());
         var model = SaleOn();
         model.PurchaseCoverageEnabled = true;
         model.PurchaseCoverageStartDate = new DateTime(2026, 12, 3, 14, 30, 0);
@@ -301,7 +302,7 @@ public class SapIntegrationSettingsServiceTests
     public async Task Purchase_start_date_changes_freely_even_with_purchase_and_sale_links()
     {
         var db = TestDb.CreateUnitOfWork();
-        var service = new SapIntegrationSettingsService(db);
+        var service = new SapIntegrationSettingsService(db, configuration: WithAddonConnection());
         var model = SaleOn();
         model.PurchaseCoverageEnabled = true;
         model.PurchaseCoverageStartDate = new DateTime(2026, 12, 1);
@@ -320,7 +321,7 @@ public class SapIntegrationSettingsServiceTests
     public async Task Sale_start_date_rule_ignores_purchase_links()
     {
         var db = TestDb.CreateUnitOfWork();
-        var service = new SapIntegrationSettingsService(db);
+        var service = new SapIntegrationSettingsService(db, configuration: WithAddonConnection());
         await service.SaveAsync(SaleOn());
         db.Context.FiscalCoverageLinks.Add(new FiscalCoverageLink { CreatedBy = "t", Side = FiscalCoverageSide.Purchase });
         await db.SaveChangesAsync();
@@ -338,7 +339,7 @@ public class SapIntegrationSettingsServiceTests
     public async Task Turning_purchase_coverage_off_is_refused_when_purchase_bindings_exist(bool withPlan)
     {
         var db = TestDb.CreateUnitOfWork();
-        var service = new SapIntegrationSettingsService(db);
+        var service = new SapIntegrationSettingsService(db, configuration: WithAddonConnection());
         var model = SaleOn();
         model.PurchaseCoverageEnabled = true;
         model.PurchaseCoverageStartDate = new DateTime(2026, 12, 1);
@@ -359,7 +360,7 @@ public class SapIntegrationSettingsServiceTests
     public async Task Turning_purchase_coverage_off_is_allowed_with_only_sale_links()
     {
         var db = TestDb.CreateUnitOfWork();
-        var service = new SapIntegrationSettingsService(db);
+        var service = new SapIntegrationSettingsService(db, configuration: WithAddonConnection());
         var model = SaleOn();
         model.PurchaseCoverageEnabled = true;
         model.PurchaseCoverageStartDate = new DateTime(2026, 12, 1);
@@ -371,5 +372,48 @@ public class SapIntegrationSettingsServiceTests
         off.PurchaseCoverageEnabled = false;
 
         Assert.False((await service.SaveAsync(off)).PurchaseCoverageEnabled);
+    }
+
+    private static IConfiguration WithAddonConnection() =>
+        TestConfiguration.With(("ConnectionStrings:SapFiscalAddonDB", "Server=fake;Database=fake"));
+
+    private static SapIntegrationSettingsModel PurchaseOn()
+    {
+        var model = SaleOn();
+        model.PurchaseCoverageEnabled = true;
+        model.PurchaseCoverageStartDate = new DateTime(2026, 12, 1);
+        return model;
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("  ")]
+    public async Task Purchase_coverage_requires_addon_connection(string? connection)
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var service = new SapIntegrationSettingsService(db,
+            configuration: TestConfiguration.With(("ConnectionStrings:SapFiscalAddonDB", connection)));
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => service.SaveAsync(PurchaseOn()));
+
+        Assert.Equal("A cobertura fiscal de compra exige a conexão com o banco do add-on fiscal (SapFiscalAddonDB).", e.Message);
+        db.Context.ChangeTracker.Clear();
+        Assert.False((await service.GetAsync()).PurchaseCoverageEnabled);
+    }
+
+    [Fact]
+    public async Task Purchase_coverage_saves_with_connection_present()
+    {
+        var service = new SapIntegrationSettingsService(TestDb.CreateUnitOfWork(), configuration: WithAddonConnection());
+
+        Assert.True((await service.SaveAsync(PurchaseOn())).PurchaseCoverageEnabled);
+    }
+
+    [Fact]
+    public async Task Without_purchase_coverage_the_addon_connection_is_not_required()
+    {
+        var service = new SapIntegrationSettingsService(TestDb.CreateUnitOfWork(), configuration: TestConfiguration.Empty());
+
+        Assert.True((await service.SaveAsync(SaleOn())).FiscalCoverageEnabled);
     }
 }
