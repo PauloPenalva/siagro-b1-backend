@@ -69,8 +69,28 @@ public class PurchaseInvoicesConfirmService(
     public Task ConfirmAfterNfeAsync(Guid key, string userName) =>
         ConfirmCoreAsync(key, userName, enforceAccountingAssignment: false, adoptOnly: false, postsToErp: false);
 
-    private async Task ConfirmCoreAsync(Guid key, string userName, bool enforceAccountingAssignment, bool adoptOnly,
-        bool postsToErp)
+    /// <summary>
+    /// Confirma sem lançar (GAC-1226 A2): a nota <paramref name="sapDocEntry"/> foi lançada no SAP pelo fiscal e o documento
+    /// a adota. As mesmas conferências e efeitos do Confirmar, sem consultar nem chamar o ERP. Quem chama JÁ detém nfe:{Key}.
+    /// </summary>
+    public async Task ConfirmAdoptedAsync(Guid key, int sapDocEntry, int sapDocNum, string userName)
+    {
+        var (invoice, lines) = await LoadForConfirmAsync(key, enforceAccountingAssignment: true);
+
+        if (await SapPurchaseInvoicePostService.AnotherDocumentRefusalAsync(db.Context, sapDocEntry, sapDocNum, key)
+            is { } refusal)
+            throw new DefaultException(refusal);
+
+        invoice.SapDocEntry = sapDocEntry;
+        invoice.SapDocNum = sapDocNum;
+        invoice.SapAdopted = true;
+        await ApplyEffectsAsync(invoice, lines, userName);
+        await db.SaveChangesAsync();
+    }
+
+    /// <summary>Lê o documento e faz as conferências do Siagro, comuns a toda confirmação; nada é gravado.</summary>
+    private async Task<(PurchaseInvoice Invoice, List<PurchaseInvoiceItem> Lines)> LoadForConfirmAsync(Guid key,
+        bool enforceAccountingAssignment)
     {
         var invoice = await db.Context.PurchaseInvoices
                           .FirstOrDefaultAsync(x => x.Key == key)
@@ -139,6 +159,14 @@ public class PurchaseInvoicesConfirmService(
         // ter mudado desde a gravação). Não cria título (D5). O de valor revalida dentro do EnqueueForValueComplementAsync.
         if (invoice.InvoiceType == PurchaseInvoiceType.IcmsComplement)
             await taxApply.EnsureComplementAsync(invoice, lines);
+
+        return (invoice, lines);
+    }
+
+    private async Task ConfirmCoreAsync(Guid key, string userName, bool enforceAccountingAssignment, bool adoptOnly,
+        bool postsToErp)
+    {
+        var (invoice, lines) = await LoadForConfirmAsync(key, enforceAccountingAssignment);
 
         // GAC-1226 fatia 3 (spec §6.2): o documento acompanhado lança a nota no SAP. Regras do lançamento e duplicidade no
         // SAP DEPOIS das validações do Siagro e ANTES de qualquer efeito; a transação só existe para ele (o resto confirma

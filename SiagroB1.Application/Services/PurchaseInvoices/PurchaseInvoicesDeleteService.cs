@@ -32,6 +32,15 @@ public class PurchaseInvoicesDeleteService(IUnitOfWork db, IPurchaseInvoiceErpDo
         // nota no SAP. Sem ERP, nenhuma trava.
         await using var held = erp is null ? null : await erp.LockAsync(key);
 
+        await ExecuteUnderLockAsync(key, userName);
+    }
+
+    /// <summary>
+    /// O mesmo <see cref="ExecuteAsync"/> para quem JÁ detém nfe:{Key} (a adoção que falhou, GAC-1226): a trava de sessão não
+    /// é reentrante.
+    /// </summary>
+    public async Task ExecuteUnderLockAsync(Guid key, string userName)
+    {
         var invoice = await db.Context.PurchaseInvoices
                           .Include(x => x.Items)
                           .FirstOrDefaultAsync(x => x.Key == key)

@@ -10,6 +10,9 @@ using SiagroB1.Infra;
 
 namespace SiagroB1.Application.Services.Nfe;
 
+/// <summary>O add-on fiscal do SAP só tem o resumo (resNFe) da NF-e: a adoção da nota do SAP segue sem o XML.</summary>
+public sealed class ReceivedDfeSummaryOnlyException() : DefaultException(ReceivedDfeXmlService.SummaryOnlyMessage);
+
 /// <summary>
 /// XML completo (procNFe) de um DF-e recebido. Sem o XML guardado, baixa por chave; documento ainda sem manifestação
 /// recebe a Ciência da Operação automaticamente, que é o que a SEFAZ exige para liberar o XML. A linha copiada do add-on
@@ -19,6 +22,7 @@ namespace SiagroB1.Application.Services.Nfe;
 public class ReceivedDfeXmlService(ReceivedDfeManifestService manifest, IUnitOfWork db,
     ISapReceivedDocumentSource? source = null)
 {
+    public const string SummaryOnlyMessage = "O add-on fiscal ainda não tem o XML completo desta NF-e (só o resumo).";
     private const string SourceUnavailableMessage = "O banco do add-on fiscal (SapFiscalAddonDB) não está configurado.";
 
     /// <summary>O XML para a tela, com a filial da linha.</summary>
@@ -61,7 +65,7 @@ public class ReceivedDfeXmlService(ReceivedDfeManifestService manifest, IUnitOfW
 
         // O documento pode ser só o resumo (resNFe): guardá-lo como XML da nota impediria buscar o completo depois.
         if (RootName(xml) is not ("nfeProc" or "NFe"))
-            throw new DefaultException("O add-on fiscal ainda não tem o XML completo desta NF-e (só o resumo).");
+            throw new ReceivedDfeSummaryOnlyException();
 
         row.Xml = xml;
         row.XmlDownloadedAt = NfeIssueInputAssembler.BrasiliaNow();

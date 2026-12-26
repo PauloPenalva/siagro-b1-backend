@@ -109,7 +109,7 @@ public class ReceivedDfeXmlServiceTests
         var row = await SeedAddonAsync(s);
         var source = Source("<resNFe xmlns=\"http://www.portalfiscal.inf.br/nfe\"><chNFe>1</chNFe></resNFe>");
 
-        var e = await Assert.ThrowsAsync<DefaultException>(
+        var e = await Assert.ThrowsAsync<ReceivedDfeSummaryOnlyException>(
             () => Service(s, new FakeNfeSefazClient(), source).GetAsync(row.Id));
 
         Assert.Equal("O add-on fiscal ainda não tem o XML completo desta NF-e (só o resumo).", e.Message);

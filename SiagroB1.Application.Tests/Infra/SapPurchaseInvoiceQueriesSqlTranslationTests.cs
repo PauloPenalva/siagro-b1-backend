@@ -127,6 +127,7 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[DocEntry] = @", sql);
         Assert.Contains("[BPLId]", sql);
         Assert.Contains("[U_ChaveAcesso]", sql);
+        Assert.Contains("[WTSum]", sql);
         Assert.Contains("[CANCELED]", sql);
     }
 

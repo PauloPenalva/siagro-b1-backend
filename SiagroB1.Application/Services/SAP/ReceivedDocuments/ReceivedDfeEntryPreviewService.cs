@@ -1,9 +1,9 @@
 using System.Data.Common;
-using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.FiscalCoverage;
+using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
@@ -39,7 +39,7 @@ public class ReceivedDfeEntryPreviewService(IUnitOfWork db, IConfiguration confi
         "Há mais de uma nota de entrada ativa no SAP para esta NF-e (nº {0}). Cancele no SAP a duplicada antes de dar entrada.";
     public const string PostedNoteNotFoundMessage =
         "O add-on fiscal indica que esta NF-e já foi lançada no SAP, mas a nota não foi localizada. Confira o lançamento no SAP.";
-    public const string SummaryOnlyMessage = "O add-on fiscal ainda não tem o XML completo desta NF-e (só o resumo).";
+    public const string SummaryOnlyMessage = ReceivedDfeXmlService.SummaryOnlyMessage;
     public const string DraftWarning =
         "Existe um rascunho desta nota no SAP (nº {0}). Combine com o fiscal antes de lançar pelo Siagro.";
 
@@ -133,22 +133,19 @@ public class ReceivedDfeEntryPreviewService(IUnitOfWork db, IConfiguration confi
     private async Task<ReceivedDfeEntryPreviewDto> AdoptAsync(int id, int docEntry, int docNum, CancellationToken ct)
     {
         // Ainda não há documento desta NF-e: qualquer documento com a nota é "outro".
-        var linked = await SapPurchaseInvoicePostService.LinkedToAnotherDocumentQuery(db.Context, docEntry, Guid.Empty)
-            .Select(p => new { p.InvoiceNumber }).FirstOrDefaultAsync(ct);
-        if (linked is null)
-            return new ReceivedDfeEntryPreviewDto(id, nameof(ReceivedDfeEntryMode.Adopt), docEntry, docNum, null, null);
-
-        return Blocked(id, string.Format(CultureInfo.InvariantCulture,
-            SapPurchaseInvoicePostService.NoteOfAnotherDocumentMessage, docNum,
-            string.IsNullOrWhiteSpace(linked.InvoiceNumber) ? "sem número" : linked.InvoiceNumber.Trim()));
+        return await SapPurchaseInvoicePostService.AnotherDocumentRefusalAsync(db.Context, docEntry, docNum, Guid.Empty, ct)
+            is { } refusal
+            ? Blocked(id, refusal)
+            : new ReceivedDfeEntryPreviewDto(id, nameof(ReceivedDfeEntryMode.Adopt), docEntry, docNum, null, null);
     }
 
     /// <summary>Parceiros do SAP com o CNPJ/CPF do emitente, na ordem em que a importação do XML os acha.</summary>
-    private async Task<IReadOnlyList<string>> IssuerPartnersAsync(string? taxId) =>
+    internal async Task<IReadOnlyList<string>> IssuerPartnersAsync(string? taxId) =>
         await ReadSapAsync(() => Task.FromResult<IReadOnlyList<string>>(
             PurchaseInvoicesImportXmlService.CardCodesByTaxId(partners, taxId).ToList()));
 
-    private async Task<List<SapPurchaseInvoiceRef>> LiveNotesAsync(IReadOnlyList<string> cardCodes, ReceivedDfe row,
+    /// <summary>As notas vivas do SAP que são desta NF-e, por chave e por número, em todos os parceiros do emitente.</summary>
+    internal async Task<List<SapPurchaseInvoiceRef>> LiveNotesAsync(IReadOnlyList<string> cardCodes, ReceivedDfe row,
         CancellationToken ct)
     {
         var notes = new List<SapPurchaseInvoiceRef>();
@@ -166,7 +163,7 @@ public class ReceivedDfeEntryPreviewService(IUnitOfWork db, IConfiguration confi
     }
 
     /// <summary>Falha do banco do SAP é recusa: nunca decide às cegas.</summary>
-    private async Task<T> ReadSapAsync<T>(Func<Task<T>> read)
+    internal async Task<T> ReadSapAsync<T>(Func<Task<T>> read)
     {
         try
         {
@@ -174,7 +171,7 @@ public class ReceivedDfeEntryPreviewService(IUnitOfWork db, IConfiguration confi
         }
         catch (Exception e) when (e is DbException or TimeoutException)
         {
-            logger.LogError(e, "Falha ao consultar o banco do SAP na prévia da entrada.");
+            logger.LogError(e, "Falha ao consultar o banco do SAP na entrada da NF-e recebida.");
             throw new DefaultException(SapSalesInvoiceDraftService.SapReadFailedMessage);
         }
     }

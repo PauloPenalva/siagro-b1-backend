@@ -87,6 +87,17 @@ public class SapReceivedDfesEndpointTests
             ((IEdmStructuredType)function.ReturnType.Definition).StructuralProperties().Select(p => p.Name).OrderBy(n => n));
     }
 
+    [Fact]
+    public void Edm_exposes_the_adoption_as_an_unbound_action_returning_the_document_key()
+    {
+        var action = Model().SchemaElements.OfType<IEdmAction>().Single(a => a.Name == "ReceivedDfesAdopt");
+
+        Assert.False(action.IsBound);
+        var id = Assert.Single(action.Parameters);
+        Assert.Equal(("Id", "Edm.Int32"), (id.Name, id.Type.FullName()));
+        Assert.Equal("Edm.Guid", action.ReturnType.FullName());
+    }
+
     // ---------- rotas ----------
 
     private static async Task<(WebApplication App, HttpClient Client)> StartAsync()

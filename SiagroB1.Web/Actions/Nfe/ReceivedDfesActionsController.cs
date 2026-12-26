@@ -113,6 +113,30 @@ public class ReceivedDfesActionsController(
         catch (DefaultException e) { return BadRequest(e.Message); }
     }
 
+    /// <summary>
+    /// "Dar entrada" quando a prévia responde Adopt: cria o documento da nota que o fiscal já lançou no SAP. Devolve a chave
+    /// dele. Exige FISCAL_COVERAGE_MANAGE ou ADMIN.
+    /// </summary>
+    [HttpPost("odata/ReceivedDfesAdopt")]
+    public async Task<IActionResult> AdoptAsync(ODataActionParameters? parameters, CancellationToken ct)
+    {
+        if (!ErpMode.IsSapB1(configuration)) return NotFound();
+
+        var adopt = HttpContext.RequestServices.GetService<ReceivedDfeAdoptService>();
+        if (adopt is null) return NotFound();
+
+        var coverage = HttpContext.RequestServices.GetRequiredService<FiscalCoverageSummaryService>();
+        if (!await coverage.CanManageAsync(User.Identity?.Name ?? string.Empty))
+            return StatusCode(StatusCodes.Status403Forbidden, FiscalCoverageActionParameters.ForbiddenMessage);
+
+        if (FiscalCoverageActionParameters.Int(parameters, "Id") is not { } id)
+            return BadRequest("Informe o documento.");
+
+        try { return Ok(await adopt.ExecuteAsync(id, User.Identity?.Name ?? "Unknown", ct)); }
+        catch (NotFoundException e) { return NotFound(e.Message); }
+        catch (DefaultException e) { return BadRequest(e.Message); }
+    }
+
     private static string? Text(ODataActionParameters? parameters, string name) =>
         parameters is not null && parameters.TryGetValue(name, out var value) ? value?.ToString()?.Trim() : null;
 }

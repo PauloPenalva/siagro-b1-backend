@@ -60,6 +60,7 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
         Assert.IsType<NullPurchaseInvoiceErpDocument>(scope.ServiceProvider.GetRequiredService<IPurchaseInvoiceErpDocument>());
         Assert.NotNull(scope.ServiceProvider.GetRequiredService<PurchaseInvoicesConfirmService>());
         Assert.Null(scope.ServiceProvider.GetService<SiagroB1.Application.Services.SAP.ReceivedDocuments.ReceivedDfeEntryPreviewService>());
+        Assert.Null(scope.ServiceProvider.GetService<SiagroB1.Application.Services.SAP.ReceivedDocuments.ReceivedDfeAdoptService>());
     }
 
     [Fact]
@@ -72,6 +73,7 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
         Assert.NotNull(scope.ServiceProvider.GetRequiredService<SapPurchaseInvoiceReader>());
         Assert.NotNull(scope.ServiceProvider.GetRequiredService<PurchaseInvoicesConfirmService>());
         Assert.NotNull(scope.ServiceProvider.GetRequiredService<SiagroB1.Application.Services.SAP.ReceivedDocuments.ReceivedDfeEntryPreviewService>());
+        Assert.NotNull(scope.ServiceProvider.GetRequiredService<SiagroB1.Application.Services.SAP.ReceivedDocuments.ReceivedDfeAdoptService>());
     }
 
     /// <summary>Fatia 4: em SAPB1 o DI resolve a regra do produtor rural e a entrega à porta SAP.</summary>

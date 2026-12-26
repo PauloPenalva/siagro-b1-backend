@@ -113,6 +113,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<Application.Services.SAP.SapRuralProducerNoteRule>();
         // "Dar entrada" da caixa de recebidos (GAC-1226 A2): a fonte do add-on vem de AddSapFiscalAddon e é opcional.
         services.AddScoped<Application.Services.SAP.ReceivedDocuments.ReceivedDfeEntryPreviewService>();
+        services.AddScoped<Application.Services.SAP.ReceivedDocuments.ReceivedDfeAdoptService>();
         // "Gerar contra-nota" em SAPB1: sugere a retenção pela última contra-nota do produtor no SAP.
         services.AddScoped<Application.Services.SAP.SapCounterNoteWithholdingSuggestion>();
         // Fatia 5: "Devolver" em SAPB1 desconta o devolvido no SAP por fora.

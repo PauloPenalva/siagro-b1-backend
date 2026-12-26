@@ -159,6 +159,21 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
     internal static IQueryable<PurchaseInvoice> LinkedToAnotherDocumentQuery(AppDbContext db, int docEntry, Guid documentKey) =>
         db.PurchaseInvoices.AsNoTracking().Where(p => p.SapDocEntry == docEntry && p.Key != documentKey && !p.IsNfeReturn);
 
+    /// <summary>
+    /// <see cref="NoteOfAnotherDocumentMessage"/> quando a nota já é de outro documento não cancelado do Siagro; senão nulo.
+    /// O Cancelar tira o <c>SapDocEntry</c> do documento: o cancelado nunca aparece aqui.
+    /// </summary>
+    internal static async Task<string?> AnotherDocumentRefusalAsync(AppDbContext db, int docEntry, int docNum,
+        Guid documentKey, CancellationToken ct = default)
+    {
+        var linked = await LinkedToAnotherDocumentQuery(db, docEntry, documentKey)
+            .Select(p => new { p.InvoiceNumber }).FirstOrDefaultAsync(ct);
+        return linked is null
+            ? null
+            : string.Format(CultureInfo.InvariantCulture, NoteOfAnotherDocumentMessage, docNum,
+                string.IsNullOrWhiteSpace(linked.InvoiceNumber) ? "sem número" : linked.InvoiceNumber.Trim());
+    }
+
     /// <summary>Tamanho de <see cref="PurchaseInvoiceItem.Cfop"/>; ver <see cref="SapPurchaseInvoiceReadBack.CfopMaxLength"/>.</summary>
     internal const int CfopMaxLength = SapPurchaseInvoiceReadBack.CfopMaxLength;
 

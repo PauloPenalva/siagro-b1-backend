@@ -19,8 +19,10 @@ public sealed record SapPurchaseInvoiceRef(int DocEntry, int DocNum, string? Can
 /// <summary>Cabeçalho da nota de entrada que o fiscal já lançou no SAP, para a adoção (GAC-1226 A2).</summary>
 /// <param name="BranchId">Filial da nota (OPCH.BPLId).</param>
 /// <param name="AccessKey">Chave de acesso (OPCH.U_ChaveAcesso), quando a nota tem uma.</param>
+/// <param name="WithheldTotal">Retenção (OPCH.WTSum): o <paramref name="DocTotal"/> do SAP já vem líquido dela.</param>
 public sealed record SapAdoptableNote(int DocEntry, int DocNum, string? Canceled, string? CardCode, int? BranchId,
-    int? Serial, string? SeriesStr, decimal? DocTotal, DateTime? DocDate, string? AccessKey)
+    int? Serial, string? SeriesStr, decimal? DocTotal, DateTime? DocDate, string? AccessKey,
+    decimal? WithheldTotal = null)
 {
     /// <summary>Mesma regra de <see cref="SapPurchaseInvoiceRef.IsLive"/>.</summary>
     public bool IsLive => Canceled is null or "N";
@@ -260,7 +262,7 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
         sap.SapPurchaseInvoices.AsNoTracking()
             .Where(i => i.DocEntry == docEntry)
             .Select(i => new SapAdoptableNote(i.DocEntry, i.DocNum, i.Canceled, i.CardCode, i.BPLId, i.Serial, i.SeriesStr,
-                i.DocTotal, i.DocDate, i.AccessKey));
+                i.DocTotal, i.DocDate, i.AccessKey, i.WithheldTotal));
 
     internal static IQueryable<SapAdoptableLine> AdoptableLinesQuery(SapErpDbContext sap, int docEntry) =>
         sap.SapPurchaseInvoiceLines.AsNoTracking()

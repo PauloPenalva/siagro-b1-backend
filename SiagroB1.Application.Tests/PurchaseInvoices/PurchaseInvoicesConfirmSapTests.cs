@@ -1,6 +1,9 @@
+using Microsoft.EntityFrameworkCore;
+using SiagroB1.Application.Services.Accounting.Postings;
 using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Tests.Sap;
+using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using static SiagroB1.Application.Tests.Sap.PurchaseInvoiceSapScenario;
@@ -443,6 +446,106 @@ public class PurchaseInvoicesConfirmSapTests
         Assert.Equal((SapRequestStatus.Unknown, (int?)DocEntry), (conversion.Status, conversion.SapDocEntry));
         Assert.Equal(SapPurchaseInvoicePostService.SaveFailedMessage, conversion.LastError);
         Assert.Equal(1, s.Counting.Rollbacks);
+    }
+
+    // ---------- adoção da nota que o fiscal lançou (GAC-1226 A2) ----------
+
+    private static PurchaseInvoicesConfirmService AdoptingConfirm(PurchaseInvoiceSapScenario s,
+        IAccountingPostingService? accounting = null) =>
+        TaxTestServices.PurchaseConfirm(s.Db, "SAPB1", PurchaseNfeTestSeed.Partners(), accounting: accounting,
+            erpDocument: s.Service());
+
+    [Fact]
+    public async Task ConfirmAdopted_runs_coverage_activation_and_accounting_effects()
+    {
+        var s = await CreateAsync();
+        var line = (await s.LoadAsync()).Items.Single();
+        s.Db.Context.FiscalCoverageLinks.Add(new Domain.Entities.FiscalCoverageLink
+        {
+            Key = Guid.NewGuid(), Side = FiscalCoverageSide.Purchase, PurchaseInvoiceItemKey = line.Key,
+            PurchaseContractKey = Guid.NewGuid(), Quantity = 1000m, Amount = 1500m, Status = FiscalCoverageStatus.Pending,
+            CreatedBy = "teste",
+        });
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+        var accounting = new RecordingAccounting();
+
+        await AdoptingConfirm(s, accounting).ConfirmAdoptedAsync(s.Key, 700, 4001, "ana");
+
+        var saved = await s.LoadAsync();
+        Assert.Equal((InvoiceStatus.Confirmed, "ana", (int?)700, (int?)4001, true),
+            (saved.InvoiceStatus, saved.ApprovedBy, saved.SapDocEntry, saved.SapDocNum, saved.SapAdopted));
+        Assert.Equal(FiscalCoverageStatus.Active, s.Db.Context.FiscalCoverageLinks.Single().Status);
+        Assert.Equal(["650", "660"], accounting.Posted);
+
+        // Quem chama já detém a trava, e nada é lançado nem consultado no SAP.
+        Assert.Equal(0, s.Lock.LockAttempts);
+        Assert.Equal((0, 0), (s.Sap.CreateAttempts, s.Sap.PurchaseInvoiceLookups));
+        Assert.Empty(await s.RequestsAsync());
+    }
+
+    [Theory]
+    [InlineData(InvoiceStatus.Confirmed)]
+    [InlineData(InvoiceStatus.Cancelled)]
+    public async Task ConfirmAdopted_refuses_non_pending(InvoiceStatus status)
+    {
+        var s = await CreateAsync();
+        await s.UpdateAsync(d => d.InvoiceStatus = status);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            AdoptingConfirm(s).ConfirmAdoptedAsync(s.Key, 700, 4001, "ana"));
+
+        Assert.Equal("Somente documento pendente pode ser confirmado.", e.Message);
+        Assert.Null((await s.LoadAsync()).SapDocEntry);
+    }
+
+    [Fact]
+    public async Task ConfirmAdopted_refuses_closed_fiscal_month()
+    {
+        var s = await CreateAsync();
+        await s.UpdateAsync(d => d.Items.Single().MovesFiscalInventory = true);
+        s.Db.Context.FiscalStockPeriods.Add(new Domain.Entities.FiscalStockPeriod
+            { BranchCode = "01", Year = 2026, Month = 11, Status = FiscalStockPeriodStatus.Closed });
+        await s.Db.SaveChangesAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            AdoptingConfirm(s).ConfirmAdoptedAsync(s.Key, 700, 4001, "ana"));
+
+        Assert.StartsWith("O estoque fiscal de 11/2026 da filial 01 está fechado.", e.Message);
+        await s.AssertNothingPostedInSiagroAsync();
+    }
+
+    [Fact]
+    public async Task ConfirmAdopted_refuses_note_of_another_document()
+    {
+        var s = await CreateAsync();
+        s.Db.Context.PurchaseInvoices.Add(new Domain.Entities.PurchaseInvoice
+        {
+            Key = Guid.NewGuid(), BranchCode = "01", CardCode = "F-SP", InvoiceNumber = "DE000900", SapDocEntry = 700,
+            InvoiceStatus = InvoiceStatus.Confirmed,
+        });
+        await s.Db.SaveChangesAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            AdoptingConfirm(s).ConfirmAdoptedAsync(s.Key, 700, 4001, "ana"));
+
+        Assert.Equal(string.Format(SapPurchaseInvoicePostService.NoteOfAnotherDocumentMessage, 4001, "DE000900"), e.Message);
+        await s.AssertNothingPostedInSiagroAsync();
+    }
+
+    private sealed class RecordingAccounting : IAccountingPostingService
+    {
+        public List<string> Posted { get; } = [];
+
+        public Task<Domain.Entities.JournalEntry?> PostAsync(string code, PostingContext context, string user,
+            CancellationToken ct = default)
+        {
+            Posted.Add(code);
+            return Task.FromResult<Domain.Entities.JournalEntry?>(null);
+        }
+
+        public Task<Domain.Entities.JournalEntry?> PostReversalAsync(string code, PostingContext context, string originalEvent,
+            string user, CancellationToken ct = default) => Task.FromResult<Domain.Entities.JournalEntry?>(null);
     }
 
     // ---------- Anti-objetivo: nada muda fora do alcance ----------
