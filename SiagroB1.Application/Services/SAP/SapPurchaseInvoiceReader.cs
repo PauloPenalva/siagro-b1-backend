@@ -229,6 +229,11 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
         int? exceptDocEntry = null, CancellationToken ct = default) =>
         LiveByAccessKeyQuery(sap, cardCode, accessKey, exceptDocEntry).FirstOrDefaultAsync(ct);
 
+    /// <summary>Todas as notas VIVAS do fornecedor com a chave de acesso: mais de uma é duplicidade no SAP.</summary>
+    public virtual async Task<IReadOnlyList<SapPurchaseInvoiceRef>> AllLiveByAccessKeyAsync(string cardCode, string accessKey,
+        CancellationToken ct = default) =>
+        await LiveByAccessKeyQuery(sap, cardCode, accessKey, null).ToListAsync(ct);
+
     /// <summary>Códigos ativos (Inactive diferente de 'Y') do OWHT entre os pedidos.</summary>
     public virtual async Task<IReadOnlySet<string>> ActiveWithholdingCodesAsync(IReadOnlyCollection<string> codes,
         CancellationToken ct = default)
@@ -414,5 +419,5 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
     }
 
     /// <summary>Série sem espaços e sem zeros à esquerda ("007" e "7" são a mesma; nula vira vazia).</summary>
-    private static string NormalizeSeries(string? series) => (series ?? "").Trim().TrimStart('0');
+    internal static string NormalizeSeries(string? series) => (series ?? "").Trim().TrimStart('0');
 }

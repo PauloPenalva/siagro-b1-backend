@@ -34,6 +34,11 @@ public class ReceivedDfeEntryPreviewService(IUnitOfWork db, IConfiguration confi
     public const string CancelledMessage = "Esta NF-e foi cancelada na SEFAZ.";
     public const string AlreadyEnteredMessage = "Esta NF-e já tem documento de entrada.";
     public const string UnknownIssuerMessage = "Nenhum parceiro cadastrado com o CNPJ/CPF {0} do emitente.";
+    public const string NoIssuerTaxIdMessage = "Esta NF-e não tem o CNPJ/CPF do emitente.";
+    public const string DuplicateLiveNotesMessage =
+        "Há mais de uma nota de entrada ativa no SAP para esta NF-e (nº {0}). Cancele no SAP a duplicada antes de dar entrada.";
+    public const string PostedNoteNotFoundMessage =
+        "O add-on fiscal indica que esta NF-e já foi lançada no SAP, mas a nota não foi localizada. Confira o lançamento no SAP.";
     public const string SummaryOnlyMessage = "O add-on fiscal ainda não tem o XML completo desta NF-e (só o resumo).";
     public const string DraftWarning =
         "Existe um rascunho desta nota no SAP (nº {0}). Combine com o fiscal antes de lançar pelo Siagro.";
@@ -54,22 +59,37 @@ public class ReceivedDfeEntryPreviewService(IUnitOfWork db, IConfiguration confi
         var document = await RefreshAsync(row, ct);
         if (row.Situation == DfeInvoiceSituation.Cancelled) return Blocked(id, CancelledMessage);
 
-        // Nota efetiva apontada pelo add-on. Cancelada ou inexistente em OPCH não se adota: segue como não lançada.
-        if (row.SapDocEntry is { } posted && !row.SapIsDraft
-            && await ReadSapAsync(() => reader.FindAdoptableAsync(posted, ct)) is { IsLive: true } note)
-            return await AdoptAsync(id, note.DocEntry, note.DocNum, ct);
+        if (string.IsNullOrWhiteSpace(row.IssuerTaxId)) return Blocked(id, NoIssuerTaxIdMessage);
 
+        // Antes de tudo que procura nota: nenhuma é adotada sem ser de um parceiro do emitente.
         var cardCodes = await IssuerPartnersAsync(row.IssuerTaxId);
         if (cardCodes.Count == 0)
             return Blocked(id, string.Format(UnknownIssuerMessage, row.IssuerTaxId));
 
-        // A nota lançada à mão, fora do add-on. Todos os parceiros do CNPJ: o mesmo emitente pode ser cliente e fornecedor.
+        // Nota efetiva apontada pelo add-on. O DocEntry sozinho não basta (cada tabela do SAP tem a sua sequência): a
+        // identidade é conferida. Nota cancelada não se adota.
+        var posted = row is { SapDocEntry: not null, SapIsDraft: false };
+        var identified = false;
+        if (posted && await ReadSapAsync(() => reader.FindAdoptableAsync(row.SapDocEntry!.Value, ct)) is { } pointed
+            && MatchesIdentity(row, pointed, cardCodes))
+        {
+            identified = true;
+            if (pointed.IsLive)
+                return await AdoptAsync(id, pointed.DocEntry, pointed.DocNum, ct);
+        }
+
+        // Pela chave e pelo número: acha a nota lançada à mão, fora do add-on. Todos os parceiros do CNPJ: o mesmo
+        // emitente pode ser cliente e fornecedor.
         var live = await LiveNotesAsync(cardCodes, row, ct);
         if (live.Count > 1)
-            return Blocked(id, string.Format(SapPurchaseInvoicePostService.TwoLiveNotesMessage, row.Number, row.Series,
-                live[0].DocNum, string.Join(", ", live.Skip(1).Select(n => n.DocNum))));
+            return Blocked(id, string.Format(DuplicateLiveNotesMessage,
+                string.Join(", ", live.Select(n => n.DocNum).Order())));
         if (live.Count == 1)
             return await AdoptAsync(id, live[0].DocEntry, live[0].DocNum, ct);
+
+        // O add-on diz que está lançada e a nota não apareceu: lançar de novo poderia duplicar.
+        if (posted && !identified)
+            return Blocked(id, PostedNoteNotFoundMessage);
 
         // O mesmo parceiro que a tela de inclusão escolhe ao importar o XML.
         var producer = await ruralProducers.StaysInSiagroAsync(
@@ -132,12 +152,15 @@ public class ReceivedDfeEntryPreviewService(IUnitOfWork db, IConfiguration confi
         CancellationToken ct)
     {
         var notes = new List<SapPurchaseInvoiceRef>();
-        if (row.Number is not { } number) return notes;
-
         foreach (var cardCode in cardCodes)
-            notes.AddRange(await ReadSapAsync(() => reader.FindLiveBySupplierNoteAsync(cardCode, number, row.Series ?? "", ct)));
+        {
+            notes.AddRange(await ReadSapAsync(() => reader.AllLiveByAccessKeyAsync(cardCode, row.AccessKey, ct)));
+            if (row.Number is { } number)
+                notes.AddRange(await ReadSapAsync(() =>
+                    reader.FindLiveBySupplierNoteAsync(cardCode, number, row.Series ?? "", ct)));
+        }
 
-        return notes.OrderBy(n => n.DocEntry).ToList();
+        return notes.DistinctBy(n => n.DocEntry).OrderBy(n => n.DocEntry).ToList();
     }
 
     /// <summary>Falha do banco do SAP é recusa: nunca decide às cegas.</summary>
@@ -152,6 +175,23 @@ public class ReceivedDfeEntryPreviewService(IUnitOfWork db, IConfiguration confi
             logger.LogError(e, "Falha ao consultar o banco do SAP na prévia da entrada.");
             throw new DefaultException(SapSalesInvoiceDraftService.SapReadFailedMessage);
         }
+    }
+
+    /// <summary>
+    /// A nota do SAP é a desta NF-e? Fornecedor entre os parceiros do emitente e a mesma chave de acesso; nota sem chave,
+    /// o mesmo número e série. Não diz se a nota está viva: quem chama confere <see cref="SapAdoptableNote.IsLive"/>.
+    /// </summary>
+    public static bool MatchesIdentity(ReceivedDfe row, SapAdoptableNote note, IReadOnlyCollection<string> issuerCardCodes)
+    {
+        if (!issuerCardCodes.Any(c => string.Equals(c.Trim(), note.CardCode?.Trim(), StringComparison.OrdinalIgnoreCase)))
+            return false;
+
+        var key = string.Concat((note.AccessKey ?? string.Empty).Where(c => !char.IsWhiteSpace(c)));
+        if (key.Length > 0)
+            return string.Equals(key, row.AccessKey, StringComparison.Ordinal);
+
+        return note.Serial == row.Number
+               && SapPurchaseInvoiceReader.NormalizeSeries(note.SeriesStr) == SapPurchaseInvoiceReader.NormalizeSeries(row.Series);
     }
 
     private static ReceivedDfeEntryPreviewDto Blocked(int id, string message) =>

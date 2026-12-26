@@ -30,6 +30,14 @@ public class ReceivedDfeEntryPreviewServiceTests
     private static readonly string AccessKey = SapPurchaseInvoiceTestData.Key(TaxId,
         PurchaseInvoiceSapScenario.Series, PurchaseInvoiceSapScenario.Number);
 
+    private const string NotFoundInSap =
+        "O add-on fiscal indica que esta NF-e já foi lançada no SAP, mas a nota não foi localizada. Confira o lançamento no SAP.";
+    private const string DuplicateInSap =
+        "Há mais de uma nota de entrada ativa no SAP para esta NF-e (nº {0}). Cancele no SAP a duplicada antes de dar entrada.";
+
+    private static readonly string OtherKey = SapPurchaseInvoiceTestData.Key(TaxId,
+        PurchaseInvoiceSapScenario.Series, "000005");
+
     private readonly FakeSapReceivedDocumentSource _source = new();
     private PurchaseInvoiceSapScenario _scenario = null!;
     private FakeBusinessPartnerService _partners = PurchaseNfeTestSeed.Partners();
@@ -68,11 +76,19 @@ public class ReceivedDfeEntryPreviewServiceTests
             new DateTime(2026, 12, 9), TaxId, "PRODUTOR RURAL TESTE", Supplier, 1500m, "5102", "VENDA", 18, docEntry, draft,
             null, null, xmlType));
 
-    private async Task NoteAsync(int docEntry, int docNum, string? canceled = "N", string? cardCode = null)
+    /// <summary>Por padrão a nota do mesmo fornecedor, número e série, viva e sem chave.</summary>
+    private async Task NoteAsync(int docEntry, int docNum, string? canceled = "N", string? cardCode = null,
+        int number = Number, string series = "007", string? accessKey = null)
     {
-        _scenario.AddNote(docEntry, docNum, canceled, cardCode: cardCode);
+        _scenario.AddNote(docEntry, docNum, canceled, cardCode: cardCode, number: number, series: series,
+            accessKey: accessKey);
         await _scenario.SapDb.SaveChangesAsync();
     }
+
+    /// <summary>
+    /// Outra nota viva da mesma NF-e. Com ela só o caminho do <c>DocEntry</c> do add-on adota: a procura acharia duas.
+    /// </summary>
+    private Task DecoyAsync() => NoteAsync(799, 4999);
 
     private ReceivedDfeEntryPreviewService Service()
     {
@@ -114,7 +130,8 @@ public class ReceivedDfeEntryPreviewServiceTests
     {
         await SeedAsync();
         Addon(docEntry: 700);
-        await NoteAsync(700, 4001);
+        await NoteAsync(700, 4001, accessKey: AccessKey);
+        await DecoyAsync();
 
         Assert.Equal(new ReceivedDfeEntryPreviewDto(_id, "Adopt", 700, 4001, null, null), await PreviewAsync());
     }
@@ -131,14 +148,94 @@ public class ReceivedDfeEntryPreviewServiceTests
 
     [Theory]
     [InlineData("Y")]
-    [InlineData(null)]
-    public async Task Cancelled_or_missing_addon_note_is_not_adopted(string? canceled)
+    [InlineData("C")]
+    public async Task Dead_note_at_addon_doc_entry_falls_to_post(string canceled)
     {
         await SeedAsync();
         Addon(docEntry: 700);
-        if (canceled is not null) await NoteAsync(700, 4001, canceled);
+        await NoteAsync(700, 4001, canceled);
 
-        Assert.Equal("Post", (await PreviewAsync()).Mode);
+        Assert.Equal(new ReceivedDfeEntryPreviewDto(_id, "Post", null, null, null, null), await PreviewAsync());
+    }
+
+    [Fact]
+    public async Task Addon_doc_entry_of_another_suppliers_note_is_not_adopted()
+    {
+        await SeedAsync();
+        Addon(docEntry: 700);
+        await NoteAsync(700, 4001, cardCode: "F-OUTRO", accessKey: AccessKey);
+
+        AssertBlocked(await PreviewAsync(), NotFoundInSap);
+    }
+
+    [Fact]
+    public async Task Addon_doc_entry_with_different_access_key_is_not_adopted()
+    {
+        await SeedAsync();
+        Addon(docEntry: 700);
+        await NoteAsync(700, 4001, accessKey: OtherKey);
+        await NoteAsync(701, 4002, number: 5, accessKey: AccessKey);
+
+        // Aceita a identidade da 700, a prévia a adotaria sem chegar a ver a 701.
+        AssertBlocked(await PreviewAsync(), string.Format(DuplicateInSap, "4001, 4002"));
+    }
+
+    [Theory]
+    [InlineData(Number, "007", true)]
+    [InlineData(5, "007", false)]
+    [InlineData(Number, "8", false)]
+    public async Task Addon_doc_entry_without_key_adopts_only_with_same_number_and_series(int number, string series,
+        bool adopts)
+    {
+        await SeedAsync();
+        Addon(docEntry: 700);
+        await NoteAsync(700, 4001, number: number, series: series);
+        if (adopts) await DecoyAsync();
+
+        var preview = await PreviewAsync();
+
+        if (adopts)
+            Assert.Equal(new ReceivedDfeEntryPreviewDto(_id, "Adopt", 700, 4001, null, null), preview);
+        else
+            AssertBlocked(preview, NotFoundInSap);
+    }
+
+    [Fact]
+    public async Task Blocked_when_addon_says_posted_but_note_is_not_found()
+    {
+        await SeedAsync();
+        Addon(docEntry: 700);
+
+        AssertBlocked(await PreviewAsync(), NotFoundInSap);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(700)]
+    public async Task Adopt_by_access_key_when_number_differs(int? addonDocEntry)
+    {
+        await SeedAsync();
+        Addon(docEntry: addonDocEntry); // 700 não existe em OPCH: a nota de verdade é achada pela chave
+        await NoteAsync(701, 4002, number: 5, accessKey: AccessKey);
+
+        Assert.Equal(new ReceivedDfeEntryPreviewDto(_id, "Adopt", 701, 4002, null, null), await PreviewAsync());
+    }
+
+    [Theory]
+    [InlineData("F-SP", null, "007", true)]
+    [InlineData(" f-sp ", null, "7", true)]
+    [InlineData("F-SP", "mesma", "8", true)]
+    [InlineData("F-SP", "outra", "007", false)]
+    [InlineData("F-OUTRO", "mesma", "007", false)]
+    [InlineData("F-SP", null, "8", false)]
+    public void Identity_is_the_supplier_plus_the_key_or_number_and_series(string cardCode, string? key, string series,
+        bool expected)
+    {
+        var row = new ReceivedDfe { BranchCode = "01", AccessKey = AccessKey, Number = Number, Series = "7" };
+        var note = new SapAdoptableNote(700, 4001, "N", cardCode, 1, Number, series, 1500m, null,
+            key switch { "mesma" => AccessKey, "outra" => OtherKey, _ => null });
+
+        Assert.Equal(expected, ReceivedDfeEntryPreviewService.MatchesIdentity(row, note, [Supplier]));
     }
 
     [Fact]
@@ -160,6 +257,7 @@ public class ReceivedDfeEntryPreviewServiceTests
         await SeedAsync();
         Addon(docEntry: 700);
         await NoteAsync(700, 4001);
+        await DecoyAsync();
 
         var preview = await PreviewAsync();
 
@@ -173,6 +271,7 @@ public class ReceivedDfeEntryPreviewServiceTests
         await SeedAsync(x => x.SapDocEntry = 700);
         _source.Failure = new InvalidOperationException("add-on fora do ar");
         await NoteAsync(700, 4001);
+        await DecoyAsync();
 
         Assert.Equal(new ReceivedDfeEntryPreviewDto(_id, "Adopt", 700, 4001, null, null), await PreviewAsync());
     }
@@ -183,8 +282,9 @@ public class ReceivedDfeEntryPreviewServiceTests
         await SeedAsync();
         Addon(docEntry: 700, xmlType: SapAddonReceivedCodes.XmlTypeNfeSummary);
         await NoteAsync(700, 4001);
+        await DecoyAsync();
 
-        Assert.Equal("Adopt", (await PreviewAsync()).Mode);
+        Assert.Equal(700, (await PreviewAsync()).SapDocEntry);
     }
 
     // ---------- lançar ----------
@@ -203,6 +303,8 @@ public class ReceivedDfeEntryPreviewServiceTests
     {
         await SeedAsync();
         Addon(docEntry: 900, draft: true);
+        // O DocEntry do rascunho é de outra sequência: em OPCH o mesmo número é uma nota qualquer.
+        await NoteAsync(900, 4001, cardCode: "F-OUTRO");
 
         Assert.Equal(new ReceivedDfeEntryPreviewDto(_id, "Post", null, null, null,
                 "Existe um rascunho desta nota no SAP (nº 900). Combine com o fiscal antes de lançar pelo Siagro."),
@@ -253,21 +355,43 @@ public class ReceivedDfeEntryPreviewServiceTests
     {
         await SeedAsync();
         Addon();
-        await NoteAsync(701, 4002);
-        await NoteAsync(702, 4003);
+        await NoteAsync(701, 4003);
+        await NoteAsync(702, 4002);
 
-        AssertBlocked(await PreviewAsync(), "Há mais de uma nota de entrada viva no SAP para a nota 992115/7 deste fornecedor: "
-                                            + "o Siagro ficou com a 4002; confira e cancele no SAP a(s) outra(s): 4003.");
+        AssertBlocked(await PreviewAsync(), "Há mais de uma nota de entrada ativa no SAP para esta NF-e (nº 4002, 4003). "
+                                            + "Cancele no SAP a duplicada antes de dar entrada.");
+    }
+
+    [Fact]
+    public async Task Blocked_two_live_notes_with_the_same_access_key()
+    {
+        await SeedAsync();
+        Addon();
+        await NoteAsync(701, 4002, number: 5, accessKey: AccessKey);
+        await NoteAsync(702, 4003, number: 6, accessKey: AccessKey);
+
+        AssertBlocked(await PreviewAsync(), string.Format(DuplicateInSap, "4002, 4003"));
     }
 
     [Fact]
     public async Task Blocked_unknown_issuer()
     {
         await SeedAsync();
-        Addon();
+        Addon(docEntry: 700);
+        await NoteAsync(700, 4001, accessKey: AccessKey);
         _partners = new FakeBusinessPartnerService();
 
         AssertBlocked(await PreviewAsync(), "Nenhum parceiro cadastrado com o CNPJ/CPF 52998224725 do emitente.");
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public async Task Blocked_when_the_issuer_has_no_tax_id(string? taxId)
+    {
+        await SeedAsync(x => x.IssuerTaxId = taxId);
+
+        AssertBlocked(await PreviewAsync(), "Esta NF-e não tem o CNPJ/CPF do emitente.");
     }
 
     [Theory]
@@ -290,6 +414,7 @@ public class ReceivedDfeEntryPreviewServiceTests
         await SeedAsync();
         Addon(docEntry: addonDocEntry);
         await NoteAsync(700, 4001);
+        if (addonDocEntry is not null) await DecoyAsync();
         await _scenario.UpdateAsync(x => x.SapDocEntry = 700);
 
         AssertBlocked(await PreviewAsync(),
