@@ -6,9 +6,9 @@ NF-e recebidas do add-on fiscal, caixa "NF-e recebidas" e "Dar entrada").
 | Passo | O que é | Estado |
 |---|---|---|
 | 12a | SQL Server local, com add-on e SAP de mentira | **feito** (este documento) |
-| 12b | Add-on real, só leitura | a preencher |
+| 12b | Add-on real, só leitura | **feito em parte** (§5): só as empresas de teste |
 | 12c | Navegador, com add-on e SAP de mentira | **feito** (§6): 11 PASS, 1 FAIL |
-| 12d | Só com autorização do mantenedor | a preencher |
+| 12d | Só com autorização do mantenedor | **não executado** (sem autorização) |
 
 ## 1. Escopo e estado
 
@@ -254,7 +254,27 @@ continuou do ponto certo. O texto gravado em `LastError` foi o genérico do EF (
 
 ## 5. Passo 12b — add-on real
 
-a preencher
+Só leitura, só as linhas das empresas de teste do add-on (`CompanyDb = SBO_YOKOTOBI_YJ_TST`, empresas 96, 95, 91, 93, 94, 7 e 99)
+e os metadados do banco de teste do SAP. Nenhuma linha de produção foi lida. Feito por script (PowerShell + `DeflateStream`),
+não pelas classes do aplicativo.
+
+| Verificação | Observado | Resultado |
+|---|---|---|
+| Linhas das empresas de teste | 9 linhas: 8 NF-e (`XmlTypeId` 6; 1 de 2022 e 7 de 2023) e 1 NFS-e (`XmlTypeId` 4) | PASS |
+| `XmlFile` em DEFLATE cru | As 8 NF-e descompactam; raiz `nfeProc`; `dest/CNPJ` e `vNF` presentes | PASS |
+| `DocTypeId` | 18 em todas as linhas, inclusive nas não lançadas (sem `DocEntry`) | informativo |
+| Mesma chave em duas linhas | Nenhuma nas empresas de teste | informativo |
+| Evento de confirmação (`EventId` 2) | **Nenhum** nas empresas de teste | não verificável |
+| Colunas de `PCH1` no SAP de teste | `Price`, `unitMsr`, `Dscription`, `Usage`, `LineNum`, `ItemCode`, `LineTotal`, `TaxCode` existem com os tipos esperados | PASS |
+| Colunas de `OPCH` no SAP de teste | `U_ChaveAcesso`, `BPLId`, `Serial`, `SeriesStr`, `Model`, `CANCELED`, `DocTotal`, `WTSum` existem | PASS |
+| Índices de `OPCH` | PK em `DocEntry`; índices em `CardCode` e em (`NumAtCard`, `CardCode`); **nenhum em `U_ChaveAcesso`** — a busca por chave entra pelo índice de `CardCode` | informativo |
+
+**Não verificado no 12b**
+
+- As classes `SapAddonReceivedDocumentSource` e `SupplierNfeXmlReader` não foram executadas contra o add-on real (o equivalente foi feito por script).
+- Como as empresas de teste não têm evento de confirmação, não há como saber com dado de teste se o add-on guarda o resumo e a NF-e
+  completa na mesma linha ou em linhas diferentes. A cópia foi escrita para funcionar nos dois casos; só dado de produção responde.
+- Densidade real dos Ids, tempo pela rede e volume: dependem de produção (12d).
 
 ## 6. Passos 12c e 12d
 
@@ -339,7 +359,9 @@ Reprodução:
 
 ### 12d — com autorização
 
-a preencher
+**Não executado.** Não houve autorização do mantenedor para ler linhas de produção do add-on nem para adotar uma nota real na
+`SBO_YOKOTOBI_YJ_TST`. Fica como não verificado: a caixa conferida com dado real, a ordem resumo → NF-e completa no add-on,
+a densidade dos Ids e o tempo da carga inicial pela rede, e a adoção de uma nota real lançada pelo fiscal.
 
 ## 7. Defeitos encontrados
 
