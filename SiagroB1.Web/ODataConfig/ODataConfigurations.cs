@@ -3,6 +3,7 @@ using SiagroB1.Application.Services.FreightOrders;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.OData.ModelBuilder;
 using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Application.Services.SAP.ReceivedDocuments;
 using SiagroB1.Domain.Dtos;
 using SiagroB1.Domain.Dtos.Common;
@@ -1036,6 +1037,11 @@ public static class ODataConfigurations
         var purchaseInvoicesCreateCounterNote = modelBuilder.Action("PurchaseInvoicesCreateCounterNote");
         purchaseInvoicesCreateCounterNote.Parameter<Guid>("Key");
         purchaseInvoicesCreateCounterNote.Returns<Guid>();
+
+        // Entrada do produtor rural em SAPB1 (GAC-1226 A2): confirma só no Siagro e gera a contra-nota na mesma ação.
+        var purchaseInvoicesConfirmWithCounterNote = modelBuilder.Action("PurchaseInvoicesConfirmWithCounterNote");
+        purchaseInvoicesConfirmWithCounterNote.Parameter<Guid>("Key");
+        purchaseInvoicesConfirmWithCounterNote.Returns<ProducerEntryResultDto>();
 
         // Vínculo do CT-e com as NF-e transportadas (spec 2026-10-17). AccessKey anulável: o serviço recusa com mensagem.
         var purchaseInvoicesTransportedDocumentAdd = modelBuilder.Action("PurchaseInvoicesTransportedDocumentAdd");

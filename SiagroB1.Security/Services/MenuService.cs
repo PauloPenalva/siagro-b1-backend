@@ -13,11 +13,11 @@ public class MenuService(CommonDbContext context, IConfiguration configuration, 
     /// Telas que só existem em SAPB1 (GAC-1226). O modelo do menu só tem a marca StandaloneOnly, e a migration
     /// insere o item em todos os bancos; criar uma marca "só SAP" pediria mudança de esquema. Por isso a lista
     /// fixa mora aqui, ao lado do filtro StandaloneOnly. "salesFiscalAdjustments": ajustes fiscais de venda (GAC-1226
-    /// parte A), que só existem com a cobertura fiscal do SAPB1.
+    /// parte A), que só existem com a cobertura fiscal do SAPB1. "sapReceivedDfes": caixa "NF-e recebidas" do SAPB1 (A2).
     /// </summary>
     private static readonly HashSet<string> SapOnlyMenuKeys = new(StringComparer.Ordinal)
     {
-        "sapIntegrationSettings", "salesFiscalAdjustments",
+        "sapIntegrationSettings", "salesFiscalAdjustments", "sapReceivedDfes",
     };
 
     public async Task<NavigationResponseDto> GetMenuAsync(Guid userId)

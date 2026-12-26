@@ -81,4 +81,36 @@ public class MenuServiceSapOnlyTests
     [InlineData(null)]
     public async Task Outside_sapb1_the_sales_fiscal_adjustments_item_is_hidden(string? erp) =>
         Assert.Equal(["salesInvoices"], await SalesChildKeysAsync(erp));
+
+    /// <summary>GAC-1226 A2: a caixa "NF-e recebidas" do SAPB1 (a do STANDALONE é outra tela).</summary>
+    private static async Task<List<string?>> PurchaseChildKeysAsync(string? erp)
+    {
+        var db = new CommonDbContext(new DbContextOptionsBuilder<CommonDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString())
+            .Options);
+        db.UserProfiles.Add(new UserProfile { UserId = UserId, ProfileCode = "P1", CompanyCode = "0001" });
+        db.ProfileRoles.Add(new ProfileRole { ProfileCode = "P1", RoleCode = "ADMIN" });
+        db.MenuItems.AddRange(
+            new MenuItem { Key = "purchases", Title = "Compras", Order = 4 },
+            new MenuItem { Key = "purchaseInvoices", Title = "Documentos de Entrada", Order = 9, ParentKey = "purchases" },
+            new MenuItem { Key = "sapReceivedDfes", Title = "NF-e recebidas", Order = 18, ParentKey = "purchases" });
+        db.RolesMenus.AddRange(
+            new RoleMenu { RoleCode = "ADMIN", MenuItemKey = "purchases" },
+            new RoleMenu { RoleCode = "ADMIN", MenuItemKey = "purchaseInvoices" },
+            new RoleMenu { RoleCode = "ADMIN", MenuItemKey = "sapReceivedDfes" });
+        await db.SaveChangesAsync();
+
+        var menu = await new MenuService(db, TaxTestServices.Config(erp), new FakeCompanyContext("0001")).GetMenuAsync(UserId);
+        return Assert.Single(menu.Navigation).Items!.Select(i => i.Key).Order().ToList();
+    }
+
+    [Fact]
+    public async Task Sapb1_shows_the_sap_received_dfes_item() =>
+        Assert.Equal(["purchaseInvoices", "sapReceivedDfes"], await PurchaseChildKeysAsync("SAPB1"));
+
+    [Theory]
+    [InlineData("STANDALONE")]
+    [InlineData(null)]
+    public async Task Outside_sapb1_the_sap_received_dfes_item_is_hidden(string? erp) =>
+        Assert.Equal(["purchaseInvoices"], await PurchaseChildKeysAsync(erp));
 }
