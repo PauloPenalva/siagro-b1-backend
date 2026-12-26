@@ -1,0 +1,316 @@
+# Verificação — GAC-1226 cobertura fiscal de compra, plano A2
+
+Data: 26/12/2026. Branch `feature/gac-1226-purchase-inbox`. Este documento é o registro da Tarefa 12 do plano A2 (cópia das
+NF-e recebidas do add-on fiscal, caixa "NF-e recebidas" e "Dar entrada").
+
+| Passo | O que é | Estado |
+|---|---|---|
+| 12a | SQL Server local, com add-on e SAP de mentira | **feito** (este documento) |
+| 12b | Add-on real, só leitura | a preencher |
+| 12c | Navegador | a preencher |
+| 12d | Só com autorização do mantenedor | a preencher |
+
+## 1. Escopo e estado
+
+O 12a verifica o que os testes em EF InMemory não alcançam: migrations sobre dados, SQL cru do add-on, tradução de LINQ,
+índices, travas, transações e concorrência. Backend verificado: `8df87021`. Nenhum código de produção foi alterado; os
+defeitos estão relatados na §7, sem correção.
+
+**Resultado: 113 PASS e 3 FAIL.** Os três FAIL são os defeitos 1, 2 e 5 da §7. Nenhum deles perde ou duplica nota no uso
+normal; o defeito 1 só aparece se a migration for desfeita.
+
+## 2. Ambiente
+
+Tudo em `localhost` (SQL Server 2019 Developer, autenticação do Windows). A configuração foi por variáveis de ambiente, com
+um lançador que aborta se algum destino não for local. TaxPlus e Service Layer apontavam para uma porta local sem nada
+escutando. Nenhum acesso ao add-on real, ao SAP real, à VPN ou à produção. Nenhuma escrita em `IDX_SIAGRO_DEV`,
+`IDX_SIAGRO_COMMON` ou nos bancos `*_GAC1226PCB`; destes últimos só saíram backups `COPY_ONLY`.
+
+**Bancos criados** (apagar só quando o mantenedor mandar):
+
+| Banco | Uso |
+|---|---|
+| `IDX_SIAGRO_DEV_GAC1226A2`, `IDX_SIAGRO_COMMON_GAC1226A2` | cópias dos `*_GAC1226PCB`, migradas; todas as verificações |
+| `IDX_SIAGRO_DEV_TESTS_GAC1226A2` | cópia da anterior: `Down` das migrations do App e testes do projeto (esvaziada por eles) |
+| `SAP_FAKE_GAC1226A2` | SAP de mentira: 25.553 OPCH, 25.549 PCH1, 207 parceiros |
+| `ADDON_FAKE_GAC1226A2` | add-on de mentira com volume |
+| `ADDON_EMPTY_GAC1226A2` | add-on para os casos de borda |
+
+**Backups** em `C:\Program Files\Microsoft SQL Server\MSSQL15.MSSQLSERVER\MSSQL\Backup\`:
+`IDX_SIAGRO_DEV_GAC1226PCB_T12A2.bak`, `IDX_SIAGRO_COMMON_GAC1226PCB_T12A2.bak`, `STUB_SBO_GAC1226PCB_T12A2.bak`,
+`IDX_SIAGRO_DEV_GAC1226A2_TESTS.bak`.
+
+**Material** (pasta temporária, fora do repositório):
+`C:\Users\Penalva\AppData\Local\Temp\claude\s\907668927193\scratchpad\a2-verify\`. Os scripts estão na raiz, o programa em
+`harness\` e as saídas em `out\`. O programa usa os serviços reais, pela injeção de dependência da Web, e a API por HTTP em
+memória com sessão de um usuário ADMIN.
+
+**Add-on de mentira:** só a PK clusterizada em cada tabela.
+
+- 60.000 documentos (17.967 páginas), Ids de 120.002 a 474.036, com buracos de 60.000 e 25.000.
+- 3.769 `DateAdd` nulos, 3.000 deles seguidos.
+- 74.633 eventos (Ids de 240.000.003 a 249.494.826, com um buraco de 2 milhões) e 99.626 linhas de histórico.
+- Empresas: 101 e 102 com filial; 103 sem filial; 104 de outro banco SAP; 105 só com XML corrompido.
+- Pares resumo + completo da mesma chave, chaves inválidas e nulas, canceladas, rascunhos e lançadas.
+
+## 3. Suítes
+
+A suíte InMemory não foi rodada de novo no 12a (último registro: 12.817 verdes, na Tarefa 9). O que foi rodado são as
+classes da feature contra SQL Server; ver §4.8.
+
+## 4. Passo 12a — SQL Server real
+
+| # | Item | PASS | FAIL |
+|---|---|---|---|
+| 1 | Migrations sobre cópia com dados | 6 | 1 |
+| 2 | Add-on de mentira | preparação, sem contagem | |
+| 3 | Leitura do add-on (`SapAddonReceivedDocumentSource`) | 34 | 1 |
+| 4 | Cópia (`SapReceivedDocumentSyncService`) | 15 | 1 |
+| 5 | Consultas, API, prévia e leitor do SAP | 34 | 0 |
+| 6 | Adoção, ciclo de vida e concorrência | 22 | 0 |
+| 7 | Pendências do diário | 2 | 0 |
+
+### 4.1 Migrations
+
+Antes de migrar, a cópia recebeu 20.000 linhas da SEFAZ em `RECEIVED_DFES`. Comando: `dotnet ef database update` com
+`--connection` explícito para a cópia.
+
+| Verificação | Observado | |
+|---|---|---|
+| `AddSapReceivedDocuments` e `AddSapAddonCompanies` | exit 0, 9,0 s com a subida do EF | PASS |
+| Dados preservados | 20.000 linhas e mesmo checksum das colunas antigas (1971209683); colunas novas com o padrão | PASS |
+| `AddSapReceivedDfesMenu` | exit 0, 3,8 s; "NF-e recebidas" em `purchases`, ordem 18, ligada ao papel ADMIN | PASS |
+| SQL do menu executado de novo | exit 0; 186 menus e 238 vínculos, sem mudança | PASS |
+| `Down` e `Up` do menu, com vínculo de outro papel | item e vínculos saem (185/237) e voltam (186/238) | PASS |
+| `Down` e `Up` das duas do App: esquema | exit 0 nos dois sentidos; 38.199 linhas em ambos | PASS |
+| `Down` das duas do App: dados | as 18.198 linhas do add-on ficam na tabela e, no novo `Up`, viram `Source=0` (SEFAZ) | **FAIL** (defeito 1) |
+
+### 4.2 Leitura do add-on
+
+As leituras lógicas foram medidas pela diferença de `sys.dm_exec_query_stats` antes e depois de chamar a classe real, e
+conferidas por `sqlcmd` com `SET STATISTICS IO ON` (`out\io.txt`):
+
+| Consulta | Leituras lógicas | Plano |
+|---|---|---|
+| Janela de 5.000 Ids, `TOP 500` | 181 | Clustered Index Seek na PK |
+| Um passo da busca binária | 3 | Clustered Index Seek na PK |
+| Comparação: filtro direto por `DateAdd` | 18.871 | varre a tabela |
+
+A leitura é proporcional à janela, não à tabela.
+
+**Passos da busca binária.** O "≤ 20 passos" do plano está errado. O limite depende da faixa de Ids: ⌈log2(MAX − MIN + 1)⌉.
+
+| Tabela | log2 da faixa | Passos medidos |
+|---|---|---|
+| Documentos | 18,4 | 16 a 18 |
+| Eventos | 23,2 | 16 a 23 |
+| Histórico | 21,2 | 16 a 21 |
+
+Se os Ids reais começarem perto de 1 e forem até ~249 milhões, são até 28 passos. Cada passo custa 2 a 3 leituras. Quando a
+busca cai na sequência de 3.000 datas nulas, o pior total foi de 971 leituras. O tempo total ficou entre 3 e 7 ms.
+
+Também passaram:
+
+- data antes da primeira linha, depois da última e dentro da sequência nula; tabela vazia; tabela só com datas nulas;
+- mesmos Ids de um `TOP 500` direto; travessia do buraco de 60.000 Ids em 13 janelas e 232 leituras;
+- `DocumentsByIdAsync` com 1.300 Ids, incluindo repetidos, inexistentes e maiores que `int`;
+- XML descompactado e lido pelo `SupplierNfeXmlReader`; XML corrompido recusado com mensagem própria;
+- leitura sem esperar uma transação aberta por outro processo.
+
+O FAIL é o estouro de `int` perto do fim da faixa (defeito 5).
+
+**Custo de buracos grandes:** a leitura por janela faz uma ida ao banco a cada 5.000 Ids. O buraco de 2 milhões nos eventos
+custou 411 idas e 1.235 leituras: 72 ms aqui, mais em rede. A densidade real dos Ids precisa ser vista no 12b.
+
+### 4.3 Cópia
+
+Cada estado final foi comparado com uma consulta SQL independente sobre o add-on: faltantes, Id, confirmação e cancelamento.
+
+**Carga inicial** (início em 15/10/2026):
+
+| Rodadas | Tempo de cada uma | O que fizeram |
+|---|---|---|
+| 1 a 4 | 8,9 a 10,3 s | 31.529 notas criadas |
+| 5 a 9 | 1,4 a 1,9 s | confirmações |
+| 10 | 1,0 s | resto do histórico |
+
+Numa execução anterior, as rodadas 1 a 4 levaram de 18 a 25 s. O total bateu com o esperado: 31.529 notas, sendo 351 chaves com
+dois documentos e 22.668 confirmadas.
+
+| Verificação | Observado | |
+|---|---|---|
+| Carga inicial igual à consulta independente | 0 faltando, 0 Id errado, 0 confirmação divergente | PASS |
+| Segunda rodada | 0 novas, 0 alteradas | PASS |
+| Lançamento sem linha no histórico | chegou pelo rodízio em 8 rodadas, com 14.380 linhas na fila (2.000 por rodada) | PASS |
+| Atualização parcial preserva o `Xml` guardado | sim | PASS |
+| Empresa 103, sem filial, resolvida depois | cursor voltou; 2.976 notas recuperadas; total 34.505 = esperado | PASS |
+| Nota cancelada na SEFAZ | linha cancelada, aviso no documento, documento **não** cancelado (3 verificações) | PASS |
+| Data de início para trás (15/09) | 46.436 = esperado | PASS |
+| Data de início para frente (01/12) | nada apagado nem regredido | PASS |
+| Data de início para trás de novo | 15 rodadas sem alterar nenhuma linha | PASS |
+| Linhas da SEFAZ | 20.001 linhas, mesmo checksum antes e depois; uma tinha a mesma filial e chave de um documento do add-on | PASS |
+| Coluna ausente no add-on | erro gravado em `LastError`, sem exceção | PASS |
+| Add-on fora do ar | erro gravado, cursores parados | PASS |
+| Add-on de volta | recuperou em 5 s, erro limpo | PASS |
+| "XML" com o add-on fora do ar | exceção não tratada (500) | **FAIL** (defeito 2) |
+
+Duplicatas de filial + chave: 0.
+
+**Rodada sem novidade** (roda a cada 10 minutos): 135 a 219 ms, 357 ms na primeira. No add-on foram ~10.600 leituras, quase
+todas da releitura de 2.000 documentos por Id. No Siagro, 12 comandos e duas varreduras de `RECEIVED_DFES`, de ~5.070 leituras
+cada com 51 mil linhas (observação A da §7).
+
+**Falhas do meu programa, já corrigidas e fora da contagem:** as saídas `sync.txt` e `tail.txt` têm FAIL que não são do
+produto. O programa parava de rodar a cópia na primeira rodada com 0/0, antes de esgotar os eventos; comparava o Id de forma
+estrita depois de adiantar a data; e testava a coluna ausente sem evento novo para ler. As mesmas verificações passaram
+depois, em `tail.txt` (datas) e `offline.txt` (falhas).
+
+### 4.4 Consultas da caixa
+
+Feitas por HTTP em `GET odata/SapReceivedDfes`, com o `$filter`, `$orderby`, `$count` e `$select` da tela, e a contagem
+conferida em SQL. Todas passaram:
+
+- padrão da tela, página 50, sem `$select`, com canceladas e filial em branco;
+- período, emitente, CNPJ, número, chave e valor;
+- situação do vínculo (enum), lançada sim e lançada não;
+- 10 páginas seguidas sem repetir nem perder linha, com datas iguais.
+
+Tempo de 100 a 190 ms por página com 66 mil linhas na tabela. A ordenação sai com desempate por `Id`:
+
+```sql
+SELECT ... FROM [RECEIVED_DFES] AS [r]
+WHERE [r].[Source] = 1 AND [r].[ManifestationStatus] = 2 AND [r].[BranchCode] = @p AND [r].[Situation] <> 3
+ORDER BY [r].[IssueDate] DESC, [r].[Id] OFFSET @s ROWS FETCH NEXT @t ROWS ONLY
+```
+
+Planos observados:
+
+| Consulta | Plano |
+|---|---|
+| Lista, contagem e filtro por período | Clustered Index Scan da PK + Sort (5.570 a 5.849 leituras); `IX_IssueDate` **não** é usado |
+| Cópia, busca por `AddonDocumentId` | Index Seek em `IX_RECEIVED_DFES_AddonDocumentId` + lookup |
+| Rodízio (`TOP 2000`) e documentos com entrada (`DISTINCT`) | Clustered Index Scan + Sort |
+| Situação do vínculo | scan de `FISCAL_COVERAGE_LINKS` (tabela pequena na cópia) + seeks por PK |
+
+Também passaram: `SapReceivedDfesSyncStatus()`; `SapReceivedDfesSyncNow` (756 ms); com a chave desligada, lista vazia,
+"Atualizar agora" recusado e tarefa sem rodar; XML sob demanda (48 ms); recusa quando só há resumo; e `ReceivedDfes`, a lista
+do STANDALONE.
+
+### 4.5 Prévia e leitor do SAP
+
+A prévia respondeu o modo esperado nos oito casos:
+
+| Caso | Modo |
+|---|---|
+| Lançada e viva; lançada sem chave no SAP (localizada por número e série) | Adopt |
+| Add-on diz lançada, mas a nota não existe; não lançada só com resumo | Blocked |
+| Nota cancelada no SAP; rascunho (com aviso); não lançada | Post |
+| Emitente produtor rural | Producer |
+
+`FindAdoptableAsync`, `ReadAdoptableLinesAsync` e `AllLiveByAccessKeyAsync` traduzem e leem `Price`, `unitMsr`, `Dscription`,
+`U_ChaveAcesso` e `BPLId`. A busca da nota viva pela chave varre a OPCH de mentira quando só há PK (899 leituras). Com um índice
+por `CardCode`, o plano passa a Index Seek + lookup. A existência desse índice no SAP real fica para o 12b.
+
+### 4.6 Adoção e ciclo de vida
+
+| Verificação | Observado | |
+|---|---|---|
+| Adoção por HTTP | documento Confirmado, `SapAdopted=1`, linha e impostos do SAP, XML guardado, ligado à caixa | PASS |
+| Adotar de novo; sem `Id` | recusas com mensagem | PASS (2) |
+| Falha provocada na confirmação | nem documento nem vínculo sobraram; nova tentativa funcionou | PASS (2) |
+| Total divergente | recusado, sem documento | PASS |
+| Vincular 4.000 kg e depois 6.000 kg de 10.000 | situação Parcial e depois Concluído, na rodada seguinte da cópia | PASS (2) |
+| Cancelar documento adotado | recusa: cancelar no SAP | PASS |
+| Estornar | Pendente, sem nota do SAP, vínculos estornados, situação "Sem vínculo" | PASS |
+| Confirmar de novo | recusado: a nota já está lançada no SAP | PASS |
+| Excluir documento que já teve vínculo | recusado pela regra, sem erro de FK | PASS |
+| Cancelar o Pendente; adotar outra vez | a NF-e volta à caixa e pode ser adotada | PASS (2) |
+| Estornar e excluir sem vínculo | a NF-e volta à caixa | PASS |
+| Pedidos ao SAP (`SAP_DOCUMENT_REQUESTS`) | nenhum | PASS |
+
+### 4.7 Travas e concorrência
+
+| Verificação | Observado | |
+|---|---|---|
+| 20 linhas da caixa, com 2 ou 6 adoções simultâneas | 1 documento por linha; 20 sucessos e 60 recusas "Outra operação está em andamento neste documento. Tente novamente em instantes." | PASS |
+| Travas de aplicação depois disso | nenhuma sobrou | PASS |
+| 8 adoções com a cópia rodando junto | todas concluídas; vínculos da caixa preservados | PASS (2) |
+| Duas cópias simultâneas desde a tabela vazia, 5 pares | resultado final igual ao esperado (18.198), sem duplicata | PASS |
+| `LastError` ao final | limpo | PASS |
+
+Nas duas primeiras duplas, uma das cópias falhou ao gravar e a outra seguiu. Não houve repetição de falhas: a rodada seguinte
+continuou do ponto certo. O texto gravado em `LastError` foi o genérico do EF (defeito 3).
+
+### 4.8 Pendências do diário e testes do projeto em SQL Server
+
+- **Mesma NF-e digitada em paralelo** (12 chaves, 3 tentativas cada): 1 documento por chave (PASS) e caixa ligada ao documento
+  (PASS). As tentativas perdedoras recebem `DbUpdateException` crua (defeito 4).
+- **DEFLATE truncado:** a descompactação devolve o pedaço sem acusar erro. O leitor de XML recusou os dois cortes testados. No
+  código, `ReceivedDfeXmlService` valida o XML antes de guardar, então o pedaço não é gravado.
+- **Classes da feature contra SQL Server** (filtro `ReceivedDocuments` ou `ReceivedDfe`): 188 passaram e 42 falharam, de 230. Pelas
+  mensagens, as 42 são da preparação dos testes para InMemory, não do produto: gravam `RowId` ou outra coluna de identidade à
+  mão, ou usam CNPJ com máscara em `BRANCHS.TaxId`, que não cabe na coluna. Não entram na contagem de PASS/FAIL. A adoção, o
+  cancelamento na SEFAZ e a empresa resolvida depois foram cobertos pelas §4.3 e §4.6 com dados reais.
+
+## 5. Passo 12b — add-on real
+
+a preencher
+
+## 6. Passos 12c e 12d
+
+**12c — navegador:** a preencher
+
+**12d — com autorização:** a preencher
+
+## 7. Defeitos encontrados
+
+| # | Severidade | Defeito | Onde |
+|---|---|---|---|
+| 1 | Média (só ao desfazer a migration) | O `Down` remove `Source`, mas deixa as linhas do add-on em `RECEIVED_DFES`. Num novo `Up` elas viram linhas da SEFAZ. | `SiagroB1.Migrations/AppContext/20261226133234_AddSapReceivedDocuments.cs:139` |
+| 2 | Baixa a média | "XML" com o add-on fora do ar estoura `SqlException` (500), em vez de uma mensagem. | `ReceivedDfesActionsController.cs:72`, `ReceivedDfeXmlService.cs:59` |
+| 3 | Baixa | `LastError` guarda o texto cru, em inglês. Com o add-on fora do ar, mostra o nome do banco e o login do servidor na barra da tela e em "Atualizar agora". Com duas cópias simultâneas, mostra o texto genérico do EF, sem a causa. | `SapReceivedDocumentSyncService.cs:106` |
+| 4 | Baixa | Mesma NF-e digitada ao mesmo tempo: o índice único impede a duplicata, mas o perdedor recebe a exceção do banco (500 pela API). | `PurchaseInvoicesCreateService.cs`, `PurchaseInvoicesController.cs:71` |
+| 5 | Baixa | `@after + @window` estoura `int` quando o cursor passa de 2.147.478.647 (hoje ~249 milhões). | `SapAddonReceivedDocumentSource.cs:38`, `:52` e `:59` |
+
+Reprodução:
+
+1. Copiar notas do add-on, desfazer as duas migrations do App e aplicá-las de novo: todas as linhas ficam com `Source=0`. Como a
+   cópia não toca em linha da SEFAZ com a mesma filial e chave (§4.3), essas notas não voltariam à caixa. Esta última parte é
+   dedução; não rodei a cópia depois do novo `Up`. Contorno: apagar as linhas com `Source=1` antes do `Down`.
+2. `ALTER DATABASE … SET OFFLINE` no add-on de mentira e `GET odata/ReceivedDfesXml(Id=…)` de uma linha sem XML guardado. A
+   prévia e a lista continuam respondendo.
+3. O mesmo cenário com `POST odata/SapReceivedDfesSyncNow`; ou duas execuções simultâneas de `ExecuteAsync`.
+4. Três `PurchaseInvoicesCreateService.ExecuteAsync` simultâneos com a mesma chave.
+5. Linha com Id 2.147.483.647 e cursor a menos de 5.000 dela.
+
+**Observações** (não são erro de resultado):
+
+- **A. Varreduras em `RECEIVED_DFES`.** A lista, a contagem, o rodízio e a busca dos documentos com entrada leem a tabela toda. Hoje
+  custam de 100 a 200 ms, mas crescem com a tabela e com os XML guardados nela. Um índice que comece por `Source`,
+  `ManifestationStatus`, `BranchCode` e `IssueDate` é o candidato para a lista; não foi testado.
+- **B. Releitura demorada.** Registrar uma filial que faltava ou mudar a data de início faz os cursores voltarem. Com este volume
+  foram de 10 a 15 rodadas, ou seja, de 1h40 a 2h30 com a tarefa a cada 10 minutos. Nesse período, notas e confirmações novas
+  esperam a releitura chegar ao fim.
+- **C. "Atualizar agora" e a tarefa não se excluem.** O resultado final fica certo, mas uma das duas pode terminar com erro.
+- **D. Manifestação em linha do add-on** (só leitura de código): `ReceivedDfeManifestService` não olha `Source`. Uma chamada direta
+  à API com o Id de uma linha do add-on seguiria para a SEFAZ. Não executei, para não chamar a SEFAZ.
+- **E. Fora da empresa padrão** (só leitura de código): `ExecuteAsync` devolve zeros, e a verificação feita por "Atualizar agora" só
+  olha a chave. O usuário veria zeros, como se tivesse rodado.
+- **F.** O EF avisou 3 vezes, durante as adoções, de consulta com `Skip`/`Take` sem `OrderBy`. Não identifiquei a consulta.
+
+## 8. Não verificado
+
+- **Add-on real:** densidade dos Ids, tempo pela rede, índices além da PK e formato do XML. Fica para o 12b.
+- **SAP real:** nomes das colunas `Price`, `unitMsr` e `Dscription` em PCH1, índices da OPCH e tempo da busca pela chave. No banco de
+  mentira, essas colunas foram criadas por mim.
+- **`PurchaseInvoicesConfirmWithCounterNote`** (confirmar e gerar contra-nota do produtor): não foi rodado em SQL Server.
+- **Situação do vínculo do produtor pela contra-nota:** a consulta traduz e roda, mas não havia dados para conferir o valor.
+- **Filial inativa** e **mais de 10.000 eventos por rodada em regime:** não testados à parte.
+- **Tarefa agendada pelo Hangfire:** o serviço foi chamado direto; o agendamento e o `DisableConcurrentExecution` não rodaram.
+- **Tela:** nada foi visto no navegador. Fica para o 12c.
+
+## 9. Para o deploy
+
+- As migrations do App e do Common precisam ser aplicadas antes de subir a Web.
+- Se for preciso desfazer as migrations do App depois de a cópia ter rodado, apagar antes as linhas com `Source=1` (defeito 1).
+- Escolher a data de início com cuidado: ela define quantas rodadas a carga inicial leva (observação B).
