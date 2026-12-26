@@ -331,6 +331,8 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
             applied.Add((row, document));
         }
 
+        // Documento de entrada anterior à cópia da NF-e. Antes do cabeçalho: a cancelada na SEFAZ avisa o documento.
+        await PurchaseInvoiceReceivedDfeLink.LinkExistingAsync(context, applied.Select(a => a.Row), ct);
         await ApplyAsync(applied, mirrorSap: false, ct);
         return (applied, skipped);
     }

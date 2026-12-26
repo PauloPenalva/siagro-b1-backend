@@ -25,6 +25,34 @@ public static class PurchaseInvoiceReceivedDfeLink
             dfe.PurchaseInvoiceDocEntry = invoice.RowId;
     }
 
+    /// <summary>
+    /// O caminho inverso de <see cref="LinkAsync"/>: linhas da caixa copiadas depois de o documento de entrada existir passam a
+    /// apontar para ele (mesma filial e chave, fora os cancelados). Uma consulta para todas as linhas ainda sem documento; as
+    /// que já têm não mudam. Não salva.
+    /// </summary>
+    public static async Task LinkExistingAsync(AppDbContext context, IEnumerable<ReceivedDfe> rows, CancellationToken ct = default)
+    {
+        var pending = rows.Where(x => x.PurchaseInvoiceDocEntry is null).Distinct().ToList();
+        if (pending.Count == 0) return;
+
+        var entries = (await EntriesByKey(context, pending.Select(x => x.BranchCode).Distinct().ToList(),
+                pending.Select(x => x.AccessKey).Distinct().ToList()).ToListAsync(ct))
+            .ToLookup(x => (x.BranchCode, x.AccessKey), x => x.RowId);
+
+        foreach (var row in pending)
+            if (entries[(row.BranchCode, row.AccessKey)].ToList() is [var rowId, ..])
+                row.PurchaseInvoiceDocEntry = rowId;
+    }
+
+    internal sealed record EntryKey(string? BranchCode, string? AccessKey, int RowId);
+
+    /// <summary>Separada para o teste de tradução para SQL Server. O índice único filtrado de <c>ChaveNFe</c> a atende.</summary>
+    internal static IQueryable<EntryKey> EntriesByKey(AppDbContext context, List<string> branchCodes, List<string> accessKeys) =>
+        context.PurchaseInvoices
+            .Where(i => branchCodes.Contains(i.BranchCode!) && accessKeys.Contains(i.ChaveNFe!)
+                        && i.InvoiceStatus != InvoiceStatus.Cancelled)
+            .Select(i => new EntryKey(i.BranchCode, i.ChaveNFe, i.RowId));
+
     /// <summary>Solta o vínculo dos DF-e que apontam para o documento. Não salva: segue no SaveChanges de quem chama.</summary>
     public static async Task ClearAsync(AppDbContext context, PurchaseInvoice invoice)
     {

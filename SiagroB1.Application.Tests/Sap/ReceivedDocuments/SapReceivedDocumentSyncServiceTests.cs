@@ -1,7 +1,10 @@
+using System.Data;
+using System.Data.Common;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
+using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Application.Services.SAP.ReceivedDocuments;
 using SiagroB1.Application.Services.Taxes;
 using SiagroB1.Application.Tests.Support;
@@ -545,6 +548,103 @@ public class SapReceivedDocumentSyncServiceTests
         Assert.Equal((ReceivedDfeSource.Sefaz, 55L, "SEFAZ"), (row.Source, row.Nsu, row.IssuerName));
         Assert.Null(row.AddonDocumentId);
         Assert.Equal((DfeInvoiceSituation.Authorized, DfeManifestationStatus.None), (row.Situation, row.ManifestationStatus));
+    }
+
+    // ---------- documento de entrada anterior à cópia ----------
+
+    private static PurchaseInvoice Entry(int rowId, string? key, InvoiceStatus status = InvoiceStatus.Confirmed,
+        string branchCode = "01") => new()
+    {
+        Key = Guid.NewGuid(), RowId = rowId, BranchCode = branchCode, CardCode = "F0001", ChaveNFe = key, InvoiceStatus = status,
+    };
+
+    [Fact]
+    public async Task Row_copied_after_the_document_exists_is_linked_and_gets_its_coverage_in_the_same_run()
+    {
+        var invoice = Entry(10, Key(1));
+        var line = new PurchaseInvoiceItem
+        {
+            Key = Guid.NewGuid(), PurchaseInvoiceKey = invoice.Key, ItemCode = "SOJA", ItemName = "SOJA", UnitOfMeasureCode = "KG",
+            Quantity = 100m, UnitPrice = 1m,
+        };
+        await SeedAsync(invoice, line, new FiscalCoverageLink
+        {
+            Key = Guid.NewGuid(), Side = FiscalCoverageSide.Purchase, PurchaseInvoiceItemKey = line.Key, Quantity = 100m,
+            Status = FiscalCoverageStatus.Active, CreatedBy = "t",
+        }, Entry(11, Key(2), InvoiceStatus.Pending));
+        Add(Document(1));
+        Add(Document(2));
+        Add(Document(3));
+
+        Assert.Equal(new SyncResult(3, 0, 0, null), await RunAsync());
+
+        var rows = await RowsAsync();
+        Assert.Equal([10, 11, null], rows.Select(r => r.PurchaseInvoiceDocEntry));
+        Assert.Equal(ReceivedDfeCoverageSituation.Complete, rows[0].CoverageSituation);
+    }
+
+    [Fact]
+    public async Task Row_already_copied_without_entry_is_linked_when_the_document_is_read_again()
+    {
+        Add(Document(1));
+        await RunAsync();
+        await SeedAsync(Entry(10, Key(1)));
+        // O completo chega depois do resumo, com a mesma chave.
+        Add(Document(2, key: Key(1)));
+
+        await RunAsync();
+
+        Assert.Equal(10, Assert.Single(await RowsAsync()).PurchaseInvoiceDocEntry);
+    }
+
+    [Fact]
+    public async Task Cancelled_document_and_document_of_another_branch_are_not_linked()
+    {
+        await SeedAsync(Entry(10, Key(1), InvoiceStatus.Cancelled), Entry(11, Key(2), branchCode: "02"));
+        Add(Document(1));
+        Add(Document(2));
+
+        await RunAsync();
+
+        Assert.All(await RowsAsync(), r => Assert.Null(r.PurchaseInvoiceDocEntry));
+    }
+
+    [Fact]
+    public async Task Row_already_linked_keeps_its_document()
+    {
+        Add(Document(1));
+        await RunAsync();
+        await EditRowAsync(1, r => r.PurchaseInvoiceDocEntry = 99);
+        await SeedAsync(Entry(10, Key(1)));
+        Add(Document(2, key: Key(1)));
+
+        await RunAsync();
+
+        Assert.Equal(99, Assert.Single(await RowsAsync()).PurchaseInvoiceDocEntry);
+    }
+
+    [Fact]
+    public async Task Sefaz_row_is_not_linked_by_the_copy()
+    {
+        await SeedAsync(new ReceivedDfe { BranchCode = "01", AccessKey = Key(1), Nsu = 55 }, Entry(10, Key(1)));
+        Add(Document(1));
+
+        await RunAsync();
+
+        Assert.Null(Assert.Single(await RowsAsync()).PurchaseInvoiceDocEntry);
+    }
+
+    /// <summary>O documento já existia quando a NF-e chegou cancelada: ele recebe o aviso como os outros.</summary>
+    [Fact]
+    public async Task Document_linked_by_the_copy_is_warned_when_the_note_comes_cancelled()
+    {
+        await SeedAsync(Entry(10, Key(1)));
+        Add(Document(1, status: 8));
+
+        await RunAsync();
+
+        await using var context = Context();
+        Assert.Equal(CancelledWarning, (await context.PurchaseInvoices.AsNoTracking().SingleAsync()).SapPendingReason);
     }
 
     // ---------- eventos e histórico ----------
@@ -1128,6 +1228,43 @@ public class SapReceivedDocumentSyncServiceTests
     }
 
     // ---------- tradução para SQL Server ----------
+
+    /// <summary>Conta os comandos e responde vazio, sem abrir conexão.</summary>
+    private sealed class NoDatabase : DbCommandInterceptor, IDbConnectionInterceptor
+    {
+        public List<string> Commands { get; } = [];
+
+        public ValueTask<InterceptionResult> ConnectionOpeningAsync(DbConnection connection, ConnectionEventData eventData,
+            InterceptionResult result, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult(InterceptionResult.Suppress());
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            Commands.Add(command.CommandText);
+            return ValueTask.FromResult(InterceptionResult<DbDataReader>.SuppressWithResult(new DataTable().CreateDataReader()));
+        }
+    }
+
+    [Fact]
+    public async Task Existing_documents_are_looked_up_once_for_the_whole_batch()
+    {
+        var database = new NoDatabase();
+        await using var context = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+            .UseSqlServer("Server=.;Database=none;Trusted_Connection=True").AddInterceptors(database).Options);
+        ReceivedDfe Row(int number, string branchCode, int? entry = null) => new()
+            { BranchCode = branchCode, AccessKey = Key(number), PurchaseInvoiceDocEntry = entry };
+
+        await PurchaseInvoiceReceivedDfeLink.LinkExistingAsync(context, [Row(1, "01", 5), Row(2, "01", 6)]);
+        Assert.Empty(database.Commands); // todas já têm documento
+
+        await PurchaseInvoiceReceivedDfeLink.LinkExistingAsync(context, [Row(1, "01"), Row(2, "02"), Row(3, "01", 5), Row(4, "01")]);
+
+        var sql = Assert.Single(database.Commands);
+        Assert.Contains("[ChaveNFe] IN (", sql);
+        Assert.Contains("[BranchCode] IN (", sql);
+        Assert.Contains($"[InvoiceStatus] <> {(int)InvoiceStatus.Cancelled}", sql);
+    }
 
     [Fact]
     public void Queries_translate_to_sql_server()
