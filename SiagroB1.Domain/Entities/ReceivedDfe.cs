@@ -57,4 +57,50 @@ public class ReceivedDfe
     public int? PurchaseInvoiceDocEntry { get; set; }
 
     public DateTimeOffset CreatedAt { get; set; }
+
+    // --- Cópia das NF-e recebidas pelo add-on fiscal do SAP (GAC-1226, só SAPB1). Os padrões deixam as linhas
+    // da Distribuição de DF-e (STANDALONE) como estão. ---
+
+    public ReceivedDfeSource Source { get; set; } = ReceivedDfeSource.Sefaz;
+
+    /// <summary>Id do documento no banco do add-on fiscal (DocReceived).</summary>
+    public long? AddonDocumentId { get; set; }
+
+    /// <summary>Situação do documento no add-on fiscal.</summary>
+    public int? AddonStatusId { get; set; }
+
+    public int? Number { get; set; }
+
+    [Column(TypeName = "VARCHAR(3)")]
+    public string? Series { get; set; }
+
+    [Column(TypeName = "VARCHAR(10)")]
+    public string? Cfop { get; set; }
+
+    [Column(TypeName = "VARCHAR(200)")]
+    public string? OperationNature { get; set; }
+
+    /// <summary>Parceiro do SAP correspondente ao emitente.</summary>
+    [Column(TypeName = "VARCHAR(15)")]
+    public string? CardCode { get; set; }
+
+    /// <summary>Quando a confirmação da operação foi aceita.</summary>
+    public DateTimeOffset? OperationConfirmedAt { get; set; }
+
+    /// <summary>DocEntry da nota no SAP, quando já lançada.</summary>
+    public int? SapDocEntry { get; set; }
+
+    /// <summary>Tipo de objeto do documento no SAP.</summary>
+    public int? SapDocType { get; set; }
+
+    /// <summary>A nota no SAP ainda é um rascunho.</summary>
+    public bool SapIsDraft { get; set; }
+
+    /// <summary>Espelho da coluna do SAP, por isso sem fuso.</summary>
+    public DateTime? SapPostedAt { get; set; }
+
+    [Column(TypeName = "VARCHAR(100)")]
+    public string? SapPostedBy { get; set; }
+
+    public ReceivedDfeCoverageSituation CoverageSituation { get; set; }
 }

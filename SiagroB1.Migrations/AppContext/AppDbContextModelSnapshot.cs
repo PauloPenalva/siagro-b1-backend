@@ -6262,6 +6262,9 @@ namespace SiagroB1.Migrations.AppContext
 
                     SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("RowId"));
 
+                    b.Property<bool>("SapAdopted")
+                        .HasColumnType("bit");
+
                     b.Property<int?>("SapDocEntry")
                         .HasColumnType("int");
 
@@ -6931,9 +6934,26 @@ namespace SiagroB1.Migrations.AppContext
                         .IsRequired()
                         .HasColumnType("VARCHAR(44)");
 
+                    b.Property<long?>("AddonDocumentId")
+                        .HasColumnType("bigint");
+
+                    b.Property<int?>("AddonStatusId")
+                        .HasColumnType("int");
+
                     b.Property<string>("BranchCode")
                         .IsRequired()
                         .HasColumnType("VARCHAR(14)");
+
+                    b.Property<string>("CardCode")
+                        .HasColumnType("VARCHAR(15)");
+
+                    b.Property<string>("Cfop")
+                        .HasColumnType("VARCHAR(10)");
+
+                    b.Property<int>("CoverageSituation")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int")
+                        .HasDefaultValue(0);
 
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("datetimeoffset");
@@ -6965,11 +6985,45 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<long>("Nsu")
                         .HasColumnType("bigint");
 
+                    b.Property<int?>("Number")
+                        .HasColumnType("int");
+
+                    b.Property<DateTimeOffset?>("OperationConfirmedAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<string>("OperationNature")
+                        .HasColumnType("VARCHAR(200)");
+
                     b.Property<int?>("PurchaseInvoiceDocEntry")
                         .HasColumnType("int");
 
+                    b.Property<int?>("SapDocEntry")
+                        .HasColumnType("int");
+
+                    b.Property<int?>("SapDocType")
+                        .HasColumnType("int");
+
+                    b.Property<bool>("SapIsDraft")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bit")
+                        .HasDefaultValue(false);
+
+                    b.Property<DateTime?>("SapPostedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("SapPostedBy")
+                        .HasColumnType("VARCHAR(100)");
+
+                    b.Property<string>("Series")
+                        .HasColumnType("VARCHAR(3)");
+
                     b.Property<int>("Situation")
                         .HasColumnType("int");
+
+                    b.Property<int>("Source")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int")
+                        .HasDefaultValue(0);
 
                     b.Property<decimal?>("TotalValue")
                         .HasColumnType("DECIMAL(18,2)");
@@ -6981,6 +7035,8 @@ namespace SiagroB1.Migrations.AppContext
                         .HasColumnType("datetimeoffset");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("AddonDocumentId");
 
                     b.HasIndex("IssueDate");
 
@@ -8913,6 +8969,37 @@ namespace SiagroB1.Migrations.AppContext
                     b.HasKey("Key");
 
                     b.ToTable("SAP_INTEGRATION_SETTINGS");
+                });
+
+            modelBuilder.Entity("SiagroB1.Domain.Entities.SapReceivedDocumentSyncState", b =>
+                {
+                    b.Property<int>("Key")
+                        .HasColumnType("int");
+
+                    b.Property<long>("LastDocumentId")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("LastError")
+                        .HasColumnType("NVARCHAR(500)");
+
+                    b.Property<long>("LastEventId")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTime?>("LastRunAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<long>("LastStatusHistoryId")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTime?>("LastSuccessAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime?>("StartDate")
+                        .HasColumnType("datetime2");
+
+                    b.HasKey("Key");
+
+                    b.ToTable("SAP_RECEIVED_DOCUMENT_SYNC_STATE");
                 });
 
             modelBuilder.Entity("SiagroB1.Domain.Entities.ShipmentLoad", b =>

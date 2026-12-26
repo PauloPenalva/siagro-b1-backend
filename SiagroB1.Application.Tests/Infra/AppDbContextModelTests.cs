@@ -237,4 +237,43 @@ public class AppDbContextModelTests
         Assert.Equal("[SapDocEntry] IS NOT NULL AND [InvoiceStatus] <> 2 AND [IsNfeReturn] = 1", ret.GetFilter());
         Assert.Equal(AppDbContext.PurchaseReturnSapDocEntryIndexName, ret.GetDatabaseName());
     }
+
+    [Fact]
+    public void ReceivedDfes_has_addon_columns_and_index()
+    {
+        using var context = ModelOnlyContext();
+        var entity = context.Model.FindEntityType(typeof(ReceivedDfe))!;
+
+        var index = entity.GetIndexes().Single(i => i.Properties.Any(p => p.Name == nameof(ReceivedDfe.AddonDocumentId)));
+        Assert.Single(index.Properties);
+        Assert.False(index.IsUnique);
+
+        // Os padrões deixam as linhas já existentes do STANDALONE como estão.
+        Assert.Equal(ReceivedDfeSource.Sefaz, entity.FindProperty(nameof(ReceivedDfe.Source))!.GetDefaultValue());
+        Assert.Equal(ReceivedDfeCoverageSituation.None,
+            entity.FindProperty(nameof(ReceivedDfe.CoverageSituation))!.GetDefaultValue());
+        Assert.Equal(false, entity.FindProperty(nameof(ReceivedDfe.SapIsDraft))!.GetDefaultValue());
+
+        string Type(string name) => entity.FindProperty(name)!.GetColumnType();
+        Assert.Equal("VARCHAR(3)", Type(nameof(ReceivedDfe.Series)));
+        Assert.Equal("VARCHAR(10)", Type(nameof(ReceivedDfe.Cfop)));
+        Assert.Equal("VARCHAR(200)", Type(nameof(ReceivedDfe.OperationNature)));
+        Assert.Equal("VARCHAR(15)", Type(nameof(ReceivedDfe.CardCode)));
+        Assert.Equal("VARCHAR(100)", Type(nameof(ReceivedDfe.SapPostedBy)));
+    }
+
+    [Fact]
+    public void SapReceivedDocumentSyncState_is_mapped()
+    {
+        using var context = ModelOnlyContext();
+        var entity = context.Model.FindEntityType(typeof(SapReceivedDocumentSyncState))!;
+
+        Assert.Equal("SAP_RECEIVED_DOCUMENT_SYNC_STATE", entity.GetTableName());
+        var key = entity.FindPrimaryKey()!.Properties.Single();
+        Assert.Equal(nameof(SapReceivedDocumentSyncState.Key), key.Name);
+        Assert.Equal(ValueGenerated.Never, key.ValueGenerated);
+        Assert.Equal("NVARCHAR(500)", entity.FindProperty(nameof(SapReceivedDocumentSyncState.LastError))!.GetColumnType());
+        Assert.Equal(1, new SapReceivedDocumentSyncState().Key);
+        Assert.NotNull(context.SapReceivedDocumentSyncStates);
+    }
 }

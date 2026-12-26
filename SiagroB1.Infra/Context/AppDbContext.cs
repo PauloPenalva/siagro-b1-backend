@@ -108,6 +108,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<BranchNfeSeries> BranchNfeSeries { get; set; }
     public DbSet<ReceivedDfe> ReceivedDfes { get; set; }
     public DbSet<BranchDfeSyncState> BranchDfeSyncStates { get; set; }
+    public DbSet<SapReceivedDocumentSyncState> SapReceivedDocumentSyncStates { get; set; }
     public DbSet<EmailSettings> EmailSettings { get; set; }
     public DbSet<SapIntegrationSettings> SapIntegrationSettings { get; set; }
     public DbSet<MarketInstrument> MarketInstruments { get; set; }
@@ -952,6 +953,11 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         {
             e.HasIndex(x => new { x.BranchCode, x.AccessKey }).IsUnique();
             e.HasIndex(x => x.IssueDate);
+            // Cópia do add-on fiscal (SAPB1): não é único, o upsert é por filial + chave.
+            e.HasIndex(x => x.AddonDocumentId);
+            e.Property(x => x.Source).HasDefaultValue(ReceivedDfeSource.Sefaz);
+            e.Property(x => x.CoverageSituation).HasDefaultValue(ReceivedDfeCoverageSituation.None);
+            e.Property(x => x.SapIsDraft).HasDefaultValue(false);
         });
 
         modelBuilder.Entity<ItemComplement>()

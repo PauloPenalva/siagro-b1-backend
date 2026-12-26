@@ -21,3 +21,20 @@ public enum DfeInvoiceSituation
     Denied = 2,
     Cancelled = 3
 }
+
+/// <summary>De onde veio o documento recebido.</summary>
+public enum ReceivedDfeSource
+{
+    /// <summary>Distribuição de DF-e da SEFAZ (STANDALONE).</summary>
+    Sefaz = 0,
+    /// <summary>Banco do add-on fiscal do SAP (SAPB1).</summary>
+    SapAddon = 1
+}
+
+/// <summary>Quanto da NF-e recebida já está coberto por vínculo fiscal.</summary>
+public enum ReceivedDfeCoverageSituation
+{
+    None = 0,
+    Partial = 1,
+    Complete = 2
+}

@@ -16,7 +16,7 @@ public static class PurchaseInvoiceSapLock
     private static readonly string[] HeaderFields =
     [
         nameof(PurchaseInvoice.SapDraftEntry), nameof(PurchaseInvoice.SapDocEntry), nameof(PurchaseInvoice.SapDocNum),
-        nameof(PurchaseInvoice.SapPendingReason), nameof(PurchaseInvoice.SapPendingAt), nameof(PurchaseInvoice.SapWithheldAmount),
+        nameof(PurchaseInvoice.SapAdopted), nameof(PurchaseInvoice.SapPendingReason), nameof(PurchaseInvoice.SapPendingAt), nameof(PurchaseInvoice.SapWithheldAmount),
     ];
 
     private static readonly string[] LineFields = [nameof(PurchaseInvoiceItem.SapTaxCode)];
@@ -95,6 +95,7 @@ public static class PurchaseInvoiceSapLock
         invoice.SapDraftEntry = null;
         invoice.SapDocEntry = null;
         invoice.SapDocNum = null;
+        invoice.SapAdopted = false;
         invoice.SapPendingReason = null;
         invoice.SapPendingAt = null;
         invoice.SapWithheldAmount = null;

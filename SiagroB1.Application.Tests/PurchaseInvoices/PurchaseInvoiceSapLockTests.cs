@@ -204,4 +204,38 @@ public class PurchaseInvoiceSapLockTests
         // Quantidade e preço são do Siagro: o estorno não mexe.
         Assert.Equal((1000m, 1.5m), (line.Quantity, line.UnitPrice));
     }
+
+    [Fact]
+    public void ResetSapFields_clears_SapAdopted()
+    {
+        var invoice = new PurchaseInvoice { CardCode = "F-SP", SapAdopted = true };
+
+        PurchaseInvoiceSapLock.ResetSapFields(invoice);
+
+        Assert.False(invoice.SapAdopted);
+    }
+
+    /// <summary>PATCH pela entidade rastreada: o <c>SapAdopted</c> do cliente não grava.</summary>
+    [Fact]
+    public async Task RestoreSapFields_keeps_SapAdopted_from_database()
+    {
+        var (db, key, _) = await SeedAsync();
+        var tracked = await db.Context.PurchaseInvoices.Include(i => i.Items).SingleAsync(i => i.Key == key);
+        tracked.SapAdopted = true;
+
+        await Update(db).ExecuteAsync(key, tracked, "tester");
+
+        db.Context.ChangeTracker.Clear();
+        Assert.False((await LoadAsync(db, key)).SapAdopted);
+    }
+
+    [Fact]
+    public void ClearSapDocument_clears_SapAdopted()
+    {
+        var invoice = new PurchaseInvoice { CardCode = "F-SP", SapDocEntry = 9, SapAdopted = true };
+
+        PurchaseInvoiceSapLock.ClearSapDocument(invoice, invoice.Items);
+
+        Assert.False(invoice.SapAdopted);
+    }
 }

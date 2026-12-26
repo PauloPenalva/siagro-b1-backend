@@ -204,6 +204,9 @@ public class PurchaseInvoice : DocumentEntity, INfeDocument, IAccountingAssignme
     /// <summary>DocNum da nota de entrada do SAP (exibição). Gravado junto com <see cref="SapDocEntry"/>.</summary>
     public int? SapDocNum { get; set; }
 
+    /// <summary>A nota do <see cref="SapDocEntry"/> foi lançada no SAP pelo fiscal e adotada: o Siagro não a cancela nem altera.</summary>
+    public bool SapAdopted { get; set; }
+
     /// <summary>Aviso da sincronização ou do lançamento no SAP, exibido no documento. Nulo = sem aviso.</summary>
     [Column(TypeName = "VARCHAR(500)")]
     public string? SapPendingReason { get; set; }
