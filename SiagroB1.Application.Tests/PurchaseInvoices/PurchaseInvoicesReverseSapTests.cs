@@ -562,6 +562,27 @@ public class PurchaseInvoicesReverseSapTests
         await AssertSapUntouchedAsync(s);
     }
 
+    /// <summary>
+    /// O fiscal digitou outra série no SAP: a adoção reconhece a nota pela chave, e o Confirmar depois do estorno também
+    /// tem de reconhecer, senão lançaria a segunda.
+    /// </summary>
+    [Fact]
+    public async Task Confirming_again_after_reverse_finds_the_adopted_note_by_access_key()
+    {
+        var s = await AdoptedAsync();
+        var note = s.SapDb.SapPurchaseInvoices.Single(n => n.DocEntry == DocEntry);
+        (note.SeriesStr, note.AccessKey) = ("8", SapPurchaseInvoiceTestData.Key(SupplierTaxId, Series, Number));
+        await s.SapDb.SaveChangesAsync();
+        await s.ReverseAsync();
+        s.Db.Context.ChangeTracker.Clear();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync());
+
+        Assert.Equal(string.Format(SapPurchaseInvoicePostService.DuplicateMessage, Number, Series, DocNum), e.Message);
+        await s.AssertNothingPostedInSiagroAsync();
+        await AssertSapUntouchedAsync(s);
+    }
+
     /// <summary>A última porta antes da Service Layer: nem quem chama direto cancela a nota do fiscal.</summary>
     [Fact]
     public async Task Erp_cancellation_never_sends_an_adopted_document()

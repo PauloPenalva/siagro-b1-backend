@@ -132,6 +132,89 @@ public class PurchaseInvoicesConfirmSapTests
         Assert.Equal(InvoiceStatus.Confirmed, (await s.LoadAsync()).InvoiceStatus);
     }
 
+    // ---------- a mesma chave de acesso com número, série ou modelo diferentes no SAP ----------
+
+    private static readonly string DocumentKey = SapPurchaseInvoiceTestData.Key(SupplierTaxId, Series, Number);
+
+    [Theory]
+    [InlineData(992115, "8", "39")]
+    [InlineData(992116, "007", "39")]
+    [InlineData(992115, "007", "1")]
+    public async Task Live_note_with_the_same_access_key_is_refused_whatever_its_number_series_or_model(int number,
+        string series, string model)
+    {
+        var s = await CreateAsync();
+        s.AddNote(139000, 4900, number: number, series: series, accessKey: DocumentKey);
+        s.SapDb.SapPurchaseInvoices.Local.Single(n => n.DocEntry == 139000).Model = model;
+        await s.SapDb.SaveChangesAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync());
+
+        // O número e a série da mensagem são os do documento; o da nota de entrada é o do SAP.
+        Assert.Equal(Duplicate(4900), e.Message);
+        Assert.Equal(0, s.Sap.CreateAttempts);
+        Assert.Empty(await s.RequestsAsync());
+        await s.AssertNothingPostedInSiagroAsync();
+    }
+
+    [Fact]
+    public async Task Note_found_by_number_and_by_access_key_is_listed_once()
+    {
+        var s = await CreateAsync();
+        s.AddNote(139000, 4900, accessKey: DocumentKey);
+        await s.SapDb.SaveChangesAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync());
+
+        Assert.Equal(Duplicate(4900), e.Message);
+    }
+
+    [Theory]
+    [InlineData("Y", PurchaseNfeTestSeed.Supplier)]
+    [InlineData("N", "F-OUTRO")]
+    public async Task Cancelled_or_other_supplier_note_with_the_same_access_key_is_not_a_duplicate(string canceled, string cardCode)
+    {
+        var s = await CreateAsync();
+        s.AddNote(139000, 4900, canceled, cardCode: cardCode, series: "8", accessKey: DocumentKey);
+        await s.SapDb.SaveChangesAsync();
+
+        await s.ConfirmAsync();
+
+        Assert.Equal((int?)DocEntry, (await s.LoadAsync()).SapDocEntry);
+    }
+
+    /// <summary>Sem chave, a recusa é a de sempre (antes da duplicidade) e a procura pela chave nem acontece.</summary>
+    [Fact]
+    public async Task Document_without_access_key_is_refused_as_before_without_searching_by_key()
+    {
+        var s = await CreateAsync();
+        await s.UpdateAsync(d => d.ChaveNFe = null);
+        s.AddNote(139000, 4900, series: "8", accessKey: "");
+        await s.SapDb.SaveChangesAsync();
+        var reader = new KeyLookupReader(s, addOnCall: 0);
+        var document = await s.LoadAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            s.Service(reader).EnsureCanPostAsync(document, document.Items.ToList()));
+
+        Assert.Equal(SapPurchaseInvoicePostingRules.MissingTaxDocumentMessage, e.Message);
+        Assert.Equal(0, reader.KeyCalls);
+    }
+
+    [Fact]
+    public async Task Note_with_the_same_access_key_typed_before_the_convert_deletes_the_draft_and_refuses()
+    {
+        var s = await CreateAsync();
+        var reader = new KeyLookupReader(s, addOnCall: 2);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync(s.Service(reader)));
+
+        Assert.Equal(Duplicate(4900), e.Message);
+        Assert.Empty(s.Sap.ConvertedDrafts);
+        Assert.Equal(new[] { DraftEntry }, s.Sap.DeletedDrafts);
+        await s.AssertNothingPostedInSiagroAsync();
+    }
+
     // ---------- Review Focus 2: nota digitada no SAP entre a conferência e a efetivação ----------
 
     [Fact]
@@ -663,6 +746,25 @@ public class PurchaseInvoicesConfirmSapTests
                 await s.SapDb.SaveChangesAsync(ct);
             }
             return await base.FindLiveBySupplierNoteAsync(cardCode, number, series, ct);
+        }
+    }
+
+    /// <summary>
+    /// Conta as procuras pela chave; na de número <paramref name="addOnCall"/> a nota (outra série) já foi digitada à mão.
+    /// </summary>
+    private sealed class KeyLookupReader(PurchaseInvoiceSapScenario s, int addOnCall) : SapPurchaseInvoiceReader(s.SapDb)
+    {
+        public int KeyCalls { get; private set; }
+
+        public override async Task<IReadOnlyList<SapPurchaseInvoiceRef>> AllLiveByAccessKeyAsync(string cardCode,
+            string accessKey, CancellationToken ct = default)
+        {
+            if (++KeyCalls == addOnCall)
+            {
+                s.AddNote(139000, 4900, series: "8", accessKey: DocumentKey);
+                await s.SapDb.SaveChangesAsync(ct);
+            }
+            return await base.AllLiveByAccessKeyAsync(cardCode, accessKey, ct);
         }
     }
 

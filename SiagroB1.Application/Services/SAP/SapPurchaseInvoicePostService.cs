@@ -343,7 +343,7 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         // Imediatamente antes de efetivar (Review Focus 2): a mesma procura de duplicidade. Achou → esboço apagado, recusa.
         async Task RecheckDuplicateAsync()
         {
-            var duplicates = await LiveNotesAsync(invoice);
+            var duplicates = await DuplicatesAsync(invoice);
             if (duplicates.Count == 0)
                 return;
 
@@ -501,9 +501,26 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
 
     private async Task EnsureNoDuplicateAsync(PurchaseInvoice invoice)
     {
-        var duplicates = await LiveNotesAsync(invoice);
+        var duplicates = await DuplicatesAsync(invoice);
         if (duplicates.Count > 0)
             throw new DefaultException(DuplicateText(invoice, duplicates));
+    }
+
+    /// <summary>
+    /// O que impede lançar: as <see cref="LiveNotesAsync"/> mais as notas vivas do fornecedor com a chave de acesso do
+    /// documento — a digitada à mão no SAP pode ter outro número, série ou modelo (GAC-1226 A2). Só vale antes de o
+    /// documento ter nota. O aviso de duas notas vivas não usa esta procura: a sincronização o relê só pelo número e tiraria
+    /// o aviso dado pela chave.
+    /// </summary>
+    private async Task<IReadOnlyList<SapPurchaseInvoiceRef>> DuplicatesAsync(PurchaseInvoice invoice)
+    {
+        var notes = await LiveNotesAsync(invoice);
+        var accessKey = WithoutSpaces(invoice.ChaveNFe);
+        if (accessKey.Length == 0)
+            return notes;
+
+        var sameKey = await _cycle.ReadSapAsync(() => reader.AllLiveByAccessKeyAsync(invoice.CardCode!, accessKey));
+        return notes.Concat(sameKey).DistinctBy(n => n.DocEntry).OrderBy(n => n.DocEntry).ToList();
     }
 
     /// <summary>Notas vivas em OPCH do mesmo fornecedor, número, série e modelo (canceladas e estornos ignorados).</summary>
