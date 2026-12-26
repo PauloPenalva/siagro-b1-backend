@@ -42,6 +42,7 @@ public class PurchaseInvoicesCancelService(
         var invoice = await db.Context.PurchaseInvoices.AsNoTracking().FirstOrDefaultAsync(x => x.Key == key)
                       ?? throw new NotFoundException("Documento de entrada não encontrado.");
 
+        PurchaseInvoiceSapLock.EnsureNotAdopted(invoice);
         await EnsureBusinessRulesAsync(invoice.Key, invoice.InvoiceStatus, invoice.InvoiceNumber);
         await EnsurePeriodOpenAsync(invoice);
     }
@@ -65,6 +66,8 @@ public class PurchaseInvoicesCancelService(
 
         if (invoice.InvoiceStatus == InvoiceStatus.Cancelled)
             throw new DefaultException("Documento de entrada já está cancelado.");
+
+        PurchaseInvoiceSapLock.EnsureNotAdopted(invoice);
 
         if (afterNfe)
         {
@@ -94,7 +97,7 @@ public class PurchaseInvoicesCancelService(
             return;
         }
 
-        await PurchaseInvoiceErpCancellation.RunAsync(db, erp, invoice, userName, erpAlreadyCancelled: false,
+        await PurchaseInvoiceErpCancellation.RunAsync(db, erp, invoice, userName, skipErp: false,
             () => ApplyEffectsAsync(invoice, userName, afterNfe), logger);
     }
 

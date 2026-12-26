@@ -45,6 +45,17 @@ public static class PurchaseInvoiceSapLock
                 : CounterNoteInSapMessage);
     }
 
+    /// <summary>Documento adotado (GAC-1226 A2): o Siagro nunca cancela no SAP a nota que não lançou.</summary>
+    public const string AdoptedCancelMessage =
+        "Esta nota foi lançada no SAP pelo fiscal. Cancele-a no SAP; o Siagro acompanha.";
+
+    /// <summary>Recusa cancelar o documento adotado, ou a nota dele no SAP. Estornar é permitido: desfaz só no Siagro.</summary>
+    public static void EnsureNotAdopted(PurchaseInvoice invoice)
+    {
+        if (invoice.SapAdopted)
+            throw new DefaultException(AdoptedCancelMessage);
+    }
+
     /// <summary>Criação: o documento nunca nasce lançado no SAP, venha o que vier no corpo.</summary>
     public static void ResetSapFields(PurchaseInvoice invoice)
     {

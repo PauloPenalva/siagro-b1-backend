@@ -14,10 +14,11 @@ namespace SiagroB1.Application.Services.PurchaseInvoices;
 /// </summary>
 internal static class PurchaseInvoiceErpCancellation
 {
-    /// <param name="erpAlreadyCancelled">A nota já está cancelada no ERP (sincronização): não chama o ERP.</param>
+    /// <param name="skipErp">Não chama o ERP: a nota já está cancelada nele (sincronização) ou não foi lançada pelo Siagro
+    /// (adotada).</param>
     /// <param name="applyEffects">Os efeitos do Siagro, sem gravar (podem recusar: nada foi pedido ao ERP ainda).</param>
     public static async Task RunAsync(IUnitOfWork db, IPurchaseInvoiceErpDocument erp, PurchaseInvoice invoice,
-        string userName, bool erpAlreadyCancelled, Func<Task> applyEffects, ILogger? logger)
+        string userName, bool skipErp, Func<Task> applyEffects, ILogger? logger)
     {
         var cancelledNow = false;
         // Antes da limpeza dos campos do SAP: é o número que a recusa mostra se a gravação falhar.
@@ -30,7 +31,7 @@ internal static class PurchaseInvoiceErpCancellation
             // As linhas antes do ERP: nenhuma leitura do Siagro sobra para depois do cancelamento.
             var lines = await db.Context.PurchaseInvoicesItems.Where(l => l.PurchaseInvoiceKey == invoice.Key).ToListAsync();
 
-            if (!erpAlreadyCancelled)
+            if (!skipErp)
             {
                 await erp.CancelAsync(invoice, userName);
                 cancelledNow = true;

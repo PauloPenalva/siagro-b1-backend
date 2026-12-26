@@ -10,6 +10,8 @@ using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
 using SiagroB1.Infra.Context;
+using SiagroB1.Infra.FiscalCoverage;
+using SiagroB1.Infra.Interceptors;
 using SiagroB1.Infra.Sap;
 using static SiagroB1.Application.Tests.Sap.PurchaseInvoiceSapScenario;
 
@@ -380,6 +382,200 @@ public class PurchaseInvoicesReverseSapTests
         Assert.Equal(1, await s.SapDb.SapPurchaseInvoices.AsNoTracking().CountAsync(n => n.Canceled == "N"));
     }
 
+    // ---------- nota adotada do fiscal (GAC-1226 A2): o Siagro nunca cancela no SAP a nota que não lançou ----------
+
+    private const int InboxRowId = 88;
+
+    /// <summary>Documento confirmado por adoção: a nota 139120 está viva no SAP e o Siagro nunca pediu nada para ela.</summary>
+    internal static async Task<PurchaseInvoiceSapScenario> AdoptedAsync()
+    {
+        var s = await CreateAsync();
+        s.Clock = new ManualTimeProvider(DateTimeOffset.UtcNow);
+        s.AddNote(DocEntry, DocNum);
+        s.AddLine(DocEntry, 0, "TRIGO", 1500m);
+        await s.SapDb.SaveChangesAsync();
+        // O InMemory não gera o RowId, que é o que a caixa guarda do documento.
+        await s.UpdateAsync(d =>
+        {
+            d.RowId = InboxRowId;
+            var line = d.Items.Single();
+            (line.SapTaxCode, line.Cfop, line.CstIcms, line.IcmsBase, line.IcmsRate, line.IcmsValue) =
+                ("1102-F01", "1102", "00", 1500m, 12m, 180m);
+        });
+        await TaxTestServices.PurchaseConfirm(s.Db, "SAPB1", PurchaseNfeTestSeed.Partners(), erpDocument: s.Service())
+            .ConfirmAdoptedAsync(s.Key, DocEntry, DocNum, "ana");
+        Assert.True((await s.LoadAsync()).SapAdopted);
+        return s;
+    }
+
+    /// <summary>Nenhuma chamada à Service Layer e nenhum pedido registrado; a nota do fiscal segue viva.</summary>
+    internal static async Task AssertSapUntouchedAsync(PurchaseInvoiceSapScenario s)
+    {
+        Assert.Empty(s.Sap.CancelledPurchaseInvoices);
+        Assert.Equal((0, 0, 0, 0), (s.Sap.CreateAttempts, s.Sap.DeletedDrafts.Count, s.Sap.PurchaseInvoiceLookups, s.Sap.DraftStateLookups));
+        Assert.Empty(await s.RequestsAsync());
+        Assert.Equal("N", (await s.SapDb.SapPurchaseInvoices.AsNoTracking().SingleAsync(n => n.DocEntry == DocEntry)).Canceled);
+        Assert.Equal(0, s.Lock.LocksHeld);
+    }
+
+    private static async Task SeedInboxRowAsync(PurchaseInvoiceSapScenario s, ReceivedDfeCoverageSituation situation)
+    {
+        s.Db.Context.ReceivedDfes.Add(new ReceivedDfe
+        {
+            BranchCode = "01", AccessKey = SapPurchaseInvoiceTestData.Key(SupplierTaxId, Series, Number),
+            Source = ReceivedDfeSource.SapAddon, PurchaseInvoiceDocEntry = InboxRowId, CoverageSituation = situation,
+            CreatedAt = DateTimeOffset.Now,
+        });
+        await s.Db.SaveChangesAsync();
+        s.Db.Context.ChangeTracker.Clear();
+    }
+
+    private static async Task<(int?, ReceivedDfeCoverageSituation)> InboxRowAsync(PurchaseInvoiceSapScenario s)
+    {
+        s.Db.Context.ChangeTracker.Clear();
+        var row = await s.Db.Context.ReceivedDfes.AsNoTracking().SingleAsync();
+        return (row.PurchaseInvoiceDocEntry, row.CoverageSituation);
+    }
+
+    /// <summary>Cobertura de compra ligada e um vínculo vivo cobrindo a linha inteira.</summary>
+    private static async Task SeedLiveLinkAsync(PurchaseInvoiceSapScenario s)
+    {
+        var context = s.Db.Context;
+        var settings = await context.SapIntegrationSettings.FirstOrDefaultAsync(x => x.Key == 1);
+        if (settings is null)
+            context.SapIntegrationSettings.Add(settings = new SapIntegrationSettings { Key = 1 });
+        settings.FiscalCoverageEnabled = true;
+        settings.PurchaseCoverageEnabled = true;
+        settings.PurchaseCoverageStartDate = new DateTime(2026, 11, 1);
+        context.FiscalCoverageLinks.Add(new FiscalCoverageLink
+        {
+            Key = Guid.NewGuid(), Side = FiscalCoverageSide.Purchase, PurchaseContractKey = Guid.NewGuid(),
+            PurchaseInvoiceItemKey = await context.PurchaseInvoicesItems.Where(l => l.PurchaseInvoiceKey == s.Key)
+                .Select(l => l.Key).SingleAsync(),
+            Quantity = 1000m, Amount = 1500m, Status = FiscalCoverageStatus.Active, CreatedAt = DateTime.Now, CreatedBy = "teste",
+        });
+        await s.Db.SaveChangesAsync();
+        context.ChangeTracker.Clear();
+    }
+
+    /// <summary>Unidade de trabalho com o interceptor da cobertura, como em produção.</summary>
+    private static UnitOfWork WithInterceptor(PurchaseInvoiceSapScenario s) =>
+        TestDb.CreateUnitOfWork(s.DatabaseName, new PurchaseFiscalReconciliationCleanupInterceptor(isStandalone: false));
+
+    [Fact]
+    public async Task Reverse_of_adopted_does_not_cancel_in_sap_and_clears_sap_fields()
+    {
+        var s = await AdoptedAsync();
+        await SeedOtherPurchaseTitleAsync(s);
+        // Nem a guarda de escrita importa: nada é gravado no SAP.
+        s.Options = new SapServiceLayerOptions("http://sl.local:50000/b1s/v2/", "SBO_X", "manager", "senha", false, "SBO_PROD");
+        var accounting = new QueueingAccounting(s.Db.Context);
+
+        await s.ReverseAsync(accounting: accounting);
+
+        await AssertSapUntouchedAsync(s);
+        await AssertBackToPendingWithoutSapFieldsAsync(s);
+        var saved = await s.LoadAsync();
+        Assert.Equal((false, (string?)null, "tester"), (saved.SapAdopted, saved.ApprovedBy, saved.UpdatedBy));
+        // Os efeitos do Siagro são os de sempre.
+        Assert.Equal(2, accounting.Reversals);
+        Assert.Equal(FinancialDocumentStatus.Canceled,
+            (await s.Db.Context.FinancialDocuments.AsNoTracking().SingleAsync(d => d.OriginKey == s.Key)).Status);
+    }
+
+    [Fact]
+    public async Task Reverse_of_adopted_reverses_purchase_links()
+    {
+        var s = await AdoptedAsync();
+        await SeedLiveLinkAsync(s);
+        await SeedInboxRowAsync(s, ReceivedDfeCoverageSituation.Complete);
+
+        await s.ReverseAsync(db: WithInterceptor(s));
+
+        s.Db.Context.ChangeTracker.Clear();
+        var link = await s.Db.Context.FiscalCoverageLinks.AsNoTracking().SingleAsync();
+        Assert.Equal((FiscalCoverageStatus.Reversed, "Confirmação estornada", "tester"),
+            (link.Status, link.ReversalReason, link.ReversedBy));
+        await AssertSapUntouchedAsync(s);
+        // Continua ligada ao documento Pendente, sem dizer que está coberta.
+        Assert.Equal(((int?)InboxRowId, ReceivedDfeCoverageSituation.None), await InboxRowAsync(s));
+    }
+
+    [Fact]
+    public async Task Failure_recomputing_the_inbox_row_does_not_fail_the_reverse()
+    {
+        var s = await AdoptedAsync();
+        await SeedInboxRowAsync(s, ReceivedDfeCoverageSituation.Partial);
+
+        await s.ReverseAsync(db: new FailingSecondSaveUnitOfWork(s.Db));
+
+        await AssertBackToPendingWithoutSapFieldsAsync(s);
+        Assert.Equal(((int?)InboxRowId, ReceivedDfeCoverageSituation.Partial), await InboxRowAsync(s));
+    }
+
+    [Fact]
+    public async Task Pending_after_reverse_can_be_deleted_and_frees_the_inbox_row()
+    {
+        var s = await AdoptedAsync();
+        await s.ReverseAsync();
+        // Situação velha de propósito: a exclusão a limpa sozinha.
+        await SeedInboxRowAsync(s, ReceivedDfeCoverageSituation.Partial);
+
+        await s.DeleteAsync();
+
+        Assert.False(await s.Db.Context.PurchaseInvoices.AsNoTracking().AnyAsync(i => i.Key == s.Key));
+        Assert.Equal(((int?)null, ReceivedDfeCoverageSituation.None), await InboxRowAsync(s));
+        await AssertSapUntouchedAsync(s);
+    }
+
+    /// <summary>Vínculo estornado não deixa excluir o documento (FK Restrict): cancelar o Pendente devolve a NF-e à caixa.</summary>
+    [Fact]
+    public async Task Pending_after_reverse_with_reversed_links_frees_the_inbox_row_by_cancelling()
+    {
+        var s = await AdoptedAsync();
+        await SeedLiveLinkAsync(s);
+        await SeedInboxRowAsync(s, ReceivedDfeCoverageSituation.Complete);
+        await s.ReverseAsync(db: WithInterceptor(s));
+        s.Db.Context.ChangeTracker.Clear();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.DeleteAsync());
+        Assert.Equal(PurchaseCoverageDeleteGuard.DocumentMessage, e.Message);
+
+        await s.CancelAsync(db: WithInterceptor(s));
+
+        Assert.Equal(InvoiceStatus.Cancelled, (await s.LoadAsync()).InvoiceStatus);
+        Assert.Equal(((int?)null, ReceivedDfeCoverageSituation.None), await InboxRowAsync(s));
+        await AssertSapUntouchedAsync(s);
+    }
+
+    [Fact]
+    public async Task Confirming_again_after_reverse_refuses_as_duplicate()
+    {
+        var s = await AdoptedAsync();
+        await s.ReverseAsync();
+        s.Db.Context.ChangeTracker.Clear();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync());
+
+        Assert.Equal(string.Format(SapPurchaseInvoicePostService.DuplicateMessage, Number, Series, DocNum), e.Message);
+        await s.AssertNothingPostedInSiagroAsync();
+        await AssertSapUntouchedAsync(s);
+    }
+
+    /// <summary>A última porta antes da Service Layer: nem quem chama direto cancela a nota do fiscal.</summary>
+    [Fact]
+    public async Task Erp_cancellation_never_sends_an_adopted_document()
+    {
+        var s = await AdoptedAsync();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(async () =>
+            await s.Service().CancelAsync(await s.LoadAsync(), "tester"));
+
+        Assert.Equal("Esta nota foi lançada no SAP pelo fiscal. Cancele-a no SAP; o Siagro acompanha.", e.Message);
+        await AssertSapUntouchedAsync(s);
+        await AssertStillConfirmedAsync(s);
+    }
+
     // ---------- fora do alcance ----------
 
     [Fact]
@@ -488,6 +684,19 @@ public class PurchaseInvoicesReverseSapTests
         public Task CommitAsync() => inner.CommitAsync();
         public Task RollbackAsync() => inner.RollbackAsync();
         public Task SaveChangesAsync() => throw new InvalidOperationException("queda no SaveChanges");
+    }
+
+    /// <summary>A gravação do estorno passa; a seguinte (a situação da caixa) cai.</summary>
+    private sealed class FailingSecondSaveUnitOfWork(UnitOfWork inner) : IUnitOfWork
+    {
+        private int _saves;
+
+        public AppDbContext Context => inner.Context;
+        public Task BeginTransactionAsync() => inner.BeginTransactionAsync();
+        public Task CommitAsync() => inner.CommitAsync();
+        public Task RollbackAsync() => inner.RollbackAsync();
+        public Task SaveChangesAsync() =>
+            ++_saves == 1 ? inner.SaveChangesAsync() : throw new InvalidOperationException("queda no segundo SaveChanges");
     }
 
     /// <summary>Commit ambíguo: o banco gravou (o InMemory grava no SaveChanges) e o cliente recebeu erro.</summary>

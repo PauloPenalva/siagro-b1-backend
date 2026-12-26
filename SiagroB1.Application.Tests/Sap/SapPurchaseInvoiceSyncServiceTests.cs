@@ -463,6 +463,28 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
         return s;
     }
 
+    [Fact]
+    public async Task Sync_follows_adopted_note_cancelled_in_sap()
+    {
+        var s = await PurchaseInvoicesReverseSapTests.AdoptedAsync();
+        CancelInSap(s, DocEntry, CancelledOn);
+        s.Lock.NonReentrant = true;
+        var before = SapCalls(s);
+
+        await new Harness(s).SyncAsync();
+
+        var saved = await s.LoadAsync();
+        Assert.Equal((InvoiceStatus.Pending, false, CancelledText(CancelledOn.Date)),
+            (saved.InvoiceStatus, saved.SapAdopted, saved.SapPendingReason));
+        Assert.Equal(((int?)null, (int?)null, (int?)null), (saved.SapDocEntry, saved.SapDocNum, saved.SapDraftEntry));
+        var line = saved.Items.Single();
+        Assert.Equal(((string?)null, (string?)null, 0m), (line.SapTaxCode, line.Cfop, line.IcmsValue));
+        Assert.Equal(before, SapCalls(s));
+        // O Siagro não lançou a nota: não há ciclo a fechar.
+        Assert.Empty(await s.RequestsAsync());
+        Assert.Equal((0, 0), (s.Lock.ReentrantRefusals, s.Lock.LocksHeld));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

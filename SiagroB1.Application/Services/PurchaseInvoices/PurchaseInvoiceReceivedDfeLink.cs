@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
 using SiagroB1.Infra.Context;
 
 namespace SiagroB1.Application.Services.PurchaseInvoices;
@@ -35,6 +36,10 @@ public static class PurchaseInvoiceReceivedDfeLink
             .ToListAsync();
 
         foreach (var dfe in links)
+        {
             dfe.PurchaseInvoiceDocEntry = null;
+            // Sem documento não há cobertura, e o recálculo só olha as linhas com entrada (GAC-1226 A2).
+            dfe.CoverageSituation = ReceivedDfeCoverageSituation.None;
+        }
     }
 }

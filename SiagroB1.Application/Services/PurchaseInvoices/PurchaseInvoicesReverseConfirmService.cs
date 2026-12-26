@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.Accounting.Postings;
 using SiagroB1.Application.Services.Financials;
 using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.SAP.ReceivedDocuments;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
@@ -73,12 +74,33 @@ public class PurchaseInvoicesReverseConfirmService(
         {
             await ApplyEffectsAsync(invoice, userName);
             await db.SaveChangesAsync();
+            await RefreshInboxCoverageAsync(invoice);
             return true;
         }
 
-        await PurchaseInvoiceErpCancellation.RunAsync(db, erp, invoice, userName, sapAlreadyCancelled,
-            () => ApplyEffectsAsync(invoice, userName), logger);
+        // GAC-1226 A2: a nota adotada é do fiscal e continua viva no SAP; o estorno desfaz só o que é do Siagro.
+        await PurchaseInvoiceErpCancellation.RunAsync(db, erp, invoice, userName,
+            skipErp: sapAlreadyCancelled || invoice.SapAdopted, () => ApplyEffectsAsync(invoice, userName), logger);
+        await RefreshInboxCoverageAsync(invoice);
         return true;
+    }
+
+    /// <summary>
+    /// GAC-1226 A2: o estorno desfez os vínculos de compra; a NF-e recebida deixa de aparecer como coberta. Sem linha da
+    /// caixa do add-on (e sempre no STANDALONE), só uma consulta. O estorno já está gravado: uma falha aqui fica para a
+    /// próxima rodada da cópia, que recalcula.
+    /// </summary>
+    private async Task RefreshInboxCoverageAsync(Domain.Entities.PurchaseInvoice invoice)
+    {
+        try
+        {
+            await ReceivedDfeCoverageSituationCalculator.RefreshAsync(db.Context, [invoice.RowId], CancellationToken.None);
+            await db.SaveChangesAsync();
+        }
+        catch (Exception e)
+        {
+            logger?.LogError(e, "Situação da cobertura da NF-e recebida do documento {Key} não recalculada.", invoice.Key);
+        }
     }
 
     /// <summary>Os efeitos do estorno no Siagro (títulos, contabilidade, situação), sem gravar.</summary>

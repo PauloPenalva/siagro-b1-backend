@@ -600,6 +600,8 @@ internal sealed class SapPurchaseInvoiceDocumentCycle(IUnitOfWork db, ISapServic
     internal async Task CancelNoteAsync(PurchaseInvoice invoice, string userName)
     {
         _cancelled = null;
+        // GAC-1226 A2: a última porta antes da Service Layer. Quem chama já não deveria trazer um documento adotado.
+        PurchaseInvoiceSapLock.EnsureNotAdopted(invoice);
         if (options.WriteBlockReason is { } blocked)
             throw new DefaultException(blocked);
 

@@ -1,3 +1,4 @@
+using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Tests.Sap;
 using SiagroB1.Application.Tests.Support;
@@ -87,6 +88,43 @@ public class PurchaseInvoicesCancelSapTests
         Assert.Empty(await s.RequestsAsync());
         Assert.Equal(0, s.Counting.Begins);
         Assert.Equal((1, 0), (s.Lock.LockAttempts, s.Lock.LocksHeld));
+    }
+
+    // ---------- nota adotada do fiscal (GAC-1226 A2) ----------
+
+    private const string AdoptedMessage =
+        "Esta nota foi lançada no SAP pelo fiscal. Cancele-a no SAP; o Siagro acompanha.";
+
+    [Fact]
+    public async Task Cancel_refuses_adopted_document_and_calls_nothing()
+    {
+        var s = await AdoptedAsync();
+        await SeedOtherPurchaseTitleAsync(s);
+        var accounting = new QueueingAccounting(s.Db.Context);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => s.CancelAsync(accounting: accounting));
+
+        Assert.Equal(AdoptedMessage, e.Message);
+        await AssertSapUntouchedAsync(s);
+        await AssertStillConfirmedAsync(s);
+        var saved = await s.LoadAsync();
+        Assert.True(saved.SapAdopted);
+        Assert.True(string.IsNullOrEmpty(saved.CanceledBy));
+        Assert.Equal((0, 0), (accounting.Reversals, s.Counting.Begins));
+        Assert.Equal(FinancialDocumentStatus.Open, s.Db.Context.FinancialDocuments.Single(d => d.OriginKey == s.Key).Status);
+    }
+
+    [Fact]
+    public async Task EnsureCanCancel_refuses_adopted()
+    {
+        var s = await AdoptedAsync();
+        var service = new PurchaseInvoicesCancelService(s.Db,
+            FinancialDocumentTestServices.OtherPurchase(s.Db, null, "SAPB1", new FakeBusinessPartnerService()), erp: s.Service());
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() => service.EnsureCanCancelAsync(s.Key));
+
+        Assert.Equal(AdoptedMessage, e.Message);
+        await AssertSapUntouchedAsync(s);
     }
 
     // ---------- G1: Pendente com tentativa anterior no SAP ----------
