@@ -52,7 +52,7 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
     ISapReceivedDocumentSource? source = null, SapServiceLayerOptions? sapOptions = null)
 {
     public const string MissingSapDatabaseMessage = "O banco do SAP não está configurado (ConnectionStrings:SapDB).";
-    public const string NoAddonCompanyMessage = "Nenhuma empresa do add-on fiscal corresponde ao banco do SAP {0}.";
+    public const string NoAddonCompanyMessage = "Nenhuma empresa do add-on fiscal corresponde ao banco do SAP desta instalação.";
     public const string CancelledAtSefazMessage =
         "A NF-e foi cancelada na SEFAZ pelo emitente. Cancele o documento de entrada.";
 
@@ -63,12 +63,12 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
         "A cópia das NF-e recebidas roda só na empresa padrão desta instalação.";
 
     /// <summary>
-    /// Tempo de uma rodada do job para ler documentos, eventos e histórico; o resto fica para a próxima. Menor que o
-    /// intervalo do job (10 min).
+    /// Tempo de uma rodada do job para ler documentos, eventos e histórico e para a releitura; o resto fica para a próxima.
+    /// Menor que o intervalo do job (10 min). A situação da cobertura não entra nele (<see cref="RefreshCoverageAsync"/>).
     /// </summary>
     public static readonly TimeSpan RunBudget = TimeSpan.FromMinutes(4);
 
-    /// <summary>O do "Atualizar agora": o Gateway corta a resposta em 100 s, e a releitura ainda roda depois dele.</summary>
+    /// <summary>O do "Atualizar agora", para a rodada inteira: o Gateway corta a resposta em 100 s.</summary>
     public static readonly TimeSpan OnDemandBudget = TimeSpan.FromMinutes(1);
 
     private const int BatchSize = 500;
@@ -94,6 +94,9 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
     /// <summary>Quando a rodada para de ler lotes novos.</summary>
     private DateTimeOffset _deadline;
 
+    /// <summary>"Atualizar agora": há um usuário esperando a resposta.</summary>
+    private bool _onDemand;
+
     /// <summary>Filiais ativas e o CNPJ delas (só dígitos).</summary>
     private Dictionary<string, string> _branchTaxIds = [];
 
@@ -101,7 +104,7 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
     private Dictionary<int, string> _companyBranches = [];
 
     /// <summary>A rodada do job: onde a cópia não se aplica, não faz nada nem avisa (ele passa por todas as empresas).</summary>
-    public virtual Task<SapReceivedSyncResult> ExecuteAsync(CancellationToken ct = default) => ExecuteAsync(RunBudget, ct);
+    public virtual Task<SapReceivedSyncResult> ExecuteAsync(CancellationToken ct = default) => ExecuteAsync(RunBudget, onDemand: false, ct);
 
     /// <summary>"Atualizar agora": a mesma rodada, mas diz ao usuário por que não pode rodar. Isso não vai para o estado.</summary>
     public virtual async Task<SapReceivedSyncResult> ExecuteNowAsync(CancellationToken ct = default)
@@ -110,15 +113,16 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
         if (source is not { IsAvailable: true })
             return new SapReceivedSyncResult(0, 0, 0, UnavailableSapReceivedDocumentSource.NotConfiguredMessage);
 
-        return await ExecuteAsync(OnDemandBudget, ct);
+        return await ExecuteAsync(OnDemandBudget, onDemand: true, ct);
     }
 
-    private async Task<SapReceivedSyncResult> ExecuteAsync(TimeSpan budget, CancellationToken ct)
+    private async Task<SapReceivedSyncResult> ExecuteAsync(TimeSpan budget, bool onDemand, CancellationToken ct)
     {
         _created.Clear();
         _updated.Clear();
         _skipped.Clear();
         _rewind = false;
+        _onDemand = onDemand;
 
         if (source is not { IsAvailable: true } || !gate.IsDefaultCompany
             || await PurchaseCoverageSettings.TryReadAsync(context, configuration) is not { } settings)
@@ -213,7 +217,11 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
 
         var companyIds = await addon.CompanyIdsAsync(sapOptions.SapDatabase, ct);
         if (companyIds.Count == 0)
-            throw new DefaultException(string.Format(CultureInfo.InvariantCulture, NoAddonCompanyMessage, sapOptions.SapDatabase));
+        {
+            // A mensagem aparece para qualquer usuário da tela: o nome do banco fica só no log.
+            logger.LogError("Nenhuma empresa do add-on fiscal com o banco do SAP {Database}.", sapOptions.SapDatabase);
+            throw new DefaultException(NoAddonCompanyMessage);
+        }
 
         await LoadBranchesAsync(companyIds, ct);
         if (_rewind)
@@ -579,17 +587,25 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
 
     /// <summary>
     /// O add-on não registra no histórico o lançamento no SAP: relê, em rodízio, as notas da cópia ainda sem nota efetiva e
-    /// sem entrada.
+    /// sem entrada. Cada lote é gravado com o cursor dele; acabado o tempo da rodada, a seguinte continua dali.
     /// </summary>
     private async Task RecheckAsync(ISapReceivedDocumentSource addon, SapReceivedDocumentSyncState state, CancellationToken ct)
     {
-        var keys = await RecheckQuery(context, state.RecheckCursor).ToListAsync(ct);
-        var rows = new List<ReceivedDfe>(keys.Count);
-        foreach (var chunk in keys.Chunk(BatchSize))
-            rows.AddRange(await TrackAsync(RowsById(context, chunk.Select(k => k.Id).ToList()), ct));
-        await RereadAsync(addon, rows, ct);
+        if (!HasTime) return;
 
-        state.RecheckCursor = keys.Count < RecheckSize ? 0 : keys[^1].AddonDocumentId;
+        var keys = await RecheckQuery(context, state.RecheckCursor).ToListAsync(ct);
+        foreach (var chunk in keys.Chunk(BatchSize))
+        {
+            if (!HasTime) return;
+
+            await RereadAsync(addon, await TrackAsync(RowsById(context, chunk.Select(k => k.Id).ToList()), ct), ct);
+            state.RecheckCursor = chunk[^1].AddonDocumentId;
+            await SaveAsync(state, ct);
+        }
+
+        if (keys.Count == RecheckSize) return;
+
+        state.RecheckCursor = 0; // chegou ao fim: a próxima recomeça
         await SaveAsync(state, ct);
     }
 
@@ -607,12 +623,20 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
 
     // ---------- cobertura ----------
 
+    /// <summary>
+    /// Situação da cobertura das linhas com entrada, das entradas mais novas para as mais antigas. O "Atualizar agora" para no
+    /// tempo dele; a rodada do job sempre vai até o fim, e por isso nenhuma linha fica desatualizada além dela.
+    /// </summary>
     private async Task RefreshCoverageAsync(SapReceivedDocumentSyncState state, CancellationToken ct)
     {
+        if (_onDemand && !HasTime) return;
+
         var rowIds = await EnteredRowIds(context).ToListAsync(ct);
 
         foreach (var chunk in rowIds.Chunk(BatchSize))
         {
+            if (_onDemand && !HasTime) return;
+
             await ReceivedDfeCoverageSituationCalculator.RefreshAsync(context, chunk, ct);
             await SaveAsync(state, ct);
         }
@@ -679,7 +703,7 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
 
     internal static IQueryable<int> EnteredRowIds(AppDbContext context) =>
         context.ReceivedDfes.Where(x => x.Source == ReceivedDfeSource.SapAddon && x.PurchaseInvoiceDocEntry != null)
-            .Select(x => x.PurchaseInvoiceDocEntry!.Value).Distinct();
+            .Select(x => x.PurchaseInvoiceDocEntry!.Value).Distinct().OrderByDescending(x => x);
 
     /// <summary>Documentos de entrada das linhas informadas, fora os cancelados.</summary>
     internal static IQueryable<PurchaseInvoice> EnteredInvoices(AppDbContext context, List<int> rowIds) =>

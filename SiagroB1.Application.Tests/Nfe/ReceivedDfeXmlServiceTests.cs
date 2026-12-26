@@ -16,8 +16,19 @@ public class ReceivedDfeXmlServiceTests
         "<nfeProc xmlns=\"http://www.portalfiscal.inf.br/nfe\"><NFe><infNFe Id=\"NFe1\"/></NFe></nfeProc>";
 
     private static ReceivedDfeXmlService Service(NfeScenario s, FakeNfeSefazClient sefaz,
-        ISapReceivedDocumentSource? source = null) =>
-        new(ReceivedDfeManifestServiceTests.Service(s, sefaz), s.Db, source);
+        ISapReceivedDocumentSource? source = null, string erp = "SAPB1") =>
+        new(ReceivedDfeManifestServiceTests.Service(s, sefaz), s.Db, TestConfiguration.Erp(erp), source);
+
+    private static async Task PurchaseCoverageAsync(NfeScenario s, bool enabled)
+    {
+        var context = s.Db.Context;
+        var settings = await context.SapIntegrationSettings.FirstOrDefaultAsync(x => x.Key == 1)
+                       ?? context.SapIntegrationSettings.Add(new SapIntegrationSettings { Key = 1 }).Entity;
+        settings.FiscalCoverageEnabled = true;
+        settings.PurchaseCoverageEnabled = enabled;
+        settings.PurchaseCoverageStartDate = new DateTime(2026, 11, 1);
+        await s.Db.SaveChangesAsync();
+    }
 
     private static async Task<ReceivedDfe> SeedAddonAsync(NfeScenario s, string? xml = null, long? documentId = 42)
     {
@@ -181,11 +192,42 @@ public class ReceivedDfeXmlServiceTests
     {
         var s = await NfeTestSeed.SeedAsync();
         var row = await SeedAddonAsync(s);
+        await PurchaseCoverageAsync(s, enabled: true);
 
         var dto = await Service(s, new FakeNfeSefazClient(), Source(FullXml)).GetDtoAsync(row.Id);
 
         Assert.Equal((FullXml, $"{ReceivedDfeManifestServiceTests.Key}-procNFe.xml", "01"),
             (dto.XmlContent, dto.FileName, dto.BranchCode));
+    }
+
+    /// <summary>Nem o XML já guardado sai: com a chave desligada a caixa não existe.</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("<nfeProc/>")]
+    public async Task Dto_of_an_addon_row_is_refused_with_the_purchase_key_off(string? stored)
+    {
+        var s = await NfeTestSeed.SeedAsync();
+        var row = await SeedAddonAsync(s, xml: stored);
+        await PurchaseCoverageAsync(s, enabled: false);
+        var source = Source(FullXml);
+
+        var e = await Assert.ThrowsAsync<DefaultException>(() =>
+            Service(s, new FakeNfeSefazClient(), source).GetDtoAsync(row.Id));
+
+        Assert.Equal("A cobertura fiscal não está ligada.", e.Message);
+        Assert.Equal(0, source.XmlCalls);
+    }
+
+    /// <summary>A linha da SEFAZ não depende da chave, em nenhum dos dois modos.</summary>
+    [Theory]
+    [InlineData("SAPB1")]
+    [InlineData("STANDALONE")]
+    public async Task Dto_of_a_sefaz_row_does_not_depend_on_the_purchase_key(string erp)
+    {
+        var s = await NfeTestSeed.SeedAsync();
+        var row = await ReceivedDfeManifestServiceTests.SeedAsync(s, xml: "<nfeProc/>");
+
+        Assert.Equal("<nfeProc/>", (await Service(s, new FakeNfeSefazClient(), erp: erp).GetDtoAsync(row.Id)).XmlContent);
     }
 
     [Fact]

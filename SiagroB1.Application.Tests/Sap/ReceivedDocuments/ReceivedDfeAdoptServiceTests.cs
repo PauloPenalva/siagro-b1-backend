@@ -121,7 +121,7 @@ public class ReceivedDfeAdoptServiceTests
             NullLogger<ReceivedDfeEntryPreviewService>.Instance, source);
         return new ReceivedDfeAdoptService(db, preview, reader,
             new ReceivedDfeXmlService(new ReceivedDfeManifestService(db, null!, null!,
-                NullLogger<ReceivedDfeManifestService>.Instance), db, source),
+                NullLogger<ReceivedDfeManifestService>.Instance), db, configuration, source),
             new PurchaseInvoicesCreateService(db, _partners, new FakeItemService(),
                 TaxTestServices.PurchaseApply(db, _partners, "SAPB1"), new FakeDocNumberSequenceService()),
             TaxTestServices.PurchaseConfirm(db, "SAPB1", _partners, accounting: _accounting, erpDocument: erp),

@@ -935,7 +935,78 @@ public class SapReceivedDocumentSyncServiceTests
         Assert.Equal([null, null, 900, 999], (await RowsAsync()).Select(r => r.SapDocEntry));
     }
 
+    /// <summary>A releitura para quando acaba o tempo da rodada, grava o que leu e a seguinte continua dali.</summary>
+    [Fact]
+    public async Task Recheck_stops_at_the_time_budget_and_resumes_from_its_cursor()
+    {
+        for (var id = 1; id <= 1_200; id++) _source.Documents.Add(Document(id));
+        _source.Xmls[1] = Xml(BranchTaxId);
+        await RunAsync();
+        for (var id = 1; id <= 1_200; id++) Change(id, d => d with { DocEntry = (int)d.Id, IsDraft = true });
+        _source.OnRead = name => { if (name == nameof(_source.DocumentsByIdAsync)) _clock.Advance(TimeSpan.FromSeconds(40)); };
+
+        Assert.Equal(new SyncResult(0, 1_000, 0, null), await RunAsync(now: true));
+        Assert.Equal(1_000, (await StateAsync())!.RecheckCursor);
+
+        Assert.Equal(new SyncResult(0, 200, 0, null), await RunAsync(now: true));
+        Assert.Equal(0, (await StateAsync())!.RecheckCursor);
+    }
+
+    [Fact]
+    public async Task Recheck_is_skipped_without_moving_the_cursor_when_the_time_is_over()
+    {
+        Add(Document(1));
+        await RunAsync();
+        Change(1, d => d with { DocEntry = 900 });
+        _source.OnRead = name => { if (name == nameof(_source.DocumentsAfterAsync)) _clock.Advance(TimeSpan.FromMinutes(5)); };
+
+        Assert.Equal(Nothing, await RunAsync());
+        Assert.Null(Assert.Single(await RowsAsync()).SapDocEntry);
+
+        _source.OnRead = null;
+        await RunAsync();
+        Assert.Equal(900, Assert.Single(await RowsAsync()).SapDocEntry);
+    }
+
     // ---------- cobertura ----------
+
+    /// <summary>Faz a gravação de cada lote da cobertura demorar.</summary>
+    private sealed class SlowCoverageSave(ManualTimeProvider clock, TimeSpan delay) : SaveChangesInterceptor
+    {
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (eventData.Context!.ChangeTracker.Entries<ReceivedDfe>().Any(e => e.State == EntityState.Modified))
+                clock.Advance(delay);
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    /// <summary>
+    /// "Atualizar agora" recalcula das entradas mais novas para as mais antigas e para no tempo dela; a rodada do job não para,
+    /// senão as mais antigas ficariam desatualizadas para sempre.
+    /// </summary>
+    [Fact]
+    public async Task On_demand_coverage_refresh_stops_at_the_budget_and_the_job_finishes_it()
+    {
+        await RunAsync();
+        // Situação gravada que não vale mais: nenhuma destas entradas tem vínculo.
+        await SeedAsync(Enumerable.Range(1, 1_200).Select(object (id) => new ReceivedDfe
+        {
+            BranchCode = "01", AccessKey = Key(id), Source = ReceivedDfeSource.SapAddon, AddonDocumentId = id,
+            PurchaseInvoiceDocEntry = id, CoverageSituation = ReceivedDfeCoverageSituation.Complete,
+        }).ToArray());
+        async Task<List<int?>> StaleAsync() => (await RowsAsync())
+            .Where(r => r.CoverageSituation == ReceivedDfeCoverageSituation.Complete).Select(r => r.PurchaseInvoiceDocEntry).ToList();
+
+        await RunAsync(now: true, interceptor: new SlowCoverageSave(_clock, TimeSpan.FromSeconds(40)));
+        Assert.Equal(Enumerable.Range(1, 200).Select(id => (int?)id), await StaleAsync());
+
+        await EditRowAsync(1_200, r => r.CoverageSituation = ReceivedDfeCoverageSituation.Complete);
+        await RunAsync(interceptor: new SlowCoverageSave(_clock, TimeSpan.FromMinutes(5)));
+        Assert.Empty(await StaleAsync());
+    }
+
 
     [Fact]
     public async Task Refreshes_the_coverage_situation_of_entered_rows()
@@ -1076,12 +1147,13 @@ public class SapReceivedDocumentSyncServiceTests
         Add(Document(1));
         _source.Companies.Clear();
 
-        const string message = "Nenhuma empresa do add-on fiscal corresponde ao banco do SAP SBO_X.";
+        const string message = "Nenhuma empresa do add-on fiscal corresponde ao banco do SAP desta instalação.";
         Assert.Equal(Nothing with { Error = message }, await RunAsync());
 
         var state = await StateAsync();
         Assert.Equal((message, 0L), (state!.LastError, state.LastDocumentId));
         Assert.Empty(await RowsAsync());
+        Assert.Contains(_logger.Entries, e => e.Message.Contains(SapDatabase)); // o nome do banco só vai para o log
     }
 
     [Fact]
