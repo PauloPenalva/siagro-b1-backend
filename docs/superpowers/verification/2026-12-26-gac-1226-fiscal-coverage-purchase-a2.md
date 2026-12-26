@@ -314,3 +314,75 @@ Reprodução:
 - As migrations do App e do Common precisam ser aplicadas antes de subir a Web.
 - Se for preciso desfazer as migrations do App depois de a cópia ter rodado, apagar antes as linhas com `Source=1` (defeito 1).
 - Escolher a data de início com cuidado: ela define quantas rodadas a carga inicial leva (observação B).
+
+## 10. Correções após a 12a
+
+Mesmos bancos locais e mesmo programa da §2 (cópia dele em `…\scratchpad\a2-fix\`, saídas em `out\`). O
+`IDX_SIAGRO_DEV_TESTS_GAC1226A2` não foi usado. Esta seção vale sobre as §§7 a 9 onde divergir.
+
+| Defeito (§7) | Estado | Como ficou |
+|---|---|---|
+| 1. `Down` deixa linhas do add-on | **corrigido** | O `Down` de `AddSapReceivedDocuments` apaga as linhas com `Source = 1` antes de tirar as colunas. |
+| 2. Add-on fora do ar estoura 500 | **corrigido** | Toda falha de leitura vira uma recusa em português; o detalhe técnico vai só para o log. |
+| 3. Texto cru em `LastError` | **corrigido** | Mensagens fixas em português. Uma execução por vez, com trava no SQL Server. |
+| 4. Mesma NF-e digitada ao mesmo tempo | **corrigido** | O segundo recebe a mensagem de duplicidade que já existia. |
+| 5. Estouro de `int` | **corrigido** | Ids e parâmetros em `bigint`. |
+
+Das observações: A (varreduras), B (releitura demorada), C ("Atualizar agora" e tarefa), D (manifestação em linha do add-on) e E
+(fora da empresa padrão) também foram tratadas. D só tem teste em InMemory. F continua em aberto.
+
+### 10.1 O que foi rodado de novo
+
+| Verificação | Resultado |
+|---|---|
+| `Up` de `AddReceivedDfeInboxIndexes` sobre 66.437 linhas | PASS |
+| `Down` até antes do plano A2 e `Up` de novo, com 46.436 linhas do add-on: sobram 0 delas; as 20.001 da SEFAZ ficam iguais (soma de verificação) | PASS |
+| Carga inicial e volta dos cursores, comparadas com a verdade em SQL; rodada ociosa sem alterações | 3 PASS |
+| Duas execuções simultâneas (tarefa e "Atualizar agora"), 5 pares: uma roda, a outra avisa, nenhuma deixa erro, cópia certa | 10 PASS |
+| "Atualizar agora" por HTTP com a tarefa rodando; estado não tocado; nenhuma trava sobrando; fora da empresa padrão | 5 PASS |
+| Ids no topo do `int` (documentos, eventos, histórico, busca binária) e cópia inteira do documento 2.147.483.000 | 8 PASS |
+| Add-on fora do ar e coluna ausente: `LastError`, "Atualizar agora", XML (400 com a mensagem), prévia e lista (200) | 3 PASS e conferência visual |
+| Mesma NF-e em paralelo: um documento por chave, os demais com a mensagem de duplicidade | 2 PASS |
+| Leitura do add-on (`source`), inclusive "faixa perto do teto do int", que antes falhava | 35 PASS |
+| Lista da caixa por HTTP, com os índices novos | 8 PASS |
+
+Na primeira execução do `source`, "tabela vazia" deu FAIL: a verificação dos Ids altos tinha deixado linhas no
+`ADDON_EMPTY_GAC1226A2`. Limpas as tabelas, passou.
+
+Suíte `SiagroB1.Application.Tests` (InMemory) completa: 12.852 aprovados, nenhuma falha.
+
+### 10.2 Tempo da cópia
+
+60.000 documentos no add-on, 50.564 deles dos tipos copiados; 46.436 linhas na cópia.
+
+| | Antes | Depois |
+|---|---|---|
+| Carga inicial | 15 rodadas, 144,5 s de processamento (cerca de 2h20 com a tarefa a cada 10 minutos) | 1 rodada, 148,8 s |
+| Volta dos cursores | 10 a 15 rodadas (§7, B) | 1 rodada, 20,0 s |
+
+A rodada da tarefa lê por até 4 minutos e "Atualizar agora" por até 1 minuto, porque o Gateway corta a resposta em 100 s. O
+processamento por documento não ficou mais rápido: um acúmulo que passe de 4 minutos ainda continua na rodada seguinte.
+
+### 10.3 Índices
+
+Leituras lógicas, com 66.437 linhas (tabela de cerca de 5.600 páginas):
+
+| Consulta | Antes | Depois |
+|---|---|---|
+| Lista, página 1 | 5.852, varredura e ordenação | 321 a 348, busca no índice sem ordenação |
+| Lista, página 50 | 5.852, varredura | 16.297, busca no índice (65 ms; antes, 91 ms) |
+| Contagem | 5.572, varredura | 161, busca |
+| Lista por período | 5.572, varredura | 321 a 348, busca; contagem 19 |
+| Rodízio da releitura | 5.852, varredura | 34 para as chaves e 8.072 para 2.000 linhas pela PK, só buscas |
+| Documentos com entrada (`DISTINCT`) | 5.572, varredura | 5, busca |
+| Situação da cobertura, por lote | 5.572, varredura | 5, busca |
+
+O rodízio e as páginas distantes leem mais páginas do que antes neste volume. O custo deles, porém, depende das linhas pedidas, e
+o da varredura crescia com a tabela.
+
+### 10.4 Para o deploy
+
+- Aplicar também `AddReceivedDfeInboxIndexes` (App) antes de subir a Web. Ela vale para todos os bancos, inclusive STANDALONE.
+- Desfazer as migrations do App não exige mais apagar linhas à mão. As notas do add-on voltam com a cópia, mas o vínculo com o
+  documento de entrada já criado não volta.
+- "Já existe uma atualização em andamento." vem no campo novo `Message` do resultado; a tela atual só mostra `Error`.
