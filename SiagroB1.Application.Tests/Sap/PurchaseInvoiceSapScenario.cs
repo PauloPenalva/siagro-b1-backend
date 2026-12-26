@@ -275,13 +275,13 @@ internal sealed class PurchaseInvoiceSapScenario
 
     /// <summary>Nota de entrada em OPCH (por padrão, a do mesmo fornecedor, número e série; viva).</summary>
     public void AddNote(int docEntry, int docNum, string? canceled = "N", int? draftKey = null, string? cardCode = null,
-        int number = 992115, string series = "007")
+        int number = 992115, string series = "007", int? bplId = null, string? accessKey = null)
     {
         SapDb.SapPurchaseInvoices.Add(new SapPurchaseInvoice
         {
             DocEntry = docEntry, DocNum = docNum, DocDate = new DateTime(2026, 11, 30), CardCode = cardCode ?? PurchaseNfeTestSeed.Supplier,
             Canceled = canceled, Serial = number, SeriesStr = series, Model = SapPurchaseInvoiceReader.NfeModel,
-            DraftKey = draftKey, DocTotal = 1500m,
+            DraftKey = draftKey, DocTotal = 1500m, BPLId = bplId, AccessKey = accessKey,
         });
     }
 
@@ -295,12 +295,14 @@ internal sealed class PurchaseInvoiceSapScenario
     /// <c>CSTCode</c> no formato do SAP real ("&lt;origem&gt;.&lt;CST&gt;", conferido no SAP de teste: "0.00", "0.51",
     /// "0.90"... até 4 caracteres) — revisão final BE-C1: antes "000", que cabia na coluna e escondia o estouro.
     /// </remarks>
-    public void AddLine(int docEntry, int lineNum, string itemCode, decimal lineTotal, decimal quantity = 1000m)
+    public void AddLine(int docEntry, int lineNum, string itemCode, decimal lineTotal, decimal quantity = 1000m,
+        int? usage = null, decimal? price = null, string? unit = null, string? itemName = null)
     {
         var line = new SapPurchaseInvoiceLine
         {
             DocEntry = docEntry, LineNum = lineNum, ItemCode = itemCode, Quantity = quantity, LineTotal = lineTotal,
             TaxCode = "1102-F01", CfopCode = "1102", CstCode = "0.00", CstPis = "50", CstCofins = "50",
+            Usage = usage, Price = price, UnitOfMeasure = unit, Description = itemName,
         };
         AdjustSapLine?.Invoke(line);
         SapDb.SapPurchaseInvoiceLines.Add(line);

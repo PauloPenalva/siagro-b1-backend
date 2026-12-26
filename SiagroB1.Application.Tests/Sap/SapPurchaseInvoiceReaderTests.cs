@@ -312,4 +312,67 @@ public class SapPurchaseInvoiceReaderTests
         Assert.False(units.ContainsKey("NAOEXISTE"));
         Assert.Empty(await reader.InventoryUomsAsync([]));
     }
+
+    // ---------- adoção da nota que o fiscal já lançou (GAC-1226 A2) ----------
+
+    [Fact]
+    public async Task FindAdoptable_returns_branch_and_access_key()
+    {
+        const string accessKey = "35261112345678000199550070009921151000003361";
+        var note = Note(5001, draftKey: 131430);
+        note.AccessKey = accessKey;
+        using var sap = await WithNotesAsync(note);
+
+        var found = await new SapPurchaseInvoiceReader(sap).FindAdoptableAsync(5001);
+
+        Assert.Equal(new SapAdoptableNote(5001, 105001, "N", Supplier, 3, Number, "7", 1000m, new DateTime(2026, 11, 28),
+            accessKey), found);
+        Assert.True(found!.IsLive);
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("N", true)]
+    [InlineData("Y", false)]
+    [InlineData("C", false)]
+    public async Task FindAdoptable_returns_cancelled_notes_as_not_live(string? canceled, bool live)
+    {
+        using var sap = await WithNotesAsync(Note(5001, canceled: canceled!));
+
+        var found = await new SapPurchaseInvoiceReader(sap).FindAdoptableAsync(5001);
+
+        Assert.Equal(live, found!.IsLive);
+    }
+
+    [Fact]
+    public async Task FindAdoptable_returns_null_for_missing()
+    {
+        using var sap = await WithNotesAsync(Note(5001));
+
+        Assert.Null(await new SapPurchaseInvoiceReader(sap).FindAdoptableAsync(5002));
+    }
+
+    [Fact]
+    public async Task ReadAdoptableLines_returns_unit_price_and_usage_in_line_order()
+    {
+        using var sap = SapLookupTestContext.Create();
+        sap.SapPurchaseInvoiceLines.AddRange(
+            new SapPurchaseInvoiceLine { DocEntry = 5001, LineNum = 1 },
+            new SapPurchaseInvoiceLine
+            {
+                DocEntry = 5001, LineNum = 0, ItemCode = "TRIGO", Description = "TRIGO EM GRAOS", Quantity = 1000m,
+                Price = 1.5m, LineTotal = 1500m, UnitOfMeasure = "KG", Usage = 47,
+            },
+            new SapPurchaseInvoiceLine { DocEntry = 5002, LineNum = 0, ItemCode = "MILHO" });
+        await sap.SaveChangesAsync();
+
+        var lines = await new SapPurchaseInvoiceReader(sap).ReadAdoptableLinesAsync(5001);
+
+        Assert.Equal(
+            [
+                new SapAdoptableLine(0, "TRIGO", "TRIGO EM GRAOS", 1000m, 1.5m, 1500m, "KG", 47),
+                new SapAdoptableLine(1, null, null, 0m, 0m, 0m, null, null),
+            ],
+            lines);
+    }
 }

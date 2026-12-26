@@ -16,6 +16,20 @@ public sealed record SapPurchaseInvoiceRef(int DocEntry, int DocNum, string? Can
     public bool IsLive => Canceled is null or "N";
 }
 
+/// <summary>Cabeçalho da nota de entrada que o fiscal já lançou no SAP, para a adoção (GAC-1226 A2).</summary>
+/// <param name="BranchId">Filial da nota (OPCH.BPLId).</param>
+/// <param name="AccessKey">Chave de acesso (OPCH.U_ChaveAcesso), quando a nota tem uma.</param>
+public sealed record SapAdoptableNote(int DocEntry, int DocNum, string? Canceled, string? CardCode, int? BranchId,
+    int? Serial, string? SeriesStr, decimal? DocTotal, DateTime? DocDate, string? AccessKey)
+{
+    /// <summary>Mesma regra de <see cref="SapPurchaseInvoiceRef.IsLive"/>.</summary>
+    public bool IsLive => Canceled is null or "N";
+}
+
+/// <summary>Linha da nota a adotar (PCH1). Numérico nulo no SAP vira zero.</summary>
+public sealed record SapAdoptableLine(int LineNum, string? ItemCode, string? ItemName, decimal Quantity, decimal Price,
+    decimal LineTotal, string? Unit, int? Usage);
+
 /// <summary>Retenções lidas da PCH5: códigos (ordem alfabética) e soma de WTAmnt.</summary>
 public sealed record SapWithholdingRead(IReadOnlyList<string> Codes, decimal Amount);
 
@@ -91,6 +105,15 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
                 .ToListAsync(ct));
         return result;
     }
+
+    /// <summary>A nota a adotar pelo DocEntry (OPCH), viva ou não, ou nulo.</summary>
+    public virtual Task<SapAdoptableNote?> FindAdoptableAsync(int docEntry, CancellationToken ct = default) =>
+        AdoptableNoteQuery(sap, docEntry).FirstOrDefaultAsync(ct);
+
+    /// <summary>Linhas da nota a adotar (PCH1), por LineNum.</summary>
+    public virtual async Task<IReadOnlyList<SapAdoptableLine>> ReadAdoptableLinesAsync(int docEntry,
+        CancellationToken ct = default) =>
+        await AdoptableLinesQuery(sap, docEntry).ToListAsync(ct);
 
     /// <summary>
     /// PCH1 + PCH4 da nota, por LineNum. Imposto classificado pelo nome do tipo (OSTT.Name), comparação exata sem caixa:
@@ -227,6 +250,19 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
 
     internal static IQueryable<SapPurchaseInvoiceRef> ByDocEntriesQuery(SapErpDbContext sap, IReadOnlyCollection<int> docEntries) =>
         ToRef(sap.SapPurchaseInvoices.AsNoTracking().Where(i => docEntries.Contains(i.DocEntry)));
+
+    internal static IQueryable<SapAdoptableNote> AdoptableNoteQuery(SapErpDbContext sap, int docEntry) =>
+        sap.SapPurchaseInvoices.AsNoTracking()
+            .Where(i => i.DocEntry == docEntry)
+            .Select(i => new SapAdoptableNote(i.DocEntry, i.DocNum, i.Canceled, i.CardCode, i.BPLId, i.Serial, i.SeriesStr,
+                i.DocTotal, i.DocDate, i.AccessKey));
+
+    internal static IQueryable<SapAdoptableLine> AdoptableLinesQuery(SapErpDbContext sap, int docEntry) =>
+        sap.SapPurchaseInvoiceLines.AsNoTracking()
+            .Where(l => l.DocEntry == docEntry)
+            .OrderBy(l => l.LineNum)
+            .Select(l => new SapAdoptableLine(l.LineNum, l.ItemCode, l.Description, l.Quantity ?? 0m, l.Price ?? 0m,
+                l.LineTotal ?? 0m, l.UnitOfMeasure, l.Usage));
 
     /// <summary>Item, quantidade e total de cada linha da nota (PCH1), por LineNum.</summary>
     public virtual Task<IReadOnlyList<SapPurchaseLineAmount>> ReadLineAmountsAsync(int docEntry,

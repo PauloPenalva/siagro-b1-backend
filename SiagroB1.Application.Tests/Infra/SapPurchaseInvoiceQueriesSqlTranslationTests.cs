@@ -115,6 +115,37 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[LineTotal]", sql);
     }
 
+    /// <summary>GAC-1226 A2: cabeçalho da nota que o fiscal já lançou, para a adoção.</summary>
+    [Fact]
+    public void Adoptable_note_translates()
+    {
+        using var sap = SqlServer();
+
+        var sql = SapPurchaseInvoiceReader.AdoptableNoteQuery(sap, 5001).ToQueryString();
+
+        Assert.Contains("[OPCH]", sql);
+        Assert.Contains("[DocEntry] = @", sql);
+        Assert.Contains("[BPLId]", sql);
+        Assert.Contains("[U_ChaveAcesso]", sql);
+        Assert.Contains("[CANCELED]", sql);
+    }
+
+    [Fact]
+    public void Adoptable_lines_translate_ordered_by_line_number()
+    {
+        using var sap = SqlServer();
+
+        var sql = SapPurchaseInvoiceReader.AdoptableLinesQuery(sap, 5001).ToQueryString();
+
+        Assert.Contains("[PCH1]", sql);
+        Assert.Contains("[DocEntry] = @", sql);
+        Assert.Contains("[Dscription]", sql);
+        Assert.Contains("[Price]", sql);
+        Assert.Contains("[unitMsr]", sql);
+        Assert.Contains("[Usage]", sql);
+        Assert.Contains("ORDER BY [p].[LineNum]", sql);
+    }
+
     [Fact]
     public void Note_linked_to_another_document_translates()
     {

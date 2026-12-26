@@ -15,8 +15,20 @@ public class SapPurchaseInvoiceLine
     [Column("ItemCode", TypeName = "NVARCHAR(50)")]
     public string? ItemCode { get; set; }
 
+    /// <summary>Descrição do item na linha (PCH1.Dscription, grafia do SAP).</summary>
+    [Column("Dscription")]
+    public string? Description { get; set; }
+
     [Column("Quantity", TypeName = "NUMERIC(19,6)")]
     public decimal? Quantity { get; set; }
+
+    /// <summary>Preço unitário da linha (PCH1.Price).</summary>
+    [Column("Price", TypeName = "NUMERIC(19,6)")]
+    public decimal? Price { get; set; }
+
+    /// <summary>Unidade de medida da linha (PCH1.unitMsr).</summary>
+    [Column("unitMsr")]
+    public string? UnitOfMeasure { get; set; }
 
     [Column("LineTotal", TypeName = "NUMERIC(19,6)")]
     public decimal? LineTotal { get; set; }
