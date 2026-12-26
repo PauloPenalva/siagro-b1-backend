@@ -666,6 +666,9 @@ public static class ODataConfigurations
         modelBuilder.EntitySet<ReceivedDfe>("SapReceivedDfes");
         modelBuilder.Function("SapReceivedDfesSyncStatus").Returns<SapReceivedDfeSyncStatusDto>();
         modelBuilder.Action("SapReceivedDfesSyncNow").Returns<SapReceivedSyncResult>();
+        var receivedDfesEntryPreview = modelBuilder.Function("ReceivedDfesEntryPreview");
+        receivedDfesEntryPreview.Parameter<int>("Id");
+        receivedDfesEntryPreview.Returns<ReceivedDfeEntryPreviewDto>();
 
         // Remetente de e-mail da empresa (STANDALONE, ADMIN). A senha só entra; nunca sai.
         var emailSettingsGet = modelBuilder.Function("EmailSettingsGet");

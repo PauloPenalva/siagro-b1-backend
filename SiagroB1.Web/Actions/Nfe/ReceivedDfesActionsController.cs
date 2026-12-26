@@ -1,11 +1,13 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.OData.Formatter;
 using Microsoft.AspNetCore.OData.Routing.Controllers;
+using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.SAP.ReceivedDocuments;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Fiscal.Nfe;
 using SiagroB1.Infra;
+using SiagroB1.Web.Actions.FiscalCoverage;
 
 namespace SiagroB1.Web.Actions.Nfe;
 
@@ -91,6 +93,24 @@ public class ReceivedDfesActionsController(
         catch (DefaultException e) { return BadRequest(e.Message); }
 
         return Ok(await copy.ExecuteAsync(ct));
+    }
+
+    /// <summary>"Dar entrada" da caixa do SAPB1: o que vai acontecer com a NF-e. Exige FISCAL_COVERAGE_MANAGE ou ADMIN.</summary>
+    [HttpGet("odata/ReceivedDfesEntryPreview(Id={id})")]
+    public async Task<IActionResult> EntryPreviewAsync([FromRoute] int id, CancellationToken ct)
+    {
+        if (!ErpMode.IsSapB1(configuration)) return NotFound();
+
+        var preview = HttpContext.RequestServices.GetService<ReceivedDfeEntryPreviewService>();
+        if (preview is null) return NotFound();
+
+        var coverage = HttpContext.RequestServices.GetRequiredService<FiscalCoverageSummaryService>();
+        if (!await coverage.CanManageAsync(User.Identity?.Name ?? string.Empty))
+            return StatusCode(StatusCodes.Status403Forbidden, FiscalCoverageActionParameters.ForbiddenMessage);
+
+        try { return Ok(await preview.ExecuteAsync(id, ct)); }
+        catch (NotFoundException e) { return NotFound(e.Message); }
+        catch (DefaultException e) { return BadRequest(e.Message); }
     }
 
     private static string? Text(ODataActionParameters? parameters, string name) =>

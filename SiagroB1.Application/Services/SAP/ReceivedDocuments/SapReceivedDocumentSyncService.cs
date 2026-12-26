@@ -258,41 +258,7 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
 
         foreach (var (row, d) in pairs)
         {
-            var older = row.AddonDocumentId > d.Id;
-            if (!older)
-            {
-                row.AddonDocumentId = d.Id;
-                row.AddonStatusId = d.StatusId;
-            }
-
-            // Posições da chave (base 1): 23-25 série, 26-34 número. O add-on guarda no lugar do número o da nota no SAP.
-            row.Series = int.Parse(row.AccessKey.AsSpan(22, 3), CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture);
-            row.Number = int.Parse(row.AccessKey.AsSpan(25, 9), CultureInfo.InvariantCulture);
-
-            row.IssuerTaxId = Pick(Text(NfeText.AlphaNumeric(d.IssuerTaxId), 14), row.IssuerTaxId, older);
-            row.IssuerName = Pick(Text(d.IssuerName, 200), row.IssuerName, older);
-            row.IssueDate = Pick(AtBrasilia(d.IssueDate), row.IssueDate, older);
-            row.TotalValue = Pick(TotalOf(d.Total), row.TotalValue, older);
-            row.Cfop = Pick(Text(d.Cfop, 10), row.Cfop, older);
-            row.OperationNature = Pick(Text(d.OperationNature, 200), row.OperationNature, older);
-            row.CardCode = Pick(Text(d.CardCode, 15), row.CardCode, older);
-
-            var posted = d.DocEntry is > 0;
-            if (older ? posted && row.SapDocEntry is null : mirrorSap || posted || row.SapDocEntry is null)
-            {
-                row.SapDocEntry = posted ? d.DocEntry : null;
-                row.SapDocType = d.DocTypeId;
-                row.SapIsDraft = d.IsDraft;
-                row.SapPostedAt = d.SapPostedAt;
-                row.SapPostedBy = Text(d.SapPostedBy, 100);
-            }
-
-            if (d.StatusId == SapAddonReceivedCodes.StatusCancelledAtSefaz && row.Situation != DfeInvoiceSituation.Cancelled)
-            {
-                row.Situation = DfeInvoiceSituation.Cancelled;
-                if (row.PurchaseInvoiceDocEntry is { } entry) cancelledEntries.Add(entry);
-            }
-
+            if (ApplyHeader(row, d, mirrorSap) && row.PurchaseInvoiceDocEntry is { } entry) cancelledEntries.Add(entry);
             CountIfChanged(row);
         }
 
@@ -304,6 +270,48 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
             PurchaseInvoiceSapTracking.ClearPending(invoice);
             PurchaseInvoiceSapTracking.SetPending(invoice, CancelledAtSefazMessage, Now());
         }
+    }
+
+    /// <summary>
+    /// O mapeamento de um documento do add-on sobre a linha, também usado pela releitura da prévia da entrada. True = a
+    /// NF-e acabou de ser cancelada.
+    /// </summary>
+    internal static bool ApplyHeader(ReceivedDfe row, SapReceivedDocumentRow d, bool mirrorSap)
+    {
+        var older = row.AddonDocumentId > d.Id;
+        if (!older)
+        {
+            row.AddonDocumentId = d.Id;
+            row.AddonStatusId = d.StatusId;
+        }
+
+        // Posições da chave (base 1): 23-25 série, 26-34 número. O add-on guarda no lugar do número o da nota no SAP.
+        row.Series = int.Parse(row.AccessKey.AsSpan(22, 3), CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture);
+        row.Number = int.Parse(row.AccessKey.AsSpan(25, 9), CultureInfo.InvariantCulture);
+
+        row.IssuerTaxId = Pick(Text(NfeText.AlphaNumeric(d.IssuerTaxId), 14), row.IssuerTaxId, older);
+        row.IssuerName = Pick(Text(d.IssuerName, 200), row.IssuerName, older);
+        row.IssueDate = Pick(AtBrasilia(d.IssueDate), row.IssueDate, older);
+        row.TotalValue = Pick(TotalOf(d.Total), row.TotalValue, older);
+        row.Cfop = Pick(Text(d.Cfop, 10), row.Cfop, older);
+        row.OperationNature = Pick(Text(d.OperationNature, 200), row.OperationNature, older);
+        row.CardCode = Pick(Text(d.CardCode, 15), row.CardCode, older);
+
+        var posted = d.DocEntry is > 0;
+        if (older ? posted && row.SapDocEntry is null : mirrorSap || posted || row.SapDocEntry is null)
+        {
+            row.SapDocEntry = posted ? d.DocEntry : null;
+            row.SapDocType = d.DocTypeId;
+            row.SapIsDraft = d.IsDraft;
+            row.SapPostedAt = d.SapPostedAt;
+            row.SapPostedBy = Text(d.SapPostedBy, 100);
+        }
+
+        if (d.StatusId != SapAddonReceivedCodes.StatusCancelledAtSefaz || row.Situation == DfeInvoiceSituation.Cancelled)
+            return false;
+
+        row.Situation = DfeInvoiceSituation.Cancelled;
+        return true;
     }
 
     private void CountIfChanged(ReceivedDfe row)

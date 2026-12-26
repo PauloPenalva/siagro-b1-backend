@@ -1,0 +1,384 @@
+using System.Security.Claims;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.OData.Results;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using SiagroB1.Application.Services.FiscalCoverage;
+using SiagroB1.Application.Services.SAP;
+using SiagroB1.Application.Services.SAP.ReceivedDocuments;
+using SiagroB1.Application.Tests.Support;
+using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
+using SiagroB1.Domain.Exceptions;
+using SiagroB1.Web.Actions.Nfe;
+using SapPartner = SiagroB1.Domain.Entities.SAP.BusinessPartner;
+
+namespace SiagroB1.Application.Tests.Sap.ReceivedDocuments;
+
+/// <summary>
+/// GAC-1226 A2: a prévia do "Dar entrada" — adotar a nota do SAP, lançar pelo Siagro, produtor rural ou bloqueado.
+/// </summary>
+public class ReceivedDfeEntryPreviewServiceTests
+{
+    private const long AddonId = 500;
+    private const string Supplier = PurchaseNfeTestSeed.Supplier;
+    private const string TaxId = PurchaseInvoiceSapScenario.SupplierTaxId;
+    private const int Number = 992115;
+
+    private static readonly string AccessKey = SapPurchaseInvoiceTestData.Key(TaxId,
+        PurchaseInvoiceSapScenario.Series, PurchaseInvoiceSapScenario.Number);
+
+    private readonly FakeSapReceivedDocumentSource _source = new();
+    private PurchaseInvoiceSapScenario _scenario = null!;
+    private FakeBusinessPartnerService _partners = PurchaseNfeTestSeed.Partners();
+    private int _id;
+
+    // ---------- montagem ----------
+
+    private async Task SeedAsync(Action<ReceivedDfe>? row = null, bool purchaseKey = true)
+    {
+        _scenario = await PurchaseInvoiceSapScenario.CreateAsync();
+        var context = _scenario.Db.Context;
+
+        var settings = await context.SapIntegrationSettings.FirstOrDefaultAsync(s => s.Key == 1);
+        if (settings is null)
+            context.SapIntegrationSettings.Add(settings = new SapIntegrationSettings { Key = 1 });
+        settings.FiscalCoverageEnabled = true;
+        settings.PurchaseCoverageEnabled = purchaseKey;
+        settings.PurchaseCoverageStartDate = new DateTime(2026, 11, 1);
+        settings.RuralProducerGroupCodes = "100";
+
+        var dfe = new ReceivedDfe
+        {
+            BranchCode = "01", AccessKey = AccessKey, Source = ReceivedDfeSource.SapAddon, AddonDocumentId = AddonId,
+            ManifestationStatus = DfeManifestationStatus.Confirmed, Number = Number, Series = "7", IssuerTaxId = TaxId,
+            CardCode = Supplier, CreatedAt = DateTimeOffset.Now,
+        };
+        row?.Invoke(dfe);
+        context.ReceivedDfes.Add(dfe);
+        await _scenario.Db.SaveChangesAsync();
+        context.ChangeTracker.Clear();
+        _id = dfe.Id;
+    }
+
+    private void Addon(int? docEntry = null, bool draft = false, int? status = 1, int xmlType = SapAddonReceivedCodes.XmlTypeNfe) =>
+        _source.Documents.Add(new SapReceivedDocumentRow(AddonId, AccessKey, 7, status, new DateTime(2026, 12, 10),
+            new DateTime(2026, 12, 9), TaxId, "PRODUTOR RURAL TESTE", Supplier, 1500m, "5102", "VENDA", 18, docEntry, draft,
+            null, null, xmlType));
+
+    private async Task NoteAsync(int docEntry, int docNum, string? canceled = "N", string? cardCode = null)
+    {
+        _scenario.AddNote(docEntry, docNum, canceled, cardCode: cardCode);
+        await _scenario.SapDb.SaveChangesAsync();
+    }
+
+    private ReceivedDfeEntryPreviewService Service()
+    {
+        var reader = new SapPurchaseInvoiceReader(_scenario.SapDb);
+        var gate = TaxTestServices.IssuanceGate(_scenario.Db, "SAPB1");
+        return new ReceivedDfeEntryPreviewService(_scenario.Db, TestConfiguration.Erp("SAPB1"), reader, _partners,
+            new SapRuralProducerNoteRule(_scenario.Db, gate, reader, NullLogger<SapRuralProducerNoteRule>.Instance),
+            NullLogger<ReceivedDfeEntryPreviewService>.Instance, _source);
+    }
+
+    private Task<ReceivedDfeEntryPreviewDto> PreviewAsync() => Service().ExecuteAsync(_id);
+
+    private async Task<ReceivedDfe> RowAsync()
+    {
+        _scenario.Db.Context.ChangeTracker.Clear();
+        return await _scenario.Db.Context.ReceivedDfes.AsNoTracking().SingleAsync(x => x.Id == _id);
+    }
+
+    private async Task ProducerBranchAsync()
+    {
+        var branch = await _scenario.Db.Context.Branchs.SingleAsync(b => b.Code == "01");
+        branch.IssuesProducerCounterNote = true;
+        branch.SapNfSequenceCode = 3; // sem a sequência a filial não emite a contra-nota
+        await _scenario.Db.SaveChangesAsync();
+        _scenario.Db.Context.ChangeTracker.Clear();
+        _scenario.SapDb.BusinessPartners.Add(new SapPartner { CardCode = Supplier, CardName = "PRODUTOR", GroupCode = 100 });
+        await _scenario.SapDb.SaveChangesAsync();
+    }
+
+    private void AssertBlocked(ReceivedDfeEntryPreviewDto preview, string message)
+    {
+        Assert.Equal(new ReceivedDfeEntryPreviewDto(_id, "Blocked", null, null, message, null), preview);
+    }
+
+    // ---------- adotar ----------
+
+    [Fact]
+    public async Task Adopt_when_addon_has_effective_doc_entry()
+    {
+        await SeedAsync();
+        Addon(docEntry: 700);
+        await NoteAsync(700, 4001);
+
+        Assert.Equal(new ReceivedDfeEntryPreviewDto(_id, "Adopt", 700, 4001, null, null), await PreviewAsync());
+    }
+
+    [Fact]
+    public async Task Adopt_when_only_sap_has_the_live_note()
+    {
+        await SeedAsync();
+        Addon();
+        await NoteAsync(701, 4002); // série "007" no SAP, "7" na cópia
+
+        Assert.Equal(new ReceivedDfeEntryPreviewDto(_id, "Adopt", 701, 4002, null, null), await PreviewAsync());
+    }
+
+    [Theory]
+    [InlineData("Y")]
+    [InlineData(null)]
+    public async Task Cancelled_or_missing_addon_note_is_not_adopted(string? canceled)
+    {
+        await SeedAsync();
+        Addon(docEntry: 700);
+        if (canceled is not null) await NoteAsync(700, 4001, canceled);
+
+        Assert.Equal("Post", (await PreviewAsync()).Mode);
+    }
+
+    [Fact]
+    public async Task Adopt_finds_the_note_under_another_partner_with_the_same_tax_id()
+    {
+        await SeedAsync();
+        Addon();
+        _partners = new FakeBusinessPartnerService(
+            names: new() { ["C-CLIENTE"] = "CLIENTE", [Supplier] = "FORNECEDOR" },
+            taxIds: new() { ["C-CLIENTE"] = "529.982.247-25", [Supplier] = TaxId });
+        await NoteAsync(701, 4002);
+
+        Assert.Equal(701, (await PreviewAsync()).SapDocEntry);
+    }
+
+    [Fact]
+    public async Task Preview_rereads_the_addon_row_before_deciding()
+    {
+        await SeedAsync();
+        Addon(docEntry: 700);
+        await NoteAsync(700, 4001);
+
+        var preview = await PreviewAsync();
+
+        Assert.Equal("Adopt", preview.Mode);
+        Assert.Equal(700, (await RowAsync()).SapDocEntry);
+    }
+
+    [Fact]
+    public async Task Preview_goes_on_with_the_copy_when_the_addon_fails()
+    {
+        await SeedAsync(x => x.SapDocEntry = 700);
+        _source.Failure = new InvalidOperationException("add-on fora do ar");
+        await NoteAsync(700, 4001);
+
+        Assert.Equal(new ReceivedDfeEntryPreviewDto(_id, "Adopt", 700, 4001, null, null), await PreviewAsync());
+    }
+
+    [Fact]
+    public async Task Summary_already_posted_in_sap_is_still_adopted()
+    {
+        await SeedAsync();
+        Addon(docEntry: 700, xmlType: SapAddonReceivedCodes.XmlTypeNfeSummary);
+        await NoteAsync(700, 4001);
+
+        Assert.Equal("Adopt", (await PreviewAsync()).Mode);
+    }
+
+    // ---------- lançar ----------
+
+    [Fact]
+    public async Task Post_when_nothing_in_sap()
+    {
+        await SeedAsync();
+        Addon();
+
+        Assert.Equal(new ReceivedDfeEntryPreviewDto(_id, "Post", null, null, null, null), await PreviewAsync());
+    }
+
+    [Fact]
+    public async Task Post_with_draft_warning()
+    {
+        await SeedAsync();
+        Addon(docEntry: 900, draft: true);
+
+        Assert.Equal(new ReceivedDfeEntryPreviewDto(_id, "Post", null, null, null,
+                "Existe um rascunho desta nota no SAP (nº 900). Combine com o fiscal antes de lançar pelo Siagro."),
+            await PreviewAsync());
+    }
+
+    [Fact]
+    public async Task Producer_when_note_stays_in_siagro()
+    {
+        await SeedAsync();
+        Addon();
+        await ProducerBranchAsync();
+
+        Assert.Equal(new ReceivedDfeEntryPreviewDto(_id, "Producer", null, null, null, null), await PreviewAsync());
+    }
+
+    // ---------- bloqueado ----------
+
+    [Fact]
+    public async Task Blocked_cancelled()
+    {
+        await SeedAsync(x => x.Situation = DfeInvoiceSituation.Cancelled);
+
+        AssertBlocked(await PreviewAsync(), "Esta NF-e foi cancelada na SEFAZ.");
+    }
+
+    [Fact]
+    public async Task Blocked_when_the_reread_shows_the_cancellation()
+    {
+        await SeedAsync();
+        Addon(status: SapAddonReceivedCodes.StatusCancelledAtSefaz);
+
+        AssertBlocked(await PreviewAsync(), "Esta NF-e foi cancelada na SEFAZ.");
+        Assert.Equal(DfeInvoiceSituation.Cancelled, (await RowAsync()).Situation);
+    }
+
+    [Fact]
+    public async Task Blocked_already_entered()
+    {
+        await SeedAsync(x => x.PurchaseInvoiceDocEntry = 1);
+        Addon(docEntry: 700);
+
+        AssertBlocked(await PreviewAsync(), "Esta NF-e já tem documento de entrada.");
+    }
+
+    [Fact]
+    public async Task Blocked_two_live_notes()
+    {
+        await SeedAsync();
+        Addon();
+        await NoteAsync(701, 4002);
+        await NoteAsync(702, 4003);
+
+        AssertBlocked(await PreviewAsync(), "Há mais de uma nota de entrada viva no SAP para a nota 992115/7 deste fornecedor: "
+                                            + "o Siagro ficou com a 4002; confira e cancele no SAP a(s) outra(s): 4003.");
+    }
+
+    [Fact]
+    public async Task Blocked_unknown_issuer()
+    {
+        await SeedAsync();
+        Addon();
+        _partners = new FakeBusinessPartnerService();
+
+        AssertBlocked(await PreviewAsync(), "Nenhum parceiro cadastrado com o CNPJ/CPF 52998224725 do emitente.");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Blocked_when_only_summary_and_not_in_sap(bool producer)
+    {
+        await SeedAsync();
+        Addon(xmlType: SapAddonReceivedCodes.XmlTypeNfeSummary);
+        if (producer) await ProducerBranchAsync();
+
+        AssertBlocked(await PreviewAsync(), "O add-on fiscal ainda não tem o XML completo desta NF-e (só o resumo).");
+    }
+
+    [Theory]
+    [InlineData(700)]
+    [InlineData(null)]
+    public async Task Blocked_when_sap_note_belongs_to_another_document(int? addonDocEntry)
+    {
+        await SeedAsync();
+        Addon(docEntry: addonDocEntry);
+        await NoteAsync(700, 4001);
+        await _scenario.UpdateAsync(x => x.SapDocEntry = 700);
+
+        AssertBlocked(await PreviewAsync(),
+            "A nota de entrada 4001 do SAP já está vinculada ao documento DE000123 do Siagro: confira no SAP antes de confirmar este.");
+    }
+
+    // ---------- recusas ----------
+
+    [Fact]
+    public async Task Refuses_with_key_off()
+    {
+        await SeedAsync(purchaseKey: false);
+
+        var refusal = await Assert.ThrowsAsync<DefaultException>(PreviewAsync);
+
+        Assert.Equal("A cobertura fiscal não está ligada.", refusal.Message);
+    }
+
+    [Theory]
+    [InlineData(ReceivedDfeSource.Sefaz, DfeManifestationStatus.Confirmed)]
+    [InlineData(ReceivedDfeSource.SapAddon, DfeManifestationStatus.None)]
+    public async Task Row_outside_the_inbox_is_not_found(ReceivedDfeSource origin, DfeManifestationStatus manifestation)
+    {
+        await SeedAsync(x =>
+        {
+            x.Source = origin;
+            x.ManifestationStatus = manifestation;
+        });
+
+        var refusal = await Assert.ThrowsAsync<NotFoundException>(PreviewAsync);
+
+        Assert.Equal("NF-e recebida não encontrada.", refusal.Message);
+    }
+
+    // ---------- controller ----------
+
+    private ReceivedDfesActionsController Controller(string erp = "SAPB1", params string[] permissions)
+    {
+        var configuration = TestConfiguration.Erp(erp);
+        var services = new ServiceCollection()
+            .AddSingleton(Service())
+            .AddSingleton(new FiscalCoverageSummaryService(_scenario.Db.Context, null!, configuration,
+                new FakeUserPermissions(permissions)));
+        return new ReceivedDfesActionsController(null!, null!, null!, null!, configuration)
+        {
+            ControllerContext = new ControllerContext
+            {
+                HttpContext = new DefaultHttpContext
+                {
+                    User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "ana")], "test")),
+                    RequestServices = services.BuildServiceProvider(),
+                },
+            },
+        };
+    }
+
+    [Fact]
+    public async Task Controller_refuses_without_the_permission()
+    {
+        await SeedAsync();
+
+        var result = Assert.IsType<ObjectResult>(await Controller().EntryPreviewAsync(_id, default));
+
+        Assert.Equal(403, result.StatusCode);
+        Assert.Equal("Você não tem permissão para alterar a cobertura fiscal.", result.Value);
+    }
+
+    [Fact]
+    public async Task Controller_answers_the_preview_and_maps_the_errors()
+    {
+        await SeedAsync();
+        Addon();
+        var controller = Controller(permissions: "FISCAL_COVERAGE_MANAGE");
+
+        var ok = Assert.IsType<OkObjectResult>(await controller.EntryPreviewAsync(_id, default));
+        Assert.Equal("Post", Assert.IsType<ReceivedDfeEntryPreviewDto>(ok.Value).Mode);
+        Assert.IsType<NotFoundODataResult>(await controller.EntryPreviewAsync(_id + 999, default));
+
+        (await _scenario.Db.Context.SapIntegrationSettings.SingleAsync(s => s.Key == 1)).PurchaseCoverageEnabled = false;
+        await _scenario.Db.SaveChangesAsync();
+        var bad = Assert.IsType<BadRequestODataResult>(await controller.EntryPreviewAsync(_id, default));
+        Assert.Equal("A cobertura fiscal não está ligada.", bad.Error.Message);
+    }
+
+    [Fact]
+    public async Task Controller_is_not_found_outside_sap()
+    {
+        await SeedAsync();
+
+        Assert.IsType<NotFoundResult>(await Controller("STANDALONE").EntryPreviewAsync(_id, default));
+    }
+}

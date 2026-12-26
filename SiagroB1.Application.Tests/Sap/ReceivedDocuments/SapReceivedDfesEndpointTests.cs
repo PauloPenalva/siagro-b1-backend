@@ -76,6 +76,17 @@ public class SapReceivedDfesEndpointTests
         Assert.NotNull(((IEdmStructuredType)xml.ReturnType.Definition).FindProperty("BranchCode"));
     }
 
+    [Fact]
+    public void Edm_exposes_the_entry_preview_as_an_unbound_function()
+    {
+        var function = Model().SchemaElements.OfType<IEdmFunction>().Single(f => f.Name == "ReceivedDfesEntryPreview");
+
+        Assert.False(function.IsBound);
+        Assert.Equal("Id", Assert.Single(function.Parameters).Name);
+        Assert.Equal(["Id", "Message", "Mode", "SapDocEntry", "SapDocNum", "Warning"],
+            ((IEdmStructuredType)function.ReturnType.Definition).StructuralProperties().Select(p => p.Name).OrderBy(n => n));
+    }
+
     // ---------- rotas ----------
 
     private static async Task<(WebApplication App, HttpClient Client)> StartAsync()

@@ -227,18 +227,25 @@ public class PurchaseInvoicesImportXmlService(IBusinessPartnerService businessPa
         if (string.IsNullOrWhiteSpace(cnpj))
             throw new DefaultException("XML sem CNPJ/CPF do emitente.");
 
-        var digits = Digits(cnpj);
+        return CardCodesByTaxId(businessPartnerService, cnpj).FirstOrDefault()
+               ?? throw new DefaultException(
+                   $"Nenhum parceiro cadastrado com o CNPJ/CPF {cnpj} do emitente do XML.");
+    }
+
+    /// <summary>Os parceiros com o CNPJ/CPF informado (a prévia da entrada, no SAPB1, também resolve o emitente por aqui).</summary>
+    internal static IEnumerable<string> CardCodesByTaxId(IBusinessPartnerService partners, string? taxId)
+    {
+        var digits = Digits(taxId ?? string.Empty);
+        if (digits.Length == 0)
+            return [];
 
         // O EF (SQL Server) não traduz o Digits: traz só CardCode/TaxId e compara os dígitos em memória.
-        var partner = businessPartnerService.QueryAll()
+        return partners.QueryAll()
             .Where(p => p.TaxId != null)
             .Select(p => new { p.CardCode, p.TaxId })
             .AsEnumerable()
-            .FirstOrDefault(p => Digits(p.TaxId!) == digits);
-
-        return partner?.CardCode
-               ?? throw new DefaultException(
-                   $"Nenhum parceiro cadastrado com o CNPJ/CPF {cnpj} do emitente do XML.");
+            .Where(p => Digits(p.TaxId!) == digits)
+            .Select(p => p.CardCode!);
     }
 
     /// <summary>Compara só os dígitos: o cadastro guarda com máscara e o XML sem.</summary>
