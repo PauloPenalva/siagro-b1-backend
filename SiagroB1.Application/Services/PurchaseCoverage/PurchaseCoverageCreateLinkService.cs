@@ -40,7 +40,7 @@ public class PurchaseCoverageCreateLinkService(AppDbContext context, IConfigurat
             .Select(i => i.PurchaseInvoiceKey)
             .FirstOrDefaultAsync() ?? throw new NotFoundException("Linha de documento de entrada não encontrada.");
 
-        await using var documentLock = await FiscalCoverageManualGuard.LockAsync(reservation, invoiceKey);
+        await using var documentLock = await PurchaseCoverageDocumentLock.LockAsync(context, reservation, invoiceKey);
 
         // Daqui em diante, só o banco depois da trava.
         var line = await context.PurchaseInvoicesItems.AsNoTracking().FirstOrDefaultAsync(i => i.Key == lineKey)

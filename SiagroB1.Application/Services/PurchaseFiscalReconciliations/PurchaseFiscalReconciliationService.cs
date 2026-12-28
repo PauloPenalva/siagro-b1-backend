@@ -294,7 +294,7 @@ public class PurchaseFiscalReconciliationService(IUnitOfWork db, FinancialDocume
         if (documentKeys.Count != lineKeys.Count || documentKeys.Any(k => k == null))
             throw new NotFoundException("Linha de documento de entrada não encontrada.");
 
-        await using var documentLocks = await FiscalCoverageManualGuard.LockAsync(lockService,
+        await using var documentLocks = await PurchaseCoverageDocumentLock.LockAsync(context, lockService,
             documentKeys.Select(k => k!.Value).Distinct().ToArray());
 
         // Daqui em diante, só o banco depois da trava.

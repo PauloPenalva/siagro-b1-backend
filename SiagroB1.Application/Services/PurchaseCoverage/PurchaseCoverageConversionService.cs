@@ -171,7 +171,7 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
         IAsyncDisposable documentLock;
         try
         {
-            documentLock = await FiscalCoverageManualGuard.LockAsync(reservation, documentKey);
+            documentLock = await PurchaseCoverageDocumentLock.LockAsync(context, reservation, documentKey);
         }
         catch (DefaultException)
         {

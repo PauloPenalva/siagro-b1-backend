@@ -44,7 +44,7 @@ public class PurchaseCoverageDistributeService(AppDbContext context, IConfigurat
                              .FirstOrDefaultAsync()
                          ?? throw new NotFoundException("Vínculo não encontrado.");
 
-        await using var documentLock = await FiscalCoverageManualGuard.LockAsync(reservation, invoiceKey);
+        await using var documentLock = await PurchaseCoverageDocumentLock.LockAsync(context, reservation, invoiceKey);
 
         // Daqui em diante, só o banco depois da trava.
         var link = await FiscalCoverageManualGuard.FreshLinkAsync(context, linkKey) ?? throw new NotFoundException("Vínculo não encontrado.");

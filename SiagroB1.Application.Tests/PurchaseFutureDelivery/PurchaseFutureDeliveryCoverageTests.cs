@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using SiagroB1.Application.Services.FiscalCoverage;
+using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.PurchaseCoverage;
 using SiagroB1.Application.Services.PurchaseFiscalReconciliations;
 using SiagroB1.Application.Tests.PurchaseCoverage;
@@ -37,29 +38,32 @@ public class PurchaseFutureDeliveryCoverageTests
     }
 
     private static async Task<Guid> CreateAsync(PurchaseCoverageSeed seed, PurchaseInvoiceItem line, PurchaseContract contract,
-        StorageTransaction? tx = null, decimal kg = 10_000m) =>
-        await new PurchaseCoverageCreateLinkService(seed.Db.Context, TestConfiguration.Erp("SAPB1"), new FakeNfeNumberReservationService(),
+        StorageTransaction? tx = null, decimal kg = 10_000m, NfeNumberReservationService? locks = null) =>
+        await new PurchaseCoverageCreateLinkService(seed.Db.Context, TestConfiguration.Erp("SAPB1"), locks ?? new FakeNfeNumberReservationService(),
                 new PurchaseCoverageCarrierResolver(seed.Db), FinancialDocumentTestServices.FirmSync(seed.Db, null, "SAPB1"))
             .ExecuteAsync(new PurchaseCoverageLinkRequest(line.Key!.Value, contract.Key, tx?.Key, kg, kg * 2m), "ana");
 
-    private static Task<List<Guid>> DistributeAsync(PurchaseCoverageSeed seed, Guid linkKey, StorageTransaction tx, decimal kg) =>
-        new PurchaseCoverageDistributeService(seed.Db.Context, TestConfiguration.Erp("SAPB1"), new FakeNfeNumberReservationService(),
+    private static Task<List<Guid>> DistributeAsync(PurchaseCoverageSeed seed, Guid linkKey, StorageTransaction tx, decimal kg,
+        NfeNumberReservationService? locks = null) =>
+        new PurchaseCoverageDistributeService(seed.Db.Context, TestConfiguration.Erp("SAPB1"), locks ?? new FakeNfeNumberReservationService(),
                 FinancialDocumentTestServices.FirmSync(seed.Db, null, "SAPB1"))
             .ExecuteAsync(linkKey, [new PurchaseCoverageDistribution(tx.Key, kg)], "ana");
 
-    private static Task ReconcileAsync(PurchaseCoverageSeed seed, PurchaseInvoiceItem line, StorageTransaction tx, decimal kg) =>
+    private static Task ReconcileAsync(PurchaseCoverageSeed seed, PurchaseInvoiceItem line, StorageTransaction tx, decimal kg,
+        NfeNumberReservationService? locks = null) =>
         new PurchaseFiscalReconciliationService(seed.Db, FinancialDocumentTestServices.FirmSync(seed.Db, null, "SAPB1"),
-                TestConfiguration.Erp("SAPB1"), new FakeNfeNumberReservationService(), new PurchaseCoverageCarrierResolver(seed.Db))
+                TestConfiguration.Erp("SAPB1"), locks ?? new FakeNfeNumberReservationService(), new PurchaseCoverageCarrierResolver(seed.Db))
             .SaveAsync([new FiscalReconciliationPairDto
             {
                 PurchaseInvoiceItemKey = line.Key!.Value, StorageTransactionKey = tx.Key, Quantity = kg,
             }], "ana");
 
-    private static async Task<int> ConvertAsync(PurchaseCoverageSeed seed, TestLogger<PurchaseCoverageConversionService>? logger = null)
+    private static async Task<int> ConvertAsync(PurchaseCoverageSeed seed, TestLogger<PurchaseCoverageConversionService>? logger = null,
+        NfeNumberReservationService? locks = null)
     {
         seed.Db.Context.ChangeTracker.Clear();
         return await new PurchaseCoverageConversionService(seed.Db.Context, TestConfiguration.Erp("SAPB1"),
-                new FakeNfeNumberReservationService { NonReentrant = true }, new PurchaseCoverageCarrierResolver(seed.Db),
+                locks ?? new FakeNfeNumberReservationService { NonReentrant = true }, new PurchaseCoverageCarrierResolver(seed.Db),
                 FinancialDocumentTestServices.FirmSync(seed.Db, null, "SAPB1"), logger)
             .ExecuteAsync();
     }
@@ -429,5 +433,132 @@ public class PurchaseFutureDeliveryCoverageTests
                      "[Side] = 1", "[Status] <> 2", "[PurchaseContractKey] = ", "[PurchaseInvoiceOriginKey] = ", "[FutureDeliveryRole] = 2",
                  })
             Assert.Contains(column, where);
+    }
+
+    // ---------- trava da NF mãe: o vínculo da remessa contra o estorno do vínculo da mãe ----------
+
+    /// <summary>Outra requisição grava no instante em que a primeira trava é tomada: o que foi lido antes dela já não vale.</summary>
+    private sealed class ChangeOnLock(Func<Task> change) : NfeNumberReservationService(null!, null!)
+    {
+        private bool _done;
+
+        public override async Task<IAsyncDisposable> AcquireEmissionLockAsync(Guid invoiceKey)
+        {
+            if (!_done)
+            {
+                _done = true;
+                await change();
+            }
+            return new Nothing();
+        }
+
+        private sealed class Nothing : IAsyncDisposable
+        {
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
+    }
+
+    private static async Task<(PurchaseInvoice Mother, PurchaseInvoiceItem MotherLine, PurchaseInvoice Remittance, PurchaseInvoiceItem Line, StorageTransaction Tx)>
+        CoveredMotherAsync(PurchaseCoverageSeed seed)
+    {
+        var (mother, motherLine) = await InvoiceAsync(seed, Mother);
+        await CreateAsync(seed, motherLine, seed.Contract1);
+        var (remittance, line) = await InvoiceAsync(seed, Remittance, mother.Key);
+        return (mother, motherLine, remittance, line, await seed.AddTransactionAsync(seed.Contract1, 6_000m));
+    }
+
+    [Theory]
+    [InlineData("create")]
+    [InlineData("distribute")]
+    [InlineData("reconcile")]
+    public async Task Remittance_link_takes_the_lock_of_the_mother_too(string path)
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (mother, _, remittance, line, tx) = await CoveredMotherAsync(seed);
+        var contractOnly = path == "distribute" ? await CreateAsync(seed, line, seed.Contract1, kg: 6_000m) : Guid.Empty;
+        var before = (await LinksOfAsync(seed, line)).Count;
+
+        Task Act(NfeNumberReservationService locks) => path switch
+        {
+            "create" => CreateAsync(seed, line, seed.Contract1, tx, 6_000m, locks),
+            "distribute" => DistributeAsync(seed, contractOnly, tx, 6_000m, locks),
+            _ => ReconcileAsync(seed, line, tx, 6_000m, locks),
+        };
+
+        var busy = new FakeNfeNumberReservationService { NonReentrant = true };
+        busy.BusyKeys.Add(mother.Key);
+        Assert.Equal(FiscalCoverageManualGuard.BusyMessage, await RefusalAsync(Act(busy)));
+        Assert.Equal(0, busy.LocksHeld);
+        Assert.Equal(before, (await LinksOfAsync(seed, line)).Count);
+
+        var free = new FakeNfeNumberReservationService { NonReentrant = true };
+        await Act(free);
+        Assert.Equal(new[] { mother.Key, remittance.Key }.Order(), free.LockedKeys);
+        Assert.Equal(0, free.LocksHeld);
+        Assert.Contains(await LinksOfAsync(seed, line), l => l.StorageTransactionKey == tx.Key && l.Status == FiscalCoverageStatus.Active);
+    }
+
+    [Fact]
+    public async Task Conversion_of_a_remittance_takes_the_lock_of_the_mother_too()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (mother, _, remittance, line, tx) = await CoveredMotherAsync(seed);
+        await seed.AddReconciliationAsync(line, tx, 6_000m);
+
+        var busy = new FakeNfeNumberReservationService { NonReentrant = true };
+        busy.BusyKeys.Add(mother.Key);
+        Assert.Equal(0, await ConvertAsync(seed, locks: busy));
+
+        var free = new FakeNfeNumberReservationService { NonReentrant = true };
+        Assert.Equal(1, await ConvertAsync(seed, locks: free));
+        Assert.Equal(new[] { mother.Key, remittance.Key }.Order(), free.LockedKeys);
+    }
+
+    [Fact]
+    public async Task Ordinary_document_link_locks_only_the_document()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (invoice, line) = await InvoiceAsync(seed, None);
+        var locks = new FakeNfeNumberReservationService();
+
+        await CreateAsync(seed, line, seed.Contract1, locks: locks);
+
+        Assert.Equal([invoice.Key], locks.LockedKeys);
+    }
+
+    [Fact]
+    public async Task Remittance_link_reads_the_links_of_the_mother_after_the_lock()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, motherLine, _, line, tx) = await CoveredMotherAsync(seed);
+        var locks = new ChangeOnLock(async () =>
+        {
+            await using var other = seed.FreshContext();
+            (await other.FiscalCoverageLinks.SingleAsync(l => l.PurchaseInvoiceItemKey == motherLine.Key)).Status = FiscalCoverageStatus.Reversed;
+            await other.SaveChangesAsync();
+        });
+
+        Assert.Contains("não cobre o contrato", await RefusalAsync(CreateAsync(seed, line, seed.Contract1, tx, 6_000m, locks)));
+        Assert.Empty(await LinksOfAsync(seed, line));
+    }
+
+    [Fact]
+    public async Task Remittance_that_changed_mother_before_the_lock_is_refused()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, _, remittance, line, tx) = await CoveredMotherAsync(seed);
+        var (other, otherLine) = await InvoiceAsync(seed, Mother);
+        await CreateAsync(seed, otherLine, seed.Contract1);
+        var locks = new ChangeOnLock(async () =>
+        {
+            await using var db = seed.FreshContext();
+            (await db.PurchaseInvoices.SingleAsync(i => i.Key == remittance.Key)).PurchaseInvoiceOriginKey = other.Key;
+            await db.SaveChangesAsync();
+        });
+
+        // A trava tomada foi a da mãe antiga: a da nova ficaria sem trava.
+        Assert.Equal(FiscalCoverageManualGuard.ConcurrencyConflictMessage,
+            await RefusalAsync(CreateAsync(seed, line, seed.Contract1, tx, 6_000m, locks)));
+        Assert.Empty(await LinksOfAsync(seed, line));
     }
 }
