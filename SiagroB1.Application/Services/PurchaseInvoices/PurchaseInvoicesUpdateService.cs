@@ -39,10 +39,11 @@ public class PurchaseInvoicesUpdateService(
     /// <summary>
     /// Revisão final BE-M4 (GAC-1226 fatia 3): com uma tentativa de lançamento da nota de entrada ainda pendente no SAP (ex.:
     /// a nota foi lançada e o Siagro não gravou), trocar emissor, tipo, modelo ou filial tiraria o documento do
-    /// acompanhamento — e o Confirmar confirmaria sem adotar a nota viva (RR1: <c>HasPendingAttemptAsync</c>).
+    /// acompanhamento — e o Confirmar confirmaria sem adotar a nota viva (RR1: <c>HasPendingAttemptAsync</c>). O papel de
+    /// entrega futura e a NF mãe também (GAC-1226 parte B): a nota adotada ficaria sem a marca ou a referência.
     /// </summary>
     public const string OpenSapCycleMessage =
-        "Este documento tem uma tentativa de lançamento da nota de entrada no SAP em aberto: o emissor, o tipo, o modelo e a filial não podem ser trocados agora. Confirme o documento (a nota já lançada é adotada) ou use Atualizar situação.";
+        "Este documento tem uma tentativa de lançamento da nota de entrada no SAP em aberto: o emissor, o tipo, o modelo, a filial, o papel de entrega futura e a NF mãe não podem ser trocados agora. Confirme o documento (a nota já lançada é adotada) ou use Atualizar situação.";
 
     public async Task ExecuteAsync(Guid key, PurchaseInvoice entity, string userName)
     {
@@ -68,7 +69,8 @@ public class PurchaseInvoicesUpdateService(
         // BE-M4 / RR1: só quando um desses campos muda, e só se a tentativa mais recente ainda está pendente no ERP (a porta
         // do ERP decide; no STANDALONE ela é a nula e nada é consultado).
         if ((entity.IssuerType != existing.IssuerType || entity.InvoiceType != existing.InvoiceType
-             || entity.TaxDocumentKind != existing.TaxDocumentKind || entity.BranchCode != existing.BranchCode)
+             || entity.TaxDocumentKind != existing.TaxDocumentKind || entity.BranchCode != existing.BranchCode
+             || (futureDelivery is not null && await futureDelivery.ChangesRoleOrMotherAsync(existing, entity)))
             && erp is not null && await erp.HasPendingAttemptAsync(existing))
             throw new DefaultException(OpenSapCycleMessage);
 

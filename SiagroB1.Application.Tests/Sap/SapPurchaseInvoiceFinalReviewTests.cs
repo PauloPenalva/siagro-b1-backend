@@ -330,7 +330,8 @@ public class SapPurchaseInvoiceFinalReviewTests
         var s = await CreateAsync();
         var draft = SiagroB1.Application.Services.SAP.SapPurchaseInvoiceDraftBuilder.Build(
             (await s.LoadAsync()), (await s.LoadAsync()).Items.ToList(),
-            await s.Db.Context.Branchs.AsNoTracking().SingleAsync(b => b.Code == "01"), "ABCDEF123456", null);
+            await s.Db.Context.Branchs.AsNoTracking().SingleAsync(b => b.Code == "01"), "ABCDEF123456", null,
+            SiagroB1.Domain.Enums.PurchaseFutureDeliveryRole.None, null);
         var created = await s.Sap.CreateDraftAsync(draft);
         await s.Sap.ConvertDraftAsync(created.DocEntry);
 

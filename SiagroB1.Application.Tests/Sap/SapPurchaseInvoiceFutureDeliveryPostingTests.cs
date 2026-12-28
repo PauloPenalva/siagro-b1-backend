@@ -1,6 +1,7 @@
 using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using SiagroB1.Application.Tests.Support;
+using SiagroB1.Application.Services.SAP;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
@@ -175,6 +176,34 @@ public class SapPurchaseInvoiceFutureDeliveryPostingTests
 
         Assert.Equal(Refusal, e.Message);
         AssertNoServiceLayerCall(s);
+    }
+
+    /// <summary>A recusa vem antes da troca do esboço que sobrou: nada é apagado nem criado no SAP.</summary>
+    [Fact]
+    public async Task Leftover_draft_is_not_deleted_when_the_mother_has_no_note()
+    {
+        var s = await CreateAsync();
+        s.Clock = new ManualTimeProvider(DateTimeOffset.UtcNow);
+        await SwitchAsync(s, purchaseCoverage: true);
+        await RemittanceOfAsync(s, MotherDocEntry);
+        s.Sap.FailConvertWith = new SapResultUnknownException("O SAP não respondeu a tempo.");
+        await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync());
+        s.Sap.FailConvertWith = null;
+        s.Db.Context.ChangeTracker.Clear();
+        var mother = await s.Db.Context.PurchaseInvoices.SingleAsync(i => i.InvoiceNumber == "DE000001");
+        mother.SapDocEntry = null;
+        await s.Db.SaveChangesAsync();
+        s.Clock.Advance(SapSalesInvoiceDraftService.ConversionSettleTime + TimeSpan.FromMinutes(1));
+        var document = await s.LoadAsync();
+
+        var posted = await Assert.ThrowsAsync<DefaultException>(() =>
+            s.Service().PostAsync(document, document.Items.ToList(), "tester"));
+        var confirmed = await Assert.ThrowsAsync<DefaultException>(() => s.ConfirmAsync());
+
+        Assert.Equal((Refusal, Refusal), (posted.Message, confirmed.Message));
+        Assert.Empty(s.Sap.DeletedDrafts);
+        Assert.Empty(s.Sap.ConvertedDrafts);
+        Assert.Equal(1, s.Sap.CreateAttempts);
     }
 
     /// <summary>A nota que uma tentativa anterior já lançou é adotada: a regra é só de quem vai criar a nota.</summary>

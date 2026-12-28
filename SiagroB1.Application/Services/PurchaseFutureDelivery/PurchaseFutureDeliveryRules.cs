@@ -324,12 +324,25 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
         if (entry.State is EntityState.Detached or EntityState.Added)
             return;
 
-        var stored = Effective(StoredRole(invoice),
-            (Guid?)entry.OriginalValues[nameof(PurchaseInvoice.PurchaseInvoiceOriginKey)]);
-        if (stored != Effective(invoice.FutureDeliveryRole, invoice.PurchaseInvoiceOriginKey)
+        if (DiffersFromStored(invoice, invoice)
             && (await LiveCoverageLinks(db.Context, invoice.Key).AnyAsync()
                 || await UnconvertedReconciliations(db.Context, invoice.Key).AnyAsync()))
             throw new DefaultException(LiveCoverageLinksMessage);
+    }
+
+    /// <summary>
+    /// O corpo troca o papel ou a NF mãe gravados? Com um lançamento pendente no SAP eles não mudam: a adoção da nota já
+    /// lançada não confere a marca nem a referência. Desligada a entrega futura, nunca.
+    /// </summary>
+    public async Task<bool> ChangesRoleOrMotherAsync(PurchaseInvoice existing, PurchaseInvoice incoming) =>
+        DiffersFromStored(existing, incoming) && await IsEnabledAsync();
+
+    /// <summary>Compara com o gravado; o ponteiro só conta na remessa (nos outros documentos ele não é a NF mãe).</summary>
+    private bool DiffersFromStored(PurchaseInvoice existing, PurchaseInvoice incoming)
+    {
+        var stored = Effective(StoredRole(existing),
+            (Guid?)db.Context.Entry(existing).OriginalValues[nameof(PurchaseInvoice.PurchaseInvoiceOriginKey)]);
+        return stored != Effective(incoming.FutureDeliveryRole, incoming.PurchaseInvoiceOriginKey);
 
         static (PurchaseFutureDeliveryRole Role, Guid? Mother) Effective(PurchaseFutureDeliveryRole role, Guid? origin) =>
             (role, role == PurchaseFutureDeliveryRole.Remittance ? origin : null);

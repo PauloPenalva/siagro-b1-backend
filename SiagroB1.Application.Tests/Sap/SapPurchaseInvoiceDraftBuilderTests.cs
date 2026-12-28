@@ -20,7 +20,7 @@ public class SapPurchaseInvoiceDraftBuilderTests
 
     private static Domain.Dtos.Sap.SapDraftRequest Build(Domain.Entities.PurchaseInvoice invoice, string? vehicleState = null) =>
         SapPurchaseInvoiceDraftBuilder.Build(invoice, SapPurchaseInvoiceDraftBuilder.Ordered(invoice.Items), Branch(),
-            Reference, vehicleState);
+            Reference, vehicleState, PurchaseFutureDeliveryRole.None, null);
 
     [Fact]
     public void Probe_data_produces_the_verified_payload()
@@ -115,7 +115,8 @@ public class SapPurchaseInvoiceDraftBuilderTests
         var invoice = Invoice(first, second);
 
         var ordered = SapPurchaseInvoiceDraftBuilder.Ordered(invoice.Items);
-        var json = Json(SapPurchaseInvoiceDraftBuilder.Build(invoice, ordered, Branch(), Reference, null));
+        var json = Json(SapPurchaseInvoiceDraftBuilder.Build(invoice, ordered, Branch(), Reference, null,
+            PurchaseFutureDeliveryRole.None, null));
 
         Assert.Equal([second, first], ordered);
         var lines = json["DocumentLines"]!.AsArray();
@@ -139,7 +140,8 @@ public class SapPurchaseInvoiceDraftBuilderTests
         var invoice = Invoice(Line("P000803", 100m, 1.25m, 47));
         var reference = new string('R', 300);
 
-        var draft = SapPurchaseInvoiceDraftBuilder.Build(invoice, invoice.Items.ToList(), Branch(), reference, null);
+        var draft = SapPurchaseInvoiceDraftBuilder.Build(invoice, invoice.Items.ToList(), Branch(), reference, null,
+            PurchaseFutureDeliveryRole.None, null);
 
         Assert.Equal(254, draft.Comments.Length);
     }
@@ -183,7 +185,7 @@ public class SapPurchaseInvoiceDraftBuilderTests
         branch.Code = "MT";
 
         var e = Assert.Throws<DefaultException>(() =>
-            SapPurchaseInvoiceDraftBuilder.Build(invoice, invoice.Items.ToList(), branch, Reference, null));
+            SapPurchaseInvoiceDraftBuilder.Build(invoice, invoice.Items.ToList(), branch, Reference, null, PurchaseFutureDeliveryRole.None, null));
         Assert.Equal("A filial MT não corresponde a uma filial do SAP.", e.Message);
     }
 
@@ -195,7 +197,7 @@ public class SapPurchaseInvoiceDraftBuilderTests
         branch.SapWarehouseCode = " ";
 
         var e = Assert.Throws<DefaultException>(() =>
-            SapPurchaseInvoiceDraftBuilder.Build(invoice, invoice.Items.ToList(), branch, Reference, null));
+            SapPurchaseInvoiceDraftBuilder.Build(invoice, invoice.Items.ToList(), branch, Reference, null, PurchaseFutureDeliveryRole.None, null));
         Assert.Equal("A filial 3 está sem o depósito do SAP configurado.", e.Message);
     }
 
@@ -219,7 +221,7 @@ public class SapPurchaseInvoiceDraftBuilderTests
         var invoice = Invoice(Line("P000803", 100m, 1.25m, 47));
 
         var body = B1SLayerServiceLayerClient.SerializeDraft(SapPurchaseInvoiceDraftBuilder.Build(invoice,
-            invoice.Items.ToList(), Branch(), Reference, null, PurchaseFutureDeliveryRole.Mother));
+            invoice.Items.ToList(), Branch(), Reference, null, PurchaseFutureDeliveryRole.Mother, null));
 
         Assert.Equal(OrdinaryBody.Replace("\"SequenceModel\":\"39\",", "\"SequenceModel\":\"39\",\"ReserveInvoice\":\"tYES\",")
             .Replace(invoice.ChaveNFe!, Key()), body);
@@ -244,7 +246,7 @@ public class SapPurchaseInvoiceDraftBuilderTests
         var invoice = Invoice(Line("P000803", 100m, 1.25m, 47));
 
         var e = Assert.Throws<DefaultException>(() => SapPurchaseInvoiceDraftBuilder.Build(invoice, invoice.Items.ToList(),
-            Branch(), Reference, null, PurchaseFutureDeliveryRole.Remittance));
+            Branch(), Reference, null, PurchaseFutureDeliveryRole.Remittance, null));
         Assert.Equal("Lance a NF mãe no SAP antes da remessa.", e.Message);
     }
 

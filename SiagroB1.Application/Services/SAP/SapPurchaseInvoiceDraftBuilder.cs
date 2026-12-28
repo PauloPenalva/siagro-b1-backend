@@ -49,7 +49,7 @@ public static class SapPurchaseInvoiceDraftBuilder
     /// <param name="motherDocEntry">Só a remessa: DocEntry da NF mãe no SAP.</param>
     public static SapDraftRequest Build(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> orderedLines,
         Branch branch, string reference, string? vehicleState,
-        PurchaseFutureDeliveryRole futureDelivery = PurchaseFutureDeliveryRole.None, int? motherDocEntry = null)
+        PurchaseFutureDeliveryRole futureDelivery, int? motherDocEntry)
     {
         if (!int.TryParse(branch.Code, NumberStyles.None, CultureInfo.InvariantCulture, out var branchId))
             throw new DefaultException($"A filial {branch.Code} não corresponde a uma filial do SAP.");
