@@ -318,7 +318,7 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
     /// conciliação antiga ainda não convertida prende igual: o firme dela somaria com o da NF mãe. Compara com o gravado, e o
     /// ponteiro só conta na remessa. Sem mudança, ou no documento novo, não consulta nada.
     /// </summary>
-    private async Task EnsureNoLiveCoverageWhenChangingAsync(PurchaseInvoice invoice)
+    internal async Task EnsureNoLiveCoverageWhenChangingAsync(PurchaseInvoice invoice)
     {
         var entry = db.Context.Entry(invoice);
         if (entry.State is EntityState.Detached or EntityState.Added)
@@ -492,6 +492,12 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
     internal static IQueryable<PurchaseInvoice> OriginsWithRole(AppDbContext context, Guid originKey) =>
         context.PurchaseInvoices.AsNoTracking()
             .Where(i => i.Key == originKey && i.FutureDeliveryRole != PurchaseFutureDeliveryRole.None);
+
+    /// <summary>Devoluções não canceladas do documento: a NF mãe não as aceita (<see cref="ReturnNotAvailableMessage"/>).</summary>
+    internal static IQueryable<PurchaseInvoice> LiveReturns(AppDbContext context, Guid originKey) =>
+        context.PurchaseInvoices.AsNoTracking()
+            .Where(i => i.PurchaseInvoiceOriginKey == originKey && i.InvoiceType == PurchaseInvoiceType.Return
+                        && i.InvoiceStatus != InvoiceStatus.Cancelled);
 
     /// <summary>O documento informado como NF mãe, quando tem o papel e está Confirmado.</summary>
     internal static IQueryable<MotherHeader> ConfirmedMothers(AppDbContext context, Guid motherKey) =>

@@ -778,6 +778,14 @@ public static class ODataConfigurations
         purchaseFutureDeliveryBalance.Parameter<Guid>("Key");
         purchaseFutureDeliveryBalance.Returns<PurchaseFutureDeliveryBalance>();
 
+        // Ações do fiscal na entrega futura, ligadas ao Documento de Entrada: a chave vem na URL. Os parâmetros são opcionais no
+        // EDM para a falta deles chegar ao serviço, que responde com a recusa de negócio.
+        var purchaseInvoiceType = modelBuilder.EntityType<PurchaseInvoice>();
+        purchaseInvoiceType.Action("PurchaseInvoicesMarkAsFutureDeliveryMother");
+        purchaseInvoiceType.Action("PurchaseInvoicesCloseFutureDeliveryRemittances").Parameter<string>("Reason").Optional();
+        purchaseInvoiceType.Action("PurchaseInvoicesReopenFutureDeliveryRemittances");
+        purchaseInvoiceType.Action("PurchaseInvoicesSetFutureDeliveryMother").Parameter<Guid?>("MotherKey").Optional();
+
         foreach (var name in new[] { "PurchaseCoverageCreateLink", "PurchaseCoveragePlanSave" })
         {
             var purchaseCoverageLink = modelBuilder.Action(name);

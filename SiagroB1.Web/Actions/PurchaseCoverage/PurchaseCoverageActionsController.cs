@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.OData.Formatter;
 using Microsoft.AspNetCore.OData.Routing.Controllers;
 using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.PurchaseCoverage;
+using SiagroB1.Application.Services.PurchaseFutureDelivery;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Web.Actions.FiscalCoverage;
 
@@ -12,12 +13,16 @@ namespace SiagroB1.Web.Actions.PurchaseCoverage;
 /// Ações da cobertura fiscal da compra (GAC-1226 A1): vincular saldo, distribuir nas entregas e gravar/remover o plano de
 /// cobertura. Todas exigem FISCAL_COVERAGE_MANAGE ou o papel ADMIN (a conferência vem antes de qualquer outra, com a chave
 /// ligada ou não). O estorno é a ação existente <c>FiscalCoverageReverseLink</c>, que já trata o vínculo de compra pelo
-/// lado dele. Recusa de negócio é 400; registro inexistente, 404.
+/// lado dele. As quatro da entrega futura (parte B) são ligadas ao Documento de Entrada, com e sem o namespace na URL.
+/// Recusa de negócio é 400; registro inexistente, 404.
 /// </summary>
 public class PurchaseCoverageActionsController(
     PurchaseCoverageCreateLinkService createLink,
     PurchaseCoverageDistributeService distribute,
     PurchaseCoveragePlanService plans,
+    PurchaseFutureDeliveryMarkMotherService markMother,
+    PurchaseFutureDeliveryCloseRemittancesService closeRemittances,
+    PurchaseFutureDeliverySetMotherService setMother,
     FiscalCoverageSummaryService coverage) : ODataController
 {
     public const string MissingParametersMessage = "Parâmetros obrigatórios: PurchaseInvoiceItemKey, PurchaseContractKey, Quantity, Amount.";
@@ -53,6 +58,42 @@ public class PurchaseCoverageActionsController(
                 return BadRequest("Parâmetros obrigatórios: Key.");
 
             await plans.RemoveAsync(key);
+            return NoContent();
+        });
+
+    [HttpPost("odata/PurchaseInvoices({key:guid})/PurchaseInvoicesMarkAsFutureDeliveryMother")]
+    [HttpPost("odata/PurchaseInvoices({key:guid})/Default.PurchaseInvoicesMarkAsFutureDeliveryMother")]
+    public Task<IActionResult> MarkAsFutureDeliveryMotherAsync([FromRoute] Guid key) =>
+        RunAsync(async userName =>
+        {
+            await markMother.ExecuteAsync(key, userName);
+            return NoContent();
+        });
+
+    [HttpPost("odata/PurchaseInvoices({key:guid})/PurchaseInvoicesCloseFutureDeliveryRemittances")]
+    [HttpPost("odata/PurchaseInvoices({key:guid})/Default.PurchaseInvoicesCloseFutureDeliveryRemittances")]
+    public Task<IActionResult> CloseFutureDeliveryRemittancesAsync([FromRoute] Guid key, [FromBody] ODataActionParameters? parameters) =>
+        RunAsync(async userName =>
+        {
+            await closeRemittances.CloseAsync(key, FiscalCoverageActionParameters.Text(parameters, "Reason"), userName);
+            return NoContent();
+        });
+
+    [HttpPost("odata/PurchaseInvoices({key:guid})/PurchaseInvoicesReopenFutureDeliveryRemittances")]
+    [HttpPost("odata/PurchaseInvoices({key:guid})/Default.PurchaseInvoicesReopenFutureDeliveryRemittances")]
+    public Task<IActionResult> ReopenFutureDeliveryRemittancesAsync([FromRoute] Guid key) =>
+        RunAsync(async userName =>
+        {
+            await closeRemittances.ReopenAsync(key, userName);
+            return NoContent();
+        });
+
+    [HttpPost("odata/PurchaseInvoices({key:guid})/PurchaseInvoicesSetFutureDeliveryMother")]
+    [HttpPost("odata/PurchaseInvoices({key:guid})/Default.PurchaseInvoicesSetFutureDeliveryMother")]
+    public Task<IActionResult> SetFutureDeliveryMotherAsync([FromRoute] Guid key, [FromBody] ODataActionParameters? parameters) =>
+        RunAsync(async userName =>
+        {
+            await setMother.ExecuteAsync(key, FiscalCoverageActionParameters.Guid(parameters, "MotherKey"), userName);
             return NoContent();
         });
 

@@ -61,6 +61,8 @@ public class PurchaseCoveragePermissionTests
             new PurchaseCoverageDistributeService(context, configuration, reservation, firmSync),
             new PurchaseCoveragePlanService(context, configuration, reservation,
                 new PurchaseCoverageCarrierResolver(seed.Db, new FakeRuralProducerRule(true))),
+            // As ações da entrega futura têm teste próprio (PurchaseFutureDeliveryActionsEndpointTests).
+            null!, null!, null!,
             new FiscalCoverageSummaryService(context, new SalesContractsFixedVolumeService(context), configuration, permissions));
         controller.ControllerContext = new ControllerContext
         {

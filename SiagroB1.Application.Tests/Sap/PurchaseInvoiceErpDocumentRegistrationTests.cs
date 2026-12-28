@@ -216,6 +216,11 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
         Assert.Same(rules, Field<PurchaseFutureDeliveryRules>(services.GetRequiredService<PurchaseInvoicesItemsUpdateService>()));
         Assert.Equal(erp == "SAPB1", Field<SapRuralProducerNoteRule>(rules) is not null);
         Assert.NotNull(Field<NfeNumberReservationService>(rules));
+
+        // As ações do fiscal montam nos dois modos, com as mesmas regras (no STANDALONE recusam pela chave).
+        Assert.Same(rules, Field<PurchaseFutureDeliveryRules>(services.GetRequiredService<PurchaseFutureDeliveryMarkMotherService>()));
+        Assert.Same(rules, Field<PurchaseFutureDeliveryRules>(services.GetRequiredService<PurchaseFutureDeliverySetMotherService>()));
+        Assert.NotNull(services.GetRequiredService<PurchaseFutureDeliveryCloseRemittancesService>());
     }
 
     private static object? Collaborator(PurchaseInvoicesCounterNoteCreateService service, Type type) =>

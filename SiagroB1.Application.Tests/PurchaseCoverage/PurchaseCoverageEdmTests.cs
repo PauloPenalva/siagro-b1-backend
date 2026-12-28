@@ -187,6 +187,23 @@ public class PurchaseCoverageEdmTests
         Assert.Null(remove.ReturnType);
     }
 
+    /// <summary>GAC-1226 parte B, Tarefa 8: ligadas ao Documento de Entrada (a chave vem na URL).</summary>
+    [Theory]
+    [InlineData("PurchaseInvoicesMarkAsFutureDeliveryMother", null, null)]
+    [InlineData("PurchaseInvoicesCloseFutureDeliveryRemittances", "Reason", "Edm.String")]
+    [InlineData("PurchaseInvoicesReopenFutureDeliveryRemittances", null, null)]
+    [InlineData("PurchaseInvoicesSetFutureDeliveryMother", "MotherKey", "Edm.Guid")]
+    public void Future_delivery_actions_are_bound_to_the_purchase_invoice(string name, string? parameter, string? type)
+    {
+        var action = Action(name);
+
+        Assert.True(action.IsBound);
+        Assert.Equal("Default", action.Namespace);
+        Assert.Same(Model.EntityContainer.FindEntitySet("PurchaseInvoices")!.EntityType, action.Parameters.First().Type.Definition);
+        Assert.Equal(parameter is null ? [] : [(parameter, type!)], Shape(action).Skip(1));
+        Assert.Null(action.ReturnType);
+    }
+
     [Fact]
     public void Reversal_stays_on_the_existing_fiscal_coverage_action()
     {

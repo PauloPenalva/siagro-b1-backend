@@ -757,6 +757,10 @@ public static class ServiceCollectionExtensions
         // a regra do produtor rural é opcional e só existe em SAPB1, como no PurchaseCoverageCarrierResolver.
         services.AddScoped<SiagroB1.Application.Services.PurchaseFutureDelivery.PurchaseFutureDeliveryRules>();
         services.AddScoped<SiagroB1.Application.Services.PurchaseFutureDelivery.PurchaseFutureDeliveryBalanceService>();
+        // Ações do fiscal no documento confirmado: marcar NF mãe, encerrar/reabrir remessas e informar a NF mãe.
+        services.AddScoped<SiagroB1.Application.Services.PurchaseFutureDelivery.PurchaseFutureDeliveryMarkMotherService>();
+        services.AddScoped<SiagroB1.Application.Services.PurchaseFutureDelivery.PurchaseFutureDeliveryCloseRemittancesService>();
+        services.AddScoped<SiagroB1.Application.Services.PurchaseFutureDelivery.PurchaseFutureDeliverySetMotherService>();
         services.AddScoped<PurchaseInvoicesCreateService>();
         services.AddScoped<PurchaseInvoicesUpdateService>();
         services.AddScoped<PurchaseInvoicesDeleteService>();
