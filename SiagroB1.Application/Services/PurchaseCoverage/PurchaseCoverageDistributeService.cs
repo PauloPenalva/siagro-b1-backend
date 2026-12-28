@@ -103,7 +103,7 @@ public class PurchaseCoverageDistributeService(AppDbContext context, IConfigurat
 
         PurchaseCoverageRules.Reverse(link, now, userName, PurchaseCoverageRules.DistributedReason, manually: true);
         context.FiscalCoverageLinks.AddRange(created);
-        foreach (var part in created.Where(c => c.StorageTransactionKey != null))
+        foreach (var part in created)
             await firmSync.EnqueueCoverageSyncAsync(part, userName);
 
         try

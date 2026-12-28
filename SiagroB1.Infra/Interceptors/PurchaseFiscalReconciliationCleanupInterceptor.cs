@@ -427,13 +427,10 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
         var key = line.Key!.Value;
         // Linha de contranota não é base de nada: o firme dos vínculos dela segue a linha do produtor.
         var isBaseOfOwnLinks = line.ProducerInvoiceItemKey == null;
-        var based = PurchaseCoverageRules.Live(context).AsNoTracking()
-            .Where(l => l.StorageTransactionKey != null &&
-                        ((isBaseOfOwnLinks && l.PurchaseInvoiceItemKey == key) ||
-                         l.PurchaseInvoiceItem!.ProducerInvoiceItemKey == key))
-            .Select(l => new { l.Key, l.Quantity })
+        var based = LinksBasedOnLine(context, key, isBaseOfOwnLinks)
             .ToList()
-            .Where(l => !leaving.Contains(l.Key))
+            .Where(l => PurchaseFirmPayableRules.LinkCarriesFirm(l.Role, l.Kind, l.StorageTransactionKey != null) &&
+                        !leaving.Contains(l.Key))
             .Select(l => (l.Key, l.Quantity))
             .ToList();
         if (based.Count == 0)
@@ -451,6 +448,21 @@ public class PurchaseFiscalReconciliationCleanupInterceptor(bool isStandalone = 
                      ?? throw new DefaultException(CoverageQuantityRefusal(based.Sum(l => l.Quantity)));
         RecalculateFirms(context, line, factor, based, userName);
     }
+
+    /// <summary>Vínculo vigente cuja base de valor é a linha editada, com o que decide se ele tem firme.</summary>
+    internal sealed record BasedLink(
+        Guid Key, decimal Quantity, FiscalCoverageKind Kind, Guid? StorageTransactionKey, PurchaseFutureDeliveryRole Role);
+
+    /// <summary>
+    /// Vínculos vigentes que têm a linha como base: os das contranotas dela e, se <paramref name="ownLinks"/>, os próprios.
+    /// O papel é o do documento da linha do vínculo. Só LINQ traduzível.
+    /// </summary>
+    internal static IQueryable<BasedLink> LinksBasedOnLine(DbContext context, Guid lineKey, bool ownLinks) =>
+        PurchaseCoverageRules.Live(context).AsNoTracking()
+            .Where(l => (ownLinks && l.PurchaseInvoiceItemKey == lineKey) ||
+                        l.PurchaseInvoiceItem!.ProducerInvoiceItemKey == lineKey)
+            .Select(l => new BasedLink(l.Key, l.Quantity, l.Kind, l.StorageTransactionKey,
+                l.PurchaseInvoiceItem!.PurchaseInvoice!.FutureDeliveryRole));
 
     // ---------- blocos comuns aos dois caminhos (chave ligada e desligada) ----------
 

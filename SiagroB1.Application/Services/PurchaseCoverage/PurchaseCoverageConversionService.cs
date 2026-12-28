@@ -402,8 +402,10 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
         }
 
         // Pending mantém o firme de hoje até a confirmação; Active recalcula (valor igual não toca), move para o contrato do
-        // vínculo ou cria o da parte nova; estornado cancela o solto. Uma chamada por vínculo neste SaveChanges.
-        foreach (var link in links.Where(l => l.Status != FiscalCoverageStatus.Pending))
+        // vínculo ou cria o da parte nova; estornado cancela o solto. A remessa de entrega futura nunca tem firme: nem
+        // Pending mantém. Uma chamada por vínculo neste SaveChanges.
+        foreach (var link in links.Where(l => l.Status != FiscalCoverageStatus.Pending
+                                               || carrierLine.PurchaseInvoice!.FutureDeliveryRole == PurchaseFutureDeliveryRole.Remittance))
             await firmSync.EnqueueCoverageSyncAsync(link, PurchaseCoverageRules.ConversionUser);
 
         MarkConverted(row);

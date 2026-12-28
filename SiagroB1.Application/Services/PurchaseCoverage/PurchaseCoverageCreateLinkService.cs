@@ -13,7 +13,7 @@ namespace SiagroB1.Application.Services.PurchaseCoverage;
 
 /// <summary>
 /// "Vincular saldo" da compra (GAC-1226 A1): a linha de um Documento de Entrada passa a cobrir kg e R$ de um contrato,
-/// com ou sem romaneio (sem romaneio é vínculo só de contrato, que não gera firme).
+/// com ou sem romaneio (sem romaneio é vínculo só de contrato, que só na NF mãe de entrega futura gera firme).
 /// Concorrência: a trava de emissão do documento (a mesma da confirmação e da emissão) é tomada antes de qualquer leitura
 /// de situação ou saldo, sem espera, e tudo é relido do banco depois dela (<c>AsNoTracking</c>). A gravação é um único
 /// <c>SaveChanges</c>, com a trava ainda tomada; o firme é pedido uma vez só, porque o sync só é idempotente depois do

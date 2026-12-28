@@ -88,10 +88,11 @@ public class FinancialDocumentsFirmSyncService(
     }
 
     /// <summary>
-    /// GAC-1226 A1 (desenho §15.4): o firme do vínculo de cobertura de COMPRA. Nasce quando o vínculo está Active e tem
-    /// romaneio; contrato = o do VÍNCULO (não o da linha); valor = regra 4 sobre a linha base. No vínculo da contranota a
-    /// base é a linha do produtor (ProducerInvoiceItemKey) e o título aponta o documento do produtor. Vínculo pendente,
-    /// estornado ou só de contrato, documento cancelado ou natureza sem financeiro: cancela o firme solto e sai.
+    /// GAC-1226 A1 (desenho §15.4): o firme do vínculo de cobertura de COMPRA. Nasce quando
+    /// <see cref="PurchaseFirmPayableRules.GeneratesFirm"/> diz que sim (Active; com romaneio, ou o de contrato da NF mãe de
+    /// entrega futura; nunca o da remessa); contrato = o do VÍNCULO (não o da linha); valor = regra 4 sobre a linha base. No
+    /// vínculo da contranota a base é a linha do produtor (ProducerInvoiceItemKey) e o título aponta o documento do produtor.
+    /// Vínculo que não gera firme, documento cancelado ou natureza sem financeiro: cancela o firme solto e sai.
     /// ENQUEUE-ONLY e fora de transação (numeração por Dapper), como <see cref="EnqueueSyncAsync"/>.
     /// </summary>
     public async Task EnqueueCoverageSyncAsync(FiscalCoverageLink link, string userName)
@@ -105,8 +106,8 @@ public class FinancialDocumentsFirmSyncService(
                 PurchaseFirmPayableRules.CancelLooseFirms(context, [link.Key], userName);
         }
 
-        // Pendente, estornado ou só de contrato: decide antes de ler as linhas (o estorno não depende delas).
-        if (link.Status != FiscalCoverageStatus.Active || link.StorageTransactionKey is null)
+        // Pendente ou estornado: sai antes de ler as linhas (o estorno não depende delas).
+        if (link.Status != FiscalCoverageStatus.Active)
         {
             CancelLooseFirm();
             return;
@@ -114,12 +115,19 @@ public class FinancialDocumentsFirmSyncService(
 
         var line = await LineWithInvoiceAsync(link.PurchaseInvoiceItemKey
                                               ?? throw new NotFoundException("Linha de documento de entrada não encontrada."));
+        if (!PurchaseFirmPayableRules.GeneratesFirm(link.Status, line.PurchaseInvoice!.FutureDeliveryRole, link.Kind,
+                link.StorageTransactionKey is not null))
+        {
+            CancelLooseFirm();
+            return;
+        }
+
         var baseLine = line.ProducerInvoiceItemKey is { } producerLineKey
             ? await LineWithInvoiceAsync(producerLineKey)
             : line;
         var baseInvoice = baseLine.PurchaseInvoice!;
 
-        if (line.PurchaseInvoice!.InvoiceStatus == InvoiceStatus.Cancelled ||
+        if (line.PurchaseInvoice.InvoiceStatus == InvoiceStatus.Cancelled ||
             baseInvoice.InvoiceStatus == InvoiceStatus.Cancelled ||
             !await CreatesFinancialDocumentAsync(baseLine.UsageCode))
         {

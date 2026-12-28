@@ -28,6 +28,23 @@ public static class PurchaseFirmPayableRules
     public static decimal Amount(decimal linkedKg, decimal lineKg, decimal lineGrandTotal, decimal lineFunrural) =>
         lineKg <= 0m ? 0m : decimal.Round(linkedKg * (lineGrandTotal - lineFunrural) / lineKg, 2, MidpointRounding.ToEven);
 
+    /// <summary>
+    /// O vínculo de compra é do tipo que tem firme, qualquer que seja a situação dele (GAC-1226 parte B, spec §9). Pelo papel do
+    /// documento da linha do VÍNCULO: a NF mãe de entrega futura gera pelo vínculo de contrato, sem romaneio; a remessa nunca
+    /// gera; o documento comum gera só com romaneio.
+    /// </summary>
+    public static bool LinkCarriesFirm(PurchaseFutureDeliveryRole role, FiscalCoverageKind kind, bool withDelivery) => role switch
+    {
+        PurchaseFutureDeliveryRole.Mother => kind == FiscalCoverageKind.FutureDeliveryInvoice,
+        PurchaseFutureDeliveryRole.Remittance => false,
+        _ => withDelivery,
+    };
+
+    /// <summary>A decisão única "este vínculo gera firme?": <see cref="LinkCarriesFirm"/> e vínculo Active.</summary>
+    public static bool GeneratesFirm(
+        FiscalCoverageStatus status, PurchaseFutureDeliveryRole role, FiscalCoverageKind kind, bool withDelivery) =>
+        status == FiscalCoverageStatus.Active && LinkCarriesFirm(role, kind, withDelivery);
+
     public static string ComposedRefusal(string? firmCode, string? provisionalCode) =>
         $"O título {firmCode} do vínculo já está composto no título {provisionalCode}: desfaça a composição antes de alterar a conciliação.";
 
