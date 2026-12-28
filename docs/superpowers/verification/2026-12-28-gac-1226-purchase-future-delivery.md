@@ -6,7 +6,8 @@ não alcançam, conferido em SQL Server local.
 | Passo | O que é | Estado |
 |---|---|---|
 | 14a | SQL Server local, com SAP e add-on de mentira | **feito** (este documento) |
-| Demais | Navegador, Service Layer e SAP real | **não executado aqui** |
+| 14b | Navegador, com Service Layer e SAP de mentira | **feito** (seção "14b" no fim) |
+| Demais | Service Layer e SAP real | **não executado aqui** |
 
 ## 1. Resultado
 
@@ -299,3 +300,154 @@ escrita; os resultados da §4.6 valem para essa configuração. A da produção 
   consultas rodam contra ela.
 - Telas no navegador.
 - Produtor rural com contranota (fora do escopo da 3-B).
+
+## 14b — navegador com SAP de mentira
+
+Data: 28/12/2026. Backend `1374dc15`, frontend `6107acd`. Tela real (Chromium por Playwright, 1500×950) contra Gateway, Web e
+Reports locais, com Service Layer, TaxPlus, SAP e add-on de mentira. Nenhum código de produção foi alterado.
+
+| Cenário | Resultado |
+|---|---|
+| A. Recurso desligado (cobertura off e `Erp=STANDALONE`) | PASS, com F8 |
+| B. Naturezas em Integração SAP | PASS, com F9 |
+| C. NF mãe por XML | PASS |
+| D. Remessas | PASS nas regras; vincular à entrega só com o contorno do F5 |
+| E. Excesso e falta | PASS, com F10 |
+| F. Quatro ações manuais | PASS |
+| G. Recusas | PASS; exclusão conferida pela API, pois a tela não tem esse botão |
+| H. NF-e recebidas | PASS |
+| I. Navegação | FAIL parcial: F6. O resto passou |
+| J. Extrato do Contrato | PASS quando a linha da nota tem contrato; F7 quando só há vínculo de cobertura |
+
+**Nenhum defeito bloqueia os dados gravados. F5 e F7 merecem correção antes da entrega ao usuário.**
+
+### Ambiente e prova do isolamento
+
+- Conexões, URL da Service Layer e do TaxPlus por variável de ambiente, em um lançador que aborta se algum alvo não for local;
+  `ASPNETCORE_ENVIRONMENT=FdVerify`, que não tem `appsettings` próprio. O `appsettings.Yokotobi-Development.json` não é lido.
+- Prova: `sys.dm_exec_sessions` dos processos só mostrou os quatro bancos `_GAC1226FD`; o `netstat` só mostrou conexões
+  locais; o login chegou ao registro da Service Layer de mentira com `CompanyDB = SAP_FAKE_GAC1226FD`; as notas lançadas
+  (110962 a 111006) existem só lá.
+- Capturas, scripts, registros e PDFs: `C:\Users\Penalva\AppData\Local\Temp\claude\s\907668927193\scratchpad\fd14b\`
+  (temporário, fora do repositório). Os nomes de arquivo citados abaixo são dessa pasta.
+
+**Preparado por SQL, só nas cópias:** usuários de teste (removidos no fim); contratos B14-01 a B14-08 e B14-03M com romaneios e
+alocações; naturezas 62 e 63 no SAP de mentira; filial 3 com `IssuesNfe = 1`; sincronização de notas desligada; seis NF-e no
+add-on (15001 a 15006) com nota, linhas, `isIns` e `PCH21`; contrato B14-06 encerrado (recusa do F); remessa pendente apontando
+para outro documento (recusa do G, desfeita). Para o STANDALONE: natureza, produto e endereço de parceiro, e regime da filial 3.
+**Feito pela tela:** todos os documentos 14001 a 14013, 14021, 14022, 14031 e 15004; as adoções 15001, 15002, 15003 e 15006; os
+vínculos, títulos, dação, encerramento e reabertura.
+
+### A. Recurso desligado — PASS
+
+- Cobertura desligada: importar NF-e 5922 não mostra "Entrega futura" nem "NF mãe" (`A1-off-form-mae.png`). O 14009 foi gravado
+  com `FutureDeliveryRole: "None"` e sem seção de cobertura (`A2-off-salvo.png`). Mãe e contrato já existentes não mostram nada
+  novo (`A3-off-mae-existente.png`, `A4-off-contrato.png`). A caixa mostra o aviso de cobertura desligada, mas continua com a
+  coluna e o filtro (F8, `A5-off-caixa.png`).
+- `Erp=STANDALONE`: detalhe da mãe, edição de mãe pendente e contrato sem nenhum texto novo; caixa fora do menu. NF-e 5922
+  importada e gravada como documento comum, DE000993 (`A6-standalone-*.png`, `A7-standalone-form.png`, `A8-standalone-salvo.png`).
+
+### B. Integração SAP — PASS
+
+`POST SapIntegrationSettingsSave` 200 com 62 e 63; mantidos ao recarregar e ao salvar sem mexer; limpar a de remessa envia
+`null` e preserva a da mãe. Zero e −5 respondem 400 "O código da utilização da entrega futura deve ser maior que zero.", testados
+por requisição direta porque o campo só aceita a lista de valores (`B0` a `B4`).
+
+### C. NF mãe por XML — PASS
+
+- O CFOP 5922 sugere "NF mãe" e "COMPRA ENTREGA FUTURA"; a linha incluída depois recebe a mesma natureza. **A coluna mostra só
+  o nome; o código 62 aparece apenas na requisição.**
+- Confirmar lançou a nota 110962 com `ReserveInvoice: "tYES"`. O diálogo de vínculo só oferece "só o contrato" e "Distribuir nas
+  entregas" não aparece. Nasceu o título FN000830, de R$ 210.000,00. Situação "Sem remessa" (`C1` a `C9`).
+
+### D. Remessas — PASS nas regras
+
+- XML 5117 com a chave da mãe: Remessa, mãe 14001 e natureza 63 sugeridas. Com a mãe ainda Pendente: Remessa sem mãe.
+- À mão: a lista filtra `CardCode`, papel `Mother` e `Confirmed`; trocar o emitente limpa a mãe; sem emitente, avisa.
+- Confirmar envia a referência à nota da mãe (`PCH21`). O seletor traz só o contrato da mãe. Nenhuma remessa gerou título.
+- A mãe passou de "Em andamento" a "Concluída". No contrato, as duas entregas aparecem "Conciliado", com 14002-1 e 14010-1.
+- Mãe sem contrato: "A NF mãe desta remessa não cobre nenhum contrato que esta linha possa usar." (`T1-mae-sem-contrato.png`).
+- Leitura da mãe derrubada no navegador: aviso "Não foi possível consultar os contratos da NF mãe…" e lista completa (7
+  contratos); reaberto sem a falha, some o aviso e fica só o B14-03 (`T2-falha-leitura-mae.png`, `T3-reaberto-normal.png`).
+- Trocar o papel não sobrescreve a natureza já preenchida (`T4-troca-papel.png`).
+- **O vínculo com a entrega só foi possível marcando e desmarcando "Só o contrato" (F5).**
+
+### E. Excesso e falta — PASS
+
+- Mãe 14005 (soja 10 t, milho 5 t) e remessa 14006 (soja 12 t, milho 5 t): "Pendente de complemento", tabela por produto com a
+  soja destacada em −2.000 kg e −R$ 4.200,00, na mãe e na remessa (`E5`, `E6`). Mãe de um produto não mostra essa tabela.
+- Mãe 14007 (50 t) com remessa de 20 t: o encerramento do contrato foi recusado com título aberto (400, regra de antes). Depois
+  da dação encerrou, e a mãe e o contrato passaram a "Pendente de devolução", 30.000 kg (`E13`, `E15`, `E16`).
+- A tabela do contrato traz os totais da mãe inteira, mesmo quando ela cobre dois contratos (B14-03 e B14-03M).
+
+### F. Ações manuais — PASS
+
+Todas dentro do `$batch`, em `POST PurchaseInvoices(<chave>)/Default.<ação>`:
+
+| Ação | Corpo | Resposta | Recusa provocada (400, um só diálogo de erro) |
+|---|---|---|---|
+| `PurchaseInvoicesMarkAsFutureDeliveryMother` | `{}` | 204 | "Reabra o contrato B14-06 antes de marcar como NF mãe."; "Estorne os vínculos com entregas antes de marcar como NF mãe." |
+| `PurchaseInvoicesCloseFutureDeliveryRemittances` | `{"Reason":"Fornecedor não vai remeter o saldo"}` | 204 | "As remessas desta NF mãe já estão encerradas." |
+| `PurchaseInvoicesReopenFutureDeliveryRemittances` | `{}` | 204 | "As remessas desta NF mãe não estão encerradas." |
+| `PurchaseInvoicesSetFutureDeliveryMother` | `{"MotherKey":"1ab94bec-…"}` | 204 | "O produto P000802 não consta na NF mãe nº 14001." |
+
+- **Marcar:** 14011, comum, confirmada e já vinculada. Sem recarregar: papel "NF mãe", bloco "Sem remessa", sai "Distribuir nas
+  entregas" e nasce o título FN000835, de R$ 63.000,00 (`F1`, `F2`, `F5-marcada.png`).
+- **Encerrar:** motivo vazio ou só espaços não envia nada e mostra "Informe o motivo."; depois, "Remessas encerradas por e2eadm em
+  28/12/2026 18:12. Motivo: …" e "Pendente de devolução". Na recusa o diálogo fica aberto com o texto digitado (`F6`, `F7`, `F9`).
+- **Informar NF mãe:** o aviso "Remessa sem NF mãe no Siagro…" some. Mãe com remessas encerradas é aceita, como manda a spec §8.
+- As recusas de encerrar e reabrir foram provocadas mudando o estado por outra requisição, com o diálogo já aberto.
+- Clique duplo gerou uma só requisição nas quatro. "Encerrar" não é oferecido a quem não é mãe.
+- Sem `FISCAL_COVERAGE_MANAGE`: bloco visível só em documento com papel e nenhum botão; "Encerrar" por chamada direta dá 403 (`K1`, `K2`).
+
+### G. Recusas — PASS
+
+- Trocar o papel com vínculo vivo: `PATCH {"FutureDeliveryRole":"None"}` 400 "Estorne os vínculos de cobertura deste documento
+  antes de alterar a entrega futura." (`G1-recusa-papel.png`).
+- Confirmar remessa sem mãe: 400 "Informe a NF mãe desta remessa antes de confirmar.".
+- Excluir mãe referenciada: 400 "Este documento é referenciado por outro documento de entrada (nº DE000977)…". **Feito por
+  `DELETE` direto.** Pela tela, estornar e cancelar a mãe dão 400 "Esta NF mãe tem remessas vinculadas (nº 14006)…".
+- Confirmado pela URL `/edit`: papel e mãe somente leitura. O formulário abre com "Salvar" ativo, e gravar outro campo dá 400
+  "Somente documento pendente pode ser alterado…" (`G4*.png`).
+
+### H. NF-e recebidas — PASS
+
+- Coluna "Entrega futura"; filtro com um papel, com dois e limpo. O Excel traz a coluna com "NF mãe" e "Remessa" (`caixa.xlsx`).
+- Adoção: 15001 (`isIns = 'Y'`) virou NF mãe; 15002 (com `PCH21`) já nasceu ligada a ela; 15003 e 15006 (sem `PCH21`) nasceram com
+  o aviso e "Informar NF mãe" (`H5` a `H9`). As não lançadas 15004 e 15005 abrem o formulário com papel e natureza certos.
+
+### I. Navegação — FAIL parcial
+
+- Com a leitura do bloco atrasada em 1,5 s, a sequência mãe → remessa → outra mãe → comum → mãe nunca mostrou o bloco anterior.
+- Voltar do navegador com a confirmação aberta: o diálogo permanece, e os botões funcionam depois. Com a **lista de NF mãe**
+  aberta, Voltar e Avançar tiram o filtro do emitente (F6).
+- Nenhum "Must not change a property before it has been read" e nenhum 404 de propriedade.
+- Respostas 4xx: só as recusas acima, o 403 sem permissão, validações de preenchimento e o 401 antes do login.
+- Console: as recusas; o aviso de `selectionChange` (F5); "Request canceled: POST PurchaseInvoices" ao importar XML ou
+  cancelar; `value`/`editable` em `sap.m.Text`. Mais o ruído do ambiente: `Component-preload.js`, `i18n_pt_BR`, cachebuster,
+  LREP e `market/module` 404, `/odata/` 405 e política de `unload`.
+
+### J. Extrato do Contrato — PASS com ressalva
+
+PDF real, `POST /reports/ContractStatement/purchase/<chave>/print` 200. No B14-02, com o contrato escolhido na linha das notas: 14021
+"Normal" com 10.000 kg e R$ 21.000,00; 14022 "Remessa" com quantidade, preço e valor em branco; total igual ao da mãe
+(`J-extrato-B14-02.pdf`). No B14-01 e no B14-04, cobertos só por vínculo, as notas não aparecem (F7).
+
+### Defeitos (14b)
+
+| # | Gravidade | Defeito | Onde olhar |
+|---|---|---|---|
+| F5 | Média-alta; já existe na `main` | No diálogo "Vincular saldo", escolher o contrato não busca as entregas e a tela afirma "Este contrato não tem entrega (romaneio) para vincular.". `sap.m.Select` não tem o evento `selectionChange`; o certo é `change`. Contorno: marcar e desmarcar "Só o contrato". Reproduzir: remessa confirmada → Vincular saldo → contrato com romaneio | `PurchaseCoverageLinkDialog.fragment.xml` (frontend) |
+| F6 | Baixa-média | A lista de NF mãe perde o filtro do emitente e mostra mães de outros fornecedores. Reproduzir: abrir a lista, Voltar e Avançar no navegador; a segunda consulta sai sem `CardCode`. Não foi testado escolher uma dessas mães | `BaseController.ts` (`selectFutureDeliveryMother`), `DialogHelper.ts` |
+| F7 | Média; a consulta já é assim na `main` | O extrato só lê notas com contrato na linha. Nota coberta só por vínculo não aparece: B14-01 mostra faturado 0 e diferença fiscal × financeiro de −R$ 210.000,00 | `ContractStatementReportService.cs` |
+| F8 | Baixa | Com a cobertura desligada, a caixa continua com a coluna e o filtro "Entrega futura" | `view/sapReceivedDfes/Main.view.xml` |
+| F9 | Baixa | A API aceita natureza inexistente (99999 → 200). A tela não permite | `SapIntegrationSettingsService.cs` |
+| F10 | Baixa | Encerrar ou reabrir o contrato não atualiza a tabela "Entrega futura" dele; só ao entrar de novo | `purchaseContracts/Detail.controller.ts` |
+| F11 | Cosmética | "Vincular saldo" e a coluna Situação passam da borda em 1500 px com o menu aberto; a remessa aparece como "Normal" em "NFs do contrato"; o rótulo "NF mãe" não está ligado ao campo; a lista de NF mãe reabre com a linha antiga marcada | telas de entrada e de contrato |
+
+### Não verificado (14b)
+
+- SAP, Service Layer e TaxPlus reais: a resposta é de mentira e não prova nomes de campo nem regras do SAP.
+- Contranota de produtor rural (fora do escopo) e telas de celular ou tablet.
+- Exclusão da mãe pela tela: não há botão "Excluir" em Documentos de Entrada.
+- "Extrato com Lotes": não foi gerado.
