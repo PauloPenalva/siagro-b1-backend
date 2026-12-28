@@ -58,7 +58,7 @@ saídas em `out\`. O programa usa a injeção de dependência da Web e a API por
 ## 3. Suíte
 
 `SiagroB1.Application.Tests` completa em `41503d1e`, com EF InMemory: 13.377 verdes, 0 falhas (em `a7a527e4`: 13.363). Não foi
-rodada contra SQL Server.
+rodada contra SQL Server. Depois do F7 e da guarda de linha (`1e4af431`): 13.389 verdes, 0 falhas.
 
 ## 4. Verificações
 
@@ -285,8 +285,10 @@ escrita; os resultados da §4.6 valem para essa configuração. A da produção 
    cancelava a remessa, estornava a confirmação da mãe e a excluía. A exclusão agora recusa quando outro documento, em
    qualquer status, aponta para este ou para uma linha dele. A mesma guarda cobre a origem de devolução e a linha
    complementada, que tinham a mesma FK sem guarda; nesses dois casos o 500 não foi reproduzido no SQL Server.
-   Excluir só a **linha** referenciada (`PurchaseInvoicesItemsDeleteService`) continua sem essa guarda; visto no código, não
-   reproduzido.
+   Excluir só a **linha** referenciada tinha o mesmo defeito, reproduzido na cópia para as duas referências (origem e linha
+   complementada): 500. **Corrigido em `1e4af431`**, também ao salvar o documento sem a linha. `DELETE` da linha, `PUT` e `PATCH`
+   do documento respondem 400 "Esta linha é referenciada por outro documento de entrada (nº DE000999). Exclua ou desvincule o
+   documento que a referencia antes de excluir."; a linha não referenciada sai com 204.
 3. **Remessa vinculada a contrato que a mãe deixou de cobrir, só em corrida — corrigido em `41503d1e`.** A entrega ficava
    coberta e sem título.
 4. **Remessa pendente apontando para mãe cancelada, só em corrida — aberto por decisão do coordenador.** Consequência: a
@@ -317,9 +319,9 @@ Reports locais, com Service Layer, TaxPlus, SAP e add-on de mentira. Nenhum cód
 | G. Recusas | PASS; exclusão conferida pela API, pois a tela não tem esse botão |
 | H. NF-e recebidas | PASS |
 | I. Navegação | FAIL parcial: F6. O resto passou |
-| J. Extrato do Contrato | PASS quando a linha da nota tem contrato; F7 quando só há vínculo de cobertura |
+| J. Extrato do Contrato | PASS quando a linha da nota tem contrato; F7 quando só há vínculo de cobertura (corrigido em `af75dd8f`) |
 
-**Nenhum defeito bloqueia os dados gravados. F5 e F7 merecem correção antes da entrega ao usuário.**
+**Nenhum defeito bloqueia os dados gravados. F5 merece correção antes da entrega ao usuário; F7 foi corrigido em `af75dd8f`.**
 
 ### Ambiente e prova do isolamento
 
@@ -431,7 +433,7 @@ Todas dentro do `$batch`, em `POST PurchaseInvoices(<chave>)/Default.<ação>`:
 
 PDF real, `POST /reports/ContractStatement/purchase/<chave>/print` 200. No B14-02, com o contrato escolhido na linha das notas: 14021
 "Normal" com 10.000 kg e R$ 21.000,00; 14022 "Remessa" com quantidade, preço e valor em branco; total igual ao da mãe
-(`J-extrato-B14-02.pdf`). No B14-01 e no B14-04, cobertos só por vínculo, as notas não aparecem (F7).
+(`J-extrato-B14-02.pdf`). No B14-01 e no B14-04, cobertos só por vínculo, as notas não apareciam (F7).
 
 ### Defeitos (14b)
 
@@ -439,11 +441,45 @@ PDF real, `POST /reports/ContractStatement/purchase/<chave>/print` 200. No B14-0
 |---|---|---|---|
 | F5 | Média-alta; já existe na `main` | No diálogo "Vincular saldo", escolher o contrato não busca as entregas e a tela afirma "Este contrato não tem entrega (romaneio) para vincular.". `sap.m.Select` não tem o evento `selectionChange`; o certo é `change`. Contorno: marcar e desmarcar "Só o contrato". Reproduzir: remessa confirmada → Vincular saldo → contrato com romaneio | `PurchaseCoverageLinkDialog.fragment.xml` (frontend) |
 | F6 | Baixa-média | A lista de NF mãe perde o filtro do emitente e mostra mães de outros fornecedores. Reproduzir: abrir a lista, Voltar e Avançar no navegador; a segunda consulta sai sem `CardCode`. Não foi testado escolher uma dessas mães | `BaseController.ts` (`selectFutureDeliveryMother`), `DialogHelper.ts` |
-| F7 | Média; a consulta já é assim na `main` | O extrato só lê notas com contrato na linha. Nota coberta só por vínculo não aparece: B14-01 mostra faturado 0 e diferença fiscal × financeiro de −R$ 210.000,00 | `ContractStatementReportService.cs` |
+| F7 | Média; a consulta já é assim na `main` | O extrato só lê notas com contrato na linha. Nota coberta só por vínculo não aparece: B14-01 mostra faturado 0 e diferença fiscal × financeiro de −R$ 210.000,00 | `ContractStatementReportService.cs`. **Corrigido em `af75dd8f`**, ver abaixo |
 | F8 | Baixa | Com a cobertura desligada, a caixa continua com a coluna e o filtro "Entrega futura" | `view/sapReceivedDfes/Main.view.xml` |
 | F9 | Baixa | A API aceita natureza inexistente (99999 → 200). A tela não permite | `SapIntegrationSettingsService.cs` |
 | F10 | Baixa | Encerrar ou reabrir o contrato não atualiza a tabela "Entrega futura" dele; só ao entrar de novo | `purchaseContracts/Detail.controller.ts` |
 | F11 | Cosmética | "Vincular saldo" e a coluna Situação passam da borda em 1500 px com o menu aberto; a remessa aparece como "Normal" em "NFs do contrato"; o rótulo "NF mãe" não está ligado ao campo; a lista de NF mãe reabre com a linha antiga marcada | telas de entrada e de contrato |
+
+### F7 — correção (`af75dd8f`)
+
+**Causa:** a consulta do bloco fiscal filtrava só `PurchaseInvoiceItem.PurchaseContractKey` e não lia
+`FISCAL_COVERAGE_LINKS`. A NF mãe nunca precisa do contrato na linha: ela cobre o contrato pelo vínculo. A aba "Entregas"
+(`CoverageSql`, `CoverageLinksSql`) não tem o defeito.
+
+**Regra:** vale o contrato do vínculo `Active` (spec de 24/12, §7.2), de `Kind` 0 ou 5.
+
+- Linha sem este contrato: entra pelo kg e R$ vinculados a ele.
+- Linha com este contrato: entra inteira, com ou sem vínculo com ele, menos o que está vinculado a outros contratos.
+- Remessa: listada, em branco. Vínculo `Pending` ou `Reversed`: não conta.
+
+Serviço do extrato lido na cópia, antes e depois:
+
+| Forma | Contrato | Faturado antes | Faturado depois | Fiscal × financeiro antes → depois |
+|---|---|---|---|---|
+| Mãe + remessas, só vínculo | B14-01 | 0 | 100.000 kg, R$ 210.000,00 | −210.000,00 → 0,00 |
+| Mãe + remessa, só vínculo | B14-04 | 0 | 50.000 kg, R$ 105.000,00 | −105.000,00 → 0,00 |
+| Só a mãe, vínculo | B14-05 | 0 | 30.000 kg, R$ 63.000,00 | −63.000,00 → 0,00 |
+| Nota comum, só vínculo (sem entrega) | B14-06 | 0 | 30.000 kg, R$ 63.000,00 | 0,00 → 63.000,00 |
+| Mãe + remessa com contrato na linha | B14-02 | 10.000 kg, R$ 21.000,00 | igual | igual |
+| Nota comum com contrato na linha, sem vínculo | 00004436 | 90.950 kg, R$ 193.805,00 | igual | igual |
+| Contrato na linha e vínculo com ele | 00004438 | 115.000 kg, R$ 241.500,00 | igual | igual |
+| Contrato na linha, vínculo com outro | 00001161 | 81.810 kg, R$ 163.620,00 | 49.560 kg, R$ 99.120,00 | 77.180,00 → 12.680,00 |
+| O outro contrato do caso acima | 00003697 | 55.000 kg, R$ 111.375,00 | 87.250 kg, R$ 175.875,00 | 46.875,00 → 111.375,00 |
+| Só vínculo estornado (comum; mãe) | FD611108; FD620490 | 0 | 0 | igual |
+
+- **Muda números já vistos na parte A:** nota comum vinculada só pela cobertura passa a contar, e a vinculada a contrato
+  diferente do da linha muda de contrato. Sem vínculo, nada muda.
+- No B14-06 a diferença nova é real: nota comum vinculada sem entrega não gera título.
+- **Observado, não corrigido, anterior a esta branch:** com contranota, o extrato lista e soma a NF do produtor e a contranota
+  quando as duas têm o contrato na linha (00001352: a mesma mercadoria conta duas vezes).
+- O PDF não foi gerado de novo: mudaram as linhas de dados, não o modelo.
 
 ### Não verificado (14b)
 
