@@ -1,5 +1,6 @@
 using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 
 namespace SiagroB1.Application.Services.SAP;
@@ -22,6 +23,8 @@ public static class SapPurchaseInvoicePostingRules
 
     public const string UnitMismatchMessage =
         "Linha {0} ({1}): a unidade {2} é diferente da unidade de estoque do item no SAP ({3}). Ajuste a quantidade e o preço para {3}.";
+
+    public const string MotherNotPostedMessage = "Lance a NF mãe no SAP antes da remessa.";
 
     /// <summary>Como a unidade em branco aparece na mensagem (da linha ou do cadastro do SAP).</summary>
     private const string BlankUnit = "não cadastrada";
@@ -46,6 +49,14 @@ public static class SapPurchaseInvoicePostingRules
             throw new DefaultException(string.Format(FutureIssueDateMessage, issueDate));
 
         EnsureLines(orderedLines, inventoryUoms);
+    }
+
+    /// <summary>A remessa cita a nota da NF mãe (entrega futura, GAC-1226 parte B): sem ela no SAP não há o que citar.</summary>
+    /// <param name="role">Papel do documento, <see cref="PurchaseFutureDeliveryRole.None"/> com a entrega futura desligada.</param>
+    public static void EnsureFutureDelivery(PurchaseFutureDeliveryRole role, int? motherDocEntry)
+    {
+        if (role == PurchaseFutureDeliveryRole.Remittance && motherDocEntry is null)
+            throw new DefaultException(MotherNotPostedMessage);
     }
 
     /// <summary>

@@ -1,6 +1,7 @@
 using System.Globalization;
 using SiagroB1.Domain.Dtos.Sap;
 using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 
 namespace SiagroB1.Application.Services.SAP;
@@ -23,6 +24,14 @@ public static class SapPurchaseInvoiceDraftBuilder
     /// <summary>Modelo fiscal "39" = NF-e (55) no SAP.</summary>
     private const string NfeSequenceModel = "39";
 
+    /// <summary>Marca da nota de entrega futura (NF mãe): <c>OPCH.isIns = 'Y'</c>.</summary>
+    private const string ReserveInvoiceMark = "tYES";
+
+    /// <summary>A referência da remessa à NF mãe (<c>PCH21</c>); o tipo de ligação é o do complemento da venda.</summary>
+    private const string PurchaseInvoiceObjectType = "rot_PurchaseInvoice";
+
+    private const string LinkReferenceType = "lrt_00";
+
     private static readonly string PurchaseInvoices = SapMarketingDocumentInfo.DocObjectCode(SapMarketingDocument.PurchaseInvoice);
 
     /// <summary>
@@ -35,8 +44,12 @@ public static class SapPurchaseInvoiceDraftBuilder
     /// <param name="orderedLines">As linhas na ordem de <see cref="Ordered"/>.</param>
     /// <param name="reference">Referência do pedido: o <c>Comments</c> é por onde o Siagro reencontra o esboço e a nota.</param>
     /// <param name="vehicleState">UF do veículo (o mesmo campo que a venda envia).</param>
+    /// <param name="futureDelivery">Papel na entrega futura, quando ela está ligada: o gravado no documento não é lido aqui.
+    /// <see cref="PurchaseFutureDeliveryRole.None"/> = o corpo da nota comum.</param>
+    /// <param name="motherDocEntry">Só a remessa: DocEntry da NF mãe no SAP.</param>
     public static SapDraftRequest Build(PurchaseInvoice invoice, IReadOnlyList<PurchaseInvoiceItem> orderedLines,
-        Branch branch, string reference, string? vehicleState)
+        Branch branch, string reference, string? vehicleState,
+        PurchaseFutureDeliveryRole futureDelivery = PurchaseFutureDeliveryRole.None, int? motherDocEntry = null)
     {
         if (!int.TryParse(branch.Code, NumberStyles.None, CultureInfo.InvariantCulture, out var branchId))
             throw new DefaultException($"A filial {branch.Code} não corresponde a uma filial do SAP.");
@@ -78,6 +91,15 @@ public static class SapPurchaseInvoiceDraftBuilder
             return SapDraftLine.Priced(item.ItemCode.Trim(), item.Quantity, item.UnitPrice, warehouse, usage);
         }).ToList();
 
+        IReadOnlyList<SapDraftDocumentReference>? references = futureDelivery == PurchaseFutureDeliveryRole.Remittance
+            ?
+            [
+                new SapDraftDocumentReference(
+                    motherDocEntry ?? throw new DefaultException(SapPurchaseInvoicePostingRules.MotherNotPostedMessage),
+                    PurchaseInvoiceObjectType, LinkReferenceType)
+            ]
+            : null;
+
         return new SapDraftRequest(
             DocObjectCode: PurchaseInvoices,
             CardCode: invoice.CardCode,
@@ -95,7 +117,9 @@ public static class SapPurchaseInvoiceDraftBuilder
             SequenceSerial: number,
             SeriesString: series,
             SequenceModel: NfeSequenceModel,
-            UserFields: new Dictionary<string, object> { ["U_ChaveAcesso"] = accessKey });
+            UserFields: new Dictionary<string, object> { ["U_ChaveAcesso"] = accessKey },
+            DocumentReferences: references,
+            ReserveInvoice: futureDelivery == PurchaseFutureDeliveryRole.Mother ? ReserveInvoiceMark : null);
     }
 
     /// <summary>Transporte e pesos do esboço; o mesmo da contra-nota do produtor (<see cref="SapCounterNoteDraftBuilder"/>).</summary>

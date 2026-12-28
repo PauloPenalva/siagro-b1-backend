@@ -1,5 +1,6 @@
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using static SiagroB1.Application.Tests.Sap.SapPurchaseInvoiceTestData;
 
@@ -27,6 +28,24 @@ public class SapPurchaseInvoicePostingRulesTests
         Assert.Throws<DefaultException>(() => Ensure(invoice, uoms, taxId, today)).Message;
 
     private static PurchaseInvoice Good() => Invoice(Line("P000803", 100m, 1.25m, 47));
+
+    [Theory]
+    [InlineData(PurchaseFutureDeliveryRole.None, null)]
+    [InlineData(PurchaseFutureDeliveryRole.Mother, null)]
+    [InlineData(PurchaseFutureDeliveryRole.Remittance, 9001)]
+    public void Future_delivery_that_can_be_posted_passes(PurchaseFutureDeliveryRole role, int? motherDocEntry)
+    {
+        SapPurchaseInvoicePostingRules.EnsureFutureDelivery(role, motherDocEntry);
+    }
+
+    [Fact]
+    public void Remittance_of_a_mother_outside_sap_is_refused()
+    {
+        var e = Assert.Throws<DefaultException>(() =>
+            SapPurchaseInvoicePostingRules.EnsureFutureDelivery(PurchaseFutureDeliveryRole.Remittance, null));
+
+        Assert.Equal("Lance a NF mãe no SAP antes da remessa.", e.Message);
+    }
 
     [Fact]
     public void Complete_document_passes()

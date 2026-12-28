@@ -160,6 +160,18 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
     }
 
     [Fact]
+    public void Mother_note_of_the_remittance_translates()
+    {
+        using var db = AppSqlServer();
+
+        var sql = SapPurchaseInvoicePostService.MotherSapDocEntryQuery(db, Guid.NewGuid()).ToQueryString();
+
+        Assert.Contains("[SapDocEntry]", sql);
+        Assert.Contains("[Key] = @", sql);
+        Assert.Contains("[InvoiceStatus]", sql);
+    }
+
+    [Fact]
     public void Master_data_lookups_translate()
     {
         using var sap = SqlServer();

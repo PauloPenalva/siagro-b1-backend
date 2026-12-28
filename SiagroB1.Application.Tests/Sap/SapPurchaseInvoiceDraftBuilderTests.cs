@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using SiagroB1.Application.Services.SAP;
+using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra.Sap;
 using static SiagroB1.Application.Tests.Sap.SapPurchaseInvoiceTestData;
@@ -211,4 +212,69 @@ public class SapPurchaseInvoiceDraftBuilderTests
         Assert.Equal(key, (string?)json["U_ChaveAcesso"]);
         Assert.Equal("P000803", (string?)json["DocumentLines"]![0]!["ItemCode"]);
     }
+
+    [Fact]
+    public void Mother_draft_is_a_reserve_invoice()
+    {
+        var invoice = Invoice(Line("P000803", 100m, 1.25m, 47));
+
+        var body = B1SLayerServiceLayerClient.SerializeDraft(SapPurchaseInvoiceDraftBuilder.Build(invoice,
+            invoice.Items.ToList(), Branch(), Reference, null, PurchaseFutureDeliveryRole.Mother));
+
+        Assert.Equal(OrdinaryBody.Replace("\"SequenceModel\":\"39\",", "\"SequenceModel\":\"39\",\"ReserveInvoice\":\"tYES\",")
+            .Replace(invoice.ChaveNFe!, Key()), body);
+    }
+
+    [Fact]
+    public void Remittance_draft_cites_the_mother_note()
+    {
+        var invoice = Invoice(Line("P000803", 100m, 1.25m, 47));
+
+        var body = B1SLayerServiceLayerClient.SerializeDraft(SapPurchaseInvoiceDraftBuilder.Build(invoice,
+            invoice.Items.ToList(), Branch(), Reference, null, PurchaseFutureDeliveryRole.Remittance, 9001));
+
+        Assert.Equal(OrdinaryBody.Replace("\"SequenceModel\":\"39\",",
+            "\"SequenceModel\":\"39\",\"DocumentReferences\":[{\"RefDocEntr\":9001,\"RefObjType\":\"rot_PurchaseInvoice\",\"LinkRefTyp\":\"lrt_00\"}],"),
+            body);
+    }
+
+    [Fact]
+    public void Remittance_without_the_mother_note_is_never_built()
+    {
+        var invoice = Invoice(Line("P000803", 100m, 1.25m, 47));
+
+        var e = Assert.Throws<DefaultException>(() => SapPurchaseInvoiceDraftBuilder.Build(invoice, invoice.Items.ToList(),
+            Branch(), Reference, null, PurchaseFutureDeliveryRole.Remittance));
+        Assert.Equal("Lance a NF mãe no SAP antes da remessa.", e.Message);
+    }
+
+    /// <summary>O papel vem do chamador, que sabe se a entrega futura está ligada: o gravado no documento não muda o corpo.</summary>
+    [Theory]
+    [InlineData(PurchaseFutureDeliveryRole.Mother)]
+    [InlineData(PurchaseFutureDeliveryRole.Remittance)]
+    public void Stored_role_alone_does_not_change_the_body(PurchaseFutureDeliveryRole stored)
+    {
+        var invoice = Invoice(Line("P000803", 100m, 1.25m, 47));
+        invoice.FutureDeliveryRole = stored;
+
+        Assert.Equal(OrdinaryBody, B1SLayerServiceLayerClient.SerializeDraft(Build(invoice)));
+    }
+
+    /// <summary>Caracterização: o corpo inteiro, byte a byte, do documento sem entrega futura (não muda com a parte B).</summary>
+    [Fact]
+    public void Ordinary_document_body_is_exactly_this()
+    {
+        var invoice = Invoice(Line("P000803", 100m, 1.25m, 47));
+
+        Assert.Equal(OrdinaryBody, B1SLayerServiceLayerClient.SerializeDraft(Build(invoice)));
+    }
+
+    // Aspas simples no lugar das duplas só para ler melhor.
+    private static string OrdinaryBody => (
+        "{'DocObjectCode':'oPurchaseInvoices','CardCode':'F022920','BPL_IDAssignedToInvoice':3,'DocDate':'2026-11-30'," +
+        "'SequenceCode':-2,'Comments':'SIAGRO A1B2C3D4E5F6 DOC DE000123'," +
+        "'TaxExtension':{'Incoterms':'1','NetWeight':100,'GrossWeight':100}," +
+        "'DocumentLines':[{'ItemCode':'P000803','Quantity':100,'UnitPrice':1.25,'WarehouseCode':'02','Usage':47}]," +
+        "'TaxDate':'2026-11-28','DocDueDate':'2026-11-30','SequenceSerial':992115,'SeriesString':'7','SequenceModel':'39'," +
+        "'U_ChaveAcesso':'" + Key() + "'}").Replace('\'', '"');
 }

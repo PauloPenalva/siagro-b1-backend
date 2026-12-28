@@ -11,6 +11,7 @@ using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra;
 using SiagroB1.Infra.Context;
+using SiagroB1.Infra.FiscalCoverage;
 using SiagroB1.Infra.Sap;
 
 namespace SiagroB1.Application.Services.SAP;
@@ -265,6 +266,10 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         if (attempt?.LiveNote is not null)
             return;
 
+        // Entrega futura: sem a nota da NF mãe a remessa não tem o que citar. Antes de qualquer gravação no SAP.
+        var (role, motherDocEntry) = await FutureDeliveryAsync(invoice);
+        SapPurchaseInvoicePostingRules.EnsureFutureDelivery(role, motherDocEntry);
+
         // Em SAPB1 o parceiro vem do banco do SAP: falha dele é a mesma recusa de leitura das outras.
         var supplierTaxId = (await _cycle.ReadSapAsync(() => partners.GetByIdAsync(invoice.CardCode!)))?.TaxId;
         var itemCodes = ordered.Where(l => !string.IsNullOrWhiteSpace(l.ItemCode)).Select(l => l.ItemCode!.Trim()).ToList();
@@ -276,7 +281,7 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         // As recusas de formato do esboço (número/série não numéricos, filial sem depósito) também antes de qualquer
         // efeito: o esboço é montado de prova, com uma referência que não vai a lugar nenhum.
         SapPurchaseInvoiceDraftBuilder.Build(invoice, ordered, await _cycle.BranchAsync(invoice.BranchCode),
-            SapDocumentRequestLog.NewReference(), null);
+            SapDocumentRequestLog.NewReference(), null, role, motherDocEntry);
 
         await EnsureNoDuplicateAsync(invoice);
     }
@@ -294,12 +299,16 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         var vehicleState = await _cycle.VehicleStateAsync(invoice.TruckCode);
         var freeOfCharge = await _cycle.FreeOfChargeAsync(ordered);
         var target = _cycle.TargetOf(invoice);
+        var (role, motherDocEntry) = await FutureDeliveryAsync(invoice);
 
         // A tentativa anterior (resultado incerto ou gravação do Siagro que falhou) decide antes de criar outro esboço.
         var previous = await ProbePreviousAttemptAsync(invoice);
         // Só adoção (K1): a nota pode ter sumido depois do EnsureCanPostAsync — recusa ANTES de qualquer pedido ou escrita.
         if (adoptOnly && previous?.LiveNote is null)
             throw new DefaultException(AdoptOnlyNoLiveNoteMessage);
+        // Só para quem vai criar a nota (a que já está no SAP é adotada como estiver), e antes de apagar o esboço que sobrou.
+        if (previous?.LiveNote is null)
+            SapPurchaseInvoicePostingRules.EnsureFutureDelivery(role, motherDocEntry);
         if (previous is { } attempt)
         {
             await _cycle.EnsureAttemptCanContinueAsync(invoice, attempt, live => AdoptionRefusalAsync(invoice, ordered, live));
@@ -326,7 +335,8 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
         }
 
         var reference = SapDocumentRequestLog.NewReference();
-        var draft = SapPurchaseInvoiceDraftBuilder.Build(invoice, ordered, branch, reference, vehicleState);
+        var draft = SapPurchaseInvoiceDraftBuilder.Build(invoice, ordered, branch, reference, vehicleState, role,
+            motherDocEntry);
         // Utilização sem cobrança (remessa): DocTotal 0 com LineTotal cheio (sondagem §4.1).
         var draftEntry = await _cycle.CreateDraftAsync(target, draft,
             created => SapPurchaseInvoiceTotalCheck.Evaluate(created, ordered, freeOfCharge), reference, userName);
@@ -357,6 +367,31 @@ public class SapPurchaseInvoicePostService(IUnitOfWork db, NfeIssuanceGate gate,
             RecheckDuplicateAsync);
         await ReadBackAsync(invoice, ordered, requestKey, draftEntry, found);
     }
+
+    // ---------- entrega futura (GAC-1226 parte B, spec §10.1) ----------
+
+    /// <summary>
+    /// O papel que vai ao SAP e, na remessa, a nota da NF mãe. Com a entrega futura desligada o papel gravado fica no banco
+    /// mas não muda o esboço. A mãe que deixou de estar Confirmada (cancelada no SAP) não tem nota para citar.
+    /// </summary>
+    private async Task<(PurchaseFutureDeliveryRole Role, int? MotherDocEntry)> FutureDeliveryAsync(PurchaseInvoice invoice)
+    {
+        var role = invoice.FutureDeliveryRole;
+        if (role == PurchaseFutureDeliveryRole.None
+            || await PurchaseCoverageSettings.TryReadAsync(db.Context, gate.IsSapB1) is null)
+            return (PurchaseFutureDeliveryRole.None, null);
+
+        if (role != PurchaseFutureDeliveryRole.Remittance || invoice.PurchaseInvoiceOriginKey is not { } motherKey)
+            return (role, null);
+
+        return (role, await MotherSapDocEntryQuery(db.Context, motherKey).FirstOrDefaultAsync());
+    }
+
+    /// <summary>A nota da NF mãe Confirmada no SAP; estática para o teste de tradução.</summary>
+    internal static IQueryable<int?> MotherSapDocEntryQuery(AppDbContext db, Guid motherKey) =>
+        db.PurchaseInvoices.AsNoTracking()
+            .Where(p => p.Key == motherKey && p.InvoiceStatus == InvoiceStatus.Confirmed)
+            .Select(p => p.SapDocEntry);
 
     // ---------- tentativa anterior (resultado incerto) ----------
 
