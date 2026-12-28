@@ -596,14 +596,15 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
     internal sealed record MotherByKey(Guid Key, string? ChaveNFe, string? TaxDocumentNumber, string? InvoiceNumber);
 
     /// <summary>
-    /// Documentos de NF mãe não cancelados (Pendente conta) das filiais, com uma das chaves. Só para a sugestão do XML.
+    /// Documentos de NF mãe confirmados das filiais, com uma das chaves. Só confirmados: com outra mãe a remessa não é gravada
+    /// (<see cref="ConfirmedMothers"/>) nem aceita na adoção.
     /// </summary>
     internal static IQueryable<MotherByKey> MothersByAccessKeys(AppDbContext context, List<string> branchCodes,
         List<string> accessKeys) =>
         context.PurchaseInvoices.AsNoTracking()
             .Where(i => branchCodes.Contains(i.BranchCode!) && accessKeys.Contains(i.ChaveNFe!)
                         && i.FutureDeliveryRole == PurchaseFutureDeliveryRole.Mother
-                        && i.InvoiceStatus != InvoiceStatus.Cancelled)
+                        && i.InvoiceStatus == InvoiceStatus.Confirmed)
             .Select(i => new MotherByKey(i.Key, i.ChaveNFe, i.TaxDocumentNumber, i.InvoiceNumber));
 
     internal sealed record MotherBySapNote(Guid Key, int SapDocEntry);

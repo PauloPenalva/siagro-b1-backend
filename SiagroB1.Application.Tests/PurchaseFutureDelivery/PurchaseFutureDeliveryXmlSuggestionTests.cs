@@ -115,13 +115,11 @@ public class PurchaseFutureDeliveryXmlSuggestionTests
         AssertSuggestion(await ImportAsync(seed, Xml([cfop, cfop])), Mother);
     }
 
-    [Theory]
-    [InlineData(InvoiceStatus.Confirmed)]
-    [InlineData(InvoiceStatus.Pending)]
-    public async Task Remittance_brings_the_referenced_mother_of_the_same_branch(InvoiceStatus status)
+    [Fact]
+    public async Task Remittance_brings_the_referenced_mother_of_the_same_branch()
     {
         var seed = await SeedAsync();
-        var mother = await AddMotherAsync(seed, status: status);
+        var mother = await AddMotherAsync(seed);
 
         AssertSuggestion(await ImportAsync(seed, Xml(["5117", "5117"], [new string('9', 44), MotherKey])), Remittance, mother);
     }
@@ -134,6 +132,16 @@ public class PurchaseFutureDeliveryXmlSuggestionTests
         var second = await AddMotherAsync(seed, SecondKey);
 
         AssertSuggestion(await ImportAsync(seed, Xml(["6116"], [SecondKey, MotherKey])), Remittance, second);
+    }
+
+    [Fact]
+    public async Task Pending_mother_does_not_hide_the_confirmed_one_of_a_later_reference()
+    {
+        var seed = await SeedAsync();
+        await AddMotherAsync(seed, status: InvoiceStatus.Pending);
+        var confirmed = await AddMotherAsync(seed, SecondKey);
+
+        AssertSuggestion(await ImportAsync(seed, Xml(["5117"], [MotherKey, SecondKey])), Remittance, confirmed);
     }
 
     [Fact]
@@ -151,6 +159,8 @@ public class PurchaseFutureDeliveryXmlSuggestionTests
     public static TheoryData<string, Action<PurchaseInvoice>> NotTheMother => new()
     {
         { "cancelada", i => i.InvoiceStatus = InvoiceStatus.Cancelled },
+        // Gravar a remessa com mãe não confirmada é recusado: sugerir levaria o usuário à recusa.
+        { "pendente", i => i.InvoiceStatus = InvoiceStatus.Pending },
         { "outra filial", i => i.BranchCode = "02" },
         { "sem o papel", i => i.FutureDeliveryRole = None },
         { "é remessa", i => i.FutureDeliveryRole = Remittance },
@@ -238,7 +248,7 @@ public class PurchaseFutureDeliveryXmlSuggestionTests
         Assert.Contains("[BranchCode]", where);
         Assert.Contains("[ChaveNFe]", where);
         Assert.Contains("[FutureDeliveryRole] = ", where);
-        Assert.Contains("[InvoiceStatus] <> ", where);
+        Assert.Contains("[InvoiceStatus] = ", where);
     }
 
     /// <summary>Adoção: a mãe pelo DocEntry da nota do SAP, com o predicado do índice único filtrado.</summary>
