@@ -255,6 +255,159 @@ public class ContractStatementReportServiceTests
         Assert.Matches(@"Diferença fiscal × financeiro \.*: +0,00", data.Summary);
     }
 
+    // ---------- nota que cobre o contrato por vínculo de cobertura (GAC-1226) ----------
+
+    private static PurchaseInvoiceItem NoContract(PurchaseInvoice nf, decimal qty, decimal price)
+    {
+        var item = PurchaseNfItem(nf, Purchase(), qty, price);
+        item.PurchaseContractKey = null;
+        return item;
+    }
+
+    private static FiscalCoverageLink Link(PurchaseInvoiceItem line, PurchaseContract c, decimal kg, decimal amount,
+        FiscalCoverageKind kind = FiscalCoverageKind.Invoice, FiscalCoverageStatus status = FiscalCoverageStatus.Active) => new()
+    {
+        Key = Guid.NewGuid(), Side = FiscalCoverageSide.Purchase, PurchaseInvoiceItemKey = line.Key, PurchaseContractKey = c.Key,
+        Quantity = kg, Amount = amount, Kind = kind, Status = status, CreatedBy = "tester",
+    };
+
+    private static async Task<(string Document, string Movement, decimal Q, decimal Price, decimal Amount)[]> FiscalRowsAsync(
+        IUnitOfWork db, PurchaseContract c)
+    {
+        db.Context.ChangeTracker.Clear();
+        return (await Service(db).PurchaseAsync(c.Key)).Rows
+            .Where(r => r.Section == ContractStatementReportService.FiscalSection)
+            .Select(r => (r.Document, r.Movement, r.Q1, r.Price, r.A1)).ToArray();
+    }
+
+    [Fact]
+    public async Task Mother_and_remittance_linked_only_by_coverage_are_listed_and_only_the_mother_counts()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var c = Purchase(total: 100_000m, price: 2.1m);
+        var mother = PurchaseNf("10", PurchaseInvoiceType.Normal, new DateTime(2026, 8, 2));
+        mother.FutureDeliveryRole = PurchaseFutureDeliveryRole.Mother;
+        var remittance = PurchaseNf("11", PurchaseInvoiceType.Normal, new DateTime(2026, 8, 6));
+        remittance.FutureDeliveryRole = PurchaseFutureDeliveryRole.Remittance;
+        var (motherLine, remittanceLine) = (NoContract(mother, 100_000m, 2.1m), NoContract(remittance, 40_000m, 2.1m));
+        db.Context.PurchaseContracts.Add(c);
+        db.Context.PurchaseInvoices.AddRange(mother, remittance);
+        db.Context.PurchaseInvoicesItems.AddRange(motherLine, remittanceLine);
+        db.Context.FiscalCoverageLinks.AddRange(
+            Link(motherLine, c, 100_000m, 210_000m, FiscalCoverageKind.FutureDeliveryInvoice),
+            Link(remittanceLine, c, 40_000m, 84_000m));
+        db.Context.FinancialDocuments.Add(Title("T1", FinancialDocumentNature.Firm, 210_000m, purchaseKey: c.Key));
+        await db.Context.SaveChangesAsync();
+
+        Assert.Equal(new[] { ("10/1", "Normal", 100_000m, 2.1m, 210_000m), ("11/1", "Remessa", 0m, 0m, 0m) }, await FiscalRowsAsync(db, c));
+
+        var summary = (await Service(db).PurchaseAsync(c.Key)).Summary;
+        Assert.Matches(@"Quantidade faturada \(líquida de devoluções\) \.*: +100\.000,000 KG", summary);
+        Assert.Matches(@"Valor fiscal \(líquido\) \.*: +210\.000,00", summary);
+        Assert.Matches(@"Diferença fiscal × financeiro \.*: +0,00", summary);
+    }
+
+    [Fact]
+    public async Task Ordinary_line_split_between_contracts_counts_the_linked_part_in_each()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var (c1, c2) = (Purchase(), Purchase());
+        c2.Code = "PC000002";
+        var nf = PurchaseNf("10", PurchaseInvoiceType.Normal, new DateTime(2026, 8, 2));
+        var line = NoContract(nf, 1_000m, 2m);
+        db.Context.PurchaseContracts.AddRange(c1, c2);
+        db.Context.PurchaseInvoices.Add(nf);
+        db.Context.PurchaseInvoicesItems.Add(line);
+        // Dois vínculos no mesmo contrato (duas entregas) são uma linha só do extrato.
+        db.Context.FiscalCoverageLinks.AddRange(Link(line, c1, 300m, 600m), Link(line, c1, 100m, 200m), Link(line, c2, 500m, 1_000m));
+        await db.Context.SaveChangesAsync();
+
+        Assert.Equal(new[] { ("10/1", "Normal", 400m, 2m, 800m) }, await FiscalRowsAsync(db, c1));
+        Assert.Equal(new[] { ("10/1", "Normal", 500m, 2m, 1_000m) }, await FiscalRowsAsync(db, c2));
+    }
+
+    [Fact]
+    public async Task Line_with_the_contract_and_a_link_to_it_counts_once()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var c = Purchase();
+        var nf = PurchaseNf("10", PurchaseInvoiceType.Normal, new DateTime(2026, 8, 2));
+        var line = PurchaseNfItem(nf, c, 1_000m, 2m);
+        db.Context.PurchaseContracts.Add(c);
+        db.Context.PurchaseInvoices.Add(nf);
+        db.Context.PurchaseInvoicesItems.Add(line);
+        db.Context.FiscalCoverageLinks.Add(Link(line, c, 400m, 800m));
+        await db.Context.SaveChangesAsync();
+
+        Assert.Equal(new[] { ("10/1", "Normal", 1_000m, 2m, 2_000m) }, await FiscalRowsAsync(db, c));
+    }
+
+    /// <summary>O contrato que vale é o do vínculo: a parte vinculada a outro contrato sai do contrato da linha.</summary>
+    [Theory]
+    [InlineData("KG", 1_000, 2)]
+    [InlineData("SC", 100, 20)]
+    public async Task Part_linked_to_another_contract_leaves_the_contract_of_the_line(string unit, int quantity, int price)
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var (c, partial, rest) = (Purchase(), Purchase(), Purchase());
+        (partial.Code, rest.Code) = ("PC000002", "PC000003");
+        var nf = PurchaseNf("10", PurchaseInvoiceType.Normal, new DateTime(2026, 8, 2));
+        var line = PurchaseNfItem(nf, c, quantity, price);
+        line.UnitOfMeasureCode = unit;
+        db.Context.PurchaseContracts.AddRange(c, partial, rest);
+        db.Context.PurchaseInvoices.Add(nf);
+        db.Context.PurchaseInvoicesItems.Add(line);
+        db.Context.FiscalCoverageLinks.Add(Link(line, partial, 400m, 800m));
+        await db.Context.SaveChangesAsync();
+
+        Assert.Equal(new[] { ("10/1", "Normal", quantity * 0.6m, (decimal)price, 1_200m) }, await FiscalRowsAsync(db, c));
+        Assert.Equal(new[] { ("10/1", "Normal", 400m, 2m, 800m) }, await FiscalRowsAsync(db, partial));
+
+        db.Context.FiscalCoverageLinks.Add(Link(line, rest, 600m, 1_200m));
+        await db.Context.SaveChangesAsync();
+        Assert.Empty(await FiscalRowsAsync(db, c));
+    }
+
+    [Theory]
+    [InlineData(FiscalCoverageStatus.Reversed)]
+    [InlineData(FiscalCoverageStatus.Pending)]
+    public async Task Link_that_is_not_active_never_counts(FiscalCoverageStatus status)
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var (c, other) = (Purchase(), Purchase());
+        other.Code = "PC000002";
+        var nf = PurchaseNf("10", PurchaseInvoiceType.Normal, new DateTime(2026, 8, 2));
+        var (loose, own) = (NoContract(nf, 1_000m, 2m), PurchaseNfItem(nf, other, 500m, 2m));
+        db.Context.PurchaseContracts.AddRange(c, other);
+        db.Context.PurchaseInvoices.Add(nf);
+        db.Context.PurchaseInvoicesItems.AddRange(loose, own);
+        db.Context.FiscalCoverageLinks.AddRange(
+            Link(loose, c, 1_000m, 2_000m, status: status),
+            Link(loose, c, 1_000m, 2_000m, FiscalCoverageKind.FutureDeliveryInvoice, status),
+            Link(own, c, 500m, 1_000m, status: status));
+        await db.Context.SaveChangesAsync();
+
+        Assert.Empty(await FiscalRowsAsync(db, c));
+        Assert.Equal(new[] { ("10/1", "Normal", 500m, 2m, 1_000m) }, await FiscalRowsAsync(db, other));
+    }
+
+    /// <summary>O vínculo da devolução de compra guarda kg e R$ positivos: quem dá o sinal é o tipo do documento.</summary>
+    [Fact]
+    public async Task Linked_return_is_negative()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var c = Purchase();
+        var nf = PurchaseNf("10", PurchaseInvoiceType.Return, new DateTime(2026, 8, 2));
+        var line = NoContract(nf, 100m, 2m);
+        db.Context.PurchaseContracts.Add(c);
+        db.Context.PurchaseInvoices.Add(nf);
+        db.Context.PurchaseInvoicesItems.Add(line);
+        db.Context.FiscalCoverageLinks.Add(Link(line, c, 100m, 200m));
+        await db.Context.SaveChangesAsync();
+
+        Assert.Equal(new[] { ("10/1", "Devolução", -100m, 2m, -200m) }, await FiscalRowsAsync(db, c));
+    }
+
     // O GroupHeader ordena por Section por padrão, e essa ordenação não é estável: embaralhava as
     // datas dentro da seção. O serviço já entrega as linhas na ordem.
     [Fact]

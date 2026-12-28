@@ -5,6 +5,7 @@ using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
+using SiagroB1.Infra.Queries;
 using SiagroB1.Reports.Dtos;
 using SiagroB1.Reports.Helpers;
 
@@ -112,45 +113,7 @@ public class ContractStatementReportService(IUnitOfWork db, IFastReportService r
         foreach (var w in washouts)
             rows.Add(PurchasePhysical(WashoutRow(w.Sequence, w.CreatedAt, w.Status.ToString(), w.FixedVolume + w.UnfixedVolume)));
 
-        // Fiscal: itens de nota com a chave do contrato, menos as canceladas. A remessa de entrega futura aparece sem
-        // quantidade nem valor: a NF mãe já fatura a mesma mercadoria e gera o título (GAC-1226 parte B). Zerada na linha, e
-        // não só no quadro, porque o template soma as linhas no rodapé da seção.
-        var items = await context.PurchaseInvoicesItems.AsNoTracking()
-            .Where(i => i.PurchaseContractKey == key && i.PurchaseInvoice!.InvoiceStatus != InvoiceStatus.Cancelled)
-            .Select(i => new
-            {
-                i.Quantity, i.UnitPrice, i.ComplementAmount, i.IcmsValue, i.Cfop, i.UsageName,
-                i.PurchaseInvoice!.InvoiceType, i.PurchaseInvoice.InvoiceStatus, i.PurchaseInvoice.IssueDate,
-                i.PurchaseInvoice.TaxDocumentNumber, i.PurchaseInvoice.TaxDocumentSeries, i.PurchaseInvoice.InvoiceNumber,
-                i.PurchaseInvoice.FutureDeliveryRole,
-            })
-            .ToListAsync();
-
-        foreach (var i in items.OrderBy(i => i.IssueDate).ThenBy(i => i.TaxDocumentNumber, StringComparer.Ordinal))
-        {
-            var sign = i.InvoiceType == PurchaseInvoiceType.Return ? -1m : 1m;
-            var isComplement = i.InvoiceType is PurchaseInvoiceType.ValueComplement or PurchaseInvoiceType.IcmsComplement;
-            var isRemittance = i.FutureDeliveryRole == PurchaseFutureDeliveryRole.Remittance;
-            var quantity = isComplement || isRemittance ? 0m : sign * i.Quantity;
-            var amount = isRemittance ? 0m : i.InvoiceType switch
-            {
-                PurchaseInvoiceType.ValueComplement => i.ComplementAmount,
-                PurchaseInvoiceType.IcmsComplement => 0m,
-                _ => sign * Round2(i.Quantity * i.UnitPrice),
-            };
-            rows.Add(Fiscal(new ContractStatementRowDto
-            {
-                Date = Day(i.IssueDate),
-                Document = InvoiceRef(i.TaxDocumentNumber ?? i.InvoiceNumber, i.TaxDocumentSeries),
-                Movement = isRemittance ? "Remessa" : PurchaseInvoiceTypeText(i.InvoiceType),
-                Detail1 = CfopUsage(i.Cfop, i.UsageName),
-                Detail2 = InvoiceStatusText(i.InvoiceStatus),
-                Q1 = quantity,
-                Price = isComplement || isRemittance ? 0m : i.UnitPrice,
-                A1 = amount,
-                A2 = sign * i.IcmsValue,
-            }));
-        }
+        rows.AddRange(await PurchaseFiscalRowsAsync(key));
 
         var fixations = await context.PurchaseContractsPriceFixations.AsNoTracking()
             .Where(f => f.PurchaseContractKey == key && f.Status == PriceFixationStatus.Confirmed)
@@ -173,6 +136,121 @@ public class ContractStatementReportService(IUnitOfWork db, IFastReportService r
         var contractValue = ContractValue(contract.Type, contract.TotalVolume, contract.StandardPrice, fixations);
         var summary = Summary(ContractStatementSide.Purchase, position, contract.UnitOfMeasureCode, contractValue, rows, financial);
         return new StatementData(Order(rows), header, summary);
+    }
+
+    /// <summary>
+    /// Fiscal da compra: cada quantidade faturada conta uma vez. O contrato que vale é o do vínculo de cobertura Active
+    /// (GAC-1226, 2026-12-24 §7.2): a linha sem este contrato entra pela parte vinculada a ele, e a linha com este contrato
+    /// entra inteira, menos o que está vinculado a outros. A NF mãe de entrega futura só tem o vínculo, nunca o contrato na
+    /// linha. Decide pelo dado, sem ler a configuração: só há vínculo onde a cobertura de compra foi ligada.
+    /// </summary>
+    private async Task<IEnumerable<ContractStatementRowDto>> PurchaseFiscalRowsAsync(Guid key)
+    {
+        var context = db.Context;
+        var active = context.FiscalCoverageLinks.AsNoTracking()
+            .Where(l => l.Side == FiscalCoverageSide.Purchase && l.Status == FiscalCoverageStatus.Active
+                        && (l.Kind == FiscalCoverageKind.Invoice || l.Kind == FiscalCoverageKind.FutureDeliveryInvoice));
+
+        var own = await PurchaseFiscalLinesAsync(context.PurchaseInvoicesItems.Where(i => i.PurchaseContractKey == key));
+        var elsewhere = own.Count == 0
+            ? []
+            : await LinkedAsync(active.Where(l => l.PurchaseInvoiceItem!.PurchaseContractKey == key && l.PurchaseContractKey != key));
+
+        var linked = await LinkedAsync(active.Where(l =>
+            l.PurchaseContractKey == key
+            && (l.PurchaseInvoiceItem!.PurchaseContractKey == null || l.PurchaseInvoiceItem.PurchaseContractKey != key)));
+        var linkedKeys = linked.Keys.ToList();
+        var covered = linkedKeys.Count == 0
+            ? []
+            : await PurchaseFiscalLinesAsync(context.PurchaseInvoicesItems.Where(i => linkedKeys.Contains(i.Key!.Value)));
+
+        return own.Select(i => elsewhere.TryGetValue(i.Key, out var other) ? i.Without(other) : i)
+            .OfType<PurchaseFiscalLine>()
+            .Concat(covered.Select(i => i.Only(linked[i.Key])))
+            .OrderBy(i => i.IssueDate).ThenBy(i => i.TaxDocumentNumber, StringComparer.Ordinal)
+            .Select(PurchaseFiscalRow);
+    }
+
+    private sealed record Linked(decimal Kg, decimal Amount);
+
+    private sealed record PurchaseFiscalLine(
+        Guid Key, decimal Quantity, decimal UnitPrice, decimal ComplementAmount, decimal IcmsValue, string? UnitOfMeasureCode,
+        string? Cfop, string? UsageName, PurchaseInvoiceType InvoiceType, InvoiceStatus InvoiceStatus, DateTime? IssueDate,
+        string? TaxDocumentNumber, string? TaxDocumentSeries, string? InvoiceNumber, PurchaseFutureDeliveryRole FutureDeliveryRole)
+    {
+        /// <summary>Quantidade × preço; no vínculo e no resto da linha, o R$ do vínculo, que fecha com o título.</summary>
+        public decimal Amount { get; init; } = Round2(Quantity * UnitPrice);
+
+        /// <summary>Só a parte vinculada, em kg. O preço vira R$/kg quando a linha está em outra unidade.</summary>
+        public PurchaseFiscalLine Only(Linked part) => this with
+        {
+            Quantity = part.Kg,
+            Amount = part.Amount,
+            UnitPrice = IsKg || part.Kg == 0m ? UnitPrice : decimal.Round(part.Amount / part.Kg, 8, MidpointRounding.ToEven),
+            // Só existe vínculo em SAPB1, onde a coluna ICMS sai em branco: não há o que ratear.
+            IcmsValue = 0m,
+        };
+
+        /// <summary>
+        /// A linha sem a parte vinculada a outros contratos, na unidade dela; nula quando não sobra nada. O vínculo é em kg: em
+        /// outra unidade a quantidade sai na proporção do R$, que o vínculo sempre respeita.
+        /// </summary>
+        public PurchaseFiscalLine? Without(Linked other)
+        {
+            var amount = Amount - other.Amount;
+            var quantity = IsKg
+                ? Quantity - other.Kg
+                : Amount == 0m ? 0m : decimal.Round(Quantity * amount / Amount, 3, MidpointRounding.ToEven);
+            return quantity <= 0m ? null : this with { Quantity = quantity, Amount = amount };
+        }
+
+        private bool IsKg => PurchaseFiscalReconciliationRules.KgFactor(UnitOfMeasureCode, null) == 1m;
+    }
+
+    /// <summary>Kg e R$ por linha de nota: vários vínculos da mesma linha (uma entrega cada) são uma linha só do extrato.</summary>
+    private static async Task<Dictionary<Guid, Linked>> LinkedAsync(IQueryable<FiscalCoverageLink> links) =>
+        await links.GroupBy(l => l.PurchaseInvoiceItemKey!.Value)
+            .Select(g => new { g.Key, Kg = g.Sum(l => l.Quantity), Amount = g.Sum(l => l.Amount) })
+            .ToDictionaryAsync(g => g.Key, g => new Linked(g.Kg, g.Amount));
+
+    private static async Task<List<PurchaseFiscalLine>> PurchaseFiscalLinesAsync(IQueryable<PurchaseInvoiceItem> lines) =>
+        await lines.AsNoTracking()
+            .Where(i => i.PurchaseInvoice!.InvoiceStatus != InvoiceStatus.Cancelled)
+            .Select(i => new PurchaseFiscalLine(
+                i.Key!.Value, i.Quantity, i.UnitPrice, i.ComplementAmount, i.IcmsValue, i.UnitOfMeasureCode, i.Cfop, i.UsageName,
+                i.PurchaseInvoice!.InvoiceType, i.PurchaseInvoice.InvoiceStatus, i.PurchaseInvoice.IssueDate,
+                i.PurchaseInvoice.TaxDocumentNumber, i.PurchaseInvoice.TaxDocumentSeries, i.PurchaseInvoice.InvoiceNumber,
+                i.PurchaseInvoice.FutureDeliveryRole))
+            .ToListAsync();
+
+    /// <summary>
+    /// A remessa de entrega futura aparece sem quantidade nem valor: a NF mãe já fatura a mesma mercadoria e gera o título
+    /// (GAC-1226 parte B). Zerada na linha, e não só no quadro, porque o template soma as linhas no rodapé da seção.
+    /// </summary>
+    private static ContractStatementRowDto PurchaseFiscalRow(PurchaseFiscalLine i)
+    {
+        var sign = i.InvoiceType == PurchaseInvoiceType.Return ? -1m : 1m;
+        var isComplement = i.InvoiceType is PurchaseInvoiceType.ValueComplement or PurchaseInvoiceType.IcmsComplement;
+        var isRemittance = i.FutureDeliveryRole == PurchaseFutureDeliveryRole.Remittance;
+        var quantity = isComplement || isRemittance ? 0m : sign * i.Quantity;
+        var amount = isRemittance ? 0m : i.InvoiceType switch
+        {
+            PurchaseInvoiceType.ValueComplement => i.ComplementAmount,
+            PurchaseInvoiceType.IcmsComplement => 0m,
+            _ => sign * i.Amount,
+        };
+        return Fiscal(new ContractStatementRowDto
+        {
+            Date = Day(i.IssueDate),
+            Document = InvoiceRef(i.TaxDocumentNumber ?? i.InvoiceNumber, i.TaxDocumentSeries),
+            Movement = isRemittance ? "Remessa" : PurchaseInvoiceTypeText(i.InvoiceType),
+            Detail1 = CfopUsage(i.Cfop, i.UsageName),
+            Detail2 = InvoiceStatusText(i.InvoiceStatus),
+            Q1 = quantity,
+            Price = isComplement || isRemittance ? 0m : i.UnitPrice,
+            A1 = amount,
+            A2 = sign * i.IcmsValue,
+        });
     }
 
     // ------------------------------------------------------------------ venda
