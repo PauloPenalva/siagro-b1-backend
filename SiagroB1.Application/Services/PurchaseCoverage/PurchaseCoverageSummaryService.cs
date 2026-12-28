@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using SiagroB1.Application.Services.PurchaseFutureDelivery;
 using SiagroB1.Domain.Dtos;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
@@ -237,6 +238,9 @@ public class PurchaseCoverageSummaryService(AppDbContext context, IConfiguration
         var invoice = await context.PurchaseInvoices.AsNoTracking().FirstOrDefaultAsync(i => i.Key == invoiceKey)
                       ?? throw new NotFoundException("Documento de entrada não encontrado.");
 
+        // Antes de quem carrega: a NF mãe cancelada não carrega cobertura, mas o saldo dela continua à vista.
+        var futureDelivery = await FutureDeliveryOfAsync(invoice);
+
         PurchaseCoverageCarrier carrier;
         try
         {
@@ -244,7 +248,7 @@ public class PurchaseCoverageSummaryService(AppDbContext context, IConfiguration
         }
         catch (DefaultException e)
         {
-            return new PurchaseCoverageInvoiceDto { Enabled = true, Carrier = CarrierNone, Refusal = e.Message };
+            return new PurchaseCoverageInvoiceDto { Enabled = true, Carrier = CarrierNone, Refusal = e.Message, FutureDelivery = futureDelivery };
         }
 
         var carrierKey = carrier.CounterNoteKey ?? invoice.Key;
@@ -274,6 +278,7 @@ public class PurchaseCoverageSummaryService(AppDbContext context, IConfiguration
             Carrier = carrier.Kind.ToString(),
             CounterNoteKey = carrier.CounterNoteKey,
             CounterNoteNumber = carrier.CounterNoteNumber,
+            FutureDelivery = futureDelivery,
         };
 
         foreach (var line in lines)
@@ -435,10 +440,25 @@ public class PurchaseCoverageSummaryService(AppDbContext context, IConfiguration
             BalanceAmount = deliveredAmount - coveredAmount,
             Deliveries = Deliveries(allocations, covering, factor),
             Links = links.OrderBy(l => l.CreatedAt).Select(l => ToDto(l, firms.GetValueOrDefault(l.Key))).ToList(),
+            FutureDelivery = await PurchaseFutureDeliveryBalanceService.ContractBalancesAsync(context, purchaseContractKey),
         };
     }
 
     // ---------------------------------------------------------------- apoio
+
+    /// <summary>Na NF mãe, o saldo dela; na remessa, o da NF mãe que ela aponta. Nos outros documentos não consulta nada.</summary>
+    private async Task<PurchaseFutureDeliveryBalance?> FutureDeliveryOfAsync(PurchaseInvoice invoice)
+    {
+        Guid? motherKey = invoice.FutureDeliveryRole switch
+        {
+            PurchaseFutureDeliveryRole.Mother => invoice.Key,
+            PurchaseFutureDeliveryRole.Remittance => invoice.PurchaseInvoiceOriginKey,
+            _ => null,
+        };
+        return motherKey is { } key
+            ? (await PurchaseFutureDeliveryBalanceService.BalancesAsync(context, [key])).SingleOrDefault()
+            : null;
+    }
 
     /// <summary>Kg do contrato: a quantidade na unidade dele vezes o fator. Sem fator, a quantidade fica como está.</summary>
     private static decimal Kg(decimal quantity, decimal? factor) =>

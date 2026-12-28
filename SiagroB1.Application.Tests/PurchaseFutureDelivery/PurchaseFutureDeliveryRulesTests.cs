@@ -207,26 +207,39 @@ public class PurchaseFutureDeliveryRulesTests
     }
 
     /// <summary>
-    /// PONTO DE TROCA (Tarefa 6): com o saldo da mãe calculado, vale a linha de maior saldo a remeter. Até lá, a primeira na
-    /// ordem das linhas no SAP (produto, chave — a que vira PCH1.LineNum).
+    /// Duas linhas do produto na mãe (a primeira na ordem do SAP, de chave 1, e a do cenário, de 30.000 kg): vale a de maior
+    /// saldo em kg, não a de maior quantidade; no empate, a primeira.
     /// </summary>
-    [Fact]
-    public async Task Several_lines_of_the_product_in_the_mother_use_the_first_one_until_the_balance_exists()
+    [Theory]
+    [InlineData(1, 0, false)]
+    [InlineData(30_000, 0, true)]
+    [InlineData(20_000, 5_000, false)]
+    [InlineData(20_000, 10_000, true)]
+    [InlineData(20_000, 15_000, true)]
+    public async Task Several_lines_of_the_product_in_the_mother_use_the_one_with_the_largest_balance(decimal firstKg,
+        decimal remittedOfTheOther, bool usesTheFirst)
     {
         var seed = await Seed.CreateAsync();
         var first = new Guid("00000000-0000-0000-0000-000000000001");
         var mother = await seed.AddMotherAsync();
+        var other = mother.Items.Single().Key!.Value;
         seed.Db.Context.PurchaseInvoicesItems.Add(new PurchaseInvoiceItem
         {
-            Key = first, PurchaseInvoiceKey = mother.Key, ItemCode = Seed.Product, UnitOfMeasureCode = "KG", Quantity = 1m,
+            Key = first, PurchaseInvoiceKey = mother.Key, ItemCode = Seed.Product, UnitOfMeasureCode = "KG", Quantity = firstKg,
             UnitPrice = 2m,
         });
         await seed.Db.SaveChangesAsync();
+        if (remittedOfTheOther > 0m)
+            await seed.AddAsync(Remittance, mother: mother.Key, change: i =>
+            {
+                i.Items.Single().Quantity = remittedOfTheOther;
+                i.Items.Single().PurchaseInvoiceItemOriginKey = other;
+            });
         var remittance = Seed.Body(Remittance, mother.Key);
 
         await seed.Rules().EnsureMotherAsync(remittance);
 
-        Assert.Equal(first, remittance.Items.Single().PurchaseInvoiceItemOriginKey);
+        Assert.Equal(usesTheFirst ? first : other, remittance.Items.Single().PurchaseInvoiceItemOriginKey);
     }
 
     // --- mãe com remessa viva ---

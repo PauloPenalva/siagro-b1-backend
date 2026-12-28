@@ -198,21 +198,64 @@ public class ReceivedDfeCoverageSituationCalculatorTests
     }
 
     /// <summary>
-    /// GAC-1226 parte B: a NF mãe não cobre entrega, e a régua dela ainda não é esta. A linha da caixa fica com a situação
-    /// gravada, tenha a NF mãe vínculo de contrato ou não.
+    /// GAC-1226 parte B, spec §8: na NF mãe valem as remessas, e não os vínculos dela. Só fica completa com kg e R$ fechados;
+    /// a sobra (pendente de complemento) e a falta, com o contrato aberto ou encerrado, são parciais.
     /// </summary>
     [Theory]
-    [InlineData(Complete)]
-    [InlineData(Partial)]
-    [InlineData(None)]
-    public async Task Mother_row_keeps_the_stored_situation(ReceivedDfeCoverageSituation stored)
+    [InlineData(0, false, None)]
+    [InlineData(0, true, None)]
+    [InlineData(60_000, false, Partial)]
+    [InlineData(60_000, true, Partial)]
+    [InlineData(105_000, false, Partial)]
+    [InlineData(100_000, false, Complete)]
+    [InlineData(100_000, true, Complete)]
+    public async Task Mother_row_follows_its_remittances(decimal remitted, bool contractClosed, ReceivedDfeCoverageSituation expected)
     {
         var seed = await PurchaseCoverageSeed.CreateAsync();
-        var (mother, _, _) = await seed.AddLinkedMotherAsync(seed.Contract1, 100_000m);
-        (await LinkDfeAsync(seed, mother)).CoverageSituation = stored;
+        var (mother, motherLine, _) = await seed.AddLinkedMotherAsync(seed.Contract1, 100_000m);
+        // Uma situação velha, diferente da esperada: a linha tem de ser recalculada.
+        (await LinkDfeAsync(seed, mother)).CoverageSituation = expected == Partial ? Complete : Partial;
+        if (remitted > 0m)
+            (await seed.AddRemittanceAsync(mother, remitted)).Line.PurchaseInvoiceItemOriginKey = motherLine.Key;
+        if (contractClosed)
+            seed.Contract1.Status = ContractStatus.Finished;
         await seed.Db.SaveChangesAsync();
 
-        Assert.Equal(stored, await SituationAsync(seed));
+        Assert.Equal(expected, await SituationAsync(seed));
+    }
+
+    /// <summary>Recalcular a remessa recalcula a mãe dela, mesmo sem a remessa estar na caixa; a mãe de outra não é tocada.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Refreshing_a_remittance_refreshes_its_mother(bool remittanceInTheInbox)
+    {
+        const int motherRow = 501;
+        const int otherMotherRow = 502;
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (mother, motherLine, _) = await seed.AddLinkedMotherAsync(seed.Contract1, 100_000m);
+        var (other, _, _) = await seed.AddLinkedMotherAsync(seed.Contract1, 100_000m);
+        await LinkDfeAsync(seed, mother, motherRow);
+        (await LinkDfeAsync(seed, other, otherMotherRow)).CoverageSituation = Complete;
+        var (remittance, line) = await seed.AddRemittanceAsync(mother, 100_000m);
+        line.PurchaseInvoiceItemOriginKey = motherLine.Key;
+        if (remittanceInTheInbox)
+            await LinkDfeAsync(seed, remittance);
+        else
+            remittance.RowId = RowId;
+        await seed.Db.SaveChangesAsync();
+
+        await using (var context = seed.FreshContext())
+        {
+            await ReceivedDfeCoverageSituationCalculator.RefreshAsync(context, [RowId], CancellationToken.None);
+            await context.SaveChangesAsync();
+        }
+
+        await using var fresh = seed.FreshContext();
+        var rows = await fresh.ReceivedDfes.AsNoTracking().ToDictionaryAsync(x => x.PurchaseInvoiceDocEntry!.Value, x => x.CoverageSituation);
+        Assert.Equal((Complete, Complete), (rows[motherRow], rows[otherMotherRow]));
+        if (remittanceInTheInbox)
+            Assert.Equal(None, rows[RowId]); // a régua da remessa é a dos vínculos dela
     }
 
     [Fact]

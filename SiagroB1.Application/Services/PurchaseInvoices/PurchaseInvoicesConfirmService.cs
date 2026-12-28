@@ -8,6 +8,7 @@ using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.PurchaseCoverage;
 using SiagroB1.Application.Services.PurchaseFutureDelivery;
 using SiagroB1.Application.Services.SAP;
+using SiagroB1.Application.Services.SAP.ReceivedDocuments;
 using SiagroB1.Application.Services.Taxes;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
@@ -192,6 +193,7 @@ public class PurchaseInvoicesConfirmService(
                 PurchaseInvoiceSapTracking.ClearPending(invoice);
             await ApplyEffectsAsync(invoice, lines, userName);
             await db.SaveChangesAsync();
+            await RefreshInboxCoverageAsync(invoice);
             return;
         }
 
@@ -229,7 +231,17 @@ public class PurchaseInvoicesConfirmService(
         }
 
         await erp.PostSavedAsync(invoice);
+        await RefreshInboxCoverageAsync(invoice);
     }
+
+    /// <summary>
+    /// GAC-1226 parte B: a remessa confirmada consome a NF mãe, e a linha das duas na caixa de recebidas muda. Documento comum
+    /// não consulta nada. Na adoção pela caixa (<see cref="ConfirmAdoptedAsync"/>) quem chama recalcula.
+    /// </summary>
+    private Task RefreshInboxCoverageAsync(PurchaseInvoice invoice) =>
+        invoice.FutureDeliveryRole == PurchaseFutureDeliveryRole.None
+            ? Task.CompletedTask
+            : ReceivedDfeCoverageSituationCalculator.TryRefreshAndSaveAsync(db, invoice, logger);
 
     /// <summary>Os efeitos da confirmação no Siagro (títulos, situação, contabilidade), sem gravar.</summary>
     private async Task ApplyEffectsAsync(PurchaseInvoice invoice, List<PurchaseInvoiceItem> lines, string userName)

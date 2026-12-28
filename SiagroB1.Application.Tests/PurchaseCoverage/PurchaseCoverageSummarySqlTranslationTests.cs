@@ -70,17 +70,21 @@ public class PurchaseCoverageSummarySqlTranslationTests
         }
     }
 
-    /// <summary>A caixa de recebidos: vínculos só <c>Invoice</c>; a linha cuja NF é mãe fica fora do cálculo, no banco.</summary>
+    /// <summary>A caixa de recebidos: vínculos só <c>Invoice</c>; os documentos de entrega futura e as mães das remessas saem por chave.</summary>
     [Fact]
-    public void Inbox_situation_filters_the_kind_and_skips_mothers_in_the_database()
+    public void Inbox_situation_filters_the_kind_and_finds_the_mothers_in_the_database()
     {
         using var ctx = SqlServer();
 
         Assert.Contains("[Kind] = 0", ReceivedDfeCoverageSituationCalculator.OwnLinks(ctx, [1, 2]).ToQueryString());
         Assert.Contains("[Kind] = 0", ReceivedDfeCoverageSituationCalculator.CounterNoteLinks(ctx, [1, 2]).ToQueryString());
-        var rows = ReceivedDfeCoverageSituationCalculator.Rows(ctx, [1, 2]).ToQueryString();
-        Assert.Contains("NOT EXISTS", rows);
-        Assert.Contains($"[FutureDeliveryRole] = {(int)PurchaseFutureDeliveryRole.Mother}", rows);
+
+        var documents = ReceivedDfeCoverageSituationCalculator.FutureDeliveryDocuments(ctx, [1, 2]).ToQueryString();
+        Assert.Contains($"[FutureDeliveryRole] <> {(int)PurchaseFutureDeliveryRole.None}", documents);
+        Assert.Contains("[RowId]", documents);
+        var mothers = ReceivedDfeCoverageSituationCalculator.Mothers(ctx, Keys).ToQueryString();
+        Assert.Contains($"[FutureDeliveryRole] = {(int)PurchaseFutureDeliveryRole.Mother}", mothers);
+        Assert.DoesNotContain("[CardCode]", documents + mothers);
     }
 
     [Fact]

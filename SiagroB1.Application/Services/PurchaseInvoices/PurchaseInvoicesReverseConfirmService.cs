@@ -92,22 +92,11 @@ public class PurchaseInvoicesReverseConfirmService(
     }
 
     /// <summary>
-    /// GAC-1226 A2: o estorno desfez os vínculos de compra; a NF-e recebida deixa de aparecer como coberta. Sem linha da
-    /// caixa do add-on (e sempre no STANDALONE), só uma consulta. O estorno já está gravado: uma falha aqui fica para a
-    /// próxima rodada da cópia, que recalcula.
+    /// GAC-1226 A2: o estorno desfez os vínculos de compra; a NF-e recebida deixa de aparecer como coberta, e a remessa deixa de
+    /// consumir a NF mãe. Sem linha da caixa do add-on (e sempre no STANDALONE), só as consultas que a procuram.
     /// </summary>
-    private async Task RefreshInboxCoverageAsync(Domain.Entities.PurchaseInvoice invoice)
-    {
-        try
-        {
-            await ReceivedDfeCoverageSituationCalculator.RefreshAsync(db.Context, [invoice.RowId], CancellationToken.None);
-            await db.SaveChangesAsync();
-        }
-        catch (Exception e)
-        {
-            logger?.LogError(e, "Situação da cobertura da NF-e recebida do documento {Key} não recalculada.", invoice.Key);
-        }
-    }
+    private Task RefreshInboxCoverageAsync(Domain.Entities.PurchaseInvoice invoice) =>
+        ReceivedDfeCoverageSituationCalculator.TryRefreshAndSaveAsync(db, invoice, logger);
 
     /// <summary>Os efeitos do estorno no Siagro (títulos, contabilidade, situação), sem gravar.</summary>
     private async Task ApplyEffectsAsync(Domain.Entities.PurchaseInvoice invoice, string userName)

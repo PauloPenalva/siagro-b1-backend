@@ -12,6 +12,7 @@ using SiagroB1.Application.Interfaces;
 using SiagroB1.Application.Services.Financials;
 using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.PurchaseCoverage;
+using SiagroB1.Application.Services.PurchaseFutureDelivery;
 using SiagroB1.Application.Services.SalesContracts;
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Tests.Support;
@@ -295,7 +296,8 @@ public class PurchaseCoveragePermissionTests
         var seed = await PurchaseCoverageSeed.CreateAsync();
         var (invoice, line) = await seed.AddThirdPartyInvoiceAsync();
         var service = new PurchaseCoverageSummaryService(seed.FreshContext(), TestConfiguration.Erp("SAPB1"), new PurchaseCoverageCarrierResolver(seed.Db));
-        var controller = new PurchaseCoverageSummariesController(service);
+        var controller = new PurchaseCoverageSummariesController(service,
+            new PurchaseFutureDeliveryBalanceService(seed.FreshContext(), TestConfiguration.Erp("SAPB1")));
 
         var ok = Assert.IsType<OkObjectResult>((await controller.ForInvoiceAsync(invoice.Key)).Result);
         Assert.Equal("Self", Assert.IsType<PurchaseCoverageInvoiceDto>(ok.Value).Carrier);
@@ -307,6 +309,10 @@ public class PurchaseCoveragePermissionTests
         Assert.Equal(404, Status((await controller.LinkableContractsAsync(Guid.NewGuid())).Result!));
         Assert.Equal(404, Status((await controller.LinkableDeliveriesAsync(Guid.NewGuid(), seed.Contract1.Key)).Result!));
         Assert.Equal(404, Status((await controller.ForContractAsync(Guid.NewGuid())).Result!));
+        Assert.Equal(404, Status((await controller.FutureDeliveryBalanceAsync(Guid.NewGuid())).Result!));
+        // Documento que não é NF mãe: recusa de negócio.
+        var notAMother = (await controller.FutureDeliveryBalanceAsync(invoice.Key)).Result!;
+        Assert.Equal((400, PurchaseFutureDeliveryBalanceService.NotAMotherMessage), (Status(notAMother), Body(notAMother)));
     }
 
     [Fact]
@@ -320,6 +326,8 @@ public class PurchaseCoveragePermissionTests
         Assert.Equal("odata/PurchaseCoverageLinkableDeliveries(Key={key},PurchaseContractKey={purchaseContractKey})",
             Route<PurchaseCoverageSummariesController>("LinkableDeliveriesAsync"));
         Assert.Equal("odata/PurchaseCoverageForContract(Key={key})", Route<PurchaseCoverageSummariesController>("ForContractAsync"));
+        Assert.Equal("odata/PurchaseInvoicesFutureDeliveryBalance(Key={key})",
+            Route<PurchaseCoverageSummariesController>("FutureDeliveryBalanceAsync"));
         Assert.Equal("odata/PurchaseCoverageCreateLink", Route<PurchaseCoverageActionsController>("CreateLinkAsync"));
         Assert.Equal("odata/PurchaseCoverageDistribute", Route<PurchaseCoverageActionsController>("DistributeAsync"));
         Assert.Equal("odata/PurchaseCoveragePlanSave", Route<PurchaseCoverageActionsController>("PlanSaveAsync"));

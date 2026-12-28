@@ -242,16 +242,6 @@ public class ReceivedDfeAdoptService(IUnitOfWork db, ReceivedDfeEntryPreviewServ
     }
 
     /// <summary>O documento já está confirmado: uma falha aqui fica para a próxima rodada da cópia, que recalcula.</summary>
-    private async Task RefreshCoverageAsync(PurchaseInvoice invoice)
-    {
-        try
-        {
-            await ReceivedDfeCoverageSituationCalculator.RefreshAsync(db.Context, [invoice.RowId], CancellationToken.None);
-            await db.SaveChangesAsync();
-        }
-        catch (Exception e)
-        {
-            logger.LogError(e, "Situação da cobertura da NF-e recebida do documento {Key} não recalculada.", invoice.Key);
-        }
-    }
+    private Task RefreshCoverageAsync(PurchaseInvoice invoice) =>
+        ReceivedDfeCoverageSituationCalculator.TryRefreshAndSaveAsync(db, invoice, logger);
 }

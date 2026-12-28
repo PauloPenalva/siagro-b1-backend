@@ -94,6 +94,9 @@ public class PurchaseCoverageInvoiceDto
     public List<PurchaseCoverageLineDto> Lines { get; set; } = [];
     public List<PurchaseCoverageLinkDto> Links { get; set; } = [];
     public List<PurchaseCoveragePlanDto> Plans { get; set; } = [];
+
+    /// <summary>Entrega futura: na NF mãe, o saldo dela; na remessa, o da NF mãe que ela aponta; nos outros documentos, nulo.</summary>
+    public PurchaseFutureDeliveryBalance? FutureDelivery { get; set; }
 }
 
 /// <summary>Contrato que a linha pode cobrir. <see cref="IsLineContract"/>: é o contrato informado na linha da NF.</summary>
@@ -144,4 +147,7 @@ public class PurchaseCoverageContractDto
     public decimal? BalanceAmount { get; set; }
     public List<PurchaseCoverageDeliveryDto> Deliveries { get; set; } = [];
     public List<PurchaseCoverageLinkDto> Links { get; set; } = [];
+
+    /// <summary>O saldo de cada NF mãe de entrega futura com vínculo vigente no contrato.</summary>
+    public IReadOnlyList<PurchaseFutureDeliveryBalance> FutureDelivery { get; set; } = [];
 }

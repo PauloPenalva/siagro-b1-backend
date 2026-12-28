@@ -34,9 +34,11 @@ public static class PurchaseCoverageRules
 
     /// <summary>Kg da linha (3 casas, ToEven); null quando a unidade não tem fator para kg.</summary>
     public static decimal? LineKg(PurchaseInvoiceItem line, ItemComplement? complement) =>
-        PurchaseFiscalReconciliationRules.KgFactor(line.UnitOfMeasureCode, complement) is { } factor
-            ? Math.Round(line.Quantity * factor, 3, MidpointRounding.ToEven)
-            : null;
+        LineKg(line.Quantity, PurchaseFiscalReconciliationRules.KgFactor(line.UnitOfMeasureCode, complement));
+
+    /// <summary>A mesma conta para quem já tem o fator (leituras em lote).</summary>
+    public static decimal? LineKg(decimal quantity, decimal? factor) =>
+        factor is { } f ? Math.Round(quantity * f, 3, MidpointRounding.ToEven) : null;
 
     /// <summary>
     /// Vínculos de compra vigentes (não estornados), de qualquer natureza: teto da linha, guardas e travas. Para somar o que

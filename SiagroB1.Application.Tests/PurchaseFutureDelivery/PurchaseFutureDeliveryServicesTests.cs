@@ -467,6 +467,99 @@ public class PurchaseFutureDeliveryServicesTests
         }
     }
 
+    // --- a caixa de NF-e recebidas acompanha ---
+
+    private const int MotherRowId = 901;
+    private const int RemittanceRowId = 902;
+
+    private static async Task AddInboxRowAsync(PurchaseFutureDeliverySeed seed, int rowId, ReceivedDfeCoverageSituation situation)
+    {
+        seed.Db.Context.ReceivedDfes.Add(new ReceivedDfe
+        {
+            BranchCode = "01", AccessKey = rowId.ToString().PadLeft(44, '1'), Source = ReceivedDfeSource.SapAddon,
+            PurchaseInvoiceDocEntry = rowId, CoverageSituation = situation,
+        });
+        await seed.Db.SaveChangesAsync();
+        seed.Db.Context.ChangeTracker.Clear();
+    }
+
+    private static async Task<Dictionary<string, (int? Entry, ReceivedDfeCoverageSituation Situation)>> InboxAsync(PurchaseFutureDeliverySeed seed)
+    {
+        await using var fresh = seed.Coverage.FreshContext();
+        return await fresh.ReceivedDfes.AsNoTracking()
+            .ToDictionaryAsync(x => x.AccessKey[^3..], x => (x.PurchaseInvoiceDocEntry, x.CoverageSituation));
+    }
+
+    /// <summary>Confirmar, estornar, confirmar de novo e cancelar a remessa: a linha da mãe acompanha sem esperar a sincronização.</summary>
+    [Fact]
+    public async Task Inbox_row_of_the_mother_follows_the_confirmation_the_reversal_and_the_cancellation_of_the_remittance()
+    {
+        var seed = await Seed.CreateAsync();
+        var mother = await seed.AddMotherAsync(change: i => i.RowId = MotherRowId);
+        var remittance = await seed.AddAsync(Remittance, InvoiceStatus.Pending, mother: mother.Key, change: i => i.RowId = RemittanceRowId);
+        await AddInboxRowAsync(seed, MotherRowId, ReceivedDfeCoverageSituation.None);
+        await AddInboxRowAsync(seed, RemittanceRowId, ReceivedDfeCoverageSituation.Partial);
+
+        await seed.Confirm().ExecuteAsync(remittance.Key, "tester");
+        var confirmed = await InboxAsync(seed);
+        Assert.Equal((MotherRowId, ReceivedDfeCoverageSituation.Complete), confirmed["901"]);
+        Assert.Equal((RemittanceRowId, ReceivedDfeCoverageSituation.None), confirmed["902"]); // sem vínculo dela
+
+        seed.Db.Context.ChangeTracker.Clear();
+        await seed.Reverse().ExecuteAsync(remittance.Key, "tester");
+        Assert.Equal((MotherRowId, ReceivedDfeCoverageSituation.None), (await InboxAsync(seed))["901"]);
+
+        seed.Db.Context.ChangeTracker.Clear();
+        await seed.Confirm().ExecuteAsync(remittance.Key, "tester");
+        Assert.Equal((MotherRowId, ReceivedDfeCoverageSituation.Complete), (await InboxAsync(seed))["901"]);
+
+        seed.Db.Context.ChangeTracker.Clear();
+        await seed.Cancel().ExecuteAsync(remittance.Key, "tester");
+        var cancelled = await InboxAsync(seed);
+        Assert.Equal((MotherRowId, ReceivedDfeCoverageSituation.None), cancelled["901"]);
+        Assert.Equal((null, ReceivedDfeCoverageSituation.None), cancelled["902"]);
+    }
+
+    [Fact]
+    public async Task Inbox_row_of_the_mother_is_recomputed_by_her_own_confirmation_and_reversal_and_freed_by_the_cancellation()
+    {
+        var seed = await Seed.CreateAsync();
+        var mother = await seed.AddMotherAsync(InvoiceStatus.Pending, change: i => i.RowId = MotherRowId);
+        await AddInboxRowAsync(seed, MotherRowId, ReceivedDfeCoverageSituation.Complete);
+
+        await seed.Confirm().ExecuteAsync(mother.Key, "tester");
+        Assert.Equal((MotherRowId, ReceivedDfeCoverageSituation.None), (await InboxAsync(seed))["901"]);
+
+        await SetInboxAsync(seed, ReceivedDfeCoverageSituation.Partial);
+        await seed.Reverse().ExecuteAsync(mother.Key, "tester");
+        Assert.Equal((MotherRowId, ReceivedDfeCoverageSituation.None), (await InboxAsync(seed))["901"]);
+
+        await SetInboxAsync(seed, ReceivedDfeCoverageSituation.Partial);
+        await seed.Cancel().ExecuteAsync(mother.Key, "tester");
+        Assert.Equal((null, ReceivedDfeCoverageSituation.None), (await InboxAsync(seed))["901"]);
+    }
+
+    private static async Task SetInboxAsync(PurchaseFutureDeliverySeed seed, ReceivedDfeCoverageSituation situation)
+    {
+        seed.Db.Context.ChangeTracker.Clear();
+        (await seed.Db.Context.ReceivedDfes.SingleAsync()).CoverageSituation = situation;
+        await seed.Db.SaveChangesAsync();
+        seed.Db.Context.ChangeTracker.Clear();
+    }
+
+    /// <summary>Documento comum: confirmar não mexe na caixa, como antes (a sincronização é que recalcula).</summary>
+    [Fact]
+    public async Task Confirming_a_common_document_leaves_the_inbox_alone()
+    {
+        var seed = await Seed.CreateAsync();
+        var invoice = await seed.AddAsync(None, InvoiceStatus.Pending, change: i => i.RowId = MotherRowId);
+        await AddInboxRowAsync(seed, MotherRowId, ReceivedDfeCoverageSituation.Partial);
+
+        await seed.Confirm().ExecuteAsync(invoice.Key, "tester");
+
+        Assert.Equal((MotherRowId, ReceivedDfeCoverageSituation.Partial), (await InboxAsync(seed))["901"]);
+    }
+
     // --- desligado (STANDALONE ou chave de compra desligada) ---
 
     [Theory]

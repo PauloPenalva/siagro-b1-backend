@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.Accounting.Postings;
 using SiagroB1.Application.Services.Financials;
 using SiagroB1.Application.Services.PurchaseFutureDelivery;
+using SiagroB1.Application.Services.SAP.ReceivedDocuments;
 using SiagroB1.Application.Services.StorageCustody;
 using SiagroB1.Application.Services.StorageDeposits;
 using SiagroB1.Domain.Enums;
@@ -105,12 +106,23 @@ public class PurchaseInvoicesCancelService(
         {
             await ApplyEffectsAsync(invoice, userName, afterNfe);
             await db.SaveChangesAsync();
+            await RefreshInboxCoverageAsync(invoice);
             return;
         }
 
         await PurchaseInvoiceErpCancellation.RunAsync(db, erp, invoice, userName, skipErp: false,
             () => ApplyEffectsAsync(invoice, userName, afterNfe), logger);
+        await RefreshInboxCoverageAsync(invoice);
     }
+
+    /// <summary>
+    /// GAC-1226 parte B: a remessa cancelada deixa de consumir a NF mãe, cuja linha na caixa de recebidas muda. A do próprio
+    /// documento já foi solta nos efeitos. Documento comum não consulta nada.
+    /// </summary>
+    private Task RefreshInboxCoverageAsync(Domain.Entities.PurchaseInvoice invoice) =>
+        invoice.FutureDeliveryRole == PurchaseFutureDeliveryRole.None
+            ? Task.CompletedTask
+            : ReceivedDfeCoverageSituationCalculator.TryRefreshAndSaveAsync(db, invoice, logger);
 
     /// <summary>Os efeitos do cancelamento no Siagro (contabilidade, situação, conciliação, DF-e, títulos), sem gravar.</summary>
     private async Task ApplyEffectsAsync(Domain.Entities.PurchaseInvoice invoice, string userName, bool afterNfe)

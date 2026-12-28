@@ -68,7 +68,8 @@ public class PurchaseCoverageEdmTests
     public void Invoice_dto_exposes_the_exact_properties_and_nested_types()
     {
         var invoice = Complex("PurchaseCoverageInvoiceDto");
-        AssertProperties(invoice, "Enabled", "Carrier", "Refusal", "CounterNoteKey", "CounterNoteNumber", "Lines", "Links", "Plans");
+        AssertProperties(invoice, "Enabled", "Carrier", "Refusal", "CounterNoteKey", "CounterNoteNumber", "Lines", "Links", "Plans",
+            "FutureDelivery");
         Assert.Equal("Edm.String", invoice.FindProperty("Carrier").Type.FullName());
 
         var line = ElementOf(invoice, "Lines");
@@ -108,7 +109,7 @@ public class PurchaseCoverageEdmTests
         var contract = Complex("PurchaseCoverageContractDto");
         AssertProperties(contract, "PurchaseContractKey", "ContractedQuantity", "DeliveredQuantity", "CoveredQuantity", "PendingQuantity",
             "BalanceQuantity", "ContractOnlyQuantity", "PricePerKg", "DeliveredAmount", "CoveredAmount", "PendingAmount", "BalanceAmount",
-            "Deliveries", "Links");
+            "Deliveries", "Links", "FutureDelivery");
         Assert.All(new[] { "PricePerKg", "DeliveredAmount", "BalanceAmount" }, name => Assert.True(contract.FindProperty(name).Type.IsNullable, name));
         Assert.False(contract.FindProperty("CoveredAmount").Type.IsNullable);
         AssertTypes(contract, ("PurchaseContractKey", "Edm.Guid"), ("ContractedQuantity", "Edm.Decimal"), ("DeliveredQuantity", "Edm.Decimal"),
@@ -126,6 +127,37 @@ public class PurchaseCoverageEdmTests
             ("PendingQuantity", "Edm.Decimal"), ("BalanceQuantity", "Edm.Decimal"));
         AssertTypes(Complex("PurchaseCoverageContractOptionDto"), ("PurchaseContractKey", "Edm.Guid"));
         AssertProperties(Complex("PurchaseCoverageContractOptionDto"), "PurchaseContractKey", "Code", "ItemCode", "IsLineContract");
+    }
+
+    /// <summary>GAC-1226 parte B, Tarefa 6: o saldo da NF mãe, sozinho e dentro das duas visões.</summary>
+    [Fact]
+    public void Future_delivery_balance_has_the_declared_function_and_types()
+    {
+        var function = Function("PurchaseInvoicesFutureDeliveryBalance");
+        Assert.False(function.IsBound);
+        Assert.Equal([("Key", "Edm.Guid")], Shape(function));
+        var balance = (IEdmComplexType)function.ReturnType.Definition;
+        Assert.Equal("PurchaseFutureDeliveryBalance", balance.Name);
+        Assert.True(function.ReturnType.IsNullable);
+
+        AssertProperties(balance, "MotherKey", "MotherNumber", "Situation", "ClosedManually", "ClosedAt", "ClosedBy", "ClosedReason",
+            "Lines", "Remittances");
+        var situation = Assert.IsAssignableFrom<IEdmEnumType>(balance.FindProperty("Situation").Type.Definition);
+        Assert.Equal(["NoRemittance", "InProgress", "Complete", "PendingComplement", "PendingReturn"], situation.Members.Select(m => m.Name));
+
+        var line = ElementOf(balance, "Lines");
+        AssertProperties(line, "ItemKey", "ItemCode", "InvoicedKg", "InvoicedAmount", "RemittedKg", "RemittedAmount", "BalanceKg",
+            "BalanceAmount");
+        AssertTypes(line, ("ItemKey", "Edm.Guid"), ("BalanceKg", "Edm.Decimal"), ("BalanceAmount", "Edm.Decimal"));
+
+        var remittance = ElementOf(balance, "Remittances");
+        AssertProperties(remittance, "Key", "Number", "IssueDate", "Status", "Kg", "Amount");
+        Assert.IsAssignableFrom<IEdmEnumType>(remittance.FindProperty("Status").Type.Definition);
+
+        var ofInvoice = Complex("PurchaseCoverageInvoiceDto").FindProperty("FutureDelivery").Type;
+        Assert.True(ofInvoice.IsNullable);
+        Assert.Same(balance, ofInvoice.Definition);
+        Assert.Same(balance, ElementOf(Complex("PurchaseCoverageContractDto"), "FutureDelivery"));
     }
 
     [Fact]

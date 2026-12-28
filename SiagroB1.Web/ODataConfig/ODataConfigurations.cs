@@ -743,6 +743,11 @@ public static class ODataConfigurations
         // cobrir e a visão do contrato. Leitura liberada; as quatro ações exigem FISCAL_COVERAGE_MANAGE ou ADMIN (conferido no
         // controller). Kg e R$ como double (o OData recusa decimal como string); o romaneio do vínculo é opcional (só de
         // contrato). Estorno: a ação FiscalCoverageReverseLink, que já trata o vínculo de compra.
+        // Entrega futura (parte B): o saldo da NF mãe pelas remessas, sozinho ou dentro das duas visões.
+        modelBuilder.EnumType<PurchaseFutureDeliverySituation>();
+        modelBuilder.ComplexType<PurchaseFutureDeliveryLineBalance>();
+        modelBuilder.ComplexType<PurchaseFutureDeliveryRemittance>();
+        modelBuilder.ComplexType<PurchaseFutureDeliveryBalance>();
         modelBuilder.ComplexType<PurchaseCoverageLinkDto>();
         modelBuilder.ComplexType<PurchaseCoveragePlanDto>();
         modelBuilder.ComplexType<PurchaseCoverageLineDto>();
@@ -767,6 +772,11 @@ public static class ODataConfigurations
         var purchaseCoverageForContract = modelBuilder.Function("PurchaseCoverageForContract");
         purchaseCoverageForContract.Parameter<Guid>("Key");
         purchaseCoverageForContract.Returns<PurchaseCoverageContractDto>();
+
+        // Nulo (204) com a cobertura de compra desligada.
+        var purchaseFutureDeliveryBalance = modelBuilder.Function("PurchaseInvoicesFutureDeliveryBalance");
+        purchaseFutureDeliveryBalance.Parameter<Guid>("Key");
+        purchaseFutureDeliveryBalance.Returns<PurchaseFutureDeliveryBalance>();
 
         foreach (var name in new[] { "PurchaseCoverageCreateLink", "PurchaseCoveragePlanSave" })
         {

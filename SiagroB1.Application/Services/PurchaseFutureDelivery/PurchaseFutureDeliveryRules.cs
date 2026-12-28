@@ -345,12 +345,16 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
         if (mother is null || !await IsSameIssuerAsync(mother.CardCode, remittance.CardCode))
             throw new DefaultException(InvalidMotherMessage);
 
-        // TODO GAC-1226 parte B, tarefa 6: havendo mais de uma linha do produto na mãe, a de maior saldo a remeter. Até lá, a
-        // primeira na ordem em que as linhas vão ao SAP (PCH1.LineNum): a linha do Siagro não tem número próprio.
+        // Na ordem em que as linhas vão ao SAP (PCH1.LineNum): a linha do Siagro não tem número próprio, e o empate de saldo fica
+        // com a primeira. O saldo só é lido quando há o que escolher.
         var motherLines = SapPurchaseInvoiceDraftBuilder.Ordered(await MotherLines(db.Context, motherKey).ToListAsync());
+        var balances = lines.Any(line => motherLines.Count(m => IsSameItem(m, line)) > 1)
+            ? await PurchaseFutureDeliveryBalanceService.LinesAsync(db.Context, [motherKey])
+            : null;
 
         // Todas as linhas antes de escrever: a recusa não deixa parte delas alterada.
-        var origins = lines.Select(line => (Line: line, Origin: motherLines.FirstOrDefault(m => IsSameItem(m, line))
+        var origins = lines.Select(line => (Line: line, Origin: motherLines.Where(m => IsSameItem(m, line))
+                .OrderByDescending(m => balances?.GetValueOrDefault(m.Key!.Value)?.BalanceKg ?? 0m).FirstOrDefault()
             ?? throw new DefaultException(string.Format(ProductNotInMotherMessage, line.ItemCode,
                 NumberOf(mother.TaxDocumentNumber, mother.InvoiceNumber))))).ToList();
         foreach (var (line, origin) in origins)
