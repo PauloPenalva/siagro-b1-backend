@@ -612,6 +612,11 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         modelBuilder.Entity<SalesInvoice>()
             .HasIndex(x => new { x.TaxDocumentNumber, x.TaxDocumentSeries, x.CardCode });
 
+        // Entrega futura na compra (GAC-1226 parte B): as linhas antigas e o SQL cru nascem como documento comum.
+        modelBuilder.Entity<PurchaseInvoice>()
+            .Property(x => x.FutureDeliveryRole)
+            .HasDefaultValue(PurchaseFutureDeliveryRole.None);
+
         // Uma nota de entrada do SAP (OPCH), um Documento de Entrada vivo (GAC-1226 fatia 3). Filtrado porque cancelar o
         // documento LIBERA o DocEntry. É a última proteção contra duas notas no Siagro apontando a mesma OPCH: o SAP aceita
         // número repetido do fornecedor e efetiva de novo um esboço já efetivado.
@@ -966,6 +971,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             e.HasIndex(x => x.PurchaseInvoiceDocEntry).IncludeProperties(x => new { x.Source, x.CoverageSituation });
             e.Property(x => x.Source).HasDefaultValue(ReceivedDfeSource.Sefaz);
             e.Property(x => x.CoverageSituation).HasDefaultValue(ReceivedDfeCoverageSituation.None);
+            e.Property(x => x.FutureDeliveryRole).HasDefaultValue(PurchaseFutureDeliveryRole.None);
             e.Property(x => x.SapIsDraft).HasDefaultValue(false);
         });
 

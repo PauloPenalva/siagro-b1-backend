@@ -6181,6 +6181,20 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<int>("FreightTerms")
                         .HasColumnType("int");
 
+                    b.Property<DateTime?>("FutureDeliveryClosedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("FutureDeliveryClosedBy")
+                        .HasColumnType("VARCHAR(100)");
+
+                    b.Property<string>("FutureDeliveryClosedReason")
+                        .HasColumnType("VARCHAR(500)");
+
+                    b.Property<int>("FutureDeliveryRole")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int")
+                        .HasDefaultValue(0);
+
                     b.Property<decimal>("GrossWeight")
                         .HasColumnType("DECIMAL(18,3) DEFAULT 0");
 
@@ -6957,6 +6971,11 @@ namespace SiagroB1.Migrations.AppContext
 
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("datetimeoffset");
+
+                    b.Property<int>("FutureDeliveryRole")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int")
+                        .HasDefaultValue(0);
 
                     b.Property<DateTimeOffset?>("IssueDate")
                         .HasColumnType("datetimeoffset");
@@ -8970,6 +8989,12 @@ namespace SiagroB1.Migrations.AppContext
 
                     b.Property<DateTime?>("FiscalCoverageStartDate")
                         .HasColumnType("datetime2");
+
+                    b.Property<int?>("FutureDeliveryMotherUsageCode")
+                        .HasColumnType("int");
+
+                    b.Property<int?>("FutureDeliveryRemittanceUsageCode")
+                        .HasColumnType("int");
 
                     b.Property<bool>("InvoiceSyncEnabled")
                         .HasColumnType("bit");

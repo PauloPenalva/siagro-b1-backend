@@ -49,6 +49,8 @@ public class PurchaseInvoicesCreateService(
 
         // Nem lançado no SAP (GAC-1226 fatia 3): nota, esboço, aviso e imposto da linha só o servidor grava.
         PurchaseInvoiceSapLock.ResetSapFields(invoice);
+        // Nem encerrado na entrega futura (GAC-1226 parte B).
+        PurchaseInvoiceFutureDeliveryLock.ResetClosingFields(invoice);
         if (counterNote)
             invoice.SapWithholdingCodes = PurchaseInvoiceSapWithholding.Normalize(invoice.SapWithholdingCodes);
 

@@ -54,6 +54,12 @@ public class SapIntegrationSettings
     /// <summary>Permite emitir a NF antes da expedição. Exige <see cref="FiscalCoverageEnabled"/>.</summary>
     public bool AdvanceBillingEnabled { get; set; }
 
+    /// <summary>Natureza de operação da NF mãe de entrega futura na compra (GAC-1226 parte B). Nulo = não configurada.</summary>
+    public int? FutureDeliveryMotherUsageCode { get; set; }
+
+    /// <summary>Natureza de operação da remessa de entrega futura na compra. Nulo = não configurada.</summary>
+    public int? FutureDeliveryRemittanceUsageCode { get; set; }
+
     /// <summary>Liga os ajustes fiscais de venda (complemento, devolução fiscal). Exige <see cref="FiscalCoverageEnabled"/>. Só barra criar.</summary>
     public bool FiscalAdjustmentsEnabled { get; set; }
 

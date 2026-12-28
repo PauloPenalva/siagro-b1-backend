@@ -138,6 +138,7 @@ public class PurchaseInvoicesUpdateService(
         existing.CteIcmsValue = entity.CteIcmsValue;
         existing.PurchaseInvoiceOriginKey = entity.PurchaseInvoiceOriginKey;
         existing.CustodyStorageTransactionKey = entity.CustodyStorageTransactionKey;
+        existing.FutureDeliveryRole = entity.FutureDeliveryRole;
 
         // Sair de CT-e: os vínculos com NF-e transportadas só fazem sentido no CT-e, e o ICMS do CT-e também.
         if (storedAuthorizationScope.TaxDocumentKind == TaxDocumentKind.Cte && existing.TaxDocumentKind != TaxDocumentKind.Cte)
@@ -165,6 +166,8 @@ public class PurchaseInvoicesUpdateService(
         // A nota de entrada do SAP (GAC-1226 fatia 3) é do servidor: o corpo nunca a escreve.
         PurchaseInvoiceSapLock.RestoreSapFields(entry);
         existing.SapWithholdingCodes = newWithholding;
+        // O encerramento da entrega futura também é do servidor (GAC-1226 parte B).
+        PurchaseInvoiceFutureDeliveryLock.RestoreClosingFields(entry);
         PurchaseInvoiceNfeLock.RestoreReturnHeader(entry);
         PurchaseInvoiceNfeLock.RestoreCounterNoteHeader(entry);
         PurchaseInvoiceNfeLock.EnsureHeaderEditable(entry);

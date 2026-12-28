@@ -8,6 +8,9 @@ public enum FiscalCoverageKind
     Complement = 2,
     FiscalReturn = 3,
     AccountingAdjustment = 4,
+
+    /// <summary>NF mãe de entrega futura (compra): fatura o contrato sem romaneio. Não entra nas somas de coberto.</summary>
+    FutureDeliveryInvoice = 5,
 }
 
 /// <summary>Lado do vínculo de cobertura fiscal: NF de venda × entrega, ou NF de compra × romaneio. Venda é o padrão das linhas antigas.</summary>

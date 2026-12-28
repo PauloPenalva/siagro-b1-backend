@@ -255,6 +255,18 @@ public class PurchaseInvoice : DocumentEntity, INfeDocument, IAccountingAssignme
     /// </summary>
     public StorageCustodyRole CustodyRole { get; set; }
 
+    /// <summary>Papel na entrega futura da compra (GAC-1226 parte B): NF mãe, remessa ou documento comum.</summary>
+    public PurchaseFutureDeliveryRole FutureDeliveryRole { get; set; }
+
+    /// <summary>Quando o saldo a entregar da NF mãe foi encerrado. Só o servidor grava, como os dois abaixo.</summary>
+    public DateTime? FutureDeliveryClosedAt { get; set; }
+
+    [Column(TypeName = "VARCHAR(100)")]
+    public string? FutureDeliveryClosedBy { get; set; }
+
+    [Column(TypeName = "VARCHAR(500)")]
+    public string? FutureDeliveryClosedReason { get; set; }
+
     [Column(TypeName = "VARCHAR(200)")]
     public string? XmlFileName { get; set; }
 

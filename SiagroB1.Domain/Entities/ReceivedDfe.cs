@@ -103,4 +103,7 @@ public class ReceivedDfe
     public string? SapPostedBy { get; set; }
 
     public ReceivedDfeCoverageSituation CoverageSituation { get; set; }
+
+    /// <summary>Papel na entrega futura da compra (GAC-1226 parte B).</summary>
+    public PurchaseFutureDeliveryRole FutureDeliveryRole { get; set; }
 }
