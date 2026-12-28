@@ -64,9 +64,11 @@ public class PurchaseFutureDeliveryBalanceService(AppDbContext context, IConfigu
     /// <summary>Linha de remessa, em qualquer situação, com os kg e R$ já calculados.</summary>
     private sealed record RemittedLine(RemittanceLineRow Row, decimal? Kg, decimal Amount);
 
+    /// <param name="exceptRemittance">Remessa que não conta: a que está escolhendo a linha da mãe não disputa consigo mesma.</param>
     internal static async Task<IReadOnlyDictionary<Guid, PurchaseFutureDeliveryLineBalance>> LinesAsync(AppDbContext context,
-        IReadOnlyCollection<Guid> motherKeys) =>
-        (await LineStatesAsync(context, motherKeys)).ToDictionary(l => l.Balance.ItemKey, l => l.Balance);
+        IReadOnlyCollection<Guid> motherKeys, Guid? exceptRemittance = null) =>
+        (await ReadAsync(context, motherKeys, exceptRemittance: exceptRemittance)).Lines
+        .ToDictionary(l => l.Balance.ItemKey, l => l.Balance);
 
     internal static async Task<List<LineState>> LineStatesAsync(AppDbContext context, IReadOnlyCollection<Guid> motherKeys,
         CancellationToken ct = default) =>
@@ -97,8 +99,7 @@ public class PurchaseFutureDeliveryBalanceService(AppDbContext context, IConfigu
         return mothers.OrderBy(m => m.IssueDate).ThenBy(m => m.InvoiceNumber, StringComparer.Ordinal).Select(m =>
         {
             var ofMother = linesByMother[m.Key].ToList();
-            var closed = m.ClosedAt is not null
-                         || (contracts[m.Key].Any() && contracts[m.Key].All(s => s == ContractStatus.Finished));
+            var closed = IsClosed(m, contracts[m.Key].ToList());
 
             return new PurchaseFutureDeliveryBalance(m.Key,
                 PurchaseFutureDeliveryRules.NumberOf(m.TaxDocumentNumber, m.InvoiceNumber), SituationOf(ofMother, closed),
@@ -114,8 +115,17 @@ public class PurchaseFutureDeliveryBalanceService(AppDbContext context, IConfigu
     }
 
     /// <summary>
-    /// Situação do documento pela pior linha. <paramref name="closed"/>: não vem mais remessa (todos os contratos cobertos
-    /// encerrados ou remessas encerradas à mão); só muda o nome da falta.
+    /// Não vem mais remessa: encerradas à mão, ou todos os contratos com vínculo vigente da mãe terminados. O cancelado conta como
+    /// o encerrado: cancelar o contrato não estorna o vínculo. Mãe sem contrato coberto só encerra à mão.
+    /// </summary>
+    private static bool IsClosed(MotherRow mother, IReadOnlyCollection<ContractStatus?> coveredContracts) =>
+        mother.ClosedAt is not null
+        || (coveredContracts.Count > 0
+            && coveredContracts.All(s => s is ContractStatus.Finished or ContractStatus.Canceled));
+
+    /// <summary>
+    /// Situação do documento pela pior linha, nesta ordem: sobra → fechada → falta com a mãe encerrada (<paramref name="closed"/>,
+    /// ver <see cref="IsClosed"/>), mesmo sem nada remetido → sem remessa → em andamento.
     /// </summary>
     internal static PurchaseFutureDeliverySituation SituationOf(IReadOnlyCollection<LineState> lines, bool closed)
     {
@@ -125,14 +135,16 @@ public class PurchaseFutureDeliveryBalanceService(AppDbContext context, IConfigu
         if (lines.Count > 0 && lines.All(l =>
                 l.KgKnown && l.Balance.BalanceKg <= KgTolerance && l.Balance.BalanceAmount <= AmountTolerance))
             return PurchaseFutureDeliverySituation.Complete;
-        if (lines.All(l => l.Balance is { RemittedKg: 0m, RemittedAmount: 0m }))
-            return PurchaseFutureDeliverySituation.NoRemittance;
+        if (closed && lines.Count > 0)
+            return PurchaseFutureDeliverySituation.PendingReturn;
 
-        return closed ? PurchaseFutureDeliverySituation.PendingReturn : PurchaseFutureDeliverySituation.InProgress;
+        return lines.All(l => l.Balance is { RemittedKg: 0m, RemittedAmount: 0m })
+            ? PurchaseFutureDeliverySituation.NoRemittance
+            : PurchaseFutureDeliverySituation.InProgress;
     }
 
     private static async Task<(List<LineState> Lines, List<RemittedLine> Remitted)> ReadAsync(AppDbContext context,
-        IReadOnlyCollection<Guid> motherKeys, CancellationToken ct = default)
+        IReadOnlyCollection<Guid> motherKeys, CancellationToken ct = default, Guid? exceptRemittance = null)
     {
         if (motherKeys.Count == 0)
             return ([], []);
@@ -145,7 +157,7 @@ public class PurchaseFutureDeliveryBalanceService(AppDbContext context, IConfigu
         decimal? Kg(LineValue line) => PurchaseCoverageRules.LineKg(line.Quantity, factors[Unit(line)]);
 
         var remitted = remittanceRows.Select(r => new RemittedLine(r, Kg(r.Value), Amount(r.Value))).ToList();
-        var counted = remitted.Where(l => Counts(l.Row)).ToLookup(l => l.Row.MotherLineKey);
+        var counted = remitted.Where(l => Counts(l.Row) && l.Row.InvoiceKey != exceptRemittance).ToLookup(l => l.Row.MotherLineKey);
 
         var lines = motherRows
             .OrderBy(l => l.Value.ItemCode, StringComparer.Ordinal).ThenBy(l => l.Key)

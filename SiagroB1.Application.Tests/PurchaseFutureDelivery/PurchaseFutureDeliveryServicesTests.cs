@@ -354,6 +354,87 @@ public class PurchaseFutureDeliveryServicesTests
         Assert.All(saved.Items, l => Assert.Equal(mother.Items.Single().Key, l.PurchaseInvoiceItemOriginKey));
     }
 
+    /// <summary>Mãe com a linha do cenário (30.000 kg) e outra do mesmo produto, de 20.000 kg; devolve as duas chaves.</summary>
+    private static async Task<(PurchaseInvoice Mother, Guid Larger, Guid Smaller)> TwoLineMotherAsync(PurchaseFutureDeliverySeed seed)
+    {
+        var mother = await seed.AddMotherAsync();
+        var smaller = Guid.NewGuid();
+        seed.Db.Context.PurchaseInvoicesItems.Add(new PurchaseInvoiceItem
+        {
+            Key = smaller, PurchaseInvoiceKey = mother.Key, ItemCode = Seed.Product, UnitOfMeasureCode = "KG", Quantity = 20_000m,
+            UnitPrice = 2m,
+        });
+        await seed.Db.SaveChangesAsync();
+        seed.Db.Context.ChangeTracker.Clear();
+        return (mother, mother.Items.Single().Key!.Value, smaller);
+    }
+
+    /// <summary>
+    /// O ponteiro gravado não se move sozinho: nem ao salvar (com o ponteiro no corpo ou sem ele), nem ao confirmar depois de
+    /// outra remessa ter mudado o saldo das linhas da mãe.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Stored_origin_line_survives_saving_and_confirming(bool chosenByTheUser)
+    {
+        var seed = await Seed.CreateAsync();
+        var (mother, larger, smaller) = await TwoLineMotherAsync(seed);
+        var body = Seed.Body(Remittance, mother.Key);
+        if (chosenByTheUser)
+            body.Items.Single().PurchaseInvoiceItemOriginKey = smaller;
+        var expected = chosenByTheUser ? smaller : larger;
+        var remittance = await seed.CreateAsync(body);
+        Assert.Equal(expected, remittance.Items.Single().PurchaseInvoiceItemOriginKey);
+
+        // A outra remessa esgota a linha apontada: a preferida passa a ser a outra.
+        await seed.AddAsync(Remittance, mother: mother.Key, change: i =>
+        {
+            i.Items.Single().Quantity = chosenByTheUser ? 20_000m : 30_000m;
+            i.Items.Single().PurchaseInvoiceItemOriginKey = expected;
+        });
+
+        Assert.Equal(expected, (await seed.PatchAsync(remittance.Key, b => b.Comments = "x")).Items.Single().PurchaseInvoiceItemOriginKey);
+        Assert.Equal(expected, (await seed.PatchAsync(remittance.Key, b => b.Items.Single().PurchaseInvoiceItemOriginKey = null))
+            .Items.Single().PurchaseInvoiceItemOriginKey);
+
+        seed.Db.Context.ChangeTracker.Clear();
+        await seed.Confirm().ExecuteAsync(remittance.Key, "tester");
+        Assert.Equal(expected, (await seed.LoadAsync(remittance.Key)).Items.Single().PurchaseInvoiceItemOriginKey);
+    }
+
+    /// <summary>Pela grade chega uma linha só: a nova desconta o que a linha já gravada da mesma remessa tomou.</summary>
+    [Fact]
+    public async Task Grid_line_sees_what_the_stored_lines_of_the_remittance_took()
+    {
+        var seed = await Seed.CreateAsync();
+        var (mother, larger, smaller) = await TwoLineMotherAsync(seed);
+        var body = Seed.Body(Remittance, mother.Key);
+        body.Items.Single().Quantity = 25_000m;
+        var remittance = await seed.CreateAsync(body);
+        seed.Db.Context.ChangeTracker.Clear();
+        var apply = TaxTestServices.InactivePurchaseApply(seed.Db);
+        var line = new PurchaseInvoiceItem
+        {
+            Key = Guid.NewGuid(), PurchaseInvoiceKey = remittance.Key, ItemCode = Seed.Product, UnitOfMeasureCode = "KG",
+            Quantity = 1_000m, UnitPrice = 2m,
+        };
+
+        await new PurchaseInvoicesItemsCreateService(seed.Db, new FakeItemService(), apply, futureDelivery: seed.Rules())
+            .ExecuteAsync(line, "tester");
+        seed.Db.Context.ChangeTracker.Clear();
+        var saved = (await seed.LoadAsync(remittance.Key)).Items.ToDictionary(l => l.Quantity);
+        Assert.Equal((larger, smaller), (saved[25_000m].PurchaseInvoiceItemOriginKey, saved[1_000m].PurchaseInvoiceItemOriginKey));
+
+        // Editar a linha pela grade, sem mandar o ponteiro, também não o move.
+        var edited = saved[25_000m];
+        (edited.Quantity, edited.PurchaseInvoiceItemOriginKey) = (500m, null);
+        await seed.AddAsync(Remittance, mother: mother.Key, change: i => i.Items.Single().PurchaseInvoiceItemOriginKey = larger);
+        await new PurchaseInvoicesItemsUpdateService(seed.Db, new FakeItemService(), apply, futureDelivery: seed.Rules())
+            .ExecuteAsync(edited.Key!.Value, edited, "tester");
+        Assert.Equal(larger, (await seed.LoadAsync(remittance.Key)).Items.Single(l => l.Quantity == 500m).PurchaseInvoiceItemOriginKey);
+    }
+
     // --- confirmar ---
 
     [Fact]

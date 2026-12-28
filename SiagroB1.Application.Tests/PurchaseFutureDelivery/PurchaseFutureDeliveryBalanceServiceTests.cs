@@ -94,7 +94,8 @@ public class PurchaseFutureDeliveryBalanceServiceTests
 
         await SetStatusAsync(seed, seed.Contract1, ContractStatus.Finished);
         var closed = await BalanceAsync(seed, mother);
-        Assert.Equal((PendingReturn, 40_000m), (closed.Situation, closed.Lines.Single().BalanceKg));
+        Assert.Equal((PendingReturn, 40_000m, 80_000m),
+            (closed.Situation, closed.Lines.Single().BalanceKg, closed.Lines.Single().BalanceAmount));
 
         await SetStatusAsync(seed, seed.Contract1, ContractStatus.Approved);
         Assert.Equal(InProgress, await SituationAsync(seed, mother));
@@ -117,12 +118,12 @@ public class PurchaseFutureDeliveryBalanceServiceTests
     }
 
     [Theory]
-    [InlineData(2.1, false, PendingComplement)]
-    [InlineData(1.9, false, InProgress)]
-    [InlineData(1.9, true, PendingReturn)]
-    [InlineData(2.0, true, Complete)]
+    [InlineData(2.1, false, PendingComplement, -10_000)]
+    [InlineData(1.9, false, InProgress, 10_000)]
+    [InlineData(1.9, true, PendingReturn, 10_000)]
+    [InlineData(2.0, true, Complete, 0)]
     public async Task Closed_kg_with_another_price_is_still_pending_in_money(decimal price, bool contractClosed,
-        PurchaseFutureDeliverySituation expected)
+        PurchaseFutureDeliverySituation expected, decimal balanceAmount)
     {
         var (seed, mother, line) = await ScenarioAsync();
         await RemitAsync(seed, mother, line, 100_000m, change: (_, l) => l.UnitPrice = price);
@@ -131,7 +132,8 @@ public class PurchaseFutureDeliveryBalanceServiceTests
 
         var balance = await BalanceAsync(seed, mother);
 
-        Assert.Equal((expected, 0m), (balance.Situation, balance.Lines.Single().BalanceKg));
+        Assert.Equal((expected, 0m, balanceAmount),
+            (balance.Situation, balance.Lines.Single().BalanceKg, balance.Lines.Single().BalanceAmount));
     }
 
     /// <summary>A tolerância é 0,001 kg e R$ 0,01, inclusive, para os dois lados; as duas têm de valer.</summary>
@@ -288,7 +290,53 @@ public class PurchaseFutureDeliveryBalanceServiceTests
         Assert.Equal(InProgress, await SituationAsync(seed, mother));
 
         await SetStatusAsync(seed, seed.Contract2, ContractStatus.Finished);
-        Assert.Equal(PendingReturn, await SituationAsync(seed, mother));
+        var closed = await BalanceAsync(seed, mother);
+        // Dois vínculos não dobram a conta da mãe.
+        Assert.Equal((PendingReturn, 40_000m, 80_000m),
+            (closed.Situation, closed.Lines.Single().BalanceKg, closed.Lines.Single().BalanceAmount));
+    }
+
+    /// <summary>O cancelamento do contrato não estorna o vínculo da mãe: cancelado conta como encerrado.</summary>
+    [Theory]
+    [InlineData(ContractStatus.Canceled, null, 60_000, PendingReturn)]
+    [InlineData(ContractStatus.Canceled, null, 0, PendingReturn)]
+    [InlineData(ContractStatus.Finished, ContractStatus.Canceled, 60_000, PendingReturn)]
+    [InlineData(ContractStatus.Canceled, ContractStatus.Approved, 60_000, InProgress)]
+    [InlineData(ContractStatus.Canceled, ContractStatus.Approved, 0, NoRemittance)]
+    public async Task Cancelled_contract_counts_as_closed(ContractStatus first, ContractStatus? second, decimal remitted,
+        PurchaseFutureDeliverySituation expected)
+    {
+        var (seed, mother, line) = await ScenarioAsync();
+        if (remitted > 0m)
+            await RemitAsync(seed, mother, line, remitted);
+        await SetStatusAsync(seed, seed.Contract1, first);
+        if (second is { } status)
+        {
+            await seed.AddLinkAsync(line, seed.Contract2, 1m, 2m, kind: FiscalCoverageKind.FutureDeliveryInvoice);
+            await SetStatusAsync(seed, seed.Contract2, status);
+        }
+
+        var balance = await BalanceAsync(seed, mother);
+
+        Assert.Equal((expected, 100_000m - remitted), (balance.Situation, balance.Lines.Single().BalanceKg));
+    }
+
+    /// <summary>Nada remetido: aberta, é "Sem remessa"; encerrada, por contrato ou à mão, falta devolver tudo.</summary>
+    [Theory]
+    [InlineData(false, false, NoRemittance)]
+    [InlineData(true, false, PendingReturn)]
+    [InlineData(false, true, PendingReturn)]
+    public async Task Mother_with_nothing_remitted_is_a_full_return_once_closed(bool contractClosed, bool closedByHand,
+        PurchaseFutureDeliverySituation expected)
+    {
+        var (seed, mother, _) = await ScenarioAsync();
+        mother.FutureDeliveryClosedAt = closedByHand ? DateTime.Now : null;
+        await SetStatusAsync(seed, seed.Contract1, contractClosed ? ContractStatus.Finished : ContractStatus.Approved);
+
+        var balance = await BalanceAsync(seed, mother);
+
+        Assert.Equal((expected, 100_000m, 200_000m),
+            (balance.Situation, balance.Lines.Single().BalanceKg, balance.Lines.Single().BalanceAmount));
     }
 
     [Fact]
@@ -320,18 +368,17 @@ public class PurchaseFutureDeliveryBalanceServiceTests
 
         Assert.Equal((PendingReturn, true, closedAt, "ana", "acordo"),
             (balance.Situation, balance.ClosedManually, balance.ClosedAt, balance.ClosedBy, balance.ClosedReason));
+        Assert.Equal((40_000m, 80_000m), (balance.Lines.Single().BalanceKg, balance.Lines.Single().BalanceAmount));
     }
 
-    /// <summary>Encerrar não cria pendência onde não falta nada, e quem nada remeteu continua "Sem remessa" (ordem do plano).</summary>
+    /// <summary>Encerrar não cria pendência onde não falta nada.</summary>
     [Theory]
     [InlineData(100_000, Complete)]
     [InlineData(101_000, PendingComplement)]
-    [InlineData(0, NoRemittance)]
     public async Task Closing_only_changes_a_shortage(decimal remitted, PurchaseFutureDeliverySituation expected)
     {
         var (seed, mother, line) = await ScenarioAsync();
-        if (remitted > 0m)
-            await RemitAsync(seed, mother, line, remitted);
+        await RemitAsync(seed, mother, line, remitted);
         mother.FutureDeliveryClosedAt = DateTime.Now;
         await SetStatusAsync(seed, seed.Contract1, ContractStatus.Finished);
 

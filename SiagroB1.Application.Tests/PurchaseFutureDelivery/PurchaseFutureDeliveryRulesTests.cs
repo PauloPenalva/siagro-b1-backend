@@ -242,6 +242,110 @@ public class PurchaseFutureDeliveryRulesTests
         Assert.Equal(usesTheFirst ? first : other, remittance.Items.Single().PurchaseInvoiceItemOriginKey);
     }
 
+    /// <summary>Mãe com as linhas dadas (produto, kg), de chaves 1, 2, 3… na ordem.</summary>
+    private static async Task<(PurchaseInvoice Mother, List<Guid> Lines)> MotherWithLinesAsync(Seed seed,
+        params (string Item, decimal Kg)[] lines)
+    {
+        var mother = await seed.AddMotherAsync();
+        var context = seed.Db.Context;
+        context.PurchaseInvoicesItems.RemoveRange(await context.PurchaseInvoicesItems.Where(l => l.PurchaseInvoiceKey == mother.Key).ToListAsync());
+        var keys = lines.Select((_, i) => new Guid(i + 1, 0, 0, new byte[8])).ToList();
+        context.PurchaseInvoicesItems.AddRange(lines.Select((l, i) => new PurchaseInvoiceItem
+        {
+            Key = keys[i], PurchaseInvoiceKey = mother.Key, ItemCode = l.Item, UnitOfMeasureCode = "KG", Quantity = l.Kg, UnitPrice = 2m,
+        }));
+        await seed.Db.SaveChangesAsync();
+        context.ChangeTracker.Clear();
+        return (mother, keys);
+    }
+
+    /// <summary>Remessa com linhas de SOJA dos kg dados, na ordem, cada uma com o ponteiro dado.</summary>
+    private static PurchaseInvoice RemittanceOf(Guid mother, params (decimal Kg, Guid? Origin)[] lines)
+    {
+        var remittance = Seed.Body(Remittance, mother, items: lines.Select(_ => Seed.Product).ToArray());
+        foreach (var (line, i) in remittance.Items.Select((l, i) => (l, i)))
+        {
+            line.Key = new Guid(100 + i, 0, 0, new byte[8]);
+            (line.Quantity, line.PurchaseInvoiceItemOriginKey) = lines[i];
+        }
+
+        return remittance;
+    }
+
+    private static List<Guid?> Origins(PurchaseInvoice remittance) =>
+        remittance.Items.OrderBy(l => l.Key).Select(l => l.PurchaseInvoiceItemOriginKey).ToList();
+
+    [Fact]
+    public async Task Valid_pointer_to_the_line_with_less_balance_is_kept()
+    {
+        var seed = await Seed.CreateAsync();
+        var (mother, lines) = await MotherWithLinesAsync(seed, (Seed.Product, 100_000m), (Seed.Product, 50_000m));
+        var remittance = RemittanceOf(mother.Key, (60_000m, lines[1]));
+
+        await seed.Rules().EnsureMotherAsync(remittance);
+
+        Assert.Equal([lines[1]], Origins(remittance));
+    }
+
+    [Fact]
+    public async Task Pointer_to_another_mother_or_to_another_item_is_replaced()
+    {
+        var seed = await Seed.CreateAsync();
+        var otherMother = await seed.AddMotherAsync();
+        var (mother, lines) = await MotherWithLinesAsync(seed, ("MILHO", 900_000m), (Seed.Product, 50_000m), (Seed.Product, 100_000m));
+
+        foreach (var wrong in new[] { otherMother.Items.Single().Key, lines[0], Guid.NewGuid() })
+        {
+            var remittance = RemittanceOf(mother.Key, (1_000m, wrong));
+            await seed.Rules().EnsureMotherAsync(remittance);
+            Assert.Equal([lines[2]], Origins(remittance));
+        }
+    }
+
+    /// <summary>
+    /// As linhas da mesma remessa se espalham pelas da mãe (100 t e 50 t): cada uma desconta o que as outras já tomaram,
+    /// primeiro as de ponteiro válido, depois as já escolhidas, na ordem das linhas. Uma linha não se divide: 60 t + 60 t não
+    /// cabem em 100 t + 50 t sem sobra, e a segunda vai à linha com mais saldo (50 t contra 40 t).
+    /// </summary>
+    [Fact]
+    public async Task Lines_of_the_same_remittance_spread_over_the_lines_of_the_mother()
+    {
+        var seed = await Seed.CreateAsync();
+        var (mother, lines) = await MotherWithLinesAsync(seed, (Seed.Product, 100_000m), (Seed.Product, 50_000m));
+
+        var both = RemittanceOf(mother.Key, (60_000m, null), (60_000m, null));
+        await seed.Rules().EnsureMotherAsync(both);
+        Assert.Equal([lines[0], lines[1]], Origins(both));
+
+        var whole = RemittanceOf(mother.Key, (100_000m, null), (50_000m, null));
+        await seed.Rules().EnsureMotherAsync(whole);
+        Assert.Equal([lines[0], lines[1]], Origins(whole));
+
+        // O ponteiro válido conta primeiro, mesmo numa linha posterior.
+        var pinned = RemittanceOf(mother.Key, (10_000m, null), (60_000m, lines[0]));
+        await seed.Rules().EnsureMotherAsync(pinned);
+        Assert.Equal([lines[1], lines[0]], Origins(pinned));
+    }
+
+    /// <summary>A remessa já Confirmada não disputa o saldo com ela mesma: o que ela gravou sai da conta.</summary>
+    [Fact]
+    public async Task Confirmed_remittance_does_not_compete_with_its_own_consumption()
+    {
+        var seed = await Seed.CreateAsync();
+        var (mother, lines) = await MotherWithLinesAsync(seed, (Seed.Product, 100_000m), (Seed.Product, 50_000m));
+        var stored = await seed.AddAsync(Remittance, mother: mother.Key, change: i =>
+        {
+            i.Items.Single().Quantity = 60_000m;
+            i.Items.Single().PurchaseInvoiceItemOriginKey = lines[0];
+        });
+        var again = await seed.LoadAsync(stored.Key);
+        again.Items.Single().PurchaseInvoiceItemOriginKey = null;
+
+        await seed.Rules().EnsureMotherAsync(again);
+
+        Assert.Equal(lines[0], again.Items.Single().PurchaseInvoiceItemOriginKey);
+    }
+
     // --- mãe com remessa viva ---
 
     [Fact]

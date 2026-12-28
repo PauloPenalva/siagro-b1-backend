@@ -122,7 +122,7 @@ public class PurchaseInvoicesItemsUpdateService(
 
         // Entrega futura (GAC-1226 parte B): a grade grava por aqui, e a linha de origem é do sistema.
         if (futureDelivery is not null)
-            await futureDelivery.ApplyOnSaveAsync(invoice, [existing]);
+            await futureDelivery.ApplyOnSaveAsync(invoice, [existing], others);
 
         // Travas da NF-e: devolução de compra só muda a quantidade e os quatro valores; emitido/em processamento trava a linha.
         var entry = db.Context.Entry(existing);

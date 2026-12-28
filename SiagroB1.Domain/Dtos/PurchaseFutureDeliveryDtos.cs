@@ -5,7 +5,7 @@ namespace SiagroB1.Domain.Dtos;
 /// <summary>Situação da NF mãe de entrega futura pelas remessas dela (GAC-1226 parte B, spec §8). Calculada, nunca gravada.</summary>
 public enum PurchaseFutureDeliverySituation
 {
-    /// <summary>Nada remetido.</summary>
+    /// <summary>Nada remetido e ainda pode chegar remessa.</summary>
     NoRemittance = 0,
     /// <summary>Falta remeter e ainda pode chegar remessa.</summary>
     InProgress = 1,
@@ -13,7 +13,7 @@ public enum PurchaseFutureDeliverySituation
     Complete = 2,
     /// <summary>Remetido a maior, em kg ou em R$.</summary>
     PendingComplement = 3,
-    /// <summary>Falta remeter e os contratos cobertos encerraram, ou as remessas foram encerradas à mão.</summary>
+    /// <summary>Falta remeter, no todo ou em parte, e os contratos cobertos encerraram (ou foram cancelados), ou as remessas foram encerradas à mão.</summary>
     PendingReturn = 4,
 }
 

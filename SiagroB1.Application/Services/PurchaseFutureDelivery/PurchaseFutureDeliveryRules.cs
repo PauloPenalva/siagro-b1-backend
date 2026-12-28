@@ -189,7 +189,10 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
     /// as linhas gravadas agora. A NF mãe é opcional ao salvar; informada, tem de valer. No documento Normal que não é
     /// remessa os ponteiros saem; nos outros tipos eles são da devolução e não são tocados.
     /// </summary>
-    public async Task ApplyOnSaveAsync(PurchaseInvoice invoice, IReadOnlyCollection<PurchaseInvoiceItem> lines)
+    /// <param name="siblings">Quem grava uma linha só (a grade): as outras linhas do documento, que contam na escolha da linha da mãe
+    /// e não são alteradas.</param>
+    public async Task ApplyOnSaveAsync(PurchaseInvoice invoice, IReadOnlyCollection<PurchaseInvoiceItem> lines,
+        IReadOnlyCollection<PurchaseInvoiceItem>? siblings = null)
     {
         if (!await IsEnabledAsync())
             return;
@@ -206,7 +209,7 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
 
         if (invoice.PurchaseInvoiceOriginKey is { } motherKey)
         {
-            await EnsureMotherCoreAsync(invoice, motherKey, lines);
+            await EnsureMotherCoreAsync(invoice, motherKey, lines, siblings);
             return;
         }
 
@@ -338,27 +341,94 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
             throw new DefaultException(ReturnNotAvailableMessage);
     }
 
+    /// <summary>
+    /// Confere a mãe e preenche a linha de origem das linhas. O ponteiro que já é de uma linha desta mãe, do mesmo produto, fica
+    /// como está; o que falta ou não serve recebe a linha de maior saldo em kg (<see cref="PickOriginsAsync"/>).
+    /// </summary>
     private async Task EnsureMotherCoreAsync(PurchaseInvoice remittance, Guid motherKey,
-        IReadOnlyCollection<PurchaseInvoiceItem> lines)
+        IReadOnlyCollection<PurchaseInvoiceItem> lines, IReadOnlyCollection<PurchaseInvoiceItem>? siblings = null)
     {
         var mother = await ConfirmedMothers(db.Context, motherKey).FirstOrDefaultAsync();
         if (mother is null || !await IsSameIssuerAsync(mother.CardCode, remittance.CardCode))
             throw new DefaultException(InvalidMotherMessage);
 
         // Na ordem em que as linhas vão ao SAP (PCH1.LineNum): a linha do Siagro não tem número próprio, e o empate de saldo fica
-        // com a primeira. O saldo só é lido quando há o que escolher.
+        // com a primeira.
         var motherLines = SapPurchaseInvoiceDraftBuilder.Ordered(await MotherLines(db.Context, motherKey).ToListAsync());
-        var balances = lines.Any(line => motherLines.Count(m => IsSameItem(m, line)) > 1)
-            ? await PurchaseFutureDeliveryBalanceService.LinesAsync(db.Context, [motherKey])
-            : null;
 
         // Todas as linhas antes de escrever: a recusa não deixa parte delas alterada.
-        var origins = lines.Select(line => (Line: line, Origin: motherLines.Where(m => IsSameItem(m, line))
-                .OrderByDescending(m => balances?.GetValueOrDefault(m.Key!.Value)?.BalanceKg ?? 0m).FirstOrDefault()
-            ?? throw new DefaultException(string.Format(ProductNotInMotherMessage, line.ItemCode,
-                NumberOf(mother.TaxDocumentNumber, mother.InvoiceNumber))))).ToList();
-        foreach (var (line, origin) in origins)
-            line.PurchaseInvoiceItemOriginKey = origin.Key;
+        if (lines.FirstOrDefault(line => !motherLines.Any(m => IsSameItem(m, line))) is { } missing)
+            throw new DefaultException(string.Format(ProductNotInMotherMessage, missing.ItemCode,
+                NumberOf(mother.TaxDocumentNumber, mother.InvoiceNumber)));
+
+        foreach (var (line, origin) in await PickOriginsAsync(remittance.Key, motherKey, motherLines, lines, siblings ?? []))
+            line.PurchaseInvoiceItemOriginKey = origin;
+    }
+
+    /// <summary>
+    /// A linha da mãe de cada linha da remessa. O saldo de cada linha da mãe desconta as outras remessas confirmadas e o que as
+    /// outras linhas desta já tomaram: primeiro as de ponteiro válido, depois as escolhidas aqui, na ordem das linhas. O saldo só é
+    /// lido quando há o que escolher. Uma linha da remessa não se divide entre duas da mãe.
+    /// </summary>
+    private async Task<Dictionary<PurchaseInvoiceItem, Guid>> PickOriginsAsync(Guid remittanceKey, Guid motherKey,
+        IReadOnlyList<PurchaseInvoiceItem> motherLines, IReadOnlyCollection<PurchaseInvoiceItem> lines,
+        IReadOnlyCollection<PurchaseInvoiceItem> siblings)
+    {
+        Guid? Valid(PurchaseInvoiceItem line, Guid? origin) =>
+            motherLines.FirstOrDefault(m => m.Key == origin && IsSameItem(m, line))?.Key;
+
+        var picked = new Dictionary<PurchaseInvoiceItem, Guid>();
+        foreach (var line in lines)
+            if ((Valid(line, line.PurchaseInvoiceItemOriginKey) ?? Valid(line, StoredOrigin(line))) is { } origin)
+                picked[line] = origin;
+
+        var open = SapPurchaseInvoiceDraftBuilder.Ordered(lines.Where(l => !picked.ContainsKey(l)));
+        var remaining = new Dictionary<Guid, decimal>();
+        var kg = new Dictionary<PurchaseInvoiceItem, decimal>();
+        if (open.Any(line => motherLines.Count(m => IsSameItem(m, line)) > 1))
+        {
+            remaining = (await PurchaseFutureDeliveryBalanceService.LinesAsync(db.Context, [motherKey], remittanceKey))
+                .ToDictionary(b => b.Key, b => b.Value.BalanceKg);
+
+            var all = lines.Concat(siblings).ToList();
+            var factors = await FiscalCoverageSummaryService.KgFactorsAsync(db.Context, all.Select(Unit));
+            // Sem fator de kg não se sabe quanto a linha toma: não desconta.
+            foreach (var line in all)
+                kg[line] = PurchaseCoverageRules.LineKg(line.Quantity, factors[Unit(line)]) ?? 0m;
+
+            foreach (var (line, origin) in picked)
+                Take(origin, line);
+            foreach (var line in siblings)
+                if (Valid(line, line.PurchaseInvoiceItemOriginKey) is { } origin)
+                    Take(origin, line);
+        }
+
+        foreach (var line in open)
+        {
+            var origin = motherLines.Where(m => IsSameItem(m, line)).Select(m => m.Key!.Value)
+                .OrderByDescending(key => remaining.GetValueOrDefault(key)).First();
+            picked[line] = origin;
+            Take(origin, line);
+        }
+
+        return picked;
+
+        void Take(Guid origin, PurchaseInvoiceItem line) =>
+            remaining[origin] = remaining.GetValueOrDefault(origin) - kg.GetValueOrDefault(line);
+
+        static (string, string) Unit(PurchaseInvoiceItem line) => (line.ItemCode ?? string.Empty, line.UnitOfMeasureCode ?? string.Empty);
+    }
+
+    /// <summary>
+    /// O ponteiro gravado da linha. O corpo que não manda o campo (preenchido pelo sistema) o apaga na cópia: sem olhar o gravado, a
+    /// linha mudaria de lugar em silêncio.
+    /// </summary>
+    private Guid? StoredOrigin(PurchaseInvoiceItem line)
+    {
+        var entry = db.Context.Entry(line);
+        return entry.State is EntityState.Detached or EntityState.Added
+            ? null
+            : (Guid?)entry.OriginalValues[nameof(PurchaseInvoiceItem.PurchaseInvoiceItemOriginKey)];
     }
 
     /// <summary>A mesma comparação de produto dos vínculos de cobertura (<c>PurchaseCoverageLinkRules</c>).</summary>

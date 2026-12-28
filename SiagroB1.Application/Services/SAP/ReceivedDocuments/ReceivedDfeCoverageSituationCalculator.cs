@@ -30,15 +30,15 @@ internal static class ReceivedDfeCoverageSituationCalculator
 
     /// <summary>
     /// Recalcula as linhas da caixa das notas informadas (<c>PurchaseInvoice.RowId</c>) e, havendo remessa entre elas, também a da
-    /// NF mãe dela, que a remessa consome. Só carrega (rastreadas, com o XML) as linhas cuja situação muda. Não salva.
+    /// NF mãe dela, que a remessa consome. Só carrega (rastreadas, com o XML) as linhas cuja situação muda, e as devolve. Não salva.
     /// </summary>
-    public static async Task RefreshAsync(AppDbContext context, IReadOnlyCollection<int> purchaseInvoiceRowIds, CancellationToken ct)
+    public static async Task<IReadOnlyList<ReceivedDfe>> RefreshAsync(AppDbContext context, IReadOnlyCollection<int> purchaseInvoiceRowIds, CancellationToken ct)
     {
-        if (purchaseInvoiceRowIds.Count == 0) return;
+        if (purchaseInvoiceRowIds.Count == 0) return [];
 
         var mothers = await AffectedMothersAsync(context, purchaseInvoiceRowIds, ct);
         var rows = await Rows(context, purchaseInvoiceRowIds.Union(mothers.Keys).ToList()).ToListAsync(ct);
-        if (rows.Count == 0) return;
+        if (rows.Count == 0) return [];
 
         var motherLines = (await PurchaseFutureDeliveryBalanceService.LineStatesAsync(context,
                 rows.Where(r => mothers.ContainsKey(r.InvoiceRowId)).Select(r => mothers[r.InvoiceRowId]).Distinct().ToList(), ct))
@@ -64,27 +64,38 @@ internal static class ReceivedDfeCoverageSituationCalculator
             if (situation != row.Situation) changed[row.Id] = situation;
         }
 
-        if (changed.Count == 0) return;
+        if (changed.Count == 0) return [];
 
         var ids = changed.Keys.ToList();
-        foreach (var entity in await context.ReceivedDfes.Where(x => ids.Contains(x.Id)).ToListAsync(ct))
+        var entities = await context.ReceivedDfes.Where(x => ids.Contains(x.Id)).ToListAsync(ct);
+        foreach (var entity in entities)
             entity.CoverageSituation = changed[entity.Id];
+        return entities;
     }
 
     /// <summary>
     /// O mesmo <see cref="RefreshAsync"/> para uma nota só, já gravando, para quem acabou de gravar o documento. Nunca lança: uma
-    /// falha aqui fica para a próxima rodada da cópia, que recalcula.
+    /// falha aqui fica para a próxima rodada da cópia, que recalcula, e a situação não gravada sai do contexto para o próximo
+    /// SaveChanges de quem chamou não tentar de novo.
     /// </summary>
     public static async Task TryRefreshAndSaveAsync(IUnitOfWork db, PurchaseInvoice invoice, ILogger? logger)
     {
+        IReadOnlyList<ReceivedDfe> changed = [];
         try
         {
-            await RefreshAsync(db.Context, [invoice.RowId], CancellationToken.None);
+            changed = await RefreshAsync(db.Context, [invoice.RowId], CancellationToken.None);
             await db.SaveChangesAsync();
         }
         catch (Exception e)
         {
             logger?.LogError(e, "Situação da cobertura da NF-e recebida do documento {Key} não recalculada.", invoice.Key);
+            foreach (var row in changed)
+            {
+                // Só a situação: o resto da linha, se alguém o alterou, não é deste método.
+                var situation = db.Context.Entry(row).Property(x => x.CoverageSituation);
+                situation.CurrentValue = situation.OriginalValue;
+                situation.IsModified = false;
+            }
         }
     }
 
@@ -105,7 +116,7 @@ internal static class ReceivedDfeCoverageSituationCalculator
         return mothers.ToDictionary(m => m.RowId, m => m.Key);
     }
 
-    /// <summary>O encerramento (contrato ou remessas) não entra: falta em andamento e pendente de devolução dão a mesma situação.</summary>
+    /// <summary>O encerramento (contrato ou remessas) não entra: sem remessa é sempre <c>None</c>, e a falta é parcial com ou sem ele.</summary>
     private static ReceivedDfeCoverageSituation SituationOfMother(IReadOnlyCollection<PurchaseFutureDeliveryBalanceService.LineState> lines) =>
         PurchaseFutureDeliveryBalanceService.SituationOf(lines, closed: false) switch
         {

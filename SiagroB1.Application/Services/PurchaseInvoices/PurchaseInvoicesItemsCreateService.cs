@@ -81,7 +81,7 @@ public class PurchaseInvoicesItemsCreateService(
 
         // Entrega futura (GAC-1226 parte B): a linha de origem é do sistema também na grade.
         if (futureDelivery is not null)
-            await futureDelivery.ApplyOnSaveAsync(invoice, [item]);
+            await futureDelivery.ApplyOnSaveAsync(invoice, [item], others);
 
         // Funrural é calculado, nunca digitado (ver PurchaseInvoicesCreateService).
         PurchaseInvoiceFunrural.Clear(item);

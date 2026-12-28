@@ -3,6 +3,8 @@ using SiagroB1.Application.Services.SAP.ReceivedDocuments;
 using SiagroB1.Application.Tests.PurchaseCoverage;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
+using SiagroB1.Infra;
+using SiagroB1.Infra.Context;
 using static SiagroB1.Domain.Enums.ReceivedDfeCoverageSituation;
 
 namespace SiagroB1.Application.Tests.Sap.ReceivedDocuments;
@@ -256,6 +258,39 @@ public class ReceivedDfeCoverageSituationCalculatorTests
         Assert.Equal((Complete, Complete), (rows[motherRow], rows[otherMotherRow]));
         if (remittanceInTheInbox)
             Assert.Equal(None, rows[RowId]); // a régua da remessa é a dos vínculos dela
+    }
+
+    private sealed class FailingUnitOfWork(AppDbContext context) : IUnitOfWork
+    {
+        public AppDbContext Context => context;
+        public Task BeginTransactionAsync() => Task.CompletedTask;
+        public Task CommitAsync() => Task.CompletedTask;
+        public Task RollbackAsync() => Task.CompletedTask;
+        public Task SaveChangesAsync() => throw new InvalidOperationException("queda ao gravar");
+    }
+
+    /// <summary>
+    /// A falha engolida não deixa a situação pendente no contexto, onde o próximo SaveChanges de quem chamou a gravaria. Só ela
+    /// volta atrás: outra alteração, até na mesma linha, continua pendente.
+    /// </summary>
+    [Fact]
+    public async Task Swallowed_save_failure_leaves_no_situation_pending_in_the_context()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (invoice, line) = await seed.AddThirdPartyInvoiceAsync();
+        await LinkDfeAsync(seed, invoice);
+        await seed.AddLinkAsync(line, seed.Contract1, 30_000m, 60_000m);
+        await using var context = seed.FreshContext();
+        (await context.ReceivedDfes.SingleAsync()).IssuerName = "NOVO";
+        (await context.PurchaseContracts.SingleAsync(c => c.Key == seed.Contract1.Key)).Comments = "pendente";
+
+        await ReceivedDfeCoverageSituationCalculator.TryRefreshAndSaveAsync(new FailingUnitOfWork(context), invoice, null);
+        await context.SaveChangesAsync();
+
+        await using var fresh = seed.FreshContext();
+        var row = await fresh.ReceivedDfes.AsNoTracking().SingleAsync();
+        Assert.Equal((None, "NOVO"), (row.CoverageSituation, row.IssuerName));
+        Assert.Equal("pendente", (await fresh.PurchaseContracts.AsNoTracking().SingleAsync(c => c.Key == seed.Contract1.Key)).Comments);
     }
 
     [Fact]
