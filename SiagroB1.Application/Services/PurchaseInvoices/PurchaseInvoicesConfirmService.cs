@@ -170,9 +170,10 @@ public class PurchaseInvoicesConfirmService(
     {
         var (invoice, lines) = await LoadForConfirmAsync(key, enforceAccountingAssignment);
 
-        // Entrega futura (GAC-1226 parte B): a remessa precisa da NF mãe. Só na confirmação pedida pelo usuário: a adoção
-        // (ConfirmAdoptedAsync) aceita remessa sem mãe, e a pós-NF-e não pode recusar o que a SEFAZ já autorizou.
-        if (postsToErp && futureDelivery is not null)
+        // Entrega futura (GAC-1226 parte B): a remessa precisa da NF mãe. Só na confirmação pedida pelo usuário: nenhuma
+        // adoção (a da sincronização, adoptOnly, e a ConfirmAdoptedAsync) recusa por isso, porque a nota já está no SAP; e a
+        // pós-NF-e não pode recusar o que a SEFAZ já autorizou.
+        if (postsToErp && !adoptOnly && futureDelivery is not null)
             await futureDelivery.EnsureConfirmableAsync(invoice, lines);
 
         // GAC-1226 fatia 3 (spec §6.2): o documento acompanhado lança a nota no SAP. Regras do lançamento e duplicidade no

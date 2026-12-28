@@ -54,7 +54,9 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
                 NullLogger<SapPurchaseInvoicePostService>.Instance, new SapInvoiceDraftKeyLookup(s.SapDb), rural);
         });
         services.AddScoped(sp => TaxTestServices.PurchaseConfirm(sp.GetRequiredService<UnitOfWork>(), "SAPB1",
-            PurchaseNfeTestSeed.Partners(), erpDocument: sp.GetRequiredService<IPurchaseInvoiceErpDocument>()));
+            PurchaseNfeTestSeed.Partners(), erpDocument: sp.GetRequiredService<IPurchaseInvoiceErpDocument>(),
+            futureDelivery: new PurchaseFutureDeliveryRules(sp.GetRequiredService<UnitOfWork>(), TestConfiguration.Erp("SAPB1"),
+                PurchaseNfeTestSeed.Partners(), rural)));
         services.AddScoped(sp =>
         {
             var db = sp.GetRequiredService<UnitOfWork>();
@@ -224,6 +226,17 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
         Assert.Equal(string.Empty, await s.Log.LastErrorAsync(s.Key, SapRequestDocumentType.PurchaseInvoice));
     }
 
+    /// <summary>Liga a cobertura fiscal de compra: sem ela as regras da entrega futura não agem.</summary>
+    private static async Task EnablePurchaseCoverageAsync(PurchaseInvoiceSapScenario s)
+    {
+        var settings = await s.Db.Context.SapIntegrationSettings.FirstOrDefaultAsync(x => x.Key == 1);
+        if (settings is null)
+            s.Db.Context.SapIntegrationSettings.Add(settings = new SapIntegrationSettings { Key = 1 });
+        (settings.FiscalCoverageEnabled, settings.PurchaseCoverageEnabled) = (true, true);
+        settings.PurchaseCoverageStartDate = new DateTime(2026, 11, 1);
+        await s.Db.SaveChangesAsync();
+    }
+
     /// <summary>
     /// GAC-1226 parte B (spec 6.2): a NF mãe cancelada no SAP volta a Pendente mesmo com remessa viva, que continua
     /// apontando para ela; o mesmo estorno pedido pelo usuário é recusado.
@@ -233,11 +246,7 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
     {
         var s = await PurchaseInvoicesReverseSapTests.ConfirmedAsync();
         await s.UpdateAsync(d => d.FutureDeliveryRole = PurchaseFutureDeliveryRole.Mother);
-        var settings = await s.Db.Context.SapIntegrationSettings.FirstOrDefaultAsync(x => x.Key == 1);
-        if (settings is null)
-            s.Db.Context.SapIntegrationSettings.Add(settings = new SapIntegrationSettings { Key = 1 });
-        (settings.FiscalCoverageEnabled, settings.PurchaseCoverageEnabled) = (true, true);
-        settings.PurchaseCoverageStartDate = new DateTime(2026, 11, 1);
+        await EnablePurchaseCoverageAsync(s);
         var remittance = new PurchaseInvoice
         {
             Key = Guid.NewGuid(), BranchCode = "01", CardCode = PurchaseNfeTestSeed.Supplier, InvoiceNumber = "DE000900",
@@ -666,6 +675,34 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
         var conversion = Assert.Single(await s.RequestsAsync(), r => r.Operation == SapRequestOperation.ConvertDraft);
         Assert.Equal((SapRequestStatus.Succeeded, (int?)DocEntry), (conversion.Status, conversion.SapDocEntry));
         Assert.Equal((0, 0), (s.Lock.ReentrantRefusals, s.Lock.LocksHeld));
+    }
+
+    /// <summary>
+    /// GAC-1226 parte B: a nota da remessa já está viva no SAP, então a rodada (<c>adoptOnly</c>) a adota mesmo sem a NF
+    /// mãe. O Confirmar do usuário no mesmo documento é recusado, sem nenhum pedido ao SAP.
+    /// </summary>
+    [Fact]
+    public async Task Remittance_without_mother_is_adopted_by_the_round_but_not_confirmed_by_the_user()
+    {
+        var s = await PendingAsync();
+        await SeedPostedButNotSavedAsync(s, TimeSpan.FromMinutes(20));
+        await EnablePurchaseCoverageAsync(s);
+        await s.UpdateAsync(d => d.FutureDeliveryRole = PurchaseFutureDeliveryRole.Remittance);
+        var h = new Harness(s, rural: new PurchaseFutureDelivery.PurchaseFutureDeliverySeed.FakeRuralProducerRule(false));
+
+        using (var scope = h.Provider.CreateScope())
+            Assert.Equal(PurchaseFutureDeliveryRules.MotherRequiredMessage, (await Assert.ThrowsAsync<DefaultException>(() =>
+                scope.ServiceProvider.GetRequiredService<PurchaseInvoicesConfirmService>().ExecuteAsync(s.Key, "tester"))).Message);
+        Assert.Equal(InvoiceStatus.Pending, (await s.LoadAsync()).InvoiceStatus);
+
+        await h.SyncAsync();
+
+        var saved = await s.LoadAsync();
+        Assert.Null(saved.SapPendingReason);
+        Assert.Equal((InvoiceStatus.Confirmed, (int?)DocEntry, PurchaseFutureDeliveryRole.Remittance, (Guid?)null),
+            (saved.InvoiceStatus, saved.SapDocEntry, saved.FutureDeliveryRole, saved.PurchaseInvoiceOriginKey));
+        Assert.Equal(0, s.Sap.CreateAttempts);
+        Assert.Empty(s.Sap.ConvertedDrafts);
     }
 
     /// <summary>Regra do produtor rural que não leu o grupo do parceiro no SAP (fatia 4): a recusa de leitura de sempre.</summary>
