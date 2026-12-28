@@ -358,7 +358,7 @@ public class PurchaseFiscalReconciliationService(IUnitOfWork db, FinancialDocume
                 PurchaseContractKey = ContractOf(line, tx, allocations[tx.Key]),
                 StorageTransactionKey = tx.Key,
                 Quantity = quantity,
-                Kind = FiscalCoverageKind.Invoice,
+                Kind = PurchaseCoverageLinkRules.KindOf(invoice),
                 Origin = FiscalCoverageOrigin.Manual,
                 Status = state == CoverageDocumentState.Active ? FiscalCoverageStatus.Active : FiscalCoverageStatus.Pending,
                 ReplacesLinkKey = current.OrderByDescending(l => l.Quantity).FirstOrDefault()?.Key,

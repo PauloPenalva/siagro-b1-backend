@@ -41,6 +41,8 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
     public const string ReturnNotAvailableMessage = "Devolução de NF de entrega futura ainda não está disponível.";
     public const string ClosedMotherMessage =
         "As remessas desta NF mãe estão encerradas. Reabra as remessas antes de alterar a entrega futura.";
+    public const string LiveCoverageLinksMessage =
+        "Estorne os vínculos de cobertura deste documento antes de alterar a entrega futura.";
 
     private const int MaxListedRemittances = 5;
 
@@ -194,6 +196,7 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
 
         await EnsureRoleAllowedCoreAsync(invoice);
         await EnsureReturnOriginAsync(invoice);
+        await EnsureNoLiveCoverageWhenChangingAsync(invoice);
 
         if (invoice.InvoiceType != PurchaseInvoiceType.Normal)
             return;
@@ -306,6 +309,26 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
         return branches.Where(b => NfeText.AlphaNumeric(b.TaxId) == wanted).Select(b => b.Code!).ToList();
     }
 
+    /// <summary>
+    /// O vínculo de cobertura nasce pela regra do papel e da NF mãe do momento: com vínculo vigente eles não mudam. Compara com
+    /// o gravado, e o ponteiro só conta na remessa. Sem mudança, ou no documento novo, não consulta nada.
+    /// </summary>
+    private async Task EnsureNoLiveCoverageWhenChangingAsync(PurchaseInvoice invoice)
+    {
+        var entry = db.Context.Entry(invoice);
+        if (entry.State is EntityState.Detached or EntityState.Added)
+            return;
+
+        var stored = Effective(StoredRole(invoice),
+            (Guid?)entry.OriginalValues[nameof(PurchaseInvoice.PurchaseInvoiceOriginKey)]);
+        if (stored != Effective(invoice.FutureDeliveryRole, invoice.PurchaseInvoiceOriginKey)
+            && await LiveCoverageLinks(db.Context, invoice.Key).AnyAsync())
+            throw new DefaultException(LiveCoverageLinksMessage);
+
+        static (PurchaseFutureDeliveryRole Role, Guid? Mother) Effective(PurchaseFutureDeliveryRole role, Guid? origin) =>
+            (role, role == PurchaseFutureDeliveryRole.Remittance ? origin : null);
+    }
+
     private async Task EnsureReturnOriginAsync(PurchaseInvoice invoice)
     {
         if (invoice.InvoiceType != PurchaseInvoiceType.Return || invoice.PurchaseInvoiceOriginKey is not { } originKey)
@@ -376,6 +399,10 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
         context.PurchaseInvoices.AsNoTracking()
             .Where(i => i.Key == key)
             .Select(i => new StoredState(i.FutureDeliveryRole, i.PurchaseInvoiceOriginKey, i.InvoiceType));
+
+    /// <summary>Vínculos de cobertura vigentes, de qualquer natureza, nas linhas do documento.</summary>
+    internal static IQueryable<FiscalCoverageLink> LiveCoverageLinks(AppDbContext context, Guid key) =>
+        PurchaseCoverageRules.Live(context).AsNoTracking().Where(l => l.PurchaseInvoiceItem!.PurchaseInvoiceKey == key);
 
     /// <summary>A origem da devolução, quando é NF mãe ou remessa.</summary>
     internal static IQueryable<PurchaseInvoice> OriginsWithRole(AppDbContext context, Guid originKey) =>

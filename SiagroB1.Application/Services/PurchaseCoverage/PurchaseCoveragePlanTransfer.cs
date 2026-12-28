@@ -95,6 +95,7 @@ internal static class PurchaseCoveragePlanTransfer
                 StorageTransactionKey = plan.StorageTransactionKey,
                 Quantity = plan.Quantity,
                 Amount = plan.Amount,
+                // Quem carrega é a contranota, que não tem papel de entrega futura: não há Kind a decidir.
                 Kind = FiscalCoverageKind.Invoice,
                 Origin = FiscalCoverageOrigin.Manual,
                 Status = FiscalCoverageStatus.Pending,

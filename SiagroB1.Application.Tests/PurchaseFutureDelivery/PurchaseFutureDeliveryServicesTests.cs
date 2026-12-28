@@ -223,6 +223,105 @@ public class PurchaseFutureDeliveryServicesTests
         Assert.Equal("ok", (await seed.PatchAsync(closed.Key, b => b.Comments = "ok")).Comments);
     }
 
+    // --- papel e NF mãe com vínculo de cobertura vigente ---
+
+    private const string ReverseLinksFirst =
+        "Estorne os vínculos de cobertura deste documento antes de alterar a entrega futura.";
+
+    private static async Task LinkAsync(Seed seed, PurchaseInvoice invoice, FiscalCoverageStatus status = FiscalCoverageStatus.Pending) =>
+        await seed.Coverage.AddLinkAsync(invoice.Items.Single(), seed.Coverage.Contract1, 1_000m, 2_000m, status: status);
+
+    [Theory]
+    [InlineData(None, Mother, FiscalCoverageStatus.Pending)]
+    [InlineData(None, Mother, FiscalCoverageStatus.Active)]
+    [InlineData(None, Remittance, FiscalCoverageStatus.Pending)]
+    [InlineData(Mother, None, FiscalCoverageStatus.Pending)]
+    [InlineData(Mother, Remittance, FiscalCoverageStatus.Pending)]
+    [InlineData(Remittance, None, FiscalCoverageStatus.Pending)]
+    [InlineData(Remittance, Mother, FiscalCoverageStatus.Pending)]
+    public async Task Role_does_not_change_with_a_live_coverage_link(PurchaseFutureDeliveryRole from, PurchaseFutureDeliveryRole to,
+        FiscalCoverageStatus status)
+    {
+        var seed = await Seed.CreateAsync();
+        var mother = (await seed.AddMotherAsync()).Key;
+        Guid? OriginOf(PurchaseFutureDeliveryRole role) => role == Remittance ? mother : null;
+        var invoice = await seed.AddAsync(from, InvoiceStatus.Pending, mother: OriginOf(from));
+        await LinkAsync(seed, invoice, status);
+
+        await RefusesAsync(ReverseLinksFirst, () => seed.PatchAsync(invoice.Key, b =>
+        {
+            b.FutureDeliveryRole = to;
+            b.PurchaseInvoiceOriginKey = OriginOf(to);
+        }));
+
+        var saved = await seed.LoadAsync(invoice.Key);
+        Assert.Equal((from, OriginOf(from)), (saved.FutureDeliveryRole, saved.PurchaseInvoiceOriginKey));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Mother_of_the_remittance_does_not_change_with_a_live_coverage_link(bool anotherMother)
+    {
+        var seed = await Seed.CreateAsync();
+        var mother = await seed.AddMotherAsync();
+        Guid? target = anotherMother ? (await seed.AddMotherAsync()).Key : null;
+        var remittance = await seed.AddRemittanceAsync(mother.Key);
+        await LinkAsync(seed, remittance);
+
+        await RefusesAsync(ReverseLinksFirst, () => seed.PatchAsync(remittance.Key, b => b.PurchaseInvoiceOriginKey = target));
+
+        Assert.Equal((Guid?)mother.Key, (await seed.LoadAsync(remittance.Key)).PurchaseInvoiceOriginKey);
+    }
+
+    /// <summary>Estornado não prende, nem o plano de cobertura (que não é vínculo).</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Reversed_link_or_coverage_plan_does_not_hold_the_role(bool plan)
+    {
+        var seed = await Seed.CreateAsync();
+        var invoice = await seed.AddAsync(None, InvoiceStatus.Pending);
+        if (plan)
+            await seed.Coverage.AddPlanAsync(invoice.Items.Single(), seed.Coverage.Contract1, 1_000m, 2_000m);
+        else
+            await LinkAsync(seed, invoice, FiscalCoverageStatus.Reversed);
+
+        Assert.Equal(Mother, (await seed.PatchAsync(invoice.Key, b => b.FutureDeliveryRole = Mother)).FutureDeliveryRole);
+    }
+
+    /// <summary>Sem trocar papel nem mãe, o vínculo vigente não impede gravar; o ponteiro que sobra no documento comum não conta.</summary>
+    [Fact]
+    public async Task Saving_without_changing_the_role_is_not_held_by_live_links()
+    {
+        var seed = await Seed.CreateAsync();
+        var mother = await seed.AddMotherAsync();
+        foreach (var invoice in new[]
+                 {
+                     await seed.AddAsync(None, InvoiceStatus.Pending),
+                     await seed.AddAsync(None, InvoiceStatus.Pending, mother: mother.Key),
+                     await seed.AddMotherAsync(InvoiceStatus.Pending),
+                     await seed.AddRemittanceAsync(mother.Key),
+                 })
+        {
+            await LinkAsync(seed, invoice);
+
+            Assert.Equal("editado", (await seed.PatchAsync(invoice.Key, b => b.Comments = "editado")).Comments);
+        }
+    }
+
+    /// <summary>As recusas com texto próprio vêm antes: mãe com remessas encerradas.</summary>
+    [Fact]
+    public async Task Closed_mother_with_a_live_link_keeps_its_own_message()
+    {
+        var seed = await Seed.CreateAsync();
+        var closed = await seed.AddMotherAsync(InvoiceStatus.Pending, change: i => i.FutureDeliveryClosedAt = new DateTime(2026, 12, 1));
+        await LinkAsync(seed, closed);
+
+        await RefusesAsync("As remessas desta NF mãe estão encerradas. Reabra as remessas antes de alterar a entrega futura.",
+            () => seed.PatchAsync(closed.Key, b => b.FutureDeliveryRole = None));
+    }
+
     // --- linhas pela grade ---
 
     [Fact]

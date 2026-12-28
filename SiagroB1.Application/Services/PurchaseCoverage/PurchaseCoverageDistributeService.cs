@@ -93,7 +93,7 @@ public class PurchaseCoverageDistributeService(AppDbContext context, IConfigurat
             StorageTransactionKey = s.Key < parts.Count ? parts[s.Key].StorageTransactionKey : null,
             Quantity = s.Quantity,
             Amount = s.Amount,
-            Kind = FiscalCoverageKind.Invoice,
+            Kind = PurchaseCoverageLinkRules.KindOf(invoice),
             Origin = FiscalCoverageOrigin.Manual,
             Status = link.Status,
             ReplacesLinkKey = link.Key,

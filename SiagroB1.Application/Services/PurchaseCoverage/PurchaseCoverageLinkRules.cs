@@ -18,7 +18,7 @@ internal static class PurchaseCoverageLinkRules
 {
     public const string MotherCoversContractOnlyMessage =
         "NF mãe de entrega futura cobre o contrato; as entregas são cobertas pelas remessas.";
-    public const string MotherRequiredMessage = "Informe a NF mãe desta remessa antes de vincular.";
+    public const string MotherRequiredToLinkMessage = "Informe a NF mãe desta remessa antes de vincular.";
     /// <summary>{0} = número da NF mãe, {1} = código do contrato.</summary>
     public const string ContractNotCoveredByMotherMessage = "A NF mãe nº {0} não cobre o contrato {1}.";
     /// <summary>{0} = código do contrato.</summary>
@@ -40,7 +40,7 @@ internal static class PurchaseCoverageLinkRules
         if (invoice.FutureDeliveryRole == PurchaseFutureDeliveryRole.Mother && withDelivery)
             throw new DefaultException(MotherCoversContractOnlyMessage);
         if (invoice is { FutureDeliveryRole: PurchaseFutureDeliveryRole.Remittance, PurchaseInvoiceOriginKey: null })
-            throw new DefaultException(MotherRequiredMessage);
+            throw new DefaultException(MotherRequiredToLinkMessage);
     }
 
     /// <summary>

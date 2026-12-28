@@ -303,6 +303,19 @@ public class PurchaseFutureDeliveryRulesTests
     }
 
     [Fact]
+    public void Live_coverage_links_query_translates_to_sql()
+    {
+        using var context = SqlServer();
+
+        var where = Where(PurchaseFutureDeliveryRules.LiveCoverageLinks(context, Guid.NewGuid()).ToQueryString());
+
+        Assert.Contains("[Side] = 1", where);
+        Assert.Contains("[Status] <> 2", where);
+        Assert.Contains("[PurchaseInvoiceKey] = @", where);
+        Assert.DoesNotContain("[Kind]", where);
+    }
+
+    [Fact]
     public void Return_origin_query_translates_to_sql()
     {
         using var context = SqlServer();
