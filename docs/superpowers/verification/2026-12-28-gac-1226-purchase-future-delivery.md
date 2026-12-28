@@ -542,3 +542,128 @@ testes com banco em memória.
 - Contranota de produtor rural (fora do escopo) e telas de celular ou tablet.
 - Exclusão da mãe pela tela: não há botão "Excluir" em Documentos de Entrada.
 - "Extrato com Lotes": não foi gerado.
+
+## 14b-2 — passada final no navegador
+
+28/12/2026, 19:41–20:20. Backend `2b3ca293` (Debug recompilado) e frontend `51233ba` (`ui5 serve`, sem build), usuário de
+teste com o perfil ADMIN na Filial Pilar, 1500×950. Capturas (`22-*`, `21-*`…) e logs em
+`C:\Users\Penalva\AppData\Local\Temp\claude\s\907668927193\scratchpad\fd14b\`.
+
+| Item | Resultado |
+|---|---|
+| 1. Diálogo de vínculo (F5) | PASS |
+| 2. Voltar com lista aberta (F6) | PASS em (a) a (d); (e) com um erro de console (F12) |
+| 3. NF-e recebidas (F8) | PASS; exportação com a cobertura desligada NÃO VERIFICADA |
+| 4. Encerrar e reabrir contrato (F10) | PASS |
+| 5. Larguras 1366 e 1500 (F11) | PASS |
+| 6. Correções da revisão final | PASS |
+| 7. Confirmações abertas no Voltar | Observado: F13 |
+| 8. Correções do backend pelas telas | PASS; ver F14 |
+| 9. Quatro ações manuais | PASS |
+| 10. Suíte unit+OPA | FAIL no comando pedido: OPA 0/1 (F15); unit 1244/1245 |
+
+### Prova do isolamento (14b-2)
+
+- O lançador parou em "ok" para as cinco conexões e as duas URLs do SAP, todas em `localhost`/`127.0.0.1`.
+- `sys.dm_exec_sessions` por PID, antes dos cenários e de novo no fim deles: só bancos `_GAC1226FD`.
+- Conexões TCP estabelecidas dos processos: só endereços locais. Nenhum `192.168` nos logs.
+- A Service Layer só é chamada ao lançar nota. No primeiro uso (reconfirmação da 14021, 20:02:39) `Login`, `Drafts`,
+  `SaveDraftToDocument` e a consulta da nota chegaram ao servidor de mentira em 127.0.0.1:50850.
+
+### Evidências
+
+**1. F5.** Escolher o contrato chama `GET PurchaseCoverageLinkableDeliveries(...)` → 200 e lista a entrega com "Só o contrato"
+ainda desmarcado.
+
+- Remessa 14006, soja, B14-03: B14-03-E1 listada e vinculada (`POST PurchaseCoverageCreateLink` → 200).
+- NF comum 14009: trocar B14-08 por B14-02 e voltar troca a lista a cada escolha; vínculo → 200.
+- NF mãe 14021: sem caixa de seleção, sem entregas e sem requisição de entregas.
+- Capturas `21-14006-soja.png`, `21-14009-comum.png`, `21-14021-mae.png`.
+
+**2. F6.** Camada de bloqueio e diálogos foram contados no DOM: 1 e 1 com a lista aberta, 0 e 0 depois do Voltar.
+
+- (a) Remessa 14004 em edição: Voltar fecha a lista e a página de baixo responde. Avançar e reabrir: só as 7 mães confirmadas
+  do emitente F024900 (o banco tem milhares de outros), com `CardCode eq 'F024900'` no `$filter`.
+- (b) Fornecedor e Produto em Contratos de Compra, Produto em Cargas, Depositante em Lotes e Emitente no Documento de Entrada:
+  Voltar, reabrir e escolher; o valor entra no campo.
+- (c) Cancelar, navegar, voltar e escolher: o valor entra, nos mesmos campos.
+- (d) "Novo adiantamento": Cancelar e Esc na lista de contrato ou de conta não fecham o diálogo pai; o contrato escolhido entra.
+  Com a lista de conta aberta, o Voltar fecha só a lista; o diálogo pai continua aberto (já conhecido).
+- (e) Nenhum erro de controle destruído ou ID duplicado. Também foi feito o Voltar em Produto, Natureza e Contrato da linha da
+  entrada e em quatro campos do Documento de Saída. O único erro novo é o F12.
+- Capturas `22-*.png`.
+
+**3. F8.** Ligada: coluna e filtro presentes; "NF mãe" gera `FutureDeliveryRole eq 'Mother'` e só mostra mães; o Excel tem a
+coluna "Entrega futura" (3.337 linhas). Desligada: coluna e filtro ausentes, com a faixa de cobertura desligada.
+
+- A tela recusa desligar com vínculos ("já existem vínculos de compra"), por isso o desligamento foi por SQL na cópia, desfeito
+  em seguida.
+- Capturas `23-on-mae.png`, `23-off.png`.
+
+**4. F10.** B14-04, NF mãe 14007, sem sair da página: Encerrar (200) → `GET PurchaseCoverageForContract` e "Pendente de
+devolução"; Reabrir (200) → "Em andamento". Capturas `24-encerrado.png`, `24-reaberto.png`.
+
+**5. F11.** A 1366 px as quatro colunas "da linha" e "vinculado" descem para baixo da linha; a 1500 px, só as duas de
+"vinculado". Largura excedente 0 nas duas tabelas. "Vincular saldo" inteiro na célula em NF comum (14009) e mãe (14021).
+No contrato B14-01, a 14001 aparece como "NF mãe" e as 14002 e 14010 como "Remessa". Capturas `25-*.png`.
+
+**6. Revisão final.**
+
+- "Encerrar remessas" na 14021, Voltar para a 14007: diálogo fechado, nenhum POST, com e sem motivo digitado. Depois, o
+  encerramento normal na 14021 → 204. A trava da confirmação não chegou a ser exercida: o diálogo já fecha na troca de rota.
+- Papel "NF mãe" e Salvar em 0,6 s (14041): o POST leva `FutureDeliveryRole: Mother` e `UsageCode: 62`; aviso e navegação
+  normais. Na edição seguinte o PATCH leva só `Comments`.
+- "Incluir Item": a natureza já está na linha no mesmo instante, e o POST da linha leva `UsageCode: 62`.
+- 14004 com mãe, papel em "Não": `PATCH {"FutureDeliveryRole":"None","PurchaseInvoiceOriginKey":null}` → 204.
+
+**7. Confirmações abertas no Voltar.** "Reabrir remessas" (14021 → 14007) e "Marcar como NF mãe" (14012 → 14013): a
+confirmação continua aberta sobre o outro documento. "Sim" não envia nada e nenhum dos dois documentos muda: F13.
+
+**8. Backend pelas telas.**
+
+- Extrato, PDF aberto pelo botão e conferido na imagem (`ext-*.png`): B14-01 com 100.000 kg e R$ 210.000,00, diferença 0;
+  FDR-SC1 com 1.000 SC a R$ 126,00; 00001352 com 73.330 kg e R$ 144.826,75, diferença de R$ 46.076,75. A mãe sai com o tipo
+  "Normal" no PDF.
+- Linha referenciada (referência de complemento criada por SQL na 14004 e desfeita): o `DELETE` responde 400 com "Esta linha é
+  referenciada por outro documento de entrada (nº DE000977)…", em um só diálogo, e a linha continua no documento. Ver F14.
+- Mãe cancelada no SAP: 14021 cancelada por SQL no SAP de mentira; "Atualizar situação" (`POST PurchaseInvoicesRefreshSapStatus`
+  → 200) devolve a mãe a Pendente e a 14022 mostra "A NF mãe desta remessa foi cancelada." Confirmada de novo (nota 111008),
+  a faixa sai. Capturas `28-remessa-aviso.png`, `28-remessa-sem-aviso.png`.
+
+**9. Ações manuais.** Todas em `POST PurchaseInvoices(chave)/Default.…`, dentro do `$batch`:
+
+| Ação | Documento | Resposta |
+|---|---|---|
+| `PurchaseInvoicesCloseFutureDeliveryRemittances` | 14021 | 204 |
+| `PurchaseInvoicesReopenFutureDeliveryRemittances` | 14021 | 204 |
+| `PurchaseInvoicesMarkAsFutureDeliveryMother` | 14012 | 400 com o contrato B14-06 encerrado; 204 depois de reaberto |
+| `PurchaseInvoicesSetFutureDeliveryMother` | 15007 | 204 |
+
+A 15007 foi criada por SQL no SAP e no add-on de mentira e adotada pela tela.
+
+**10. Suíte.** Com a stack parada, `ui5-test-runner --url http://localhost:8080/test/testsuite.qunit.html`: unit 1244/1245 (só a
+falha conhecida `PaymentReleaseExportHelpers`), OPA 0/1, "Opa timeout after 15 seconds". Rodada extra com `--parallel 1`: OPA 1/1
+e unit 1244/1245.
+
+### Defeitos (14b-2)
+
+- **F12 — baixa.** Documento de Entrada → Incluir, abrir a lista do Emitente e usar o Voltar do navegador: a lista fecha, mas o
+  console mostra `TypeError: Cannot read properties of undefined (reading 'checkSuspended')` em `openIssuerValueHelp`
+  (`controller/purchaseInvoices/BaseController.ts`). A lista agora responde ao navegar, e o método lê o documento novo que o
+  Voltar já descartou. Repetido duas vezes; sem efeito visível, e reabrir e escolher funciona. O campo só foi testado assim na
+  inclusão.
+- **F13 — baixa.** Confirmar "Reabrir remessas" ou "Marcar como NF mãe" depois do Voltar não faz nada e não avisa o usuário. O
+  console mostra `TypeError … (reading 'bindContext')` em `invokeFutureDeliveryAction`. Nenhum documento errado é alterado, e as
+  ações seguintes funcionam.
+- **F14 — média-baixa.** Quando o servidor recusa a exclusão da linha, o erro aparece junto com o aviso "Documento alterado." e a
+  tela volta para o detalhe. `Edit.controller.ts` decide pelo `hasPendingChanges`, que é falso porque a exclusão recusada é
+  desfeita. Pelo código, vale para qualquer recusa de exclusão de linha; só esta foi vista. O trecho não é das correções desta
+  rodada.
+- **F15 — baixa, só teste.** O OPA estoura 15 s quando o executor roda as duas páginas em paralelo, mesmo com a máquina livre, e
+  passou com `--parallel 1` (uma rodada).
+
+### Não verificado (14b-2)
+
+- Exportação com a cobertura desligada: o botão fica desabilitado, porque a tela não consulta nada nesse estado.
+- Aviso da mãe cancelada pela rodada automática: só pelo "Atualizar situação".
+- SAP, Service Layer e TaxPlus reais.
