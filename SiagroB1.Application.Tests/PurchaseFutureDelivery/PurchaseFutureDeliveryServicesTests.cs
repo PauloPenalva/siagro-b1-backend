@@ -279,12 +279,12 @@ public class PurchaseFutureDeliveryServicesTests
     {
         var seed = await Seed.CreateAsync();
         var cancelled = await seed.AddRemittanceAsync((await seed.AddMotherAsync(InvoiceStatus.Cancelled)).Key);
-        var custody = await seed.AddAsync(Mother, InvoiceStatus.Pending, change: i => i.TaxDocumentKind = TaxDocumentKind.Nfse);
+        var serviceInvoice = await seed.AddAsync(Mother, InvoiceStatus.Pending, change: i => i.TaxDocumentKind = TaxDocumentKind.Nfse);
         var back = await seed.AddAsync(None, InvoiceStatus.Pending, mother: (await seed.AddMotherAsync()).Key,
             type: PurchaseInvoiceType.Return);
 
         await RefusesAsync(InvalidMother, () => seed.Confirm().ExecuteAsync(cancelled.Key, "tester"));
-        await RefusesAsync(NotAllowed, () => seed.Confirm().ExecuteAsync(custody.Key, "tester"));
+        await RefusesAsync(NotAllowed, () => seed.Confirm().ExecuteAsync(serviceInvoice.Key, "tester"));
         await RefusesAsync(ReturnNotAvailable, () => seed.Confirm().ExecuteAsync(back.Key, "tester"));
     }
 

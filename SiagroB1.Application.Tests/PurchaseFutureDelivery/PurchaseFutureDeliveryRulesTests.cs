@@ -275,8 +275,7 @@ public class PurchaseFutureDeliveryRulesTests
     [Fact]
     public void Live_remittances_query_translates_to_sql()
     {
-        using var context = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
-            .UseSqlServer("Server=.;Database=none;Trusted_Connection=True").Options);
+        using var context = SqlServer();
 
         var sql = PurchaseFutureDeliveryRules.LiveRemittanceNumbers(context, Guid.NewGuid()).ToQueryString();
 
@@ -285,6 +284,54 @@ public class PurchaseFutureDeliveryRulesTests
         Assert.Contains("[InvoiceStatus]", sql);
         Assert.Contains("TOP(", sql);
     }
+
+    private static AppDbContext SqlServer() => new(new DbContextOptionsBuilder<AppDbContext>()
+        .UseSqlServer("Server=.;Database=none;Trusted_Connection=True").Options);
+
+    [Fact]
+    public void Stored_state_query_translates_to_sql()
+    {
+        using var context = SqlServer();
+
+        var sql = PurchaseFutureDeliveryRules.StoredStates(context, Guid.NewGuid()).ToQueryString();
+
+        Assert.Contains("[FutureDeliveryRole]", sql);
+        Assert.Contains("[PurchaseInvoiceOriginKey]", sql);
+        Assert.Contains("[InvoiceType]", sql);
+        Assert.Contains("[Key] = @", sql);
+        Assert.DoesNotContain("[CardCode]", sql);
+    }
+
+    [Fact]
+    public void Return_origin_query_translates_to_sql()
+    {
+        using var context = SqlServer();
+
+        var where = Where(PurchaseFutureDeliveryRules.OriginsWithRole(context, Guid.NewGuid()).ToQueryString());
+
+        Assert.Contains("[Key] = @", where);
+        Assert.Contains("[FutureDeliveryRole] <> ", where);
+    }
+
+    [Fact]
+    public void Mother_header_and_lines_queries_translate_to_sql()
+    {
+        using var context = SqlServer();
+
+        var header = PurchaseFutureDeliveryRules.ConfirmedMothers(context, Guid.NewGuid()).ToQueryString();
+        var lines = PurchaseFutureDeliveryRules.MotherLines(context, Guid.NewGuid()).ToQueryString();
+
+        Assert.Contains("[Key] = @", Where(header));
+        Assert.Contains("[FutureDeliveryRole] = ", Where(header));
+        Assert.Contains("[InvoiceStatus] = ", Where(header));
+        Assert.Contains("[CardCode]", header);
+        Assert.Contains("[TaxDocumentNumber]", header);
+        Assert.Contains("PURCHASE_INVOICES_ITEMS", lines, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("[PurchaseInvoiceKey] = @", Where(lines));
+    }
+
+    /// <summary>Só o filtro: as colunas do documento inteiro também aparecem na projeção.</summary>
+    private static string Where(string sql) => sql[sql.IndexOf("WHERE", StringComparison.Ordinal)..];
 
     // --- desligado ---
 

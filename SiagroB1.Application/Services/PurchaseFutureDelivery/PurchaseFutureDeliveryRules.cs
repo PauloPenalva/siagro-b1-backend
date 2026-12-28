@@ -89,10 +89,7 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
         if (reservation is null || !await IsEnabledAsync())
             return null;
 
-        var stored = await db.Context.PurchaseInvoices.AsNoTracking()
-            .Where(i => i.Key == key)
-            .Select(i => new { i.FutureDeliveryRole, i.PurchaseInvoiceOriginKey, i.InvoiceType })
-            .FirstOrDefaultAsync();
+        var stored = await StoredStates(db.Context, key).FirstOrDefaultAsync();
         // O ponteiro da devolução (e do que vira devolução) não é entrega futura.
         var normal = stored is { InvoiceType: PurchaseInvoiceType.Normal } && incoming.InvoiceType == PurchaseInvoiceType.Normal;
         if (stored is null || (stored.FutureDeliveryRole == incoming.FutureDeliveryRole
@@ -254,27 +251,20 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
         if (invoice.InvoiceType != PurchaseInvoiceType.Return || invoice.PurchaseInvoiceOriginKey is not { } originKey)
             return;
 
-        if (await db.Context.PurchaseInvoices.AsNoTracking()
-                .AnyAsync(i => i.Key == originKey && i.FutureDeliveryRole != PurchaseFutureDeliveryRole.None))
+        if (await OriginsWithRole(db.Context, originKey).AnyAsync())
             throw new DefaultException(ReturnNotAvailableMessage);
     }
 
     private async Task EnsureMotherCoreAsync(PurchaseInvoice remittance, Guid motherKey,
         IReadOnlyCollection<PurchaseInvoiceItem> lines)
     {
-        var mother = await db.Context.PurchaseInvoices.AsNoTracking()
-            .Where(i => i.Key == motherKey && i.FutureDeliveryRole == PurchaseFutureDeliveryRole.Mother
-                        && i.InvoiceStatus == InvoiceStatus.Confirmed)
-            .Select(i => new { i.CardCode, i.TaxDocumentNumber, i.InvoiceNumber })
-            .FirstOrDefaultAsync();
+        var mother = await ConfirmedMothers(db.Context, motherKey).FirstOrDefaultAsync();
         if (mother is null || !await IsSameIssuerAsync(mother.CardCode, remittance.CardCode))
             throw new DefaultException(InvalidMotherMessage);
 
         // TODO GAC-1226 parte B, tarefa 6: havendo mais de uma linha do produto na mãe, a de maior saldo a remeter. Até lá, a
         // primeira na ordem em que as linhas vão ao SAP (PCH1.LineNum): a linha do Siagro não tem número próprio.
-        var motherLines = SapPurchaseInvoiceDraftBuilder.Ordered(await db.Context.PurchaseInvoicesItems.AsNoTracking()
-            .Where(l => l.PurchaseInvoiceKey == motherKey)
-            .ToListAsync());
+        var motherLines = SapPurchaseInvoiceDraftBuilder.Ordered(await MotherLines(db.Context, motherKey).ToListAsync());
 
         // Todas as linhas antes de escrever: a recusa não deixa parte delas alterada.
         var origins = lines.Select(line => (Line: line, Origin: motherLines.FirstOrDefault(m => IsSameItem(m, line))
@@ -314,9 +304,37 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
             numbers.Count > MaxListedRemittances ? $"{listed}, …" : listed));
     }
 
+    // ---------- consultas (estáticas para o teste de tradução) ----------
+
+    internal sealed record StoredState(PurchaseFutureDeliveryRole FutureDeliveryRole, Guid? PurchaseInvoiceOriginKey,
+        PurchaseInvoiceType InvoiceType);
+
+    internal sealed record MotherHeader(string CardCode, string? TaxDocumentNumber, string? InvoiceNumber);
+
+    /// <summary>Papel, NF mãe e tipo gravados do documento.</summary>
+    internal static IQueryable<StoredState> StoredStates(AppDbContext context, Guid key) =>
+        context.PurchaseInvoices.AsNoTracking()
+            .Where(i => i.Key == key)
+            .Select(i => new StoredState(i.FutureDeliveryRole, i.PurchaseInvoiceOriginKey, i.InvoiceType));
+
+    /// <summary>A origem da devolução, quando é NF mãe ou remessa.</summary>
+    internal static IQueryable<PurchaseInvoice> OriginsWithRole(AppDbContext context, Guid originKey) =>
+        context.PurchaseInvoices.AsNoTracking()
+            .Where(i => i.Key == originKey && i.FutureDeliveryRole != PurchaseFutureDeliveryRole.None);
+
+    /// <summary>O documento informado como NF mãe, quando tem o papel e está Confirmado.</summary>
+    internal static IQueryable<MotherHeader> ConfirmedMothers(AppDbContext context, Guid motherKey) =>
+        context.PurchaseInvoices.AsNoTracking()
+            .Where(i => i.Key == motherKey && i.FutureDeliveryRole == PurchaseFutureDeliveryRole.Mother
+                        && i.InvoiceStatus == InvoiceStatus.Confirmed)
+            .Select(i => new MotherHeader(i.CardCode, i.TaxDocumentNumber, i.InvoiceNumber));
+
+    internal static IQueryable<PurchaseInvoiceItem> MotherLines(AppDbContext context, Guid motherKey) =>
+        context.PurchaseInvoicesItems.AsNoTracking().Where(l => l.PurchaseInvoiceKey == motherKey);
+
     /// <summary>
     /// Números das remessas não canceladas da mãe (o da NF; sem ele, o do documento): uma a mais que o limite da mensagem,
-    /// para saber se há outras. Estática para o teste de tradução.
+    /// para saber se há outras.
     /// </summary>
     internal static IQueryable<string?> LiveRemittanceNumbers(AppDbContext context, Guid motherKey) =>
         context.PurchaseInvoices.AsNoTracking()
