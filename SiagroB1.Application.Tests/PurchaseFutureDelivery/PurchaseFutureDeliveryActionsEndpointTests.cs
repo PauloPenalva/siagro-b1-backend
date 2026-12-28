@@ -48,7 +48,8 @@ public class PurchaseFutureDeliveryActionsEndpointTests
             .AddControllersAsServices()
             .AddOData(o =>
             {
-                var model = new ODataConventionModelBuilder();
+                // O namespace do Program.cs: sem ele o padrão do OData já é "Default" e a URL da tela passaria à toa.
+                var model = new ODataConventionModelBuilder { Namespace = "SIAGROB1" };
                 model.ConfigureODataEntities();
                 o.EnableQueryFeatures(null);
                 o.AddRouteComponents("odata", model.GetEdmModel());

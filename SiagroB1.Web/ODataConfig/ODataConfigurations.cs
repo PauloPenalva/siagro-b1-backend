@@ -781,10 +781,18 @@ public static class ODataConfigurations
         // Ações do fiscal na entrega futura, ligadas ao Documento de Entrada: a chave vem na URL. Os parâmetros são opcionais no
         // EDM para a falta deles chegar ao serviço, que responde com a recusa de negócio.
         var purchaseInvoiceType = modelBuilder.EntityType<PurchaseInvoice>();
-        purchaseInvoiceType.Action("PurchaseInvoicesMarkAsFutureDeliveryMother");
-        purchaseInvoiceType.Action("PurchaseInvoicesCloseFutureDeliveryRemittances").Parameter<string>("Reason").Optional();
-        purchaseInvoiceType.Action("PurchaseInvoicesReopenFutureDeliveryRemittances");
-        purchaseInvoiceType.Action("PurchaseInvoicesSetFutureDeliveryMother").Parameter<Guid?>("MotherKey").Optional();
+        // Namespace "Default" explícito: o do modelo é "SIAGROB1" (Program.cs), e a rota e a tela chamam "Default.X".
+        ActionConfiguration FutureDeliveryAction(string name)
+        {
+            var action = purchaseInvoiceType.Action(name);
+            action.Namespace = "Default";
+            return action;
+        }
+
+        FutureDeliveryAction("PurchaseInvoicesMarkAsFutureDeliveryMother");
+        FutureDeliveryAction("PurchaseInvoicesCloseFutureDeliveryRemittances").Parameter<string>("Reason").Optional();
+        FutureDeliveryAction("PurchaseInvoicesReopenFutureDeliveryRemittances");
+        FutureDeliveryAction("PurchaseInvoicesSetFutureDeliveryMother").Parameter<Guid?>("MotherKey").Optional();
 
         foreach (var name in new[] { "PurchaseCoverageCreateLink", "PurchaseCoveragePlanSave" })
         {
