@@ -142,7 +142,8 @@ public class ContractStatementReportService(IUnitOfWork db, IFastReportService r
     /// Fiscal da compra: cada quantidade faturada conta uma vez. O contrato que vale é o do vínculo de cobertura Active
     /// (GAC-1226, 2026-12-24 §7.2): a linha sem este contrato entra pela parte vinculada a ele, e a linha com este contrato
     /// entra inteira, menos o que está vinculado a outros. A NF mãe de entrega futura só tem o vínculo, nunca o contrato na
-    /// linha. Decide pelo dado, sem ler a configuração: só há vínculo onde a cobertura de compra foi ligada.
+    /// linha. A NF do produtor e a contranota dela são a mesma compra em dois documentos: conta a contranota confirmada; sem
+    /// ela, a do produtor. Decide pelo dado, sem ler a configuração: só há vínculo onde a cobertura de compra foi ligada.
     /// </summary>
     private async Task<IEnumerable<ContractStatementRowDto>> PurchaseFiscalRowsAsync(Guid key)
     {
@@ -151,10 +152,31 @@ public class ContractStatementReportService(IUnitOfWork db, IFastReportService r
             .Where(l => l.Side == FiscalCoverageSide.Purchase && l.Status == FiscalCoverageStatus.Active
                         && (l.Kind == FiscalCoverageKind.Invoice || l.Kind == FiscalCoverageKind.FutureDeliveryInvoice));
 
-        var own = await PurchaseFiscalLinesAsync(context.PurchaseInvoicesItems.Where(i => i.PurchaseContractKey == key));
+        var items = context.PurchaseInvoicesItems.AsNoTracking();
+
+        var own = await PurchaseFiscalLinesAsync(items.Where(i =>
+            i.PurchaseContractKey == key
+            // A linha do produtor sai quando a contranota confirmada dela também tem contrato.
+            && !items.Any(n => n.ProducerInvoiceItemKey == i.Key && n.PurchaseContractKey != null
+                               && n.PurchaseInvoice!.InvoiceStatus == InvoiceStatus.Confirmed)
+            // A contranota não confirmada sai enquanto a linha do produtor conta.
+            && (i.ProducerInvoiceItemKey == null || i.PurchaseInvoice!.InvoiceStatus == InvoiceStatus.Confirmed
+                || !items.Any(p => p.Key == i.ProducerInvoiceItemKey && p.PurchaseContractKey != null
+                                   && p.PurchaseInvoice!.InvoiceStatus != InvoiceStatus.Cancelled))));
         var elsewhere = own.Count == 0
             ? []
             : await LinkedAsync(active.Where(l => l.PurchaseInvoiceItem!.PurchaseContractKey == key && l.PurchaseContractKey != key));
+
+        // Contranota sem contrato na linha: ela conta pela parte vinculada, que sai da linha do produtor.
+        var inCounterNote = own.Count == 0
+            ? []
+            : await active
+                .Where(l => l.PurchaseInvoiceItem!.PurchaseContractKey == null
+                            && l.PurchaseInvoiceItem.PurchaseInvoice!.InvoiceStatus != InvoiceStatus.Cancelled
+                            && items.Any(p => p.Key == l.PurchaseInvoiceItem.ProducerInvoiceItemKey && p.PurchaseContractKey == key))
+                .GroupBy(l => l.PurchaseInvoiceItem!.ProducerInvoiceItemKey!.Value)
+                .Select(g => new { g.Key, Kg = g.Sum(l => l.Quantity), Amount = g.Sum(l => l.Amount) })
+                .ToDictionaryAsync(g => g.Key, g => new Linked(g.Kg, g.Amount));
 
         var linked = await LinkedAsync(active.Where(l =>
             l.PurchaseContractKey == key
@@ -165,6 +187,7 @@ public class ContractStatementReportService(IUnitOfWork db, IFastReportService r
             : await PurchaseFiscalLinesAsync(context.PurchaseInvoicesItems.Where(i => linkedKeys.Contains(i.Key!.Value)));
 
         return own.Select(i => elsewhere.TryGetValue(i.Key, out var other) ? i.Without(other) : i)
+            .Select(i => i is not null && inCounterNote.TryGetValue(i.Key, out var counted) ? i.Without(counted) : i)
             .OfType<PurchaseFiscalLine>()
             .Concat(covered.Select(i => i.Only(linked[i.Key])))
             .OrderBy(i => i.IssueDate).ThenBy(i => i.TaxDocumentNumber, StringComparer.Ordinal)
@@ -181,28 +204,28 @@ public class ContractStatementReportService(IUnitOfWork db, IFastReportService r
         /// <summary>Quantidade × preço; no vínculo e no resto da linha, o R$ do vínculo, que fecha com o título.</summary>
         public decimal Amount { get; init; } = Round2(Quantity * UnitPrice);
 
-        /// <summary>Só a parte vinculada, em kg. O preço vira R$/kg quando a linha está em outra unidade.</summary>
+        /// <summary>Só a parte vinculada, na unidade da linha.</summary>
         public PurchaseFiscalLine Only(Linked part) => this with
         {
-            Quantity = part.Kg,
+            Quantity = IsKg ? part.Kg : InLineUnit(part.Amount),
             Amount = part.Amount,
-            UnitPrice = IsKg || part.Kg == 0m ? UnitPrice : decimal.Round(part.Amount / part.Kg, 8, MidpointRounding.ToEven),
             // Só existe vínculo em SAPB1, onde a coluna ICMS sai em branco: não há o que ratear.
             IcmsValue = 0m,
         };
 
         /// <summary>
-        /// A linha sem a parte vinculada a outros contratos, na unidade dela; nula quando não sobra nada. O vínculo é em kg: em
-        /// outra unidade a quantidade sai na proporção do R$, que o vínculo sempre respeita.
+        /// A linha sem a parte vinculada a outros contratos, na unidade dela; nula quando não sobra nada.
         /// </summary>
         public PurchaseFiscalLine? Without(Linked other)
         {
             var amount = Amount - other.Amount;
-            var quantity = IsKg
-                ? Quantity - other.Kg
-                : Amount == 0m ? 0m : decimal.Round(Quantity * amount / Amount, 3, MidpointRounding.ToEven);
+            var quantity = IsKg ? Quantity - other.Kg : InLineUnit(amount);
             return quantity <= 0m ? null : this with { Quantity = quantity, Amount = amount };
         }
+
+        /// <summary>O vínculo é em kg: em outra unidade a quantidade sai na proporção do R$, que o vínculo sempre respeita.</summary>
+        private decimal InLineUnit(decimal amount) =>
+            Amount == 0m ? 0m : decimal.Round(Quantity * amount / Amount, 3, MidpointRounding.ToEven);
 
         private bool IsKg => PurchaseFiscalReconciliationRules.KgFactor(UnitOfMeasureCode, null) == 1m;
     }

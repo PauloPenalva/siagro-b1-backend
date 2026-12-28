@@ -361,11 +361,102 @@ public class ContractStatementReportServiceTests
         await db.Context.SaveChangesAsync();
 
         Assert.Equal(new[] { ("10/1", "Normal", quantity * 0.6m, (decimal)price, 1_200m) }, await FiscalRowsAsync(db, c));
-        Assert.Equal(new[] { ("10/1", "Normal", 400m, 2m, 800m) }, await FiscalRowsAsync(db, partial));
+        // A mesma unidade nos dois contratos: 400 kg são 40 SC da linha.
+        Assert.Equal(new[] { ("10/1", "Normal", quantity * 0.4m, (decimal)price, 800m) }, await FiscalRowsAsync(db, partial));
 
         db.Context.FiscalCoverageLinks.Add(Link(line, rest, 600m, 1_200m));
         await db.Context.SaveChangesAsync();
         Assert.Empty(await FiscalRowsAsync(db, c));
+    }
+
+    /// <summary>O vínculo é em kg; o extrato sai na unidade da linha e do contrato, como as demais notas dele.</summary>
+    [Fact]
+    public async Task Mother_in_another_unit_linked_by_coverage_keeps_the_unit_of_the_line()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var c = Purchase(total: 1_000m, price: 126m);
+        c.UnitOfMeasureCode = "SC";
+        var mother = PurchaseNf("10", PurchaseInvoiceType.Normal, new DateTime(2026, 8, 2));
+        mother.FutureDeliveryRole = PurchaseFutureDeliveryRole.Mother;
+        var line = NoContract(mother, 1_000m, 126m);
+        line.UnitOfMeasureCode = "SC";
+        db.Context.PurchaseContracts.Add(c);
+        db.Context.PurchaseInvoices.Add(mother);
+        db.Context.PurchaseInvoicesItems.Add(line);
+        db.Context.FiscalCoverageLinks.Add(Link(line, c, 60_000m, 126_000m, FiscalCoverageKind.FutureDeliveryInvoice));
+        await db.Context.SaveChangesAsync();
+
+        Assert.Equal(new[] { ("10/1", "Normal", 1_000m, 126m, 126_000m) }, await FiscalRowsAsync(db, c));
+        Assert.Matches(@"Quantidade faturada \(líquida de devoluções\) \.*: +1\.000,000 SC", (await Service(db).PurchaseAsync(c.Key)).Summary);
+    }
+
+    // ---------- NF do produtor e contranota: a mesma compra em dois documentos ----------
+
+    /// <summary>NF do produtor "10" e contranota "20" de 1.000 kg a R$ 2,00; os contratos são os das linhas.</summary>
+    private static async Task<(IUnitOfWork Db, PurchaseContract X, PurchaseContract Y, PurchaseInvoiceItem CounterNote)> PairAsync(
+        bool counterNoteWithContract, InvoiceStatus counterNoteStatus = InvoiceStatus.Confirmed)
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var (x, y) = (Purchase(), Purchase());
+        y.Code = "PC000002";
+        var producer = PurchaseNf("10", PurchaseInvoiceType.Normal, new DateTime(2026, 8, 2));
+        var note = PurchaseNf("20", PurchaseInvoiceType.Normal, new DateTime(2026, 8, 3), counterNoteStatus);
+        note.ProducerInvoiceKey = producer.Key;
+        var bought = PurchaseNfItem(producer, x, 1_000m, 2m);
+        var line = counterNoteWithContract ? PurchaseNfItem(note, x, 1_000m, 2m) : NoContract(note, 1_000m, 2m);
+        line.ProducerInvoiceItemKey = bought.Key;
+        db.Context.PurchaseContracts.AddRange(x, y);
+        db.Context.PurchaseInvoices.AddRange(producer, note);
+        db.Context.PurchaseInvoicesItems.AddRange(bought, line);
+        await db.Context.SaveChangesAsync();
+        return (db, x, y, line);
+    }
+
+    private static async Task LinkAsync(IUnitOfWork db, FiscalCoverageLink link)
+    {
+        db.Context.FiscalCoverageLinks.Add(link);
+        await db.Context.SaveChangesAsync();
+    }
+
+    [Fact]
+    public async Task Producer_note_leaves_with_the_counter_note_linked_to_another_contract()
+    {
+        var (db, x, y, note) = await PairAsync(counterNoteWithContract: true);
+        Assert.Equal(new[] { ("20/1", "Normal", 1_000m, 2m, 2_000m) }, await FiscalRowsAsync(db, x));
+
+        await LinkAsync(db, Link(note, y, 1_000m, 2_000m));
+
+        Assert.Empty(await FiscalRowsAsync(db, x));
+        Assert.Equal(new[] { ("20/1", "Normal", 1_000m, 2m, 2_000m) }, await FiscalRowsAsync(db, y));
+    }
+
+    /// <summary>Contranota sem contrato na linha: conta a parte vinculada, e só o que falta vincular fica na NF do produtor.</summary>
+    [Fact]
+    public async Task Producer_note_counts_only_what_the_counter_note_without_contract_does_not_cover()
+    {
+        var (db, x, y, note) = await PairAsync(counterNoteWithContract: false);
+        Assert.Equal(new[] { ("10/1", "Normal", 1_000m, 2m, 2_000m) }, await FiscalRowsAsync(db, x));
+
+        await LinkAsync(db, Link(note, x, 400m, 800m));
+        Assert.Equal(new[] { ("10/1", "Normal", 600m, 2m, 1_200m), ("20/1", "Normal", 400m, 2m, 800m) }, await FiscalRowsAsync(db, x));
+
+        await LinkAsync(db, Link(note, y, 100m, 200m));
+        Assert.Equal(new[] { ("10/1", "Normal", 500m, 2m, 1_000m), ("20/1", "Normal", 400m, 2m, 800m) }, await FiscalRowsAsync(db, x));
+
+        await LinkAsync(db, Link(note, x, 500m, 1_000m));
+        Assert.Equal(new[] { ("20/1", "Normal", 900m, 2m, 1_800m) }, await FiscalRowsAsync(db, x));
+        Assert.Equal(new[] { ("20/1", "Normal", 100m, 2m, 200m) }, await FiscalRowsAsync(db, y));
+    }
+
+    /// <summary>Só a contranota confirmada substitui a NF do produtor; a pendente não soma com ela.</summary>
+    [Theory]
+    [InlineData(InvoiceStatus.Cancelled)]
+    [InlineData(InvoiceStatus.Pending)]
+    public async Task Producer_note_still_counts_when_the_counter_note_is_not_confirmed(InvoiceStatus status)
+    {
+        var (db, x, _, _) = await PairAsync(counterNoteWithContract: true, status);
+
+        Assert.Equal(new[] { ("10/1", "Normal", 1_000m, 2m, 2_000m) }, await FiscalRowsAsync(db, x));
     }
 
     [Theory]
