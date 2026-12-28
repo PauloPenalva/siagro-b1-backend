@@ -60,6 +60,7 @@ public class PurchaseInvoicesDeleteService(IUnitOfWork db, IPurchaseInvoiceErpDo
         PurchaseInvoiceNfeLock.EnsureDeletable(invoice);
         await InvoiceSettledFinancialGuard.EnsurePurchaseHasNoSettlementAsync(db.Context, invoice.Key, invoice.InvoiceNumber);
         await PurchaseInvoiceCounterNote.EnsureNotReferencedAsync(db.Context, invoice.Key);
+        await PurchaseInvoiceReferenceGuard.EnsureNotReferencedAsync(db.Context, invoice);
         await StorageCustodyGuard.EnsurePurchaseHasNoLaterStepAsync(db.Context, invoice.Key);
 
         // GAC-1226 fatia 3 (spec §6.4): o esboço que uma tentativa de confirmar deixou aberto no SAP sai junto; nota viva de
