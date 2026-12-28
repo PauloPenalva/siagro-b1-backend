@@ -63,7 +63,7 @@ public class PurchaseCoverageCreateLinkService(AppDbContext context, IConfigurat
             StorageTransactionKey = request.StorageTransactionKey,
             Quantity = quantity,
             Amount = amount,
-            Kind = FiscalCoverageKind.Invoice,
+            Kind = PurchaseCoverageLinkRules.KindOf(invoice),
             Origin = FiscalCoverageOrigin.Manual,
             Status = state == CoverageDocumentState.Active ? FiscalCoverageStatus.Active : FiscalCoverageStatus.Pending,
             CreatedAt = DateTime.Now,

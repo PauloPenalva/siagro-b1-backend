@@ -254,6 +254,14 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
         var carrierLine = line;
         var toPlan = false;
 
+        // Entrega futura: as mesmas regras do vínculo à mão. No documento morto o vínculo nasce estornado e não cobre nada.
+        if (state != CoverageDocumentState.Dead)
+        {
+            PurchaseCoverageLinkRules.EnsureRoleAcceptsLink(invoice, withDelivery: true);
+            foreach (var (contractKey, _) in contracts)
+                await PurchaseCoverageLinkRules.EnsureMotherCoversContractAsync(context, invoice, contractKey);
+        }
+
         // Documento morto não carrega cobertura nenhuma: o vínculo nasce estornado na própria linha (o resolvedor recusaria).
         if (state != CoverageDocumentState.Dead)
         {
@@ -378,7 +386,7 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
                 StorageTransactionKey = row.StorageTransactionKey,
                 Quantity = shares[i].Quantity,
                 Amount = shares[i].Amount,
-                Kind = FiscalCoverageKind.Invoice,
+                Kind = PurchaseCoverageLinkRules.KindOf(carrierLine.PurchaseInvoice!),
                 // System = 0 ESTÁ no índice único da compra ([Side] = 1 AND [Status] <> 2 AND [Origin] = 0): um par repetido
                 // (linha, romaneio, contrato) vivo derruba a gravação, que é refeita linha a linha e deixa a repetida no log.
                 Origin = FiscalCoverageOrigin.System,

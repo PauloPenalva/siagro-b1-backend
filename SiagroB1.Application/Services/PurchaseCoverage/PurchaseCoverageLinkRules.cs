@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using SiagroB1.Application.Services.PurchaseFutureDelivery;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
@@ -15,9 +16,88 @@ public sealed record PurchaseCoverageLinkRequest(Guid PurchaseInvoiceItemKey, Gu
 /// <summary>Validação do vínculo de cobertura da compra (GAC-1226 A1). Só lê; quem grava é o serviço.</summary>
 internal static class PurchaseCoverageLinkRules
 {
+    public const string MotherCoversContractOnlyMessage =
+        "NF mãe de entrega futura cobre o contrato; as entregas são cobertas pelas remessas.";
+    public const string MotherRequiredMessage = "Informe a NF mãe desta remessa antes de vincular.";
+    /// <summary>{0} = número da NF mãe, {1} = código do contrato.</summary>
+    public const string ContractNotCoveredByMotherMessage = "A NF mãe nº {0} não cobre o contrato {1}.";
+    /// <summary>{0} = código do contrato.</summary>
+    public const string RemittanceLinksFirstMessage = "Estorne antes os vínculos das remessas desta NF mãe no contrato {0}.";
+
+    /// <summary>O <c>Kind</c> do vínculo novo do documento: o da NF mãe de entrega futura é próprio e fica fora do coberto.</summary>
+    public static FiscalCoverageKind KindOf(PurchaseInvoice invoice) =>
+        invoice.FutureDeliveryRole == PurchaseFutureDeliveryRole.Mother
+            ? FiscalCoverageKind.FutureDeliveryInvoice
+            : FiscalCoverageKind.Invoice;
+
     /// <summary>
-    /// Ordem: contrato (fornecedor, aprovado, produto) → romaneio (tipo, cancelado, estorno de troca, sentido, produto,
-    /// alocação NO CONTRATO DO PEDIDO) → kg da linha → teto (vínculos vivos + planos da linha) → proporção.
+    /// Papel do documento na entrega futura (GAC-1226 parte B, spec §7.1 e §10.2): a NF mãe só aceita vínculo de
+    /// contrato; a remessa adotada sem NF mãe não aceita nenhum. Lê só o documento: serve também para recusar antes de
+    /// procurar o contrato do romaneio.
+    /// </summary>
+    public static void EnsureRoleAcceptsLink(PurchaseInvoice invoice, bool withDelivery)
+    {
+        if (invoice.FutureDeliveryRole == PurchaseFutureDeliveryRole.Mother && withDelivery)
+            throw new DefaultException(MotherCoversContractOnlyMessage);
+        if (invoice is { FutureDeliveryRole: PurchaseFutureDeliveryRole.Remittance, PurchaseInvoiceOriginKey: null })
+            throw new DefaultException(MotherRequiredMessage);
+    }
+
+    /// <summary>
+    /// A remessa só cobre contrato que a NF mãe DELA cobre (spec §7.2). Só a existência do vínculo da mãe conta: o kg dele não é
+    /// teto da remessa. Nos outros documentos não consulta nada.
+    /// </summary>
+    public static async Task EnsureMotherCoversContractAsync(AppDbContext context, PurchaseInvoice invoice, Guid contractKey)
+    {
+        if (invoice is not { FutureDeliveryRole: PurchaseFutureDeliveryRole.Remittance, PurchaseInvoiceOriginKey: { } motherKey }
+            || await LiveMotherLinks(context, motherKey, contractKey).AnyAsync())
+            return;
+
+        var mother = await context.PurchaseInvoices.AsNoTracking()
+            .Where(i => i.Key == motherKey)
+            .Select(i => new { i.TaxDocumentNumber, i.InvoiceNumber })
+            .FirstOrDefaultAsync();
+        var contractCode = await context.PurchaseContracts.AsNoTracking()
+            .Where(c => c.Key == contractKey)
+            .Select(c => c.Code)
+            .FirstOrDefaultAsync();
+        throw new DefaultException(string.Format(ContractNotCoveredByMotherMessage,
+            PurchaseFutureDeliveryRules.NumberOf(mother?.TaxDocumentNumber, mother?.InvoiceNumber), contractCode));
+    }
+
+    /// <summary>Vínculos vigentes (Pending ou Active) da NF mãe com o contrato. Só LINQ traduzível.</summary>
+    internal static IQueryable<FiscalCoverageLink> LiveMotherLinks(AppDbContext context, Guid motherKey, Guid contractKey) =>
+        PurchaseCoverageRules.Live(context).AsNoTracking()
+            .Where(l => l.Kind == FiscalCoverageKind.FutureDeliveryInvoice && l.PurchaseContractKey == contractKey
+                        && l.PurchaseInvoiceItem!.PurchaseInvoiceKey == motherKey);
+
+    /// <summary>
+    /// Estorno pedido pelo usuário do vínculo da NF mãe: recusado enquanto houver vínculo vigente de remessa dela no contrato
+    /// (spec §7.2). O estorno automático (cancelamento, confirmação estornada) é do interceptor e não chama.
+    /// </summary>
+    public static async Task EnsureMotherLinkReversibleAsync(AppDbContext context, FiscalCoverageLink link, Guid documentKey)
+    {
+        if (link is not { Kind: FiscalCoverageKind.FutureDeliveryInvoice, PurchaseContractKey: { } contractKey }
+            || !await LiveRemittanceLinks(context, documentKey, contractKey).AnyAsync())
+            return;
+
+        var contractCode = await context.PurchaseContracts.AsNoTracking()
+            .Where(c => c.Key == contractKey)
+            .Select(c => c.Code)
+            .FirstOrDefaultAsync();
+        throw new DefaultException(string.Format(RemittanceLinksFirstMessage, contractCode));
+    }
+
+    /// <summary>Vínculos vigentes, no contrato, das remessas que apontam a NF mãe. Só LINQ traduzível.</summary>
+    internal static IQueryable<FiscalCoverageLink> LiveRemittanceLinks(AppDbContext context, Guid motherKey, Guid contractKey) =>
+        PurchaseCoverageRules.Live(context).AsNoTracking()
+            .Where(l => l.PurchaseContractKey == contractKey
+                        && l.PurchaseInvoiceItem!.PurchaseInvoice!.PurchaseInvoiceOriginKey == motherKey
+                        && l.PurchaseInvoiceItem.PurchaseInvoice.FutureDeliveryRole == PurchaseFutureDeliveryRole.Remittance);
+
+    /// <summary>
+    /// Ordem: papel na entrega futura → contrato (fornecedor, aprovado, produto; na remessa, coberto pela NF mãe) → romaneio
+    /// (tipo, cancelado, estorno de troca, sentido, produto, alocação NO CONTRATO DO PEDIDO) → kg da linha → teto (vínculos vivos + planos da linha) → proporção.
     /// <paramref name="ignoreLinkKeys"/> deixa de fora os vínculos que a mesma gravação substitui ou estorna (o distribuído, os
     /// pares da Conciliação Fiscal de Compras) e <paramref name="ignorePlanKey"/>, o plano que está sendo regravado (mesma
     /// linha, contrato e romaneio): sem isso o vínculo ou o plano antigo contaria duas vezes no teto.
@@ -34,6 +114,8 @@ internal static class PurchaseCoverageLinkRules
         PurchaseCoverageLinkRequest request, PurchaseCoverageSettings settings, IReadOnlyCollection<Guid>? ignoreLinkKeys = null,
         Guid? ignorePlanKey = null, (decimal Kg, decimal Amount) staged = default, bool existingPlan = false)
     {
+        EnsureRoleAcceptsLink(invoice, request.StorageTransactionKey is not null);
+
         var doc = PurchaseFiscalReconciliationRules.TaxDocument(invoice.TaxDocumentNumber, invoice.TaxDocumentSeries, invoice.InvoiceNumber);
 
         var contract = await context.PurchaseContracts.AsNoTracking()
@@ -50,6 +132,8 @@ internal static class PurchaseCoverageLinkRules
         if (settings.RequireSameItem && !string.Equals(contract.ItemCode, line.ItemCode, StringComparison.OrdinalIgnoreCase))
             throw new DefaultException(
                 $"O produto da NF {doc} ({line.ItemCode}) difere do produto do contrato {contract.Code} ({contract.ItemCode}).");
+
+        await EnsureMotherCoversContractAsync(context, invoice, contract.Key);
 
         if (request.StorageTransactionKey is { } transactionKey)
             await EnsureTransactionAsync(context, invoice, line, doc, contract, transactionKey);

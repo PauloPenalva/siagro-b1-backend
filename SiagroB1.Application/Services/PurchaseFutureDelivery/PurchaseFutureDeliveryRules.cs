@@ -418,6 +418,7 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
             .Take(MaxListedRemittances + 1)
             .Select(i => i.TaxDocumentNumber == null || i.TaxDocumentNumber == "" ? i.InvoiceNumber : i.TaxDocumentNumber);
 
-    private static string? NumberOf(string? taxDocumentNumber, string? invoiceNumber) =>
+    /// <summary>O número da NF; sem ele, o do documento.</summary>
+    internal static string? NumberOf(string? taxDocumentNumber, string? invoiceNumber) =>
         string.IsNullOrWhiteSpace(taxDocumentNumber) ? invoiceNumber : taxDocumentNumber.Trim();
 }

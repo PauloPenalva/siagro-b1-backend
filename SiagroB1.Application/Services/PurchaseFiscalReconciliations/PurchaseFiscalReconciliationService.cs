@@ -342,7 +342,11 @@ public class PurchaseFiscalReconciliationService(IUnitOfWork db, FinancialDocume
             var line = lines[pair.PurchaseInvoiceItemKey];
             var invoice = invoices[line.PurchaseInvoiceKey!.Value];
             if (resolved.Add(invoice.Key))
+            {
                 PurchaseCoverageCreateLinkService.EnsureCarriesItself(await resolver.ResolveAsync(invoice));
+                // Antes do contrato do romaneio: sem isso a NF mãe pediria uma alocação que não resolveria nada.
+                PurchaseCoverageLinkRules.EnsureRoleAcceptsLink(invoice, withDelivery: true);
+            }
 
             var tx = transactions[pair.StorageTransactionKey];
             var (state, _) = PurchaseCoverageRules.StateOf(invoice);

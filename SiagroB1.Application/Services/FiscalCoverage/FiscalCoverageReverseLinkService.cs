@@ -95,6 +95,8 @@ public class FiscalCoverageReverseLinkService(AppDbContext context, IConfigurati
         if (link.Status == FiscalCoverageStatus.Reversed)
             throw new DefaultException("Este vínculo já foi estornado.");
 
+        await PurchaseCoverageLinkRules.EnsureMotherLinkReversibleAsync(context, link, invoiceKey);
+
         // O firme primeiro: composto ou baixado recusa antes de o vínculo mudar.
         PurchaseFirmPayableRules.CancelLooseFirms(context, [link.Key], userName);
         PurchaseCoverageRules.Reverse(link, DateTime.Now, userName, text, manually: true);
