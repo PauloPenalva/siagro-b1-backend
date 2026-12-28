@@ -49,6 +49,9 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
     /// <summary>Aviso da remessa adotada do SAP sem NF mãe; sai quando ela é informada.</summary>
     public const string MissingMotherWarning = "Remessa sem NF mãe no Siagro. Dê entrada na NF mãe e vincule.";
 
+    /// <summary>Aviso da remessa cuja NF mãe foi cancelada no SAP; sai quando a mãe é confirmada de novo ou a remessa troca de mãe.</summary>
+    public const string CancelledMotherWarning = "A NF mãe desta remessa foi cancelada.";
+
     private const int MaxListedRemittances = 5;
 
     // ---------- sugestão pelo CFOP ----------
@@ -189,6 +192,48 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
             PurchaseInvoiceSapTracking.SetPending(adopted, MissingMotherWarning, now);
     }
 
+    /// <summary>
+    /// O aviso da NF mãe que outro aviso podia estar cobrindo: a remessa adotada sem mãe ou, em qualquer remessa, a mãe que
+    /// deixou de valer. Também só ocupa o lugar vazio. Quem chama confere que a cobertura de compra está ligada.
+    /// </summary>
+    public static async Task RestoreMotherWarningAsync(AppDbContext context, PurchaseInvoice remittance, DateTime now,
+        CancellationToken ct = default)
+    {
+        if (remittance is not { FutureDeliveryRole: PurchaseFutureDeliveryRole.Remittance, SapPendingReason: null })
+            return;
+
+        if (remittance.PurchaseInvoiceOriginKey is not { } motherKey)
+        {
+            if (remittance.SapAdopted)
+                WarnIfMotherMissing(remittance, now);
+        }
+        else if (await UndoneMothers(context, motherKey).AnyAsync(ct))
+            PurchaseInvoiceSapTracking.SetPending(remittance, CancelledMotherWarning, now);
+    }
+
+    // ---------- NF mãe cancelada no SAP (spec §6.2) ----------
+
+    /// <summary>As remessas não canceladas continuam apontando a mãe e passam a avisar; a que já tem outro aviso fica com ele.</summary>
+    public async Task WarnRemittancesOfCancelledMotherAsync(Guid motherKey, DateTime now)
+    {
+        if (!await IsEnabledAsync())
+            return;
+
+        foreach (var remittance in await LiveRemittances(db.Context, motherKey).Where(i => i.SapPendingReason == null).ToListAsync())
+            PurchaseInvoiceSapTracking.SetPending(remittance, CancelledMotherWarning, now);
+    }
+
+    /// <summary>A mãe foi confirmada de novo: o aviso das remessas dela sai.</summary>
+    public async Task ClearCancelledMotherWarningsAsync(Guid motherKey)
+    {
+        if (!await IsEnabledAsync())
+            return;
+
+        foreach (var remittance in await LiveRemittances(db.Context, motherKey)
+                     .Where(i => i.SapPendingReason == CancelledMotherWarning).ToListAsync())
+            PurchaseInvoiceSapTracking.ClearPending(remittance);
+    }
+
     // ---------- gravação ----------
 
     /// <summary>Criação: onde a entrega futura não existe, o papel do corpo é descartado em silêncio.</summary>
@@ -275,6 +320,10 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
         await EnsureRoleAllowedCoreAsync(invoice);
         await EnsureReturnOriginAsync(invoice);
         await EnsureNoLiveCoverageWhenChangingAsync(invoice);
+
+        // A mãe cancelada não passa pela conferência abaixo: se a gravação vingar, o documento já não a aponta.
+        if (invoice.SapPendingReason == CancelledMotherWarning)
+            PurchaseInvoiceSapTracking.ClearPending(invoice);
 
         if (invoice.InvoiceType != PurchaseInvoiceType.Normal)
             return;
@@ -585,6 +634,19 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
         context.PurchaseInvoices.AsNoTracking()
             .Where(i => i.PurchaseInvoiceOriginKey == originKey && i.InvoiceType == PurchaseInvoiceType.Return
                         && i.InvoiceStatus != InvoiceStatus.Cancelled);
+
+    /// <summary>Remessas não canceladas da mãe (rastreadas: quem chama altera).</summary>
+    internal static IQueryable<PurchaseInvoice> LiveRemittances(AppDbContext context, Guid motherKey) =>
+        context.PurchaseInvoices
+            .Where(i => i.PurchaseInvoiceOriginKey == motherKey
+                        && i.FutureDeliveryRole == PurchaseFutureDeliveryRole.Remittance
+                        && i.InvoiceStatus != InvoiceStatus.Cancelled);
+
+    /// <summary>A NF mãe apontada, quando deixou de estar confirmada.</summary>
+    internal static IQueryable<PurchaseInvoice> UndoneMothers(AppDbContext context, Guid motherKey) =>
+        context.PurchaseInvoices.AsNoTracking()
+            .Where(i => i.Key == motherKey
+                        && (i.InvoiceStatus == InvoiceStatus.Pending || i.InvoiceStatus == InvoiceStatus.Cancelled));
 
     /// <summary>O documento informado como NF mãe, quando tem o papel e está Confirmado.</summary>
     internal static IQueryable<MotherHeader> ConfirmedMothers(AppDbContext context, Guid motherKey) =>

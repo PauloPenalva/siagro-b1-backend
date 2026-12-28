@@ -608,6 +608,77 @@ public class PurchaseFutureDeliveryServicesTests
         }
     }
 
+    private const string CancelledMother = "A NF mãe desta remessa foi cancelada.";
+
+    private static async Task SetReasonAsync(Seed seed, Guid key, string? reason)
+    {
+        var stored = await seed.Db.Context.PurchaseInvoices.SingleAsync(i => i.Key == key);
+        stored.SapPendingReason = reason;
+        await seed.Db.SaveChangesAsync();
+        seed.Db.Context.ChangeTracker.Clear();
+    }
+
+    /// <summary>Spec §6.2: as remessas não são canceladas; passam a mostrar o aviso, que sai quando a mãe volta a valer.</summary>
+    [Fact]
+    public async Task Remittances_warn_when_the_mother_is_cancelled_in_sap_and_stop_when_it_is_confirmed_again()
+    {
+        var seed = await Seed.CreateAsync();
+        var (mother, other) = (await seed.AddMotherAsync(), await seed.AddMotherAsync());
+        var confirmed = await seed.AddRemittanceAsync(mother.Key, InvoiceStatus.Confirmed);
+        var pending = await seed.AddRemittanceAsync(mother.Key);
+        var cancelled = await seed.AddRemittanceAsync(mother.Key, InvoiceStatus.Cancelled);
+        var occupied = await seed.AddRemittanceAsync(mother.Key, InvoiceStatus.Confirmed);
+        var unrelated = await seed.AddRemittanceAsync(other.Key, InvoiceStatus.Confirmed);
+        await SetReasonAsync(seed, occupied.Key, "Outro aviso.");
+        async Task<string?[]> ReasonsAsync()
+        {
+            var reasons = new List<string?>();
+            foreach (var r in new[] { confirmed, pending, cancelled, occupied, unrelated })
+                reasons.Add((await seed.LoadAsync(r.Key)).SapPendingReason);
+            return [.. reasons];
+        }
+
+        await seed.Reverse().ExecuteAsync(mother.Key, "sync", sapAlreadyCancelled: true);
+        Assert.Equal([CancelledMother, CancelledMother, null, "Outro aviso.", null], await ReasonsAsync());
+        Assert.NotNull((await seed.LoadAsync(confirmed.Key)).SapPendingAt);
+
+        seed.Db.Context.ChangeTracker.Clear();
+        await seed.Confirm().ExecuteAsync(mother.Key, "tester");
+        Assert.Equal([null, null, null, "Outro aviso.", null], await ReasonsAsync());
+        Assert.Null((await seed.LoadAsync(confirmed.Key)).SapPendingAt);
+    }
+
+    [Fact]
+    public async Task Cancelled_mother_does_not_warn_with_the_coverage_off()
+    {
+        var seed = await Seed.CreateAsync();
+        var mother = await seed.AddMotherAsync();
+        var remittance = await seed.AddRemittanceAsync(mother.Key, InvoiceStatus.Confirmed);
+        await seed.TurnOffAsync();
+        seed.Db.Context.ChangeTracker.Clear();
+
+        await seed.Reverse().ExecuteAsync(mother.Key, "sync", sapAlreadyCancelled: true);
+
+        Assert.Null((await seed.LoadAsync(remittance.Key)).SapPendingReason);
+    }
+
+    /// <summary>O aviso é da mãe apontada: sai quando a remessa troca de mãe ou deixa de ter uma.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Cancelled_mother_warning_leaves_with_the_mother(bool anotherMother)
+    {
+        var seed = await Seed.CreateAsync();
+        var (mother, other) = (await seed.AddMotherAsync(), await seed.AddMotherAsync());
+        var remittance = await seed.AddRemittanceAsync(mother.Key);
+        await seed.Reverse().ExecuteAsync(mother.Key, "sync", sapAlreadyCancelled: true);
+        Assert.Equal(CancelledMother, (await seed.LoadAsync(remittance.Key)).SapPendingReason);
+
+        var saved = await seed.PatchAsync(remittance.Key, i => i.PurchaseInvoiceOriginKey = anotherMother ? other.Key : null);
+
+        Assert.Equal((anotherMother ? other.Key : (Guid?)null, (string?)null), (saved.PurchaseInvoiceOriginKey, saved.SapPendingReason));
+    }
+
     // --- a caixa de NF-e recebidas acompanha ---
 
     private const int MotherRowId = 901;

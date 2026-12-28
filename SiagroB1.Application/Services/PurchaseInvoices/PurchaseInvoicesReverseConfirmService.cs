@@ -78,7 +78,7 @@ public class PurchaseInvoicesReverseConfirmService(
         // ligada (sem SapDocEntry) estorna como sempre, num SaveChanges só, sem transação.
         if (erp is null || invoice.SapDocEntry is null)
         {
-            await ApplyEffectsAsync(invoice, userName);
+            await EffectsAsync();
             await db.SaveChangesAsync();
             await RefreshInboxCoverageAsync(invoice);
             return true;
@@ -86,9 +86,17 @@ public class PurchaseInvoicesReverseConfirmService(
 
         // GAC-1226 A2: a nota adotada é do fiscal e continua viva no SAP; o estorno desfaz só o que é do Siagro.
         await PurchaseInvoiceErpCancellation.RunAsync(db, erp, invoice, userName,
-            skipErp: sapAlreadyCancelled || invoice.SapAdopted, () => ApplyEffectsAsync(invoice, userName), logger);
+            skipErp: sapAlreadyCancelled || invoice.SapAdopted, EffectsAsync, logger);
         await RefreshInboxCoverageAsync(invoice);
         return true;
+
+        async Task EffectsAsync()
+        {
+            await ApplyEffectsAsync(invoice, userName);
+            // As remessas da mãe cancelada no SAP ficam, com o aviso (parte B §6.2).
+            if (sapAlreadyCancelled && futureDelivery is not null && invoice.FutureDeliveryRole == PurchaseFutureDeliveryRole.Mother)
+                await futureDelivery.WarnRemittancesOfCancelledMotherAsync(invoice.Key, DateTime.Now);
+        }
     }
 
     /// <summary>

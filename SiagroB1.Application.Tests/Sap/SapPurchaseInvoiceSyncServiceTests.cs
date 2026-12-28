@@ -621,6 +621,40 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
         Assert.Equal(expected, (await s.LoadAsync()).SapPendingReason);
     }
 
+    /// <summary>GAC-1226 parte B: saindo o aviso que o cobria, o da NF mãe cancelada no SAP aparece; com ela confirmada, não.</summary>
+    [Theory]
+    [InlineData(InvoiceStatus.Pending, true, "A NF mãe desta remessa foi cancelada.")]
+    [InlineData(InvoiceStatus.Pending, false, "A NF mãe desta remessa foi cancelada.")]
+    [InlineData(InvoiceStatus.Confirmed, true, null)]
+    public async Task Remittance_of_a_cancelled_mother_gets_its_warning_when_another_leaves(InvoiceStatus motherStatus, bool adopted,
+        string? expected)
+    {
+        var s = await AdoptedWithItemlessLineAsync();
+        var settings = await s.Db.Context.Set<SapIntegrationSettings>().FirstOrDefaultAsync(x => x.Key == 1);
+        if (settings is null)
+            s.Db.Context.Add(settings = new SapIntegrationSettings { Key = 1 });
+        (settings.FiscalCoverageEnabled, settings.PurchaseCoverageEnabled, settings.PurchaseCoverageStartDate) =
+            (true, true, new DateTime(2026, 1, 1));
+        var mother = new PurchaseInvoice
+        {
+            Key = Guid.NewGuid(), BranchCode = "01", CardCode = "F0001", InvoiceNumber = "DE000900", InvoiceStatus = motherStatus,
+            FutureDeliveryRole = PurchaseFutureDeliveryRole.Mother,
+        };
+        s.Db.Context.PurchaseInvoices.Add(mother);
+        await s.Db.SaveChangesAsync();
+        await s.UpdateAsync(d =>
+        {
+            d.SapAdopted = adopted;
+            d.FutureDeliveryRole = PurchaseFutureDeliveryRole.Remittance;
+            d.PurchaseInvoiceOriginKey = mother.Key;
+            d.SapPendingReason = SapPurchaseInvoicePostService.TaxReadFailedMessage;
+        });
+
+        await new Harness(s).SyncAsync();
+
+        Assert.Equal(expected, (await s.LoadAsync()).SapPendingReason);
+    }
+
     /// <summary>O aviso de nota não achada pode ter coberto o do imposto: quando ele sai, o imposto que falta é relido.</summary>
     [Fact]
     public async Task Adopted_note_reads_the_missing_tax_when_the_not_found_warning_leaves()

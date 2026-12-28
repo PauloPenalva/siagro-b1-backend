@@ -333,14 +333,20 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             if (twoNotesLeft || lines.Any(l => l.SapTaxCode is null) || IsTaxWarning(invoice.SapPendingReason))
                 await RereadTaxesAsync(invoice, lines, ct);
 
-            // GAC-1226 parte B: o aviso que saiu podia cobrir o da remessa sem NF mãe. Com a cobertura de compra desligada não
-            // há entrega futura. Este serviço só existe em SAPB1.
-            if (invoice is { SapAdopted: true, FutureDeliveryRole: PurchaseFutureDeliveryRole.Remittance }
-                && await PurchaseCoverageSettings.TryReadAsync(db, isSapB1: true, ct) is not null)
-                PurchaseFutureDeliveryRules.WarnIfMotherMissing(invoice, clock.GetLocalNow().DateTime);
-
+            await RestoreMotherWarningAsync(db, invoice, ct);
             await db.SaveChangesAsync(ct);
         });
+    }
+
+    /// <summary>
+    /// GAC-1226 parte B: o aviso que saiu podia cobrir o da remessa sem NF mãe ou com a mãe cancelada. Com a cobertura de compra
+    /// desligada não há entrega futura. Este serviço só existe em SAPB1.
+    /// </summary>
+    private async Task RestoreMotherWarningAsync(AppDbContext db, PurchaseInvoice invoice, CancellationToken ct)
+    {
+        if (invoice.FutureDeliveryRole == PurchaseFutureDeliveryRole.Remittance
+            && await PurchaseCoverageSettings.TryReadAsync(db, isSapB1: true, ct) is not null)
+            await PurchaseFutureDeliveryRules.RestoreMotherWarningAsync(db, invoice, clock.GetLocalNow().DateTime, ct);
     }
 
     /// <summary>
@@ -883,6 +889,7 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             if (invoice is { InvoiceStatus: InvoiceStatus.Pending } && IsLiveNoteWarning(invoice.SapPendingReason))
             {
                 PurchaseInvoiceSapTracking.ClearPending(invoice);
+                await RestoreMotherWarningAsync(db, invoice, ct);
                 await db.SaveChangesAsync(ct);
             }
         });

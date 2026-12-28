@@ -257,6 +257,10 @@ public class PurchaseInvoicesConfirmService(
         invoice.ApprovedAt = DateTime.Now;
         invoice.ApprovedBy = userName;
 
+        // Parte B §6.2: a mãe que volta a valer tira das remessas o aviso de NF mãe cancelada.
+        if (futureDelivery is not null && invoice.FutureDeliveryRole == PurchaseFutureDeliveryRole.Mother)
+            await futureDelivery.ClearCancelledMotherWarningsAsync(invoice.Key);
+
         // GAC-1226 A1 (desenho §7.4): os vínculos de cobertura de compra Pending das linhas viram Active e pedem o firme, no
         // MESMO SaveChanges (e na transação do lançamento no SAP): recusa, falha do SAP ou da gravação desfazem junto.
         // Decide pelo dado: documento sem vínculo custa uma consulta e não muda nada.
