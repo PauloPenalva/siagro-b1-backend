@@ -71,6 +71,47 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
             : PurchaseFutureDeliveryRole.None;
     }
 
+    /// <summary>Sugestão do rascunho importado; a mãe só vem na remessa.</summary>
+    public sealed record XmlSuggestion(PurchaseFutureDeliveryRole Role, Guid? MotherKey = null, string? MotherNumber = null);
+
+    /// <summary>
+    /// Rascunho do XML (spec §6.1): o papel pelos CFOPs, se o documento puder ter papel, e, na remessa, a NF mãe que o
+    /// <c>NFref</c> aponta. Só sugere: nada é gravado e as regras valem de novo ao salvar e ao confirmar.
+    /// </summary>
+    /// <param name="recipientTaxId">CNPJ/CPF do <c>dest</c>: o rascunho de NF-e não traz filial, e é o destinatário do XML que a diz.</param>
+    public async Task<XmlSuggestion> SuggestForXmlDraftAsync(string cardCode, PurchaseInvoiceType invoiceType,
+        string? recipientTaxId, IEnumerable<string?> lineCfops, IReadOnlyList<string> referencedKeys)
+    {
+        var none = new XmlSuggestion(PurchaseFutureDeliveryRole.None);
+        var role = SuggestFromXml(lineCfops);
+        if (role == PurchaseFutureDeliveryRole.None || !await IsEnabledAsync())
+            return none;
+
+        var branchCodes = await BranchCodesByTaxIdAsync(recipientTaxId);
+
+        // Sem filial reconhecida não há como perguntar pelo produtor com contranota: a gravação pergunta.
+        foreach (var branchCode in branchCodes.DefaultIfEmpty(string.Empty))
+        {
+            var candidate = new PurchaseInvoice
+            {
+                BranchCode = branchCode, CardCode = cardCode, InvoiceType = invoiceType, FutureDeliveryRole = role,
+            };
+            if (await RoleRefusalAsync(candidate) is not null)
+                return none;
+        }
+
+        if (role != PurchaseFutureDeliveryRole.Remittance || branchCodes.Count == 0 || referencedKeys.Count == 0)
+            return new XmlSuggestion(role);
+
+        var mothers = await MothersByAccessKeys(db.Context, branchCodes, referencedKeys.ToList()).ToListAsync();
+        var mother = referencedKeys.Select(key => mothers.FirstOrDefault(m => m.ChaveNFe == key))
+            .FirstOrDefault(m => m is not null);
+
+        return mother is null
+            ? new XmlSuggestion(role)
+            : new XmlSuggestion(role, mother.Key, NumberOf(mother.TaxDocumentNumber, mother.InvoiceNumber));
+    }
+
     // ---------- gravação ----------
 
     /// <summary>Criação: onde a entrega futura não existe, o papel do corpo é descartado em silêncio.</summary>
@@ -230,20 +271,39 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
 
     private async Task EnsureRoleAllowedCoreAsync(PurchaseInvoice invoice)
     {
+        if (await RoleRefusalAsync(invoice) is { } message)
+            throw new DefaultException(message);
+    }
+
+    /// <summary>Por que o documento não pode ter o papel que traz; nulo quando pode (ou quando não traz papel).</summary>
+    private async Task<string?> RoleRefusalAsync(PurchaseInvoice invoice)
+    {
         if (invoice.FutureDeliveryRole == PurchaseFutureDeliveryRole.None)
-            return;
+            return null;
 
         if (invoice.InvoiceType != PurchaseInvoiceType.Normal || invoice.TaxDocumentKind != TaxDocumentKind.Nfe
             || invoice.CustodyRole != StorageCustodyRole.None || invoice.CustodyStorageTransactionKey is not null)
-            throw new DefaultException(NotAllowedMessage);
+            return NotAllowedMessage;
 
         if (ruralProducers is null)
             throw new InvalidOperationException(
                 "Entrega futura na compra sem a regra do produtor rural (SapRuralProducerNoteRule): erro de montagem.");
 
         // A contranota é a outra metade da NF do produtor: também fica de fora.
-        if (invoice.ProducerInvoiceKey is not null || await ruralProducers.StaysInSiagroAsync(invoice))
-            throw new DefaultException(ProducerNotAvailableMessage);
+        return invoice.ProducerInvoiceKey is not null || await ruralProducers.StaysInSiagroAsync(invoice)
+            ? ProducerNotAvailableMessage
+            : null;
+    }
+
+    /// <summary>As filiais do CNPJ/CPF, sem máscara e com as letras. A comparação não traduz para SQL: é feita em memória.</summary>
+    private async Task<List<string>> BranchCodesByTaxIdAsync(string? taxId)
+    {
+        var wanted = NfeText.AlphaNumeric(taxId);
+        if (wanted.Length == 0)
+            return [];
+
+        var branches = await db.Context.Branchs.AsNoTracking().Select(b => new { b.Code, b.TaxId }).ToListAsync();
+        return branches.Where(b => NfeText.AlphaNumeric(b.TaxId) == wanted).Select(b => b.Code!).ToList();
     }
 
     private async Task EnsureReturnOriginAsync(PurchaseInvoice invoice)
@@ -328,6 +388,19 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
             .Where(i => i.Key == motherKey && i.FutureDeliveryRole == PurchaseFutureDeliveryRole.Mother
                         && i.InvoiceStatus == InvoiceStatus.Confirmed)
             .Select(i => new MotherHeader(i.CardCode, i.TaxDocumentNumber, i.InvoiceNumber));
+
+    internal sealed record MotherByKey(Guid Key, string? ChaveNFe, string? TaxDocumentNumber, string? InvoiceNumber);
+
+    /// <summary>
+    /// Documentos de NF mãe não cancelados (Pendente conta) das filiais, com uma das chaves. Só para a sugestão do XML.
+    /// </summary>
+    internal static IQueryable<MotherByKey> MothersByAccessKeys(AppDbContext context, List<string> branchCodes,
+        List<string> accessKeys) =>
+        context.PurchaseInvoices.AsNoTracking()
+            .Where(i => branchCodes.Contains(i.BranchCode!) && accessKeys.Contains(i.ChaveNFe!)
+                        && i.FutureDeliveryRole == PurchaseFutureDeliveryRole.Mother
+                        && i.InvoiceStatus != InvoiceStatus.Cancelled)
+            .Select(i => new MotherByKey(i.Key, i.ChaveNFe, i.TaxDocumentNumber, i.InvoiceNumber));
 
     internal static IQueryable<PurchaseInvoiceItem> MotherLines(AppDbContext context, Guid motherKey) =>
         context.PurchaseInvoicesItems.AsNoTracking().Where(l => l.PurchaseInvoiceKey == motherKey);

@@ -64,6 +64,18 @@ public class PurchaseInvoiceDraftDto
     /// <summary>CT-e: nome da transportadora (cadastro; na falta, o emitente do XML).</summary>
     public string? TruckingCompanyName { get; set; }
 
+    /// <summary>
+    /// Papel sugerido na entrega futura pelos CFOPs do XML (GAC-1226 parte B); nenhum onde ela está desligada. Só sugestão:
+    /// quem grava confirma ou troca.
+    /// </summary>
+    public PurchaseFutureDeliveryRole FutureDeliveryRole { get; set; } = PurchaseFutureDeliveryRole.None;
+
+    /// <summary>Remessa: a NF mãe que o <c>NFref</c> do XML aponta, quando já há o documento dela.</summary>
+    public Guid? FutureDeliveryMotherKey { get; set; }
+
+    /// <summary>Número da NF mãe sugerida, para a tela mostrar sem nova leitura.</summary>
+    public string? FutureDeliveryMotherNumber { get; set; }
+
     /// <summary>Avisos que não impedem a importação; a tela os mostra ao operador.</summary>
     public List<string> Warnings { get; set; } = [];
 
@@ -81,6 +93,9 @@ public class PurchaseInvoiceDraftItemDto
     public string? ItemCode { get; set; }
 
     public string? ItemName { get; set; }
+
+    /// <summary>CFOP da linha como veio no XML (o de SAÍDA do fornecedor).</summary>
+    public string? Cfop { get; set; }
 
     public string? UnitOfMeasureCode { get; set; }
 

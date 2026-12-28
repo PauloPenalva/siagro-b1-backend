@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Xml.Linq;
 using Microsoft.EntityFrameworkCore;
+using SiagroB1.Application.Services.PurchaseFutureDelivery;
 using SiagroB1.Application.Services.StorageDeposits;
 using SiagroB1.Domain.Dtos;
 using SiagroB1.Domain.Enums;
@@ -28,7 +29,8 @@ namespace SiagroB1.Application.Services.PurchaseInvoices;
 /// O rascunho só leva o <c>nItem</c> de cada item; a tributação é calculada pela natureza quando o documento é
 /// salvo, e o <c>PurchaseInvoiceSupplierItemNumbers</c> confere o <c>nItem</c> contra o XML guardado.
 /// </summary>
-public class PurchaseInvoicesImportXmlService(IBusinessPartnerService businessPartnerService, IUnitOfWork db)
+public class PurchaseInvoicesImportXmlService(IBusinessPartnerService businessPartnerService, IUnitOfWork db,
+    PurchaseFutureDeliveryRules? futureDelivery = null)
 {
     private static readonly XNamespace Nfe = "http://www.portalfiscal.inf.br/nfe";
 
@@ -66,6 +68,7 @@ public class PurchaseInvoicesImportXmlService(IBusinessPartnerService businessPa
             {
                 ItemCode = item.ProductCode,
                 ItemName = item.ProductName,
+                Cfop = item.Cfop,
                 UnitOfMeasureCode = item.UnitOfMeasure,
                 // NF-e de complemento (D11): só o valor da linha conta; quantidade e preço unitário ficam zerados (P11).
                 Quantity = nfe.IsComplement ? 0m : item.Quantity,
@@ -86,8 +89,24 @@ public class PurchaseInvoicesImportXmlService(IBusinessPartnerService businessPa
             throw new DefaultException("XML sem itens (det).");
 
         await LinkStorageRemittancesAsync(draft, nfe.ReferencedKeys);
+        await SuggestFutureDeliveryAsync(draft, nfe);
 
         return draft;
+    }
+
+    /// <summary>Entrega futura na compra (GAC-1226 parte B): papel e NF mãe sugeridos. Sem as regras, nada muda.</summary>
+    private async Task SuggestFutureDeliveryAsync(PurchaseInvoiceDraftDto draft, SupplierNfe nfe)
+    {
+        if (futureDelivery is null)
+            return;
+
+        var dest = nfe.InfNfe.Element(Nfe + "dest");
+        var suggestion = await futureDelivery.SuggestForXmlDraftAsync(draft.CardCode!, draft.InvoiceType,
+            Value(dest, "CNPJ") ?? Value(dest, "CPF"), nfe.Items.Select(i => i.Cfop), nfe.ReferencedKeys);
+
+        draft.FutureDeliveryRole = suggestion.Role;
+        draft.FutureDeliveryMotherKey = suggestion.MotherKey;
+        draft.FutureDeliveryMotherNumber = suggestion.MotherNumber;
     }
 
     /// <summary>
