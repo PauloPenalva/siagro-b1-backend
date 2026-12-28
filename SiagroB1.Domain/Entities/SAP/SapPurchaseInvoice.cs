@@ -73,4 +73,8 @@ public class SapPurchaseInvoice
     /// <summary>Chave de acesso da NF-e (campo de usuário OPCH.U_ChaveAcesso, já existente no SAP; conferido no banco real).</summary>
     [Column("U_ChaveAcesso")]
     public string? AccessKey { get; set; }
+
+    /// <summary>Marca de nota de entrega futura (OPCH.isIns): 'Y' é a NF mãe; nulo nas linhas antigas = não é.</summary>
+    [Column("isIns", TypeName = "CHAR(1)")]
+    public string? IsReserve { get; set; }
 }

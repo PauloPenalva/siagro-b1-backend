@@ -241,6 +241,24 @@ public class PurchaseFutureDeliveryXmlSuggestionTests
         Assert.Contains("[InvoiceStatus] <> ", where);
     }
 
+    /// <summary>Adoção: a mãe pelo DocEntry da nota do SAP, com o predicado do índice único filtrado.</summary>
+    [Fact]
+    public void Mother_by_sap_note_query_translates_to_sql()
+    {
+        using var context = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+            .UseSqlServer("Server=.;Database=none;Trusted_Connection=True").Options);
+
+        var sql = PurchaseFutureDeliveryRules.MothersBySapDocEntries(context, [600, 601]).ToQueryString();
+        var where = sql[sql.IndexOf("WHERE", StringComparison.Ordinal)..];
+
+        Assert.Contains("[SapDocEntry] IS NOT NULL", where);
+        Assert.Contains("[SapDocEntry] IN (", where);
+        Assert.Contains("[InvoiceStatus] <> ", where);
+        Assert.Contains("[IsNfeReturn] = ", where);
+        Assert.Contains("[FutureDeliveryRole] = ", where);
+        Assert.DoesNotContain("[BranchCode]", where);
+    }
+
     /// <summary>A action responde pelo EDM: propriedade fora dele não chega à tela.</summary>
     [Fact]
     public void Draft_edm_exposes_the_suggestion()

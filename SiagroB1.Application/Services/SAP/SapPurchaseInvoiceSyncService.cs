@@ -4,6 +4,7 @@ using System.Linq.Expressions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using SiagroB1.Application.Services.PurchaseFutureDelivery;
 using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Domain.Dtos.Sap;
 using SiagroB1.Domain.Entities;
@@ -330,6 +331,10 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             var lines = await db.PurchaseInvoicesItems.Where(l => l.PurchaseInvoiceKey == invoice.Key).ToListAsync(ct);
             if (twoNotesLeft || lines.Any(l => l.SapTaxCode is null) || IsTaxWarning(invoice.SapPendingReason))
                 await RereadTaxesAsync(invoice, lines, ct);
+
+            // GAC-1226 parte B: o aviso que saiu podia cobrir o da remessa sem NF mãe.
+            if (invoice.SapAdopted)
+                PurchaseFutureDeliveryRules.WarnIfMotherMissing(invoice, clock.GetLocalNow().DateTime);
 
             await db.SaveChangesAsync(ct);
         });

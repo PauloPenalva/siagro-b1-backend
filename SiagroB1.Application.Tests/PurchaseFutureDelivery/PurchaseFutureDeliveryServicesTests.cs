@@ -734,4 +734,40 @@ public class PurchaseFutureDeliveryServicesTests
         Assert.Equal(InvoiceStatus.Cancelled, (await seed.LoadAsync(mother.Key)).InvoiceStatus);
         Assert.Empty(seed.Locks.LockedKeys);
     }
+
+    // ---------- papel na caixa de recebidas ----------
+
+    /// <summary>Criar, trocar o papel e excluir o documento: a linha da caixa segue o papel dele e, sem ele, volta ao CFOP.</summary>
+    [Fact]
+    public async Task Inbox_row_follows_the_document_and_returns_to_its_cfop()
+    {
+        const int rowId = 77;
+        var accessKey = new string('3', 44);
+        var seed = await PurchaseFutureDeliverySeed.CreateAsync();
+        seed.Db.Context.ReceivedDfes.Add(new ReceivedDfe
+        {
+            BranchCode = "01", AccessKey = accessKey, Source = ReceivedDfeSource.SapAddon, Cfop = "5117",
+            FutureDeliveryRole = PurchaseFutureDeliveryRole.Remittance,
+        });
+        await seed.Db.SaveChangesAsync();
+        var body = PurchaseFutureDeliverySeed.Body(PurchaseFutureDeliveryRole.Mother);
+        (body.RowId, body.ChaveNFe) = (rowId, accessKey);
+
+        var saved = await seed.CreateAsync(body);
+        Assert.Equal((rowId, PurchaseFutureDeliveryRole.Mother), await RowAsync());
+
+        await seed.PatchAsync(saved.Key, i => i.FutureDeliveryRole = PurchaseFutureDeliveryRole.None);
+        Assert.Equal((rowId, PurchaseFutureDeliveryRole.None), await RowAsync());
+
+        seed.Db.Context.ChangeTracker.Clear();
+        await new PurchaseInvoicesDeleteService(seed.Db).ExecuteAsync(saved.Key, "tester");
+        Assert.Equal((null, PurchaseFutureDeliveryRole.Remittance), await RowAsync());
+
+        async Task<(int?, PurchaseFutureDeliveryRole)> RowAsync()
+        {
+            await using var fresh = seed.Coverage.FreshContext();
+            var row = await fresh.ReceivedDfes.AsNoTracking().SingleAsync();
+            return (row.PurchaseInvoiceDocEntry, row.FutureDeliveryRole);
+        }
+    }
 }

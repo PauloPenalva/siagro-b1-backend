@@ -94,7 +94,8 @@ public class PurchaseFutureDeliveryMarkMotherServiceTests
 
         // A caixa passa à régua da mãe: sem remessa.
         await using var fresh = seed.Coverage.FreshContext();
-        Assert.Equal(ReceivedDfeCoverageSituation.None, (await fresh.ReceivedDfes.SingleAsync()).CoverageSituation);
+        var row = await fresh.ReceivedDfes.SingleAsync();
+        Assert.Equal((ReceivedDfeCoverageSituation.None, Mother), (row.CoverageSituation, row.FutureDeliveryRole));
         Assert.Equal([invoice.Key], seed.Locks.LockedKeys);
         Assert.Equal(0, seed.Locks.LocksHeld);
 

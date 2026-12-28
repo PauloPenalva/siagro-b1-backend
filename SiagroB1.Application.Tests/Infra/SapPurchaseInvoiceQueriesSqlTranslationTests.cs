@@ -131,6 +131,41 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[CANCELED]", sql);
     }
 
+    /// <summary>GAC-1226 parte B: a marca da NF mãe, o CFOP da linha e as notas referenciadas (PCH21).</summary>
+    [Fact]
+    public void Future_delivery_reads_translate()
+    {
+        using var sap = SqlServer();
+
+        Assert.Contains("[isIns] = 'Y'", SapPurchaseInvoiceReader.AdoptableNoteQuery(sap, 5001).ToQueryString());
+        Assert.Contains("[CFOPCode]", SapPurchaseInvoiceReader.AdoptableLinesQuery(sap, 5001).ToQueryString());
+
+        var references = SapPurchaseInvoiceReader.NoteReferencesQuery(sap, 5001).ToQueryString();
+        Assert.Contains("[PCH21]", references);
+        Assert.Contains("[DocEntry] = @", references);
+        Assert.Contains("[RefObjType] = N'18'", references);
+        Assert.Contains("[RefDocEntr]", references);
+        Assert.Contains("[RefAccKey]", references);
+        Assert.Contains("[AccessKey]", references);
+        Assert.Matches(@"ORDER BY \[\w+\]\.\[LineNum\]", references);
+    }
+
+    /// <summary>As tabelas do SAP não podem entrar nas migrations do Siagro.</summary>
+    [Fact]
+    public void Sap_reference_table_is_only_in_the_sap_model()
+    {
+        using var sap = SqlServer();
+        using var app = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+            .UseSqlServer("Server=.;Database=none;Trusted_Connection=True").Options);
+        using var common = new CommonDbContext(new DbContextOptionsBuilder<CommonDbContext>()
+            .UseSqlServer("Server=.;Database=none;Trusted_Connection=True").Options);
+        var type = typeof(SiagroB1.Domain.Entities.SAP.SapPurchaseInvoiceReference);
+
+        Assert.Equal(["DocEntry", "LineNum"], sap.Model.FindEntityType(type)!.FindPrimaryKey()!.Properties.Select(p => p.Name));
+        Assert.Null(app.Model.FindEntityType(type));
+        Assert.Null(common.Model.FindEntityType(type));
+    }
+
     [Fact]
     public void Adoptable_lines_translate_ordered_by_line_number()
     {

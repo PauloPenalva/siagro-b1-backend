@@ -293,6 +293,29 @@ public class ReceivedDfeCoverageSituationCalculatorTests
         Assert.Equal("pendente", (await fresh.PurchaseContracts.AsNoTracking().SingleAsync(c => c.Key == seed.Contract1.Key)).Comments);
     }
 
+    /// <summary>GAC-1226 parte B: a linha da caixa segue o papel do documento, mesmo sem a situação mudar.</summary>
+    [Theory]
+    [InlineData(PurchaseFutureDeliveryRole.Remittance, false)]
+    [InlineData(PurchaseFutureDeliveryRole.Remittance, true)]
+    [InlineData(PurchaseFutureDeliveryRole.None, false)]
+    public async Task Row_follows_the_role_of_the_document(PurchaseFutureDeliveryRole role, bool saveFails)
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (invoice, _) = await seed.AddThirdPartyInvoiceAsync();
+        invoice.FutureDeliveryRole = role;
+        (await LinkDfeAsync(seed, invoice)).FutureDeliveryRole = PurchaseFutureDeliveryRole.Mother;
+        await seed.Db.SaveChangesAsync();
+        await using var context = seed.FreshContext();
+
+        await ReceivedDfeCoverageSituationCalculator.TryRefreshAndSaveAsync(
+            saveFails ? new FailingUnitOfWork(context) : new UnitOfWork(context), invoice, null);
+        await context.SaveChangesAsync();
+
+        await using var fresh = seed.FreshContext();
+        Assert.Equal((saveFails ? PurchaseFutureDeliveryRole.Mother : role, None),
+            await fresh.ReceivedDfes.Select(x => ValueTuple.Create(x.FutureDeliveryRole, x.CoverageSituation)).SingleAsync());
+    }
+
     [Fact]
     public async Task Remittance_follows_its_own_links()
     {

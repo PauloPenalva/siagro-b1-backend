@@ -3,6 +3,7 @@ using Microsoft.Extensions.Configuration;
 using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.PurchaseCoverage;
+using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
@@ -44,6 +45,9 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
         "As remessas desta NF mãe estão encerradas. Reabra as remessas antes de alterar a entrega futura.";
     public const string LiveCoverageLinksMessage =
         "Estorne os vínculos de cobertura deste documento antes de alterar a entrega futura.";
+
+    /// <summary>Aviso da remessa adotada do SAP sem NF mãe; sai quando ela é informada.</summary>
+    public const string MissingMotherWarning = "Remessa sem NF mãe no Siagro. Dê entrada na NF mãe e vincule.";
 
     private const int MaxListedRemittances = 5;
 
@@ -113,6 +117,76 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
         return mother is null
             ? new XmlSuggestion(role)
             : new XmlSuggestion(role, mother.Key, NumberOf(mother.TaxDocumentNumber, mother.InvoiceNumber));
+    }
+
+    // ---------- adoção de nota do SAP ----------
+
+    /// <summary>
+    /// Documento novo que espelha a nota do SAP (spec §6.1): recebe o papel dela, se puder ter papel. Não recusa por isso: o que
+    /// não pode fica sem papel, como toda nota antes da entrega futura.
+    /// </summary>
+    public async Task ApplySapRoleAsync(PurchaseInvoice adopted, bool isReserve, IEnumerable<string?> lineCfops)
+    {
+        var role = SuggestFromSap(isReserve, lineCfops);
+        if (role == PurchaseFutureDeliveryRole.None || !await IsEnabledAsync())
+            return;
+
+        adopted.FutureDeliveryRole = role;
+        if (await RoleRefusalAsync(adopted) is not null)
+            adopted.FutureDeliveryRole = PurchaseFutureDeliveryRole.None;
+    }
+
+    /// <summary>
+    /// Documentos que podem ser a NF mãe da remessa adotada, na ordem em que devem ser tentados: referência a referência, primeiro
+    /// pelo DocEntry (único no banco do SAP, por isso em qualquer filial), depois pela chave de acesso, na mesma filial.
+    /// </summary>
+    public async Task<IReadOnlyList<Guid>> MotherCandidatesAsync(PurchaseInvoice remittance, IReadOnlyList<SapNoteReference> references)
+    {
+        var docEntries = references.Where(r => r.DocEntry is not null).Select(r => r.DocEntry!.Value).Distinct().ToList();
+        var accessKeys = references.SelectMany(r => r.AccessKeys).Distinct().ToList();
+        var byDocEntry = docEntries.Count == 0
+            ? []
+            : await MothersBySapDocEntries(db.Context, docEntries).ToListAsync();
+        var byAccessKey = accessKeys.Count == 0 || remittance.BranchCode is not { } branchCode
+            ? []
+            : await MothersByAccessKeys(db.Context, [branchCode], accessKeys).ToListAsync();
+
+        return references
+            .SelectMany(r => byDocEntry.Where(m => m.SapDocEntry == r.DocEntry).Select(m => m.Key)
+                .Concat(r.AccessKeys.SelectMany(key => byAccessKey.Where(m => m.ChaveNFe == key).Select(m => m.Key))))
+            .Distinct().ToList();
+    }
+
+    /// <summary>
+    /// Aponta a NF mãe e as linhas dela, pelas mesmas regras de quem a informa. Mãe que não vale (outro fornecedor, não confirmada,
+    /// sem o produto): falso, e a remessa fica sem mãe. Chamar com a trava da mãe tomada.
+    /// </summary>
+    public async Task<bool> TrySetMotherAsync(PurchaseInvoice remittance, Guid motherKey)
+    {
+        remittance.PurchaseInvoiceOriginKey = motherKey;
+        try
+        {
+            await EnsureMotherAsync(remittance);
+            return true;
+        }
+        catch (DefaultException)
+        {
+            remittance.PurchaseInvoiceOriginKey = null;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Remessa adotada sem NF mãe: avisa no documento. Só ocupa o lugar vazio: há um aviso por documento, e a sincronização
+    /// depende dos dela para se corrigir; quando o dela sai, ela chama aqui de novo.
+    /// </summary>
+    public static void WarnIfMotherMissing(PurchaseInvoice adopted, DateTime now)
+    {
+        if (adopted is
+            {
+                FutureDeliveryRole: PurchaseFutureDeliveryRole.Remittance, PurchaseInvoiceOriginKey: null, SapPendingReason: null,
+            })
+            PurchaseInvoiceSapTracking.SetPending(adopted, MissingMotherWarning, now);
     }
 
     // ---------- gravação ----------
@@ -531,6 +605,16 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
                         && i.FutureDeliveryRole == PurchaseFutureDeliveryRole.Mother
                         && i.InvoiceStatus != InvoiceStatus.Cancelled)
             .Select(i => new MotherByKey(i.Key, i.ChaveNFe, i.TaxDocumentNumber, i.InvoiceNumber));
+
+    internal sealed record MotherBySapNote(Guid Key, int SapDocEntry);
+
+    /// <summary>Documentos de NF mãe não cancelados das notas do SAP dadas. O índice único filtrado de <c>SapDocEntry</c> a atende.</summary>
+    internal static IQueryable<MotherBySapNote> MothersBySapDocEntries(AppDbContext context, List<int> docEntries) =>
+        context.PurchaseInvoices.AsNoTracking()
+            .Where(i => i.SapDocEntry != null && docEntries.Contains(i.SapDocEntry.Value)
+                        && i.InvoiceStatus != InvoiceStatus.Cancelled && !i.IsNfeReturn
+                        && i.FutureDeliveryRole == PurchaseFutureDeliveryRole.Mother)
+            .Select(i => new MotherBySapNote(i.Key, i.SapDocEntry!.Value));
 
     internal static IQueryable<PurchaseInvoiceItem> MotherLines(AppDbContext context, Guid motherKey) =>
         context.PurchaseInvoicesItems.AsNoTracking().Where(l => l.PurchaseInvoiceKey == motherKey);

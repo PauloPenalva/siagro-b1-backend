@@ -20,17 +20,23 @@ public sealed record SapPurchaseInvoiceRef(int DocEntry, int DocNum, string? Can
 /// <param name="BranchId">Filial da nota (OPCH.BPLId).</param>
 /// <param name="AccessKey">Chave de acesso (OPCH.U_ChaveAcesso), quando a nota tem uma.</param>
 /// <param name="WithheldTotal">Retenção (OPCH.WTSum): o <paramref name="DocTotal"/> do SAP já vem líquido dela.</param>
+/// <param name="IsReserve">Nota de entrega futura (OPCH.isIns = 'Y'): a NF mãe.</param>
 public sealed record SapAdoptableNote(int DocEntry, int DocNum, string? Canceled, string? CardCode, int? BranchId,
     int? Serial, string? SeriesStr, decimal? DocTotal, DateTime? DocDate, string? AccessKey,
-    decimal? WithheldTotal = null)
+    decimal? WithheldTotal = null, bool IsReserve = false)
 {
     /// <summary>Mesma regra de <see cref="SapPurchaseInvoiceRef.IsLive"/>.</summary>
     public bool IsLive => Canceled is null or "N";
 }
 
 /// <summary>Linha da nota a adotar (PCH1). Numérico nulo no SAP vira zero.</summary>
+/// <param name="Cfop">CFOP de ENTRADA da linha (PCH1.CFOPCode).</param>
 public sealed record SapAdoptableLine(int LineNum, string? ItemCode, string? ItemName, decimal Quantity, decimal Price,
-    decimal LineTotal, string? Unit, int? Usage);
+    decimal LineTotal, string? Unit, int? Usage, string? Cfop = null);
+
+/// <summary>Nota de entrada que outra referencia (PCH21, tipo 18): a remessa aponta a NF mãe.</summary>
+/// <param name="AccessKeys">Chaves de acesso preenchidas na referência, a da nota referenciada primeiro.</param>
+public sealed record SapNoteReference(int LineNum, int? DocEntry, IReadOnlyList<string> AccessKeys);
 
 /// <summary>Retenções lidas da PCH5: códigos (ordem alfabética) e soma de WTAmnt.</summary>
 public sealed record SapWithholdingRead(IReadOnlyList<string> Codes, decimal Amount);
@@ -63,6 +69,9 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
 {
     /// <summary>Modelo do documento fiscal no SAP para a NF-e modelo 55.</summary>
     public const string NfeModel = "39";
+
+    /// <summary>Tipo de objeto da nota de entrada (OPCH) no SAP, como a PCH21 o guarda.</summary>
+    public const string PurchaseInvoiceObjectType = "18";
 
     /// <summary>Tamanho do lote de DocEntry por consulta (parâmetros do SQL Server).</summary>
     public const int BatchSize = 1_000;
@@ -116,6 +125,14 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
     public virtual async Task<IReadOnlyList<SapAdoptableLine>> ReadAdoptableLinesAsync(int docEntry,
         CancellationToken ct = default) =>
         await AdoptableLinesQuery(sap, docEntry).ToListAsync(ct);
+
+    /// <summary>Notas de entrada que a nota referencia (PCH21 do tipo 18), por LineNum. Uma consulta por nota.</summary>
+    public virtual async Task<IReadOnlyList<SapNoteReference>> ReadNoteReferencesAsync(int docEntry,
+        CancellationToken ct = default) =>
+        (await NoteReferencesQuery(sap, docEntry).ToListAsync(ct))
+            .Select(r => new SapNoteReference(r.LineNum, r.DocEntry, new[] { r.ReferencedKey, r.AccessKey }
+                .Where(k => !string.IsNullOrWhiteSpace(k)).Select(k => k!.Trim()).Distinct().ToList()))
+            .ToList();
 
     /// <summary>
     /// PCH1 + PCH4 da nota, por LineNum. Imposto classificado pelo nome do tipo (OSTT.Name), comparação exata sem caixa:
@@ -262,14 +279,22 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
         sap.SapPurchaseInvoices.AsNoTracking()
             .Where(i => i.DocEntry == docEntry)
             .Select(i => new SapAdoptableNote(i.DocEntry, i.DocNum, i.Canceled, i.CardCode, i.BPLId, i.Serial, i.SeriesStr,
-                i.DocTotal, i.DocDate, i.AccessKey, i.WithheldTotal));
+                i.DocTotal, i.DocDate, i.AccessKey, i.WithheldTotal, i.IsReserve == "Y"));
 
     internal static IQueryable<SapAdoptableLine> AdoptableLinesQuery(SapErpDbContext sap, int docEntry) =>
         sap.SapPurchaseInvoiceLines.AsNoTracking()
             .Where(l => l.DocEntry == docEntry)
             .OrderBy(l => l.LineNum)
             .Select(l => new SapAdoptableLine(l.LineNum, l.ItemCode, l.Description, l.Quantity ?? 0m, l.Price ?? 0m,
-                l.LineTotal ?? 0m, l.UnitOfMeasure, l.Usage));
+                l.LineTotal ?? 0m, l.UnitOfMeasure, l.Usage, l.CfopCode));
+
+    internal sealed record NoteReferenceRow(int LineNum, int? DocEntry, string? ReferencedKey, string? AccessKey);
+
+    internal static IQueryable<NoteReferenceRow> NoteReferencesQuery(SapErpDbContext sap, int docEntry) =>
+        sap.SapPurchaseInvoiceReferences.AsNoTracking()
+            .Where(r => r.DocEntry == docEntry && r.RefObjType == PurchaseInvoiceObjectType)
+            .OrderBy(r => r.LineNum)
+            .Select(r => new NoteReferenceRow(r.LineNum, r.RefDocEntr, r.RefAccKey, r.AccessKey));
 
     /// <summary>Item, quantidade e total de cada linha da nota (PCH1), por LineNum.</summary>
     public virtual Task<IReadOnlyList<SapPurchaseLineAmount>> ReadLineAmountsAsync(int docEntry,

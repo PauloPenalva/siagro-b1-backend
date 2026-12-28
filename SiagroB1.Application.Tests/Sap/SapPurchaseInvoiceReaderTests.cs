@@ -386,4 +386,46 @@ public class SapPurchaseInvoiceReaderTests
             ],
             lines);
     }
+
+    /// <summary>GAC-1226 parte B: a marca da NF mãe; nula nas linhas antigas.</summary>
+    [Theory]
+    [InlineData("Y", true)]
+    [InlineData("N", false)]
+    [InlineData(null, false)]
+    public async Task FindAdoptable_reads_the_reserve_flag(string? flag, bool reserve)
+    {
+        var note = Note(5001);
+        note.IsReserve = flag;
+        using var sap = await WithNotesAsync(note);
+
+        Assert.Equal(reserve, (await new SapPurchaseInvoiceReader(sap).FindAdoptableAsync(5001))!.IsReserve);
+    }
+
+    [Fact]
+    public async Task ReadAdoptableLines_returns_the_cfop()
+    {
+        using var sap = SapLookupTestContext.Create();
+        sap.SapPurchaseInvoiceLines.Add(new SapPurchaseInvoiceLine { DocEntry = 5001, LineNum = 0, CfopCode = "1117" });
+        await sap.SaveChangesAsync();
+
+        Assert.Equal("1117", Assert.Single(await new SapPurchaseInvoiceReader(sap).ReadAdoptableLinesAsync(5001)).Cfop);
+    }
+
+    [Fact]
+    public async Task ReadNoteReferences_returns_only_purchase_invoices_of_the_note_in_line_order()
+    {
+        using var sap = SapLookupTestContext.Create();
+        sap.SapPurchaseInvoiceReferences.AddRange(
+            new SapPurchaseInvoiceReference { DocEntry = 5001, LineNum = 2, RefDocEntr = 42, RefObjType = "18" },
+            new SapPurchaseInvoiceReference { DocEntry = 5001, LineNum = 0, RefDocEntr = 40, RefObjType = "13" },
+            new SapPurchaseInvoiceReference { DocEntry = 5001, LineNum = 1, RefObjType = "18", RefAccKey = " KEY-B ", AccessKey = "KEY-A" },
+            new SapPurchaseInvoiceReference { DocEntry = 5002, LineNum = 0, RefDocEntr = 43, RefObjType = "18" });
+        await sap.SaveChangesAsync();
+
+        var references = await new SapPurchaseInvoiceReader(sap).ReadNoteReferencesAsync(5001);
+
+        Assert.Equal([(1, null), (2, 42)], references.Select(r => (r.LineNum, r.DocEntry)));
+        Assert.Equal(["KEY-B", "KEY-A"], references[0].AccessKeys);
+        Assert.Empty(references[1].AccessKeys);
+    }
 }

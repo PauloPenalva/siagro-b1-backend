@@ -3,6 +3,7 @@ using SiagroB1.Application.Services.StorageCustody;
 using SiagroB1.Application.Services.StorageDeposits;
 using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.PurchaseFutureDelivery;
+using SiagroB1.Application.Services.SAP.ReceivedDocuments;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using SiagroB1.Domain.Entities;
@@ -258,7 +259,13 @@ public class PurchaseInvoicesUpdateService(
         if (PurchaseInvoiceDeclaredTotal.AppliesTo(existing) && await taxApply.IsBranchActiveAsync(existing.BranchCode))
             PurchaseInvoiceDeclaredTotal.Apply(existing, existing.Items);
 
+        // GAC-1226 parte B: outro papel ou outra NF mãe mudam a linha da caixa de recebidas.
+        var futureDeliveryChanged = futureDelivery is not null && await futureDelivery.ChangesRoleOrMotherAsync(existing, existing);
+
         await PurchaseInvoiceChaveNFe.SaveAsync(db, existing.ChaveNFe);
+
+        if (futureDeliveryChanged)
+            await ReceivedDfeCoverageSituationCalculator.TryRefreshAndSaveAsync(db, existing, logger: null);
     }
 
     /// <summary>Chave sem espaços (a colada do DANFE vem em grupos de 4); em branco e nula são a mesma coisa.</summary>

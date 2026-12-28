@@ -11,6 +11,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using SiagroB1.Application.Services.Accounting.Postings;
 using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.PurchaseFutureDelivery;
 using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Services.SAP.ReceivedDocuments;
@@ -46,6 +47,7 @@ public class ReceivedDfeAdoptServiceTests
     private Func<SapAdoptableNote, SapAdoptableNote?> _reread = note => note;
     private readonly TestLogger<ReceivedDfeAdoptService> _logger = new();
     private int _id;
+    private int _referenceReads;
 
     // ---------- montagem ----------
 
@@ -81,7 +83,7 @@ public class ReceivedDfeAdoptServiceTests
         // O InMemory não gera o RowId, que é o que a caixa guarda do documento.
         context.SavingChanges += (_, _) =>
         {
-            foreach (var entry in context.ChangeTracker.Entries<PurchaseInvoice>().Where(e => e.State == EntityState.Added))
+            foreach (var entry in context.ChangeTracker.Entries<PurchaseInvoice>().Where(e => e.State == EntityState.Added && e.Entity.RowId == 0))
                 entry.Entity.RowId = RowId;
         };
     }
@@ -110,22 +112,25 @@ public class ReceivedDfeAdoptServiceTests
         var source = new SapAddonFailureTranslatingSource(_source, NullLogger<SapAddonFailureTranslatingSource>.Instance);
         var db = _s.Db;
         var configuration = TestConfiguration.Erp("SAPB1");
-        var reader = new RereadingReader(_s, note => _reread(note));
+        var reader = new RereadingReader(_s, note => _reread(note), () => _referenceReads++);
         // A porta SAP de verdade, com a mesma trava não reentrante: qualquer passo que a peça de novo recusa.
         var erp = new SapPurchaseInvoicePostService(db, TaxTestServices.IssuanceGate(db, "SAPB1"), _s.Sap, _s.Log, _s.Options,
             reader, _partners, _locks, _s.Clock, NullLogger<SapPurchaseInvoicePostService>.Instance,
             new SapInvoiceDraftKeyLookup(_s.SapDb));
-        var preview = new ReceivedDfeEntryPreviewService(db, configuration, reader, _partners,
-            new SapRuralProducerNoteRule(db, TaxTestServices.IssuanceGate(db, "SAPB1"), reader,
-                NullLogger<SapRuralProducerNoteRule>.Instance),
+        var rural = new SapRuralProducerNoteRule(db, TaxTestServices.IssuanceGate(db, "SAPB1"), reader,
+            NullLogger<SapRuralProducerNoteRule>.Instance);
+        var futureDelivery = new PurchaseFutureDeliveryRules(db, configuration, _partners, rural, _locks);
+        var preview = new ReceivedDfeEntryPreviewService(db, configuration, reader, _partners, rural,
             NullLogger<ReceivedDfeEntryPreviewService>.Instance, source);
         return new ReceivedDfeAdoptService(db, preview, reader,
             new ReceivedDfeXmlService(new ReceivedDfeManifestService(db, null!, null!,
                 NullLogger<ReceivedDfeManifestService>.Instance), db, configuration, source),
             new PurchaseInvoicesCreateService(db, _partners, new FakeItemService(),
-                TaxTestServices.PurchaseApply(db, _partners, "SAPB1"), new FakeDocNumberSequenceService()),
-            TaxTestServices.PurchaseConfirm(db, "SAPB1", _partners, accounting: _accounting, erpDocument: erp),
-            new PurchaseInvoicesDeleteService(db, erp), _locks, _s.Clock, _logger);
+                TaxTestServices.PurchaseApply(db, _partners, "SAPB1"), new FakeDocNumberSequenceService(),
+                futureDelivery: futureDelivery),
+            TaxTestServices.PurchaseConfirm(db, "SAPB1", _partners, accounting: _accounting, erpDocument: erp,
+                futureDelivery: futureDelivery),
+            new PurchaseInvoicesDeleteService(db, erp), futureDelivery, _locks, _s.Clock, _logger);
     }
 
     private Task<Guid> AdoptAsync() => Service().ExecuteAsync(_id, "ana");
@@ -376,6 +381,264 @@ public class ReceivedDfeAdoptServiceTests
         Assert.Equal((InvoiceStatus.Confirmed, (int?)DocEntry), (saved.InvoiceStatus, saved.SapDocEntry));
         Assert.Equal(string.Format(SapPurchaseInvoicePostService.TwoLiveNotesMessage, "992115", "7", DocNum, 4999),
             saved.SapPendingReason);
+    }
+
+    // ---------- entrega futura (GAC-1226 parte B, spec §6.1 e §10.2) ----------
+
+    /// <summary>Nota comum: nada de entrega futura no documento nem na caixa.</summary>
+    [Fact]
+    public async Task Ordinary_note_is_adopted_without_role_mother_or_warning()
+    {
+        await SeedAsync();
+        await NoteAsync();
+
+        var saved = await LoadAsync(await AdoptAsync());
+
+        Assert.Equal((InvoiceStatus.Confirmed, PurchaseFutureDeliveryRole.None, (Guid?)null, (string?)null),
+            (saved.InvoiceStatus, saved.FutureDeliveryRole, saved.PurchaseInvoiceOriginKey, saved.SapPendingReason));
+        Assert.Null(Assert.Single(saved.Items).PurchaseInvoiceItemOriginKey);
+        Assert.Equal((RowId, PurchaseFutureDeliveryRole.None), ((await RowAsync()).PurchaseInvoiceDocEntry, (await RowAsync()).FutureDeliveryRole));
+    }
+
+    private const int MotherRowId = 90;
+    private const int MotherDocEntry = 600;
+    private const string MotherAccessKey = "35261152998224725000100550070009921001000003361";
+    private const string MissingMother = "Remessa sem NF mãe no Siagro. Dê entrada na NF mãe e vincule.";
+
+    /// <summary>NF mãe de TRIGO 1.000 KG no Siagro, com a linha dela na caixa.</summary>
+    private async Task<PurchaseInvoice> MotherAsync(Action<PurchaseInvoice>? change = null, int rowId = MotherRowId,
+        int sapDocEntry = MotherDocEntry)
+    {
+        var mother = new PurchaseInvoice
+        {
+            Key = Guid.NewGuid(), RowId = rowId, BranchCode = "01", CardCode = Supplier, IssuerType = DocumentIssuerType.ThirdParty,
+            InvoiceType = PurchaseInvoiceType.Normal, TaxDocumentKind = TaxDocumentKind.Nfe, InvoiceStatus = InvoiceStatus.Confirmed,
+            FutureDeliveryRole = PurchaseFutureDeliveryRole.Mother, SapDocEntry = sapDocEntry, TaxDocumentNumber = "992100",
+        };
+        mother.AddItem(new PurchaseInvoiceItem
+        {
+            Key = Guid.NewGuid(), ItemCode = "TRIGO", ItemName = "TRIGO", UnitOfMeasureCode = "KG", Quantity = 1000m, UnitPrice = 1.5m,
+        });
+        change?.Invoke(mother);
+        _s.Db.Context.PurchaseInvoices.Add(mother);
+        _s.Db.Context.ReceivedDfes.Add(new ReceivedDfe
+        {
+            BranchCode = "01", AccessKey = rowId.ToString().PadLeft(44, '2'), Source = ReceivedDfeSource.SapAddon,
+            PurchaseInvoiceDocEntry = rowId, FutureDeliveryRole = mother.FutureDeliveryRole,
+        });
+        await _s.Db.SaveChangesAsync();
+        _s.Db.Context.ChangeTracker.Clear();
+        return mother;
+    }
+
+    /// <summary>A remessa como o fiscal a lança: CFOP 1117 e as referências dadas (PCH21).</summary>
+    private async Task RemittanceNoteAsync(params Domain.Entities.SAP.SapPurchaseInvoiceReference[] references)
+    {
+        _s.AdjustSapLine = l => l.CfopCode = "1117";
+        _s.SapDb.SapPurchaseInvoiceReferences.AddRange(references);
+        await NoteAsync(n => n.IsReserve = "N");
+    }
+
+    private static Domain.Entities.SAP.SapPurchaseInvoiceReference Reference(int? docEntry = MotherDocEntry, int lineNum = 0,
+        string type = "18", string? referencedKey = null, string? accessKey = null) => new()
+    {
+        DocEntry = DocEntry, LineNum = lineNum, RefDocEntr = docEntry, RefObjType = type, RefAccKey = referencedKey,
+        AccessKey = accessKey,
+    };
+
+    private async Task<PurchaseInvoice> AssertAdoptedWithoutMotherAsync()
+    {
+        var saved = await LoadAsync(await AdoptAsync());
+        Assert.Equal((InvoiceStatus.Confirmed, PurchaseFutureDeliveryRole.Remittance, (Guid?)null, MissingMother),
+            (saved.InvoiceStatus, saved.FutureDeliveryRole, saved.PurchaseInvoiceOriginKey, saved.SapPendingReason));
+        Assert.NotNull(saved.SapPendingAt);
+        Assert.All(saved.Items, l => Assert.Null(l.PurchaseInvoiceItemOriginKey));
+        Assert.Equal(0, _locks.LocksHeld);
+        return saved;
+    }
+
+    [Fact]
+    public async Task Reserve_note_is_adopted_as_mother()
+    {
+        await SeedAsync();
+        _s.AdjustSapLine = l => l.CfopCode = "1922";
+        await NoteAsync(n => n.IsReserve = "Y");
+
+        var saved = await LoadAsync(await AdoptAsync());
+
+        Assert.Equal((InvoiceStatus.Confirmed, PurchaseFutureDeliveryRole.Mother, (Guid?)null, (string?)null),
+            (saved.InvoiceStatus, saved.FutureDeliveryRole, saved.PurchaseInvoiceOriginKey, saved.SapPendingReason));
+        Assert.Equal(PurchaseFutureDeliveryRole.Mother, (await RowAsync()).FutureDeliveryRole);
+        Assert.Equal(0, _referenceReads);
+        AssertSapUntouched();
+    }
+
+    /// <summary>O DocEntry é único no banco do SAP: a mãe pode ser de outra filial.</summary>
+    [Theory]
+    [InlineData("01")]
+    [InlineData("02")]
+    public async Task Remittance_finds_its_mother_by_the_referenced_note_and_consumes_it(string motherBranch)
+    {
+        await SeedAsync();
+        var mother = await MotherAsync(m => m.BranchCode = motherBranch);
+        await RemittanceNoteAsync(Reference());
+
+        var saved = await LoadAsync(await AdoptAsync());
+
+        Assert.Equal((InvoiceStatus.Confirmed, PurchaseFutureDeliveryRole.Remittance, (Guid?)mother.Key, (string?)null),
+            (saved.InvoiceStatus, saved.FutureDeliveryRole, saved.PurchaseInvoiceOriginKey, saved.SapPendingReason));
+        Assert.Equal(mother.Items.Single().Key, Assert.Single(saved.Items).PurchaseInvoiceItemOriginKey);
+        Assert.Equal(PurchaseFutureDeliveryRole.Remittance, (await RowAsync()).FutureDeliveryRole);
+        // Os 1.000 kg da mãe foram consumidos: a linha dela na caixa fecha.
+        Assert.Equal(ReceivedDfeCoverageSituation.Complete,
+            (await _s.Db.Context.ReceivedDfes.AsNoTracking().SingleAsync(x => x.PurchaseInvoiceDocEntry == MotherRowId)).CoverageSituation);
+        Assert.Equal(1, _referenceReads);
+        Assert.Contains(mother.Key, _locks.LockedKeys);
+        Assert.Equal((0, 0), (_locks.LocksHeld, _locks.ReentrantRefusals));
+        AssertSapUntouched();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Remittance_finds_its_mother_by_the_access_key_of_the_reference(bool referencedKey)
+    {
+        await SeedAsync();
+        var mother = await MotherAsync(m => m.ChaveNFe = MotherAccessKey);
+        await RemittanceNoteAsync(Reference(docEntry: referencedKey ? 999 : null, referencedKey: referencedKey ? MotherAccessKey : null,
+            accessKey: referencedKey ? null : $" {MotherAccessKey} "));
+
+        var saved = await LoadAsync(await AdoptAsync());
+
+        Assert.Equal(((Guid?)mother.Key, (string?)null), (saved.PurchaseInvoiceOriginKey, saved.SapPendingReason));
+    }
+
+    [Theory]
+    [InlineData("no reference")]
+    [InlineData("other type")]
+    [InlineData("unknown")]
+    [InlineData("cancelled")]
+    [InlineData("common")]
+    [InlineData("key of another branch")]
+    [InlineData("other supplier")]
+    [InlineData("pending")]
+    [InlineData("other product")]
+    public async Task Remittance_without_a_valid_mother_is_adopted_with_the_warning(string reason)
+    {
+        await SeedAsync();
+        await MotherAsync(m =>
+        {
+            switch (reason)
+            {
+                case "cancelled": m.InvoiceStatus = InvoiceStatus.Cancelled; break;
+                case "common": m.FutureDeliveryRole = PurchaseFutureDeliveryRole.None; break;
+                case "key of another branch": (m.BranchCode, m.ChaveNFe) = ("02", MotherAccessKey); break;
+                case "other supplier": m.CardCode = "F-OUTRO"; break;
+                case "pending": m.InvoiceStatus = InvoiceStatus.Pending; break;
+                case "other product": m.Items.Single().ItemCode = "MILHO"; break;
+            }
+        });
+        await RemittanceNoteAsync(reason switch
+        {
+            "no reference" => [],
+            "other type" => [Reference(type: "13")],
+            "unknown" => [Reference(999)],
+            "key of another branch" => [Reference(null, referencedKey: MotherAccessKey)],
+            _ => [Reference()],
+        });
+
+        await AssertAdoptedWithoutMotherAsync();
+    }
+
+    [Fact]
+    public async Task First_reference_that_resolves_wins_in_line_order()
+    {
+        await SeedAsync();
+        await MotherAsync(m => m.CardCode = "F-OUTRO", 91, 601);
+        var valid = await MotherAsync(rowId: 92, sapDocEntry: 602);
+        await MotherAsync(rowId: 93, sapDocEntry: 603);
+        await RemittanceNoteAsync(Reference(603, 3), Reference(602, 2), Reference(601, 1), Reference(999, 0));
+
+        var saved = await LoadAsync(await AdoptAsync());
+
+        Assert.Equal((valid.Key, (string?)null), (saved.PurchaseInvoiceOriginKey!.Value, saved.SapPendingReason));
+        Assert.Equal(1, _referenceReads);
+        Assert.Equal(0, _locks.LocksHeld);
+    }
+
+    [Fact]
+    public async Task Mixed_cfops_are_adopted_as_an_ordinary_note()
+    {
+        await SeedAsync(xmlTotal: "1000.00");
+        await NoteAsync(n => n.DocTotal = 1000m, line: false);
+        _s.SapDb.SapPurchaseInvoiceReferences.Add(Reference());
+        foreach (var (lineNum, cfop) in new[] { (0, "1117"), (1, "1102") })
+        {
+            _s.AdjustSapLine = l => l.CfopCode = cfop;
+            _s.AddLine(DocEntry, lineNum, "TRIGO", 500m, 500m, _s.PurchaseUsage, 1m, "KG");
+        }
+
+        await _s.SapDb.SaveChangesAsync();
+
+        var saved = await LoadAsync(await AdoptAsync());
+
+        Assert.Equal((PurchaseFutureDeliveryRole.None, (string?)null), (saved.FutureDeliveryRole, saved.SapPendingReason));
+        Assert.Equal(0, _referenceReads);
+    }
+
+    /// <summary>A linha sem produto (frete, texto) não vai para o documento nem decide o papel.</summary>
+    [Fact]
+    public async Task Line_without_item_does_not_decide_the_role()
+    {
+        await SeedAsync();
+        await RemittanceNoteAsync();
+        _s.AdjustSapLine = l => l.CfopCode = null;
+        _s.AddLine(DocEntry, 1, null!, 0m, 0m);
+        await _s.SapDb.SaveChangesAsync();
+
+        await AssertAdoptedWithoutMotherAsync();
+    }
+
+    /// <summary>Só há um aviso por documento: o do imposto fica, porque a sincronização depende dele para reler.</summary>
+    [Fact]
+    public async Task Tax_warning_is_not_covered_by_the_missing_mother()
+    {
+        await SeedAsync();
+        await RemittanceNoteAsync();
+        _s.SapDb.SapPurchaseInvoiceLines.Single(l => l.DocEntry == DocEntry).TaxCode = "CODIGO-GRANDE";
+        await _s.SapDb.SaveChangesAsync();
+
+        var saved = await LoadAsync(await AdoptAsync());
+
+        Assert.Equal((PurchaseFutureDeliveryRole.Remittance, SapPurchaseInvoicePostService.TaxReadFailedMessage),
+            (saved.FutureDeliveryRole, saved.SapPendingReason));
+    }
+
+    /// <summary>A mãe em uso (um cancelamento, por exemplo) pede nova tentativa; nada é criado.</summary>
+    [Fact]
+    public async Task Busy_mother_refuses_before_creating_the_document()
+    {
+        await SeedAsync();
+        var mother = await MotherAsync();
+        await RemittanceNoteAsync(Reference());
+        _locks.BusyKeys.Add(mother.Key);
+
+        await AssertRefusesAsync("Outra operação está em andamento neste documento. Tente novamente em instantes.");
+    }
+
+    [Fact]
+    public async Task Failed_adoption_of_a_remittance_frees_the_mother_and_returns_the_row_to_its_cfop()
+    {
+        await SeedAsync();
+        await MotherAsync();
+        await RemittanceNoteAsync(Reference());
+        (await _s.Db.Context.ReceivedDfes.SingleAsync(x => x.Id == _id)).Cfop = "5922";
+        await _s.Db.SaveChangesAsync();
+        _accounting = new FailingAccounting();
+
+        await AssertRefusesAsync("LP 650 com erro.");
+
+        Assert.Equal(PurchaseFutureDeliveryRole.Mother, (await RowAsync()).FutureDeliveryRole);
     }
 
     // ---------- recusa ----------
@@ -635,11 +898,18 @@ public class ReceivedDfeAdoptServiceTests
     // ---------- dublês ----------
 
     /// <summary>A releitura da nota depois da prévia (que aqui a acha pela chave) pode trazer outra coisa.</summary>
-    private sealed class RereadingReader(PurchaseInvoiceSapScenario s, Func<SapAdoptableNote, SapAdoptableNote?> change)
+    private sealed class RereadingReader(PurchaseInvoiceSapScenario s, Func<SapAdoptableNote, SapAdoptableNote?> change,
+        Action referencesRead)
         : SapPurchaseInvoiceReader(s.SapDb)
     {
         public override async Task<SapAdoptableNote?> FindAdoptableAsync(int docEntry, CancellationToken ct = default) =>
             await base.FindAdoptableAsync(docEntry, ct) is { } note ? change(note) : null;
+
+        public override Task<IReadOnlyList<SapNoteReference>> ReadNoteReferencesAsync(int docEntry, CancellationToken ct = default)
+        {
+            referencesRead();
+            return base.ReadNoteReferencesAsync(docEntry, ct);
+        }
     }
 
     private sealed class FailingAccounting : IAccountingPostingService

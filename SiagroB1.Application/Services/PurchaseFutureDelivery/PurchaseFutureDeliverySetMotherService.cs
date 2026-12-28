@@ -2,6 +2,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Application.Services.SAP.ReceivedDocuments;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
@@ -11,8 +12,8 @@ namespace SiagroB1.Application.Services.PurchaseFutureDelivery;
 
 /// <summary>
 /// "Informar NF mãe" (GAC-1226 parte B, spec §10.2): a remessa adotada do SAP pode nascer confirmada sem a NF mãe, quando ela
-/// ainda não estava no Siagro. Só preenche os ponteiros do documento e das linhas: não cria vínculo, não muda a situação e não
-/// grava nada no SAP. A remessa comum informa a mãe na edição, antes de confirmar.
+/// ainda não estava no Siagro. Só preenche os ponteiros do documento e das linhas e tira o aviso da falta dela: não cria
+/// vínculo, não muda a situação e não grava nada no SAP. A remessa comum informa a mãe na edição, antes de confirmar.
 /// </summary>
 public class PurchaseFutureDeliverySetMotherService(IUnitOfWork db, IConfiguration configuration,
     NfeNumberReservationService reservation, PurchaseFutureDeliveryRules rules,
@@ -42,6 +43,8 @@ public class PurchaseFutureDeliverySetMotherService(IUnitOfWork db, IConfigurati
         remittance.PurchaseInvoiceOriginKey = motherKey;
         await rules.EnsureNoLiveCoverageWhenChangingAsync(remittance);
         await rules.EnsureMotherAsync(remittance);
+        if (remittance.SapPendingReason == PurchaseFutureDeliveryRules.MissingMotherWarning)
+            PurchaseInvoiceSapTracking.ClearPending(remittance);
         await PurchaseFutureDeliveryActionRules.SaveAsync(db, remittance, userName);
 
         // A linha da remessa e a da NF mãe, que ela passa a consumir.

@@ -56,6 +56,9 @@ namespace SiagroB1.Infra.Context
         /// <summary>Imposto por linha da A/P Invoice (PCH4), somente leitura.</summary>
         public DbSet<SapPurchaseInvoiceLineTax> SapPurchaseInvoiceLineTaxes { get; set; }
 
+        /// <summary>Documentos referenciados pela A/P Invoice (PCH21), somente leitura.</summary>
+        public DbSet<SapPurchaseInvoiceReference> SapPurchaseInvoiceReferences { get; set; }
+
         /// <summary>Grupos de parceiros (OCRG), somente leitura.</summary>
         public DbSet<SapPartnerGroup> SapPartnerGroups { get; set; }
 
@@ -123,6 +126,9 @@ namespace SiagroB1.Infra.Context
 
             modelBuilder.Entity<SapPurchaseInvoiceLineTax>()
                 .HasKey(t => new { t.DocEntry, t.LineNum, t.StaType });
+
+            modelBuilder.Entity<SapPurchaseInvoiceReference>()
+                .HasKey(r => new { r.DocEntry, r.LineNum });
 
             modelBuilder.Entity<SapPurchaseInvoiceWithholding>()
                 .HasKey(w => new { w.AbsEntry, w.LineNum });

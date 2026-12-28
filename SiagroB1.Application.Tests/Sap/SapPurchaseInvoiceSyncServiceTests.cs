@@ -589,6 +589,29 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
         Assert.Equal(locks, s.Lock.LockAttempts);
     }
 
+    /// <summary>
+    /// GAC-1226 parte B: a rodada não tira o aviso da remessa sem NF mãe e, saindo o aviso que o cobria, ele aparece.
+    /// </summary>
+    [Theory]
+    [InlineData(null, false, null)] // nota sem nada a corrigir: a rodada nem relê o documento
+    [InlineData(PurchaseFutureDeliveryRules.MissingMotherWarning, false, PurchaseFutureDeliveryRules.MissingMotherWarning)]
+    [InlineData(SapPurchaseInvoicePostService.TaxReadFailedMessage, false, PurchaseFutureDeliveryRules.MissingMotherWarning)]
+    [InlineData(SapPurchaseInvoicePostService.TaxReadFailedMessage, true, null)]
+    public async Task Adopted_remittance_without_mother_keeps_its_warning(string? warning, bool hasMother, string? expected)
+    {
+        var s = await AdoptedWithItemlessLineAsync();
+        await s.UpdateAsync(d =>
+        {
+            d.FutureDeliveryRole = PurchaseFutureDeliveryRole.Remittance;
+            d.PurchaseInvoiceOriginKey = hasMother ? Guid.NewGuid() : null;
+            d.SapPendingReason = warning;
+        });
+
+        await new Harness(s).SyncAsync();
+
+        Assert.Equal(expected, (await s.LoadAsync()).SapPendingReason);
+    }
+
     /// <summary>O aviso de nota não achada pode ter coberto o do imposto: quando ele sai, o imposto que falta é relido.</summary>
     [Fact]
     public async Task Adopted_note_reads_the_missing_tax_when_the_not_found_warning_leaves()

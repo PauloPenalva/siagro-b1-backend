@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.PurchaseFutureDelivery;
 using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
@@ -19,7 +20,8 @@ namespace SiagroB1.Application.Services.SAP.ReceivedDocuments;
 /// </summary>
 public class ReceivedDfeAdoptService(IUnitOfWork db, ReceivedDfeEntryPreviewService preview, SapPurchaseInvoiceReader reader,
     ReceivedDfeXmlService xmlService, PurchaseInvoicesCreateService create, PurchaseInvoicesConfirmService confirm,
-    PurchaseInvoicesDeleteService delete, NfeNumberReservationService locks, TimeProvider clock,
+    PurchaseInvoicesDeleteService delete, PurchaseFutureDeliveryRules futureDelivery, NfeNumberReservationService locks,
+    TimeProvider clock,
     ILogger<ReceivedDfeAdoptService> logger)
 {
     public const string CancelledNoteMessage = "A nota {0} do SAP está cancelada.";
@@ -74,6 +76,8 @@ public class ReceivedDfeAdoptService(IUnitOfWork db, ReceivedDfeEntryPreviewServ
         var otherNotes = (await preview.LiveNotesAsync(cardCodes, row, ct)).Where(n => n.DocEntry != docEntry).ToList();
 
         var invoice = Build(documentKey, row, note, header, lines, uoms);
+        await futureDelivery.ApplySapRoleAsync(invoice, note.IsReserve, lines.Select(l => l.Cfop));
+        await using var motherLock = await SetMotherAsync(invoice, docEntry, ct);
         try
         {
             await create.ExecuteAsync(invoice, userName);
@@ -90,6 +94,38 @@ public class ReceivedDfeAdoptService(IUnitOfWork db, ReceivedDfeEntryPreviewServ
 
         await RefreshCoverageAsync(invoice);
         return documentKey;
+    }
+
+    /// <summary>
+    /// A NF mãe da remessa (GAC-1226 parte B): a primeira referência da nota (PCH21) que leva a uma NF mãe válida no Siagro. Sem
+    /// nenhuma, a remessa é adotada assim mesmo, com o aviso: a nota já está no SAP.
+    /// </summary>
+    /// <returns>A trava da mãe, até o fim da adoção: um cancelamento dela no mesmo instante não veria esta remessa.</returns>
+    private async Task<IAsyncDisposable?> SetMotherAsync(PurchaseInvoice invoice, int docEntry, CancellationToken ct)
+    {
+        if (invoice.FutureDeliveryRole != PurchaseFutureDeliveryRole.Remittance)
+            return null;
+
+        var references = await preview.ReadSapAsync(() => reader.ReadNoteReferencesAsync(docEntry, ct));
+        foreach (var candidate in await futureDelivery.MotherCandidatesAsync(invoice, references))
+        {
+            var held = await FiscalCoverageManualGuard.LockAsync(locks, candidate);
+            var valid = false;
+            try
+            {
+                valid = await futureDelivery.TrySetMotherAsync(invoice, candidate);
+            }
+            finally
+            {
+                if (!valid)
+                    await held.DisposeAsync();
+            }
+
+            if (valid)
+                return held;
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -220,6 +256,8 @@ public class ReceivedDfeAdoptService(IUnitOfWork db, ReceivedDfeEntryPreviewServ
         if (otherNotes.Count > 0)
             PurchaseInvoiceSapTracking.SetPending(invoice,
                 SapPurchaseInvoicePostService.TwoLiveNotesText(invoice, note.DocNum, otherNotes), now);
+
+        PurchaseFutureDeliveryRules.WarnIfMotherMissing(invoice, now);
     }
 
     /// <summary>

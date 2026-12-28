@@ -111,6 +111,34 @@ public class PurchaseFutureDeliverySetMotherServiceTests
         Assert.Equal(new[] { first, second }.Order(), origins.Order());
     }
 
+    /// <summary>O aviso da adoção sem NF mãe sai com ela; outro aviso é de outro assunto e fica.</summary>
+    [Theory]
+    [InlineData("Remessa sem NF mãe no Siagro. Dê entrada na NF mãe e vincule.", null)]
+    [InlineData("Outro aviso.", "Outro aviso.")]
+    public async Task The_missing_mother_warning_leaves(string warning, string? after)
+    {
+        var seed = await Seed.CreateAsync();
+        var mother = await seed.AddMotherAsync();
+        var at = new DateTime(2026, 12, 1);
+        var remittance = await AdoptedAsync(seed, i => (i.SapPendingReason, i.SapPendingAt) = (warning, at));
+
+        await SetAsync(seed, remittance.Key, mother.Key);
+
+        var saved = await seed.LoadAsync(remittance.Key);
+        Assert.Equal((after, after is null ? null : (DateTime?)at), (saved.SapPendingReason, saved.SapPendingAt));
+    }
+
+    [Fact]
+    public async Task A_refused_mother_keeps_the_warning()
+    {
+        var seed = await Seed.CreateAsync();
+        var remittance = await AdoptedAsync(seed, i => i.SapPendingReason = PurchaseFutureDeliveryRules.MissingMotherWarning);
+
+        await AssertRefusedAsync(seed, remittance.Key, null, PurchaseFutureDeliveryRules.InvalidMotherMessage);
+
+        Assert.Equal(PurchaseFutureDeliveryRules.MissingMotherWarning, (await seed.LoadAsync(remittance.Key)).SapPendingReason);
+    }
+
     /// <summary>Spec §8: a mãe encerrada à mão ainda recebe remessa (o aviso é da tela).</summary>
     [Fact]
     public async Task A_mother_with_closed_remittances_is_accepted()

@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.PurchaseFutureDelivery;
@@ -26,17 +27,19 @@ internal static class ReceivedDfeCoverageSituationCalculator
 
     internal sealed record LinkRow(Guid? LineKey, decimal Quantity);
 
-    internal sealed record SituationRow(int Id, int InvoiceRowId, ReceivedDfeCoverageSituation Situation);
+    internal sealed record SituationRow(int Id, int InvoiceRowId, ReceivedDfeCoverageSituation Situation,
+        PurchaseFutureDeliveryRole FutureDeliveryRole);
 
     /// <summary>
     /// Recalcula as linhas da caixa das notas informadas (<c>PurchaseInvoice.RowId</c>) e, havendo remessa entre elas, também a da
-    /// NF mãe dela, que a remessa consome. Só carrega (rastreadas, com o XML) as linhas cuja situação muda, e as devolve. Não salva.
+    /// NF mãe dela, que a remessa consome. O papel na entrega futura também passa a ser o do documento, que pode mudar depois do
+    /// vínculo. Só carrega (rastreadas, com o XML) as linhas em que algo muda, e as devolve. Não salva.
     /// </summary>
     public static async Task<IReadOnlyList<ReceivedDfe>> RefreshAsync(AppDbContext context, IReadOnlyCollection<int> purchaseInvoiceRowIds, CancellationToken ct)
     {
         if (purchaseInvoiceRowIds.Count == 0) return [];
 
-        var mothers = await AffectedMothersAsync(context, purchaseInvoiceRowIds, ct);
+        var (mothers, roles) = await FutureDeliveryAsync(context, purchaseInvoiceRowIds, ct);
         var rows = await Rows(context, purchaseInvoiceRowIds.Union(mothers.Keys).ToList()).ToListAsync(ct);
         if (rows.Count == 0) return [];
 
@@ -51,7 +54,7 @@ internal static class ReceivedDfeCoverageSituationCalculator
         var factors = await FiscalCoverageSummaryService.KgFactorsAsync(context,
             lines.SelectMany(g => g).Select(l => (l.ItemCode ?? string.Empty, l.Unit ?? string.Empty)));
 
-        var changed = new Dictionary<int, ReceivedDfeCoverageSituation>();
+        var changed = new Dictionary<int, (ReceivedDfeCoverageSituation Situation, PurchaseFutureDeliveryRole Role)>();
         foreach (var row in rows)
         {
             var ofInvoice = lines[row.InvoiceRowId].ToList();
@@ -61,7 +64,8 @@ internal static class ReceivedDfeCoverageSituationCalculator
                 : ofInvoice.All(l => IsCovered(l, factors[(l.ItemCode ?? string.Empty, l.Unit ?? string.Empty)],
                     covered.GetValueOrDefault(l.LineKey!.Value))) ? ReceivedDfeCoverageSituation.Complete
                 : ReceivedDfeCoverageSituation.Partial;
-            if (situation != row.Situation) changed[row.Id] = situation;
+            var role = roles.GetValueOrDefault(row.InvoiceRowId);
+            if (situation != row.Situation || role != row.FutureDeliveryRole) changed[row.Id] = (situation, role);
         }
 
         if (changed.Count == 0) return [];
@@ -69,13 +73,13 @@ internal static class ReceivedDfeCoverageSituationCalculator
         var ids = changed.Keys.ToList();
         var entities = await context.ReceivedDfes.Where(x => ids.Contains(x.Id)).ToListAsync(ct);
         foreach (var entity in entities)
-            entity.CoverageSituation = changed[entity.Id];
+            (entity.CoverageSituation, entity.FutureDeliveryRole) = changed[entity.Id];
         return entities;
     }
 
     /// <summary>
     /// O mesmo <see cref="RefreshAsync"/> para uma nota só, já gravando, para quem acabou de gravar o documento. Nunca lança: uma
-    /// falha aqui fica para a próxima rodada da cópia, que recalcula, e a situação não gravada sai do contexto para o próximo
+    /// falha aqui fica para a próxima rodada da cópia, que recalcula, e o que não foi gravado sai do contexto para o próximo
     /// SaveChanges de quem chamou não tentar de novo.
     /// </summary>
     public static async Task TryRefreshAndSaveAsync(IUnitOfWork db, PurchaseInvoice invoice, ILogger? logger)
@@ -91,17 +95,23 @@ internal static class ReceivedDfeCoverageSituationCalculator
             logger?.LogError(e, "Situação da cobertura da NF-e recebida do documento {Key} não recalculada.", invoice.Key);
             foreach (var row in changed)
             {
-                // Só a situação: o resto da linha, se alguém o alterou, não é deste método.
-                var situation = db.Context.Entry(row).Property(x => x.CoverageSituation);
-                situation.CurrentValue = situation.OriginalValue;
-                situation.IsModified = false;
+                // Só a situação e o papel: o resto da linha, se alguém o alterou, não é deste método.
+                var entry = db.Context.Entry(row);
+                foreach (var property in new PropertyEntry[] { entry.Property(x => x.CoverageSituation), entry.Property(x => x.FutureDeliveryRole) })
+                {
+                    property.CurrentValue = property.OriginalValue;
+                    property.IsModified = false;
+                }
             }
         }
     }
 
-    /// <summary>As NF mães entre as notas dadas e as que as remessas entre elas apontam: chave do documento por <c>RowId</c>.</summary>
-    private static async Task<Dictionary<int, Guid>> AffectedMothersAsync(AppDbContext context, IReadOnlyCollection<int> rowIds,
-        CancellationToken ct)
+    /// <summary>
+    /// As NF mães entre as notas dadas e as que as remessas entre elas apontam (chave do documento por <c>RowId</c>), e o papel de
+    /// cada documento de entrega futura; nota fora de <c>Roles</c> não tem papel.
+    /// </summary>
+    private static async Task<(Dictionary<int, Guid> Mothers, Dictionary<int, PurchaseFutureDeliveryRole> Roles)> FutureDeliveryAsync(
+        AppDbContext context, IReadOnlyCollection<int> rowIds, CancellationToken ct)
     {
         var documents = await FutureDeliveryDocuments(context, rowIds).ToListAsync(ct);
         var mothers = documents.Where(d => d.Role == PurchaseFutureDeliveryRole.Mother)
@@ -113,7 +123,11 @@ internal static class ReceivedDfeCoverageSituationCalculator
         if (others.Count > 0)
             mothers.AddRange(await Mothers(context, others).ToListAsync(ct));
 
-        return mothers.ToDictionary(m => m.RowId, m => m.Key);
+        var roles = documents.ToDictionary(d => d.RowId, d => d.Role);
+        foreach (var mother in mothers)
+            roles[mother.RowId] = PurchaseFutureDeliveryRole.Mother;
+
+        return (mothers.ToDictionary(m => m.RowId, m => m.Key), roles);
     }
 
     /// <summary>O encerramento (contrato ou remessas) não entra: sem remessa é sempre <c>None</c>, e a falta é parcial com ou sem ele.</summary>
@@ -135,7 +149,7 @@ internal static class ReceivedDfeCoverageSituationCalculator
     internal static IQueryable<SituationRow> Rows(AppDbContext context, IReadOnlyCollection<int> rowIds) =>
         context.ReceivedDfes.Where(x => x.Source == ReceivedDfeSource.SapAddon && x.PurchaseInvoiceDocEntry != null
                                         && rowIds.Contains(x.PurchaseInvoiceDocEntry.Value))
-            .Select(x => new SituationRow(x.Id, x.PurchaseInvoiceDocEntry!.Value, x.CoverageSituation));
+            .Select(x => new SituationRow(x.Id, x.PurchaseInvoiceDocEntry!.Value, x.CoverageSituation, x.FutureDeliveryRole));
 
     internal sealed record FutureDeliveryDocument(int RowId, Guid Key, PurchaseFutureDeliveryRole Role, Guid? MotherKey);
 

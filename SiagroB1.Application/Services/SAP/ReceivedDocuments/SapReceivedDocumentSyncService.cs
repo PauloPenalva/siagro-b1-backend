@@ -397,6 +397,8 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
         row.IssueDate = Pick(AtBrasilia(d.IssueDate), row.IssueDate, older);
         row.TotalValue = Pick(TotalOf(d.Total), row.TotalValue, older);
         row.Cfop = Pick(Text(d.Cfop, 10), row.Cfop, older);
+        // Com documento de entrada vale o papel dele (PurchaseInvoiceReceivedDfeLink e o recálculo da caixa).
+        if (row.PurchaseInvoiceDocEntry is null) row.FutureDeliveryRole = PurchaseInvoiceReceivedDfeLink.RoleFromCfop(row);
         row.OperationNature = Pick(Text(d.OperationNature, 200), row.OperationNature, older);
         row.CardCode = Pick(Text(d.CardCode, 15), row.CardCode, older);
 
@@ -624,8 +626,8 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
     // ---------- cobertura ----------
 
     /// <summary>
-    /// Situação da cobertura das linhas com entrada, das entradas mais novas para as mais antigas. O "Atualizar agora" para no
-    /// tempo dele; a rodada do job sempre vai até o fim, e por isso nenhuma linha fica desatualizada além dela.
+    /// Situação da cobertura e papel na entrega futura das linhas com entrada, das entradas mais novas para as mais
+    /// antigas. O "Atualizar agora" para no tempo dele; a rodada do job sempre vai até o fim, e por isso nenhuma linha fica desatualizada além dela.
     /// </summary>
     private async Task RefreshCoverageAsync(SapReceivedDocumentSyncState state, CancellationToken ct)
     {
@@ -678,7 +680,7 @@ public class SapReceivedDocumentSyncService(AppDbContext context, IConfiguration
         Number = x.Number, Series = x.Series, IssuerTaxId = x.IssuerTaxId, IssuerName = x.IssuerName, IssueDate = x.IssueDate,
         TotalValue = x.TotalValue, Cfop = x.Cfop, OperationNature = x.OperationNature, CardCode = x.CardCode,
         SapDocEntry = x.SapDocEntry, SapDocType = x.SapDocType, SapIsDraft = x.SapIsDraft, SapPostedAt = x.SapPostedAt,
-        SapPostedBy = x.SapPostedBy,
+        SapPostedBy = x.SapPostedBy, FutureDeliveryRole = x.FutureDeliveryRole,
     };
 
     internal static IQueryable<ReceivedDfe> RowsByKey(AppDbContext context, List<string> branchCodes, List<string> accessKeys) =>

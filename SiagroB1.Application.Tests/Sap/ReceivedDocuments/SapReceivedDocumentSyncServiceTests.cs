@@ -647,6 +647,99 @@ public class SapReceivedDocumentSyncServiceTests
         Assert.Equal(CancelledWarning, (await context.PurchaseInvoices.AsNoTracking().SingleAsync()).SapPendingReason);
     }
 
+    // ---------- papel na entrega futura (GAC-1226 parte B) ----------
+
+    /// <summary>Venda comum, com ou sem documento de entrada: sem papel.</summary>
+    [Fact]
+    public async Task Ordinary_note_is_copied_without_a_future_delivery_role()
+    {
+        await SeedAsync(Entry(10, Key(1)));
+        Add(Document(1));
+        Add(Document(2));
+
+        await RunAsync();
+
+        Assert.Equal([(10, PurchaseFutureDeliveryRole.None), (null, PurchaseFutureDeliveryRole.None)],
+            (await RowsAsync()).Select(r => (r.PurchaseInvoiceDocEntry, r.FutureDeliveryRole)));
+    }
+
+    /// <summary>O CFOP da caixa é o de saída do fornecedor; o de entrada e a lista de CFOPs não dizem o papel.</summary>
+    [Theory]
+    [InlineData("5922", PurchaseFutureDeliveryRole.Mother)]
+    [InlineData(" 6922 ", PurchaseFutureDeliveryRole.Mother)]
+    [InlineData("5117", PurchaseFutureDeliveryRole.Remittance)]
+    [InlineData("6116", PurchaseFutureDeliveryRole.Remittance)]
+    [InlineData("1922", PurchaseFutureDeliveryRole.None)]
+    [InlineData("5922,5102", PurchaseFutureDeliveryRole.None)]
+    [InlineData(null, PurchaseFutureDeliveryRole.None)]
+    public async Task Copied_row_takes_the_role_from_the_supplier_cfop(string? cfop, PurchaseFutureDeliveryRole role)
+    {
+        Add(Document(1) with { Cfop = cfop });
+
+        await RunAsync();
+
+        Assert.Equal(role, Assert.Single(await RowsAsync()).FutureDeliveryRole);
+        Assert.Equal(Nothing, await RunAsync()); // nada a regravar
+    }
+
+    [Fact]
+    public async Task Row_without_entry_copied_before_gets_the_role_when_read_again()
+    {
+        Add(Document(1) with { Cfop = "5922" });
+        await RunAsync();
+        await EditRowAsync(1, r => r.FutureDeliveryRole = PurchaseFutureDeliveryRole.None);
+
+        Assert.Equal(1, (await RunAsync()).Updated);
+
+        Assert.Equal(PurchaseFutureDeliveryRole.Mother, Assert.Single(await RowsAsync()).FutureDeliveryRole);
+    }
+
+    /// <summary>Com documento de entrada vale o papel dele, desde a cópia e depois de ele mudar; o CFOP não volta a mandar.</summary>
+    [Fact]
+    public async Task Role_of_the_entered_document_overrides_the_cfop_and_follows_it()
+    {
+        var invoice = Entry(10, Key(1));
+        await SeedAsync(invoice);
+        Add(Document(1) with { Cfop = "5922" });
+
+        await RunAsync();
+        Assert.Equal((10, PurchaseFutureDeliveryRole.None), await RoleAsync());
+
+        await using (var context = Context())
+        {
+            (await context.PurchaseInvoices.SingleAsync()).FutureDeliveryRole = PurchaseFutureDeliveryRole.Remittance;
+            await context.SaveChangesAsync();
+        }
+
+        await RunAsync();
+        Assert.Equal((10, PurchaseFutureDeliveryRole.Remittance), await RoleAsync());
+
+        AddHistory(1, 1, 1); // relê o documento no add-on
+        await RunAsync();
+        Assert.Equal((10, PurchaseFutureDeliveryRole.Remittance), await RoleAsync());
+
+        async Task<(int?, PurchaseFutureDeliveryRole)> RoleAsync()
+        {
+            var row = Assert.Single(await RowsAsync());
+            return (row.PurchaseInvoiceDocEntry, row.FutureDeliveryRole);
+        }
+    }
+
+    /// <summary>O papel já vai junto com o vínculo, sem esperar o recálculo da caixa (que tem prazo no "Atualizar agora").</summary>
+    [Fact]
+    public async Task Linking_an_existing_document_brings_its_role()
+    {
+        var invoice = Entry(10, Key(1));
+        invoice.FutureDeliveryRole = PurchaseFutureDeliveryRole.Remittance;
+        await SeedAsync(invoice);
+        var row = new ReceivedDfe { BranchCode = "01", AccessKey = Key(1), FutureDeliveryRole = PurchaseFutureDeliveryRole.Mother };
+        await using var context = Context();
+
+        await PurchaseInvoiceReceivedDfeLink.LinkExistingAsync(context, [row]);
+
+        Assert.Equal((10, PurchaseFutureDeliveryRole.Remittance), (row.PurchaseInvoiceDocEntry, row.FutureDeliveryRole));
+    }
+
     // ---------- eventos e histórico ----------
 
     [Fact]
