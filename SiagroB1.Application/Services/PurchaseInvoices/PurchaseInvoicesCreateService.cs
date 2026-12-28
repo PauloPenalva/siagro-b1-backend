@@ -3,6 +3,7 @@ using SiagroB1.Application.Services.Accounting;
 using SiagroB1.Application.Services.StorageCustody;
 using SiagroB1.Application.Services.StorageDeposits;
 using SiagroB1.Application.Services.DocNumbers;
+using SiagroB1.Application.Services.PurchaseFutureDelivery;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
@@ -25,7 +26,8 @@ public class PurchaseInvoicesCreateService(
     PurchaseInvoicesTaxApplyService taxApply,
     DocNumberSequenceService numberSequenceService,
     AccountingAssignmentValidator? dimensionValidator = null,
-    AccountingAssignmentDefaultsResolver? dimensionDefaults = null)
+    AccountingAssignmentDefaultsResolver? dimensionDefaults = null,
+    PurchaseFutureDeliveryRules? futureDelivery = null)
 {
     public async Task ExecuteAsync(PurchaseInvoice invoice, string userName, bool nfeReturn = false, bool counterNote = false)
     {
@@ -51,6 +53,11 @@ public class PurchaseInvoicesCreateService(
         PurchaseInvoiceSapLock.ResetSapFields(invoice);
         // Nem encerrado na entrega futura (GAC-1226 parte B).
         PurchaseInvoiceFutureDeliveryLock.ResetClosingFields(invoice);
+        // Nem com papel onde a entrega futura não existe (STANDALONE, cobertura de compra desligada).
+        if (futureDelivery is null)
+            invoice.FutureDeliveryRole = PurchaseFutureDeliveryRole.None;
+        else
+            await futureDelivery.NormalizeNewAsync(invoice);
         if (counterNote)
             invoice.SapWithholdingCodes = PurchaseInvoiceSapWithholding.Normalize(invoice.SapWithholdingCodes);
 
@@ -156,6 +163,10 @@ public class PurchaseInvoicesCreateService(
         // Nota de custódia em armazém próprio (spec 2026-10-12 §4): romaneio, depositante, produto, filial, ordem e
         // quantidade; grava o papel no cabeçalho.
         await StorageCustodyGuard.EnsurePurchaseAsync(db.Context, invoice, invoice.Items.ToList());
+
+        // Entrega futura (GAC-1226 parte B): papel, NF mãe e linha de origem. Depois da custódia, que grava o papel dela.
+        if (futureDelivery is not null)
+            await futureDelivery.ApplyOnSaveAsync(invoice, invoice.Items.ToList());
 
         // Documento de terceiro com o XML: todo nItem informado precisa existir na nota do fornecedor (é o que a
         // devolução referencia). Só na filial que emite NF-e pelo Siagro; fora dela o documento grava como veio.

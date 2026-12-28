@@ -2,6 +2,7 @@ using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using SiagroB1.Application.Services.PurchaseFutureDelivery;
 using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Tests.PurchaseInvoices;
@@ -59,7 +60,8 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
             var db = sp.GetRequiredService<UnitOfWork>();
             return new PurchaseInvoicesReverseConfirmService(db,
                 FinancialDocumentTestServices.OtherPurchase(db, null, "SAPB1", new FakeBusinessPartnerService()),
-                erp: sp.GetRequiredService<IPurchaseInvoiceErpDocument>());
+                erp: sp.GetRequiredService<IPurchaseInvoiceErpDocument>(),
+                futureDelivery: new PurchaseFutureDeliveryRules(db, TestConfiguration.Erp("SAPB1"), PurchaseNfeTestSeed.Partners(), rural));
         });
         return services.BuildServiceProvider();
     }
@@ -220,6 +222,43 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
         Assert.Equal(SapRequestDocumentType.PurchaseInvoice, cancel.DocumentType);
         Assert.Null(await s.Log.LastOpenCreateAsync(s.Key, SapRequestDocumentType.PurchaseInvoice));
         Assert.Equal(string.Empty, await s.Log.LastErrorAsync(s.Key, SapRequestDocumentType.PurchaseInvoice));
+    }
+
+    /// <summary>
+    /// GAC-1226 parte B (spec 6.2): a NF mãe cancelada no SAP volta a Pendente mesmo com remessa viva, que continua
+    /// apontando para ela; o mesmo estorno pedido pelo usuário é recusado.
+    /// </summary>
+    [Fact]
+    public async Task Future_delivery_mother_cancelled_in_sap_is_followed_and_the_remittance_stays()
+    {
+        var s = await PurchaseInvoicesReverseSapTests.ConfirmedAsync();
+        await s.UpdateAsync(d => d.FutureDeliveryRole = PurchaseFutureDeliveryRole.Mother);
+        var settings = await s.Db.Context.SapIntegrationSettings.FirstOrDefaultAsync(x => x.Key == 1);
+        if (settings is null)
+            s.Db.Context.SapIntegrationSettings.Add(settings = new SapIntegrationSettings { Key = 1 });
+        (settings.FiscalCoverageEnabled, settings.PurchaseCoverageEnabled) = (true, true);
+        settings.PurchaseCoverageStartDate = new DateTime(2026, 11, 1);
+        var remittance = new PurchaseInvoice
+        {
+            Key = Guid.NewGuid(), BranchCode = "01", CardCode = PurchaseNfeTestSeed.Supplier, InvoiceNumber = "DE000900",
+            InvoiceStatus = InvoiceStatus.Confirmed, FutureDeliveryRole = PurchaseFutureDeliveryRole.Remittance,
+            PurchaseInvoiceOriginKey = s.Key,
+        };
+        s.Db.Context.PurchaseInvoices.Add(remittance);
+        await s.Db.SaveChangesAsync();
+        var h = new Harness(s);
+        using (var scope = h.Provider.CreateScope())
+            Assert.Contains("remessas vinculadas (nº DE000900)", (await Assert.ThrowsAsync<DefaultException>(() => scope.ServiceProvider
+                .GetRequiredService<PurchaseInvoicesReverseConfirmService>().ExecuteAsync(s.Key, "tester"))).Message);
+        CancelInSap(s, DocEntry, CancelledOn);
+
+        await h.SyncAsync();
+
+        var saved = await s.LoadAsync();
+        Assert.Equal((InvoiceStatus.Pending, PurchaseFutureDeliveryRole.Mother), (saved.InvoiceStatus, saved.FutureDeliveryRole));
+        Assert.Equal(CancelledText(CancelledOn.Date), saved.SapPendingReason);
+        var kept = await s.Db.Context.PurchaseInvoices.AsNoTracking().SingleAsync(i => i.Key == remittance.Key);
+        Assert.Equal((InvoiceStatus.Confirmed, (Guid?)s.Key), (kept.InvoiceStatus, kept.PurchaseInvoiceOriginKey));
     }
 
     /// <summary>

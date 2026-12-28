@@ -1,4 +1,5 @@
 using SiagroB1.Application.Services.Accounting;
+using SiagroB1.Application.Services.PurchaseFutureDelivery;
 using SiagroB1.Application.Services.StorageCustody;
 using SiagroB1.Application.Services.StorageDeposits;
 using Microsoft.EntityFrameworkCore;
@@ -20,7 +21,8 @@ public class PurchaseInvoicesItemsCreateService(
     IItemService itemService,
     PurchaseInvoicesTaxApplyService taxApply,
     AccountingAssignmentValidator? dimensionValidator = null,
-    AccountingAssignmentDefaultsResolver? dimensionDefaults = null)
+    AccountingAssignmentDefaultsResolver? dimensionDefaults = null,
+    PurchaseFutureDeliveryRules? futureDelivery = null)
 {
     public async Task ExecuteAsync(PurchaseInvoiceItem item, string userName)
     {
@@ -76,6 +78,10 @@ public class PurchaseInvoicesItemsCreateService(
         await taxApply.EnsureComplementAsync(invoice, [.. others, item]);
         await StorageDepositReturnGuard.EnsureAsync(db.Context, invoice.CardCode, item.PurchaseInvoiceKey, [.. others, item]);
         await StorageCustodyGuard.EnsurePurchaseAsync(db.Context, invoice, [.. others, item]);
+
+        // Entrega futura (GAC-1226 parte B): a linha de origem é do sistema também na grade.
+        if (futureDelivery is not null)
+            await futureDelivery.ApplyOnSaveAsync(invoice, [item]);
 
         // Funrural é calculado, nunca digitado (ver PurchaseInvoicesCreateService).
         PurchaseInvoiceFunrural.Clear(item);

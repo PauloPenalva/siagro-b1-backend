@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.OData.Edm;
 using Microsoft.OData.ModelBuilder;
+using SiagroB1.Application.Services.PurchaseFutureDelivery;
 using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Entities;
@@ -102,7 +103,24 @@ public class PurchaseFutureDeliveryModelTests
     // --- quem grava o quê ---
 
     private static PurchaseInvoicesUpdateService Update(UnitOfWork db) =>
-        new(db, new FakeBusinessPartnerService(), new FakeItemService(), TaxTestServices.InactivePurchaseApply(db));
+        new(db, new FakeBusinessPartnerService(), new FakeItemService(), TaxTestServices.InactivePurchaseApply(db),
+            futureDelivery: Rules(db));
+
+    /// <summary>Cobertura de compra ligada em SAPB1: sem ela o papel não é gravado (tarefa 2).</summary>
+    private static async Task<UnitOfWork> EnabledDbAsync()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        db.Context.SapIntegrationSettings.Add(new SapIntegrationSettings
+        {
+            Key = 1, FiscalCoverageEnabled = true, PurchaseCoverageEnabled = true,
+            PurchaseCoverageStartDate = new DateTime(2026, 12, 1),
+        });
+        await db.SaveChangesAsync();
+        return db;
+    }
+
+    private static PurchaseFutureDeliveryRules Rules(UnitOfWork db) => new(db, TestConfiguration.Erp("SAPB1"),
+        new FakeBusinessPartnerService(), new PurchaseFutureDeliverySeed.FakeRuralProducerRule(false));
 
     private static PurchaseInvoice Invoice()
     {
@@ -127,13 +145,14 @@ public class PurchaseFutureDeliveryModelTests
     [Fact]
     public async Task Create_keeps_the_role_and_never_stores_the_closing_from_the_body()
     {
-        var db = TestDb.CreateUnitOfWork();
+        var db = await EnabledDbAsync();
         var invoice = Invoice();
         invoice.FutureDeliveryRole = PurchaseFutureDeliveryRole.Mother;
         ScribbleClosing(invoice);
 
         await new PurchaseInvoicesCreateService(db, new FakeBusinessPartnerService(), new FakeItemService(),
-            TaxTestServices.InactivePurchaseApply(db), new FakeDocNumberSequenceService()).ExecuteAsync(invoice, "tester");
+            TaxTestServices.InactivePurchaseApply(db), new FakeDocNumberSequenceService(),
+            futureDelivery: Rules(db)).ExecuteAsync(invoice, "tester");
 
         db.Context.ChangeTracker.Clear();
         var saved = await LoadAsync(db, invoice.Key);
@@ -147,7 +166,7 @@ public class PurchaseFutureDeliveryModelTests
     [Fact]
     public async Task Patch_never_changes_the_stored_closing()
     {
-        var db = TestDb.CreateUnitOfWork();
+        var db = await EnabledDbAsync();
         var invoice = Invoice();
         invoice.FutureDeliveryClosedAt = new DateTime(2026, 11, 30);
         invoice.FutureDeliveryClosedBy = "fiscal";
@@ -170,7 +189,7 @@ public class PurchaseFutureDeliveryModelTests
     [Fact]
     public async Task Update_writes_the_role_sent_in_the_body()
     {
-        var db = TestDb.CreateUnitOfWork();
+        var db = await EnabledDbAsync();
         var invoice = Invoice();
         db.Context.PurchaseInvoices.Add(invoice);
         await db.SaveChangesAsync();

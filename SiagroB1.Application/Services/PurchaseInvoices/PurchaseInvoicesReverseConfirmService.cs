@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.Accounting.Postings;
 using SiagroB1.Application.Services.Financials;
 using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.PurchaseFutureDelivery;
 using SiagroB1.Application.Services.SAP.ReceivedDocuments;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
@@ -25,7 +26,8 @@ public class PurchaseInvoicesReverseConfirmService(
     FiscalStockPeriodGuard? periodGuard = null,
     IAccountingPostingService? accounting = null,
     IPurchaseInvoiceErpDocument? erp = null,
-    ILogger<PurchaseInvoicesReverseConfirmService>? logger = null)
+    ILogger<PurchaseInvoicesReverseConfirmService>? logger = null,
+    PurchaseFutureDeliveryRules? futureDelivery = null)
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
@@ -65,6 +67,10 @@ public class PurchaseInvoicesReverseConfirmService(
 
         // A contra-nota referencia a chave desta escrituração (spec 2026-10-10 D10).
         await PurchaseInvoiceCounterNote.EnsureNoValidAsync(db.Context, invoice.Key, "estornar a confirmação");
+
+        // NF mãe com remessa viva não volta a Pendente pelo usuário. Cancelada no SAP, volta: as remessas ficam (parte B §6.2).
+        if (!sapAlreadyCancelled && futureDelivery is not null && invoice.FutureDeliveryRole == PurchaseFutureDeliveryRole.Mother)
+            await futureDelivery.EnsureNoLiveRemittancesAsync(invoice.Key);
 
         await otherPurchaseTitles.EnsureCanUndoAsync(invoice.Key);
 

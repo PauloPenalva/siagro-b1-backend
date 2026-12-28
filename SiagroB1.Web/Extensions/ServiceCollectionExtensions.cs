@@ -753,6 +753,9 @@ public static class ServiceCollectionExtensions
         services.AddScoped<PurchaseInvoicesGetService>();
         services.AddScoped<PurchaseInvoicesGetOriginItemsService>();
         services.AddScoped<PurchaseInvoicesGetComplementCandidatesService>();
+        // GAC-1226 parte B: papel de entrega futura e NF mãe. Nos dois modos (só age em SAPB1 com a cobertura de compra ligada);
+        // a regra do produtor rural é opcional e só existe em SAPB1, como no PurchaseCoverageCarrierResolver.
+        services.AddScoped<SiagroB1.Application.Services.PurchaseFutureDelivery.PurchaseFutureDeliveryRules>();
         services.AddScoped<PurchaseInvoicesCreateService>();
         services.AddScoped<PurchaseInvoicesUpdateService>();
         services.AddScoped<PurchaseInvoicesDeleteService>();

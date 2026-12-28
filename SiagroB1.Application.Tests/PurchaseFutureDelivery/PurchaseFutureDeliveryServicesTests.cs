@@ -1,0 +1,404 @@
+using Microsoft.EntityFrameworkCore;
+using SiagroB1.Application.Services.PurchaseInvoices;
+using SiagroB1.Application.Tests.Support;
+using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
+using SiagroB1.Domain.Exceptions;
+using static SiagroB1.Domain.Enums.PurchaseFutureDeliveryRole;
+using Seed = SiagroB1.Application.Tests.PurchaseFutureDelivery.PurchaseFutureDeliverySeed;
+
+namespace SiagroB1.Application.Tests.PurchaseFutureDelivery;
+
+/// <summary>As regras da entrega futura nos caminhos que gravam, confirmam, estornam e cancelam o Documento de Entrada.</summary>
+public class PurchaseFutureDeliveryServicesTests
+{
+    private const string NotAllowed = "Este documento não pode ser NF mãe nem remessa de entrega futura.";
+    private const string InvalidMother = "A NF mãe informada não é uma NF mãe confirmada deste fornecedor.";
+    private const string MotherRequired = "Informe a NF mãe desta remessa antes de confirmar.";
+    private const string ReverseFirst = "Estorne a confirmação para alterar a entrega futura deste documento.";
+    private const string PendingOnly = "Somente documento pendente pode ser alterado. Estorne a confirmação antes.";
+    private const string ReturnNotAvailable = "Devolução de NF de entrega futura ainda não está disponível.";
+
+    private static async Task RefusesAsync(string message, Func<Task> act) =>
+        Assert.Equal(message, (await Assert.ThrowsAsync<DefaultException>(act)).Message);
+
+    private static async Task RefusesForRemittancesAsync(Func<Task> act) =>
+        Assert.StartsWith("Esta NF mãe tem remessas vinculadas (nº ", (await Assert.ThrowsAsync<DefaultException>(act)).Message);
+
+    // --- criar ---
+
+    [Fact]
+    public async Task Create_stores_the_mother_and_the_origin_line_of_the_remittance()
+    {
+        var seed = await Seed.CreateAsync();
+        var mother = await seed.AddMotherAsync();
+
+        var saved = await seed.CreateAsync(Seed.Body(Remittance, mother.Key));
+
+        Assert.Equal((Remittance, (Guid?)mother.Key), (saved.FutureDeliveryRole, saved.PurchaseInvoiceOriginKey));
+        Assert.Equal(mother.Items.Single().Key, saved.Items.Single().PurchaseInvoiceItemOriginKey);
+    }
+
+    [Fact]
+    public async Task Create_accepts_a_remittance_without_mother_and_drops_a_line_origin_sent_by_the_client()
+    {
+        var seed = await Seed.CreateAsync();
+        var mother = await seed.AddMotherAsync();
+        var body = Seed.Body(Remittance);
+        body.Items.Single().PurchaseInvoiceItemOriginKey = mother.Items.Single().Key;
+
+        var saved = await seed.CreateAsync(body);
+
+        Assert.Equal((Remittance, (Guid?)null), (saved.FutureDeliveryRole, saved.PurchaseInvoiceOriginKey));
+        Assert.Null(saved.Items.Single().PurchaseInvoiceItemOriginKey);
+    }
+
+    [Fact]
+    public async Task Create_refuses_an_invalid_mother_and_a_forbidden_document()
+    {
+        var seed = await Seed.CreateAsync();
+        var mother = await seed.AddMotherAsync(cardCode: Seed.OtherSupplier);
+        var cte = Seed.Body(Mother);
+        cte.TaxDocumentKind = TaxDocumentKind.Nfse;
+
+        await RefusesAsync(InvalidMother, () => seed.CreateAsync(Seed.Body(Remittance, mother.Key)));
+        await RefusesAsync(NotAllowed, () => seed.CreateAsync(cte));
+    }
+
+    [Theory]
+    [InlineData(None)]
+    [InlineData(Mother)]
+    public async Task Create_clears_the_pointers_of_a_normal_document_that_is_not_a_remittance(PurchaseFutureDeliveryRole role)
+    {
+        var seed = await Seed.CreateAsync();
+        var mother = await seed.AddMotherAsync();
+        var body = Seed.Body(role, mother.Key);
+        body.Items.Single().PurchaseInvoiceItemOriginKey = mother.Items.Single().Key;
+
+        var saved = await seed.CreateAsync(body);
+
+        Assert.Null(saved.PurchaseInvoiceOriginKey);
+        Assert.Null(saved.Items.Single().PurchaseInvoiceItemOriginKey);
+    }
+
+    [Theory]
+    [InlineData(Mother)]
+    [InlineData(Remittance)]
+    public async Task Return_of_a_mother_or_remittance_is_refused(PurchaseFutureDeliveryRole role)
+    {
+        var seed = await Seed.CreateAsync();
+        var origin = await seed.AddAsync(role);
+
+        await RefusesAsync(ReturnNotAvailable,
+            () => seed.CreateAsync(Seed.Body(None, origin.Key, PurchaseInvoiceType.Return)));
+    }
+
+    [Fact]
+    public async Task Return_of_a_common_document_keeps_its_pointers_through_create_and_update()
+    {
+        var seed = await Seed.CreateAsync();
+        var origin = await seed.AddAsync(None);
+        var body = Seed.Body(None, origin.Key, PurchaseInvoiceType.Return);
+        body.Items.Single().PurchaseInvoiceItemOriginKey = origin.Items.Single().Key;
+
+        await seed.CreateAsync(body);
+        var saved = await seed.PatchAsync(body.Key, b => b.Comments = "editado");
+
+        Assert.Equal("editado", saved.Comments);
+        Assert.Equal(origin.Key, saved.PurchaseInvoiceOriginKey);
+        Assert.Equal(origin.Items.Single().Key, saved.Items.Single().PurchaseInvoiceItemOriginKey);
+        Assert.Empty(seed.Locks.LockedKeys);
+    }
+
+    // --- alterar ---
+
+    [Fact]
+    public async Task Update_of_a_pending_document_sets_the_role_and_the_mother_under_the_document_lock()
+    {
+        var seed = await Seed.CreateAsync();
+        var mother = await seed.AddMotherAsync();
+        var invoice = await seed.AddAsync(None, InvoiceStatus.Pending);
+
+        var saved = await seed.PatchAsync(invoice.Key, b =>
+        {
+            b.FutureDeliveryRole = Remittance;
+            b.PurchaseInvoiceOriginKey = mother.Key;
+        });
+
+        Assert.Equal((Remittance, (Guid?)mother.Key), (saved.FutureDeliveryRole, saved.PurchaseInvoiceOriginKey));
+        Assert.Equal(mother.Items.Single().Key, saved.Items.Single().PurchaseInvoiceItemOriginKey);
+        Assert.Equal([invoice.Key], seed.Locks.LockedKeys);
+        Assert.Equal(0, seed.Locks.LocksHeld);
+    }
+
+    [Fact]
+    public async Task Update_fills_the_origin_of_a_line_added_in_the_same_body()
+    {
+        var seed = await Seed.CreateAsync();
+        var mother = await seed.AddMotherAsync();
+        var remittance = await seed.CreateAsync(Seed.Body(Remittance, mother.Key));
+
+        var saved = await seed.PatchAsync(remittance.Key, b => b.Items.Add(new PurchaseInvoiceItem
+            { Key = Guid.NewGuid(), ItemCode = Seed.Product, UnitOfMeasureCode = "KG", Quantity = 5m, UnitPrice = 2m }));
+
+        Assert.Equal(2, saved.Items.Count);
+        Assert.All(saved.Items, l => Assert.Equal(mother.Items.Single().Key, l.PurchaseInvoiceItemOriginKey));
+    }
+
+    [Fact]
+    public async Task Update_that_leaves_remittance_or_removes_the_mother_clears_the_line_origins()
+    {
+        var seed = await Seed.CreateAsync();
+        var mother = await seed.AddMotherAsync();
+        var toNone = await seed.CreateAsync(Seed.Body(Remittance, mother.Key));
+        var noMother = await seed.CreateAsync(Seed.Body(Remittance, mother.Key));
+
+        var common = await seed.PatchAsync(toNone.Key, b => b.FutureDeliveryRole = None);
+        var unlinked = await seed.PatchAsync(noMother.Key, b => b.PurchaseInvoiceOriginKey = null);
+
+        Assert.Equal((None, (Guid?)null), (common.FutureDeliveryRole, common.PurchaseInvoiceOriginKey));
+        Assert.Equal((Remittance, (Guid?)null), (unlinked.FutureDeliveryRole, unlinked.PurchaseInvoiceOriginKey));
+        Assert.All(common.Items.Concat(unlinked.Items), l => Assert.Null(l.PurchaseInvoiceItemOriginKey));
+    }
+
+    [Fact]
+    public async Task Update_refused_while_the_document_is_locked_by_another_operation()
+    {
+        var seed = await Seed.CreateAsync();
+        var invoice = await seed.AddAsync(None, InvoiceStatus.Pending);
+        seed.Locks.BusyKeys.Add(invoice.Key);
+
+        await Assert.ThrowsAsync<DefaultException>(() => seed.PatchAsync(invoice.Key, b => b.FutureDeliveryRole = Mother));
+        await seed.PatchAsync(invoice.Key, b => b.Comments = "sem trava");
+    }
+
+    [Fact]
+    public async Task Confirmed_document_refuses_another_role_or_mother_with_its_own_message()
+    {
+        var seed = await Seed.CreateAsync();
+        var mother = await seed.AddMotherAsync();
+        var other = await seed.AddMotherAsync();
+        var common = await seed.AddAsync(None);
+        var remittance = await seed.AddRemittanceAsync(mother.Key, InvoiceStatus.Confirmed);
+
+        await RefusesAsync(ReverseFirst, () => seed.PatchAsync(common.Key, b => b.FutureDeliveryRole = Mother));
+        await RefusesAsync(ReverseFirst, () => seed.PatchAsync(mother.Key, b => b.FutureDeliveryRole = Remittance));
+        await RefusesAsync(ReverseFirst, () => seed.PatchAsync(remittance.Key, b => b.PurchaseInvoiceOriginKey = other.Key));
+
+        Assert.Equal((Remittance, (Guid?)mother.Key),
+            ((await seed.LoadAsync(remittance.Key)).FutureDeliveryRole, (await seed.LoadAsync(remittance.Key)).PurchaseInvoiceOriginKey));
+    }
+
+    /// <summary>O corpo inteiro que não conhece os campos (PUT) cai na recusa geral de documento confirmado, e nada muda.</summary>
+    [Fact]
+    public async Task Confirmed_document_keeps_role_and_mother_when_the_body_omits_them()
+    {
+        var seed = await Seed.CreateAsync();
+        var mother = await seed.AddMotherAsync();
+        var remittance = await seed.AddRemittanceAsync(mother.Key, InvoiceStatus.Confirmed);
+
+        await RefusesAsync(PendingOnly, () => seed.PatchAsync(remittance.Key, b =>
+        {
+            b.FutureDeliveryRole = None;
+            b.PurchaseInvoiceOriginKey = null;
+        }));
+
+        var saved = await seed.LoadAsync(remittance.Key);
+        Assert.Equal((Remittance, (Guid?)mother.Key), (saved.FutureDeliveryRole, saved.PurchaseInvoiceOriginKey));
+    }
+
+    /// <summary>A mãe volta a Pendente só pelo SAP; com remessa viva ou remessas encerradas, o papel não pode sumir.</summary>
+    [Fact]
+    public async Task Pending_mother_does_not_leave_the_role_with_live_remittances_or_closed()
+    {
+        var seed = await Seed.CreateAsync();
+        var withRemittance = await seed.AddMotherAsync(InvoiceStatus.Pending);
+        await seed.AddRemittanceAsync(withRemittance.Key);
+        var closed = await seed.AddMotherAsync(InvoiceStatus.Pending, change: i => i.FutureDeliveryClosedAt = new DateTime(2026, 12, 1));
+
+        await RefusesForRemittancesAsync(() => seed.PatchAsync(withRemittance.Key, b => b.FutureDeliveryRole = None));
+        await RefusesAsync("As remessas desta NF mãe estão encerradas. Reabra as remessas antes de alterar a entrega futura.",
+            () => seed.PatchAsync(closed.Key, b => b.FutureDeliveryRole = None));
+
+        Assert.Equal("ok", (await seed.PatchAsync(closed.Key, b => b.Comments = "ok")).Comments);
+    }
+
+    // --- linhas pela grade ---
+
+    [Fact]
+    public async Task Grid_lines_of_a_remittance_get_the_origin_and_refuse_a_product_missing_in_the_mother()
+    {
+        var seed = await Seed.CreateAsync();
+        var mother = await seed.AddMotherAsync();
+        var remittance = await seed.CreateAsync(Seed.Body(Remittance, mother.Key));
+        var apply = TaxTestServices.InactivePurchaseApply(seed.Db);
+        var create = new PurchaseInvoicesItemsCreateService(seed.Db, new FakeItemService(), apply, futureDelivery: seed.Rules());
+        var update = new PurchaseInvoicesItemsUpdateService(seed.Db, new FakeItemService(), apply, futureDelivery: seed.Rules());
+        PurchaseInvoiceItem Line(string item) => new()
+        {
+            Key = Guid.NewGuid(), PurchaseInvoiceKey = remittance.Key, ItemCode = item, UnitOfMeasureCode = "KG", Quantity = 1m,
+            UnitPrice = 2m,
+        };
+
+        await RefusesAsync($"O produto MILHO não consta na NF mãe nº {mother.TaxDocumentNumber}.",
+            () => create.ExecuteAsync(Line("MILHO"), "tester"));
+        seed.Db.Context.ChangeTracker.Clear();
+        await create.ExecuteAsync(Line(Seed.Product), "tester");
+        var edited = (await seed.LoadAsync(remittance.Key)).Items.First();
+        edited.PurchaseInvoiceItemOriginKey = null;
+        edited.Quantity = 7m;
+        await update.ExecuteAsync(edited.Key!.Value, edited, "tester");
+
+        var saved = await seed.LoadAsync(remittance.Key);
+        Assert.Equal(2, saved.Items.Count);
+        Assert.Contains(saved.Items, l => l.Quantity == 7m);
+        Assert.All(saved.Items, l => Assert.Equal(mother.Items.Single().Key, l.PurchaseInvoiceItemOriginKey));
+    }
+
+    // --- confirmar ---
+
+    [Fact]
+    public async Task Confirm_needs_the_mother_of_the_remittance()
+    {
+        var seed = await Seed.CreateAsync();
+        var orphan = await seed.AddRemittanceAsync(null);
+        var linked = await seed.AddRemittanceAsync((await seed.AddMotherAsync()).Key);
+
+        await RefusesAsync(MotherRequired, () => seed.Confirm().ExecuteAsync(orphan.Key, "tester"));
+        seed.Db.Context.ChangeTracker.Clear();
+        await seed.Confirm().ExecuteAsync(linked.Key, "tester");
+
+        Assert.Equal(InvoiceStatus.Pending, (await seed.LoadAsync(orphan.Key)).InvoiceStatus);
+        var saved = await seed.LoadAsync(linked.Key);
+        Assert.Equal(InvoiceStatus.Confirmed, saved.InvoiceStatus);
+        Assert.NotNull(saved.Items.Single().PurchaseInvoiceItemOriginKey);
+    }
+
+    [Fact]
+    public async Task Confirm_checks_again_the_mother_the_role_and_the_origin_of_a_return()
+    {
+        var seed = await Seed.CreateAsync();
+        var cancelled = await seed.AddRemittanceAsync((await seed.AddMotherAsync(InvoiceStatus.Cancelled)).Key);
+        var custody = await seed.AddAsync(Mother, InvoiceStatus.Pending, change: i => i.TaxDocumentKind = TaxDocumentKind.Nfse);
+        var back = await seed.AddAsync(None, InvoiceStatus.Pending, mother: (await seed.AddMotherAsync()).Key,
+            type: PurchaseInvoiceType.Return);
+
+        await RefusesAsync(InvalidMother, () => seed.Confirm().ExecuteAsync(cancelled.Key, "tester"));
+        await RefusesAsync(NotAllowed, () => seed.Confirm().ExecuteAsync(custody.Key, "tester"));
+        await RefusesAsync(ReturnNotAvailable, () => seed.Confirm().ExecuteAsync(back.Key, "tester"));
+    }
+
+    [Fact]
+    public async Task Confirm_accepts_a_mother_and_a_common_document()
+    {
+        var seed = await Seed.CreateAsync();
+        foreach (var role in new[] { Mother, None })
+        {
+            var invoice = await seed.AddAsync(role, InvoiceStatus.Pending);
+            await seed.Confirm().ExecuteAsync(invoice.Key, "tester");
+            Assert.Equal(InvoiceStatus.Confirmed, (await seed.LoadAsync(invoice.Key)).InvoiceStatus);
+        }
+    }
+
+    /// <summary>A nota já está lançada no SAP: a adoção confirma a remessa sem mãe, e a mãe é informada depois.</summary>
+    [Fact]
+    public async Task Adoption_confirms_a_remittance_without_mother()
+    {
+        var seed = await Seed.CreateAsync();
+        var orphan = await seed.AddRemittanceAsync(null);
+
+        await seed.Confirm().ConfirmAdoptedAsync(orphan.Key, 700, 4001, "tester");
+
+        var saved = await seed.LoadAsync(orphan.Key);
+        Assert.Equal((InvoiceStatus.Confirmed, true, Remittance), (saved.InvoiceStatus, saved.SapAdopted, saved.FutureDeliveryRole));
+    }
+
+    // --- estornar e cancelar ---
+
+    [Fact]
+    public async Task Mother_with_live_remittances_is_not_reversed_nor_cancelled_by_the_user()
+    {
+        var seed = await Seed.CreateAsync();
+        var mother = await seed.AddMotherAsync();
+        await seed.AddRemittanceAsync(mother.Key);
+
+        await RefusesForRemittancesAsync(() => seed.Reverse().ExecuteAsync(mother.Key, "tester"));
+        await RefusesForRemittancesAsync(() => seed.Cancel().ExecuteAsync(mother.Key, "tester"));
+        await RefusesForRemittancesAsync(() => seed.Cancel().EnsureCanCancelAsync(mother.Key));
+
+        Assert.Equal(InvoiceStatus.Confirmed, (await seed.LoadAsync(mother.Key)).InvoiceStatus);
+    }
+
+    [Fact]
+    public async Task Mother_without_live_remittances_is_reversed_and_cancelled()
+    {
+        var seed = await Seed.CreateAsync();
+        var mother = await seed.AddMotherAsync();
+        await seed.AddRemittanceAsync(mother.Key, InvoiceStatus.Cancelled);
+
+        await seed.Reverse().ExecuteAsync(mother.Key, "tester");
+        Assert.Equal(InvoiceStatus.Pending, (await seed.LoadAsync(mother.Key)).InvoiceStatus);
+        seed.Db.Context.ChangeTracker.Clear();
+        await seed.Cancel().ExecuteAsync(mother.Key, "tester");
+        Assert.Equal(InvoiceStatus.Cancelled, (await seed.LoadAsync(mother.Key)).InvoiceStatus);
+    }
+
+    /// <summary>Cancelada fora do Siagro (SAP ou SEFAZ), a mãe acompanha e as remessas ficam como estão.</summary>
+    [Fact]
+    public async Task Cancellation_that_already_happened_outside_is_followed_and_the_remittances_stay()
+    {
+        var seed = await Seed.CreateAsync();
+        var inSap = await seed.AddMotherAsync();
+        var inSefaz = await seed.AddMotherAsync(change: i => i.NfeStatus = NfeStatus.Cancelled);
+        var remittances = new[]
+        {
+            await seed.AddRemittanceAsync(inSap.Key, InvoiceStatus.Confirmed),
+            await seed.AddRemittanceAsync(inSefaz.Key, InvoiceStatus.Confirmed),
+        };
+
+        Assert.True(await seed.Reverse().ExecuteAsync(inSap.Key, "sync", sapAlreadyCancelled: true));
+        await seed.Cancel().CancelAfterNfeAsync(inSefaz.Key, "sync");
+
+        Assert.Equal(InvoiceStatus.Pending, (await seed.LoadAsync(inSap.Key)).InvoiceStatus);
+        Assert.Equal(InvoiceStatus.Cancelled, (await seed.LoadAsync(inSefaz.Key)).InvoiceStatus);
+        foreach (var remittance in remittances)
+        {
+            var saved = await seed.LoadAsync(remittance.Key);
+            Assert.Equal((InvoiceStatus.Confirmed, remittance.PurchaseInvoiceOriginKey), (saved.InvoiceStatus, saved.PurchaseInvoiceOriginKey));
+        }
+    }
+
+    // --- desligado (STANDALONE ou chave de compra desligada) ---
+
+    [Theory]
+    [InlineData("STANDALONE")]
+    [InlineData("SAPB1")]
+    public async Task Without_the_feature_the_role_is_never_set_and_nothing_else_changes(string erp)
+    {
+        var seed = await Seed.CreateAsync();
+        var mother = await seed.AddMotherAsync();
+        var storedMother = await seed.AddMotherAsync(InvoiceStatus.Pending);
+        var orphan = await seed.AddRemittanceAsync(null);
+        await seed.AddRemittanceAsync(mother.Key);
+        if (erp == "SAPB1")
+            await seed.TurnOffAsync();
+        seed.Erp = erp;
+
+        var created = await seed.CreateAsync(Seed.Body(Mother, mother.Key));
+        var updated = await seed.PatchAsync(created.Key, b => b.FutureDeliveryRole = Remittance);
+        var kept = await seed.PatchAsync(storedMother.Key, b => { b.FutureDeliveryRole = None; b.Comments = "editado"; });
+        var back = await seed.CreateAsync(Seed.Body(None, mother.Key, PurchaseInvoiceType.Return));
+        await seed.Confirm().ExecuteAsync(orphan.Key, "tester");
+        seed.Db.Context.ChangeTracker.Clear();
+        await seed.Cancel().ExecuteAsync(mother.Key, "tester");
+
+        Assert.Equal((None, None), (created.FutureDeliveryRole, updated.FutureDeliveryRole));
+        // O ponteiro continua como hoje: gravado como veio.
+        Assert.Equal((Guid?)mother.Key, updated.PurchaseInvoiceOriginKey);
+        Assert.Equal((Mother, "editado"), (kept.FutureDeliveryRole, kept.Comments));
+        Assert.Equal((Guid?)mother.Key, back.PurchaseInvoiceOriginKey);
+        Assert.Equal(InvoiceStatus.Confirmed, (await seed.LoadAsync(orphan.Key)).InvoiceStatus);
+        Assert.Equal(InvoiceStatus.Cancelled, (await seed.LoadAsync(mother.Key)).InvoiceStatus);
+        Assert.Empty(seed.Locks.LockedKeys);
+    }
+}

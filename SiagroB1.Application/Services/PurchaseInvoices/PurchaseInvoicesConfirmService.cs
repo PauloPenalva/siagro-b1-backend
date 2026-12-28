@@ -6,6 +6,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.Nfe;
 using SiagroB1.Application.Services.PurchaseCoverage;
+using SiagroB1.Application.Services.PurchaseFutureDelivery;
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Services.Taxes;
 using SiagroB1.Domain.Entities;
@@ -41,7 +42,8 @@ public class PurchaseInvoicesConfirmService(
     IAccountingPostingService? accounting = null,
     IPurchaseInvoiceErpDocument? erp = null,
     ILogger<PurchaseInvoicesConfirmService>? logger = null,
-    NfeIssuanceGate? issuanceGate = null)
+    NfeIssuanceGate? issuanceGate = null,
+    PurchaseFutureDeliveryRules? futureDelivery = null)
 {
     /// <summary>GAC-1226 fatia 4: em SAPB1 a contra-nota só confirma pela emissão da NF-e.</summary>
     public const string SapCounterNoteIssueFirstMessage = "Confirme emitindo a NF-e.";
@@ -167,6 +169,11 @@ public class PurchaseInvoicesConfirmService(
         bool postsToErp)
     {
         var (invoice, lines) = await LoadForConfirmAsync(key, enforceAccountingAssignment);
+
+        // Entrega futura (GAC-1226 parte B): a remessa precisa da NF mãe. Só na confirmação pedida pelo usuário: a adoção
+        // (ConfirmAdoptedAsync) aceita remessa sem mãe, e a pós-NF-e não pode recusar o que a SEFAZ já autorizou.
+        if (postsToErp && futureDelivery is not null)
+            await futureDelivery.EnsureConfirmableAsync(invoice, lines);
 
         // GAC-1226 fatia 3 (spec §6.2): o documento acompanhado lança a nota no SAP. Regras do lançamento e duplicidade no
         // SAP DEPOIS das validações do Siagro e ANTES de qualquer efeito; a transação só existe para ele (o resto confirma

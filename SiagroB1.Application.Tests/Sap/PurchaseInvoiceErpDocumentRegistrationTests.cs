@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.PurchaseFutureDelivery;
 using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Application.Services.Taxes;
@@ -186,6 +187,35 @@ public class PurchaseInvoiceErpDocumentRegistrationTests
             .GetRequiredService<SiagroB1.Application.Services.PurchaseCoverage.PurchaseCoverageConversionService>();
         var settings = scope.ServiceProvider.GetRequiredService<SapIntegrationSettingsService>();
         Assert.Same(conversion, Field<SiagroB1.Application.Services.PurchaseCoverage.PurchaseCoverageConversionService>(settings));
+    }
+
+    /// <summary>
+    /// GAC-1226 parte B: as regras da entrega futura chegam a todos os serviços que as chamam nos dois modos (parâmetro
+    /// opcional: sem o registro, o DI passaria nulo e nada seria validado); a regra do produtor rural, só em SAPB1.
+    /// </summary>
+    [Theory]
+    [InlineData("STANDALONE")]
+    [InlineData("SAPB1")]
+    public void Purchase_invoice_services_receive_the_future_delivery_rules_in_both_modes(string erp)
+    {
+        using var provider = BuildProvider(erp, s =>
+        {
+            if (erp == "SAPB1") s.AddSapServices().AddSapPurchaseInvoiceDocument();
+            else s.AddStandAloneServices();
+        });
+        using var scope = provider.CreateScope();
+        var services = scope.ServiceProvider;
+
+        var rules = services.GetRequiredService<PurchaseFutureDeliveryRules>();
+        Assert.Same(rules, Field<PurchaseFutureDeliveryRules>(services.GetRequiredService<PurchaseInvoicesCreateService>()));
+        Assert.Same(rules, Field<PurchaseFutureDeliveryRules>(services.GetRequiredService<PurchaseInvoicesUpdateService>()));
+        Assert.Same(rules, Field<PurchaseFutureDeliveryRules>(services.GetRequiredService<PurchaseInvoicesConfirmService>()));
+        Assert.Same(rules, Field<PurchaseFutureDeliveryRules>(services.GetRequiredService<PurchaseInvoicesReverseConfirmService>()));
+        Assert.Same(rules, Field<PurchaseFutureDeliveryRules>(services.GetRequiredService<PurchaseInvoicesCancelService>()));
+        Assert.Same(rules, Field<PurchaseFutureDeliveryRules>(services.GetRequiredService<PurchaseInvoicesItemsCreateService>()));
+        Assert.Same(rules, Field<PurchaseFutureDeliveryRules>(services.GetRequiredService<PurchaseInvoicesItemsUpdateService>()));
+        Assert.Equal(erp == "SAPB1", Field<SapRuralProducerNoteRule>(rules) is not null);
+        Assert.NotNull(Field<NfeNumberReservationService>(rules));
     }
 
     private static object? Collaborator(PurchaseInvoicesCounterNoteCreateService service, Type type) =>

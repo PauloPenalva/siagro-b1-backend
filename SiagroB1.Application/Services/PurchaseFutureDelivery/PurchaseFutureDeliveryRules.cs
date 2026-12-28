@@ -1,0 +1,332 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using SiagroB1.Application.Services.FiscalCoverage;
+using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.SAP;
+using SiagroB1.Domain.Entities;
+using SiagroB1.Domain.Enums;
+using SiagroB1.Domain.Exceptions;
+using SiagroB1.Domain.Interfaces;
+using SiagroB1.Fiscal.Nfe;
+using SiagroB1.Infra;
+using SiagroB1.Infra.Context;
+using SiagroB1.Infra.FiscalCoverage;
+
+namespace SiagroB1.Application.Services.PurchaseFutureDelivery;
+
+/// <summary>
+/// Papel do Documento de Entrada na entrega futura da compra e a NF mãe da remessa (GAC-1226 parte B, spec §6.2).
+/// Só age em SAPB1 com a cobertura fiscal de compra ligada: fora disso nada é validado, o papel não pode ser gravado e o que
+/// já está gravado não é tocado.
+/// </summary>
+/// <remarks>
+/// A regra do produtor rural é opcional porque só existe em SAPB1; ligada a cobertura, a falta dela é erro de montagem
+/// (<see cref="InvalidOperationException"/>), como no <c>PurchaseCoverageCarrierResolver</c>. Os métodos não gravam: quem
+/// chama faz o <c>SaveChanges</c>.
+/// </remarks>
+public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configuration, IBusinessPartnerService partners,
+    SapRuralProducerNoteRule? ruralProducers = null, NfeNumberReservationService? reservation = null)
+{
+    public const string NotAllowedMessage = "Este documento não pode ser NF mãe nem remessa de entrega futura.";
+    public const string ProducerNotAvailableMessage =
+        "Entrega futura ainda não está disponível para NF de produtor rural com contranota.";
+    public const string MotherRequiredMessage = "Informe a NF mãe desta remessa antes de confirmar.";
+    public const string InvalidMotherMessage = "A NF mãe informada não é uma NF mãe confirmada deste fornecedor.";
+    /// <summary>{0} = produto da linha, {1} = número da NF mãe.</summary>
+    public const string ProductNotInMotherMessage = "O produto {0} não consta na NF mãe nº {1}.";
+    public const string ConfirmedMessage = "Estorne a confirmação para alterar a entrega futura deste documento.";
+    /// <summary>{0} = até <see cref="MaxListedRemittances"/> números, depois "…".</summary>
+    public const string LiveRemittancesMessage =
+        "Esta NF mãe tem remessas vinculadas (nº {0}). Cancele ou desvincule as remessas antes.";
+    public const string ReturnNotAvailableMessage = "Devolução de NF de entrega futura ainda não está disponível.";
+    public const string ClosedMotherMessage =
+        "As remessas desta NF mãe estão encerradas. Reabra as remessas antes de alterar a entrega futura.";
+
+    private const int MaxListedRemittances = 5;
+
+    // ---------- sugestão pelo CFOP ----------
+
+    /// <summary>XML do fornecedor: todas as linhas de um grupo de CFOP → esse papel; misturado ou sem linhas → nenhum.</summary>
+    public static PurchaseFutureDeliveryRole SuggestFromXml(IEnumerable<string?> lineCfops)
+    {
+        var cfops = lineCfops.ToList();
+        if (cfops.Count == 0)
+            return PurchaseFutureDeliveryRole.None;
+        if (cfops.All(PurchaseFutureDeliveryCfops.IsMotherXml))
+            return PurchaseFutureDeliveryRole.Mother;
+        return cfops.All(PurchaseFutureDeliveryCfops.IsRemittanceXml)
+            ? PurchaseFutureDeliveryRole.Remittance
+            : PurchaseFutureDeliveryRole.None;
+    }
+
+    /// <summary>Nota do SAP: a marca <c>isIns = 'Y'</c> é a mãe; sem ela, todas as linhas com CFOP de remessa → remessa.</summary>
+    public static PurchaseFutureDeliveryRole SuggestFromSap(bool isReserve, IEnumerable<string?> lineCfops)
+    {
+        if (isReserve)
+            return PurchaseFutureDeliveryRole.Mother;
+
+        var cfops = lineCfops.ToList();
+        return cfops.Count > 0 && cfops.All(PurchaseFutureDeliveryCfops.IsRemittanceSap)
+            ? PurchaseFutureDeliveryRole.Remittance
+            : PurchaseFutureDeliveryRole.None;
+    }
+
+    // ---------- gravação ----------
+
+    /// <summary>Criação: onde a entrega futura não existe, o papel do corpo é descartado em silêncio.</summary>
+    public async Task NormalizeNewAsync(PurchaseInvoice invoice)
+    {
+        if (invoice.FutureDeliveryRole != PurchaseFutureDeliveryRole.None && !await IsEnabledAsync())
+            invoice.FutureDeliveryRole = PurchaseFutureDeliveryRole.None;
+    }
+
+    /// <summary>
+    /// A trava do documento quando a alteração troca o papel ou a NF mãe; nulo quando não troca. Tomada antes de ler o
+    /// documento e não reentrante: quem chama não pode já tê-la.
+    /// </summary>
+    public async Task<IAsyncDisposable?> LockIfChangingAsync(Guid key, PurchaseInvoice incoming)
+    {
+        if (reservation is null || !await IsEnabledAsync())
+            return null;
+
+        var stored = await db.Context.PurchaseInvoices.AsNoTracking()
+            .Where(i => i.Key == key)
+            .Select(i => new { i.FutureDeliveryRole, i.PurchaseInvoiceOriginKey, i.InvoiceType })
+            .FirstOrDefaultAsync();
+        // O ponteiro da devolução (e do que vira devolução) não é entrega futura.
+        var normal = stored is { InvoiceType: PurchaseInvoiceType.Normal } && incoming.InvoiceType == PurchaseInvoiceType.Normal;
+        if (stored is null || (stored.FutureDeliveryRole == incoming.FutureDeliveryRole
+                               && (!normal || stored.PurchaseInvoiceOriginKey == incoming.PurchaseInvoiceOriginKey)))
+            return null;
+
+        return await FiscalCoverageManualGuard.LockAsync(reservation, key);
+    }
+
+    /// <summary>
+    /// Documento Confirmado: outro papel ou outra NF mãe no corpo recebem a mensagem própria. O valor padrão (papel nenhum,
+    /// ponteiro nulo) é o de quem não conhece os campos e cai na recusa geral do documento confirmado, sem mudar nada.
+    /// </summary>
+    public async Task EnsureNotChangingConfirmedAsync(PurchaseInvoice existing, PurchaseInvoice incoming)
+    {
+        if (existing.InvoiceStatus != InvoiceStatus.Confirmed)
+            return;
+
+        // O gravado, e não o da entidade: o PATCH pode entregar a própria entidade rastreada já alterada.
+        var stored = db.Context.Entry(existing).OriginalValues;
+        var otherRole = incoming.FutureDeliveryRole != PurchaseFutureDeliveryRole.None
+                        && incoming.FutureDeliveryRole != StoredRole(existing);
+        var otherMother = incoming.PurchaseInvoiceOriginKey is { } mother
+                          && mother != (Guid?)stored[nameof(PurchaseInvoice.PurchaseInvoiceOriginKey)]
+                          && (PurchaseInvoiceType)stored[nameof(PurchaseInvoice.InvoiceType)]! == PurchaseInvoiceType.Normal;
+
+        if ((otherRole || otherMother) && await IsEnabledAsync())
+            throw new DefaultException(ConfirmedMessage);
+    }
+
+    /// <summary>
+    /// Alteração do papel no documento Pendente. Desligada a entrega futura, o papel gravado fica (nem grava nem apaga). A
+    /// mãe que voltou a Pendente (cancelada no SAP) não deixa de ser mãe com remessa viva ou com as remessas encerradas.
+    /// </summary>
+    public async Task ApplyRoleAsync(PurchaseInvoice existing, PurchaseFutureDeliveryRole incoming)
+    {
+        var stored = StoredRole(existing);
+        existing.FutureDeliveryRole = stored;
+        if (incoming == stored || !await IsEnabledAsync())
+            return;
+
+        if (stored == PurchaseFutureDeliveryRole.Mother)
+        {
+            if (db.Context.Entry(existing).OriginalValues[nameof(PurchaseInvoice.FutureDeliveryClosedAt)] is not null)
+                throw new DefaultException(ClosedMotherMessage);
+            await EnsureNoLiveRemittancesCoreAsync(existing.Key);
+        }
+
+        existing.FutureDeliveryRole = incoming;
+    }
+
+    /// <summary>
+    /// Toda gravação de documento ou de linha: papel permitido, devolução recusada e ponteiros. <paramref name="lines"/> são
+    /// as linhas gravadas agora. A NF mãe é opcional ao salvar; informada, tem de valer. No documento Normal que não é
+    /// remessa os ponteiros saem; nos outros tipos eles são da devolução e não são tocados.
+    /// </summary>
+    public async Task ApplyOnSaveAsync(PurchaseInvoice invoice, IReadOnlyCollection<PurchaseInvoiceItem> lines)
+    {
+        if (!await IsEnabledAsync())
+            return;
+
+        await EnsureRoleAllowedCoreAsync(invoice);
+        await EnsureReturnOriginAsync(invoice);
+
+        if (invoice.InvoiceType != PurchaseInvoiceType.Normal)
+            return;
+
+        if (invoice.FutureDeliveryRole != PurchaseFutureDeliveryRole.Remittance)
+            invoice.PurchaseInvoiceOriginKey = null;
+
+        if (invoice.PurchaseInvoiceOriginKey is { } motherKey)
+        {
+            await EnsureMotherCoreAsync(invoice, motherKey, lines);
+            return;
+        }
+
+        foreach (var line in lines)
+            line.PurchaseInvoiceItemOriginKey = null;
+    }
+
+    // ---------- confirmação ----------
+
+    /// <summary>
+    /// Confirmação pedida pelo usuário: as regras da gravação valem de novo (a mãe ou o cadastro podem ter mudado) e a
+    /// remessa precisa da NF mãe. A adoção de nota já lançada no SAP não passa por aqui.
+    /// </summary>
+    public async Task EnsureConfirmableAsync(PurchaseInvoice invoice, IReadOnlyCollection<PurchaseInvoiceItem> lines)
+    {
+        if (!await IsEnabledAsync())
+            return;
+
+        await EnsureRoleAllowedCoreAsync(invoice);
+        await EnsureReturnOriginAsync(invoice);
+
+        if (invoice.FutureDeliveryRole != PurchaseFutureDeliveryRole.Remittance)
+            return;
+
+        await EnsureMotherCoreAsync(invoice,
+            invoice.PurchaseInvoiceOriginKey ?? throw new DefaultException(MotherRequiredMessage), lines);
+    }
+
+    // ---------- regras ----------
+
+    /// <summary>Com papel, o documento tem de ser NF-e Normal, fora de custódia, e não ser do produtor com contranota.</summary>
+    public async Task EnsureRoleAllowedAsync(PurchaseInvoice invoice)
+    {
+        if (await IsEnabledAsync())
+            await EnsureRoleAllowedCoreAsync(invoice);
+    }
+
+    /// <summary>
+    /// A NF mãe da remessa: papel de mãe, Confirmada e do mesmo emitente (a filial pode ser outra). Preenche a linha de
+    /// origem de cada linha em <see cref="PurchaseInvoice.Items"/>, que tem de estar carregada.
+    /// </summary>
+    public async Task EnsureMotherAsync(PurchaseInvoice remittance)
+    {
+        if (await IsEnabledAsync())
+            await EnsureMotherCoreAsync(remittance,
+                remittance.PurchaseInvoiceOriginKey ?? throw new DefaultException(InvalidMotherMessage),
+                remittance.Items.ToList());
+    }
+
+    /// <summary>
+    /// Mãe com remessa não cancelada (Pendente conta) não é cancelada nem estornada pelo usuário. Quem acompanha um
+    /// cancelamento que já aconteceu no SAP ou na SEFAZ não chama.
+    /// </summary>
+    public async Task EnsureNoLiveRemittancesAsync(Guid motherKey)
+    {
+        if (await IsEnabledAsync())
+            await EnsureNoLiveRemittancesCoreAsync(motherKey);
+    }
+
+    private async Task<bool> IsEnabledAsync() =>
+        await PurchaseCoverageSettings.TryReadAsync(db.Context, configuration) is not null;
+
+    private PurchaseFutureDeliveryRole StoredRole(PurchaseInvoice existing) =>
+        (PurchaseFutureDeliveryRole)db.Context.Entry(existing).OriginalValues[nameof(PurchaseInvoice.FutureDeliveryRole)]!;
+
+    private async Task EnsureRoleAllowedCoreAsync(PurchaseInvoice invoice)
+    {
+        if (invoice.FutureDeliveryRole == PurchaseFutureDeliveryRole.None)
+            return;
+
+        if (invoice.InvoiceType != PurchaseInvoiceType.Normal || invoice.TaxDocumentKind != TaxDocumentKind.Nfe
+            || invoice.CustodyRole != StorageCustodyRole.None || invoice.CustodyStorageTransactionKey is not null)
+            throw new DefaultException(NotAllowedMessage);
+
+        if (ruralProducers is null)
+            throw new InvalidOperationException(
+                "Entrega futura na compra sem a regra do produtor rural (SapRuralProducerNoteRule): erro de montagem.");
+
+        // A contranota é a outra metade da NF do produtor: também fica de fora.
+        if (invoice.ProducerInvoiceKey is not null || await ruralProducers.StaysInSiagroAsync(invoice))
+            throw new DefaultException(ProducerNotAvailableMessage);
+    }
+
+    private async Task EnsureReturnOriginAsync(PurchaseInvoice invoice)
+    {
+        if (invoice.InvoiceType != PurchaseInvoiceType.Return || invoice.PurchaseInvoiceOriginKey is not { } originKey)
+            return;
+
+        if (await db.Context.PurchaseInvoices.AsNoTracking()
+                .AnyAsync(i => i.Key == originKey && i.FutureDeliveryRole != PurchaseFutureDeliveryRole.None))
+            throw new DefaultException(ReturnNotAvailableMessage);
+    }
+
+    private async Task EnsureMotherCoreAsync(PurchaseInvoice remittance, Guid motherKey,
+        IReadOnlyCollection<PurchaseInvoiceItem> lines)
+    {
+        var mother = await db.Context.PurchaseInvoices.AsNoTracking()
+            .Where(i => i.Key == motherKey && i.FutureDeliveryRole == PurchaseFutureDeliveryRole.Mother
+                        && i.InvoiceStatus == InvoiceStatus.Confirmed)
+            .Select(i => new { i.CardCode, i.TaxDocumentNumber, i.InvoiceNumber })
+            .FirstOrDefaultAsync();
+        if (mother is null || !await IsSameIssuerAsync(mother.CardCode, remittance.CardCode))
+            throw new DefaultException(InvalidMotherMessage);
+
+        // TODO GAC-1226 parte B, tarefa 6: havendo mais de uma linha do produto na mãe, a de maior saldo a remeter. Até lá, a
+        // primeira na ordem em que as linhas vão ao SAP (PCH1.LineNum): a linha do Siagro não tem número próprio.
+        var motherLines = SapPurchaseInvoiceDraftBuilder.Ordered(await db.Context.PurchaseInvoicesItems.AsNoTracking()
+            .Where(l => l.PurchaseInvoiceKey == motherKey)
+            .ToListAsync());
+
+        // Todas as linhas antes de escrever: a recusa não deixa parte delas alterada.
+        var origins = lines.Select(line => (Line: line, Origin: motherLines.FirstOrDefault(m => IsSameItem(m, line))
+            ?? throw new DefaultException(string.Format(ProductNotInMotherMessage, line.ItemCode,
+                NumberOf(mother.TaxDocumentNumber, mother.InvoiceNumber))))).ToList();
+        foreach (var (line, origin) in origins)
+            line.PurchaseInvoiceItemOriginKey = origin.Key;
+    }
+
+    /// <summary>A mesma comparação de produto dos vínculos de cobertura (<c>PurchaseCoverageLinkRules</c>).</summary>
+    private static bool IsSameItem(PurchaseInvoiceItem motherLine, PurchaseInvoiceItem line) =>
+        !string.IsNullOrWhiteSpace(line.ItemCode)
+        && string.Equals(motherLine.ItemCode, line.ItemCode, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// O mesmo código de parceiro ou o mesmo CNPJ/CPF no cadastro, sem máscara e COM as letras (CNPJ alfanumérico). Dois
+    /// cadastros sem CNPJ/CPF não são o mesmo emitente.
+    /// </summary>
+    private async Task<bool> IsSameIssuerAsync(string motherCardCode, string cardCode)
+    {
+        if (string.Equals(motherCardCode.Trim(), cardCode.Trim(), StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        var motherTaxId = NfeText.AlphaNumeric((await partners.GetByIdAsync(motherCardCode))?.TaxId);
+        return motherTaxId.Length > 0
+               && motherTaxId == NfeText.AlphaNumeric((await partners.GetByIdAsync(cardCode))?.TaxId);
+    }
+
+    private async Task EnsureNoLiveRemittancesCoreAsync(Guid motherKey)
+    {
+        var numbers = await LiveRemittanceNumbers(db.Context, motherKey).ToListAsync();
+        if (numbers.Count == 0)
+            return;
+
+        var listed = string.Join(", ", numbers.Take(MaxListedRemittances));
+        throw new DefaultException(string.Format(LiveRemittancesMessage,
+            numbers.Count > MaxListedRemittances ? $"{listed}, …" : listed));
+    }
+
+    /// <summary>
+    /// Números das remessas não canceladas da mãe (o da NF; sem ele, o do documento): uma a mais que o limite da mensagem,
+    /// para saber se há outras. Estática para o teste de tradução.
+    /// </summary>
+    internal static IQueryable<string?> LiveRemittanceNumbers(AppDbContext context, Guid motherKey) =>
+        context.PurchaseInvoices.AsNoTracking()
+            .Where(i => i.PurchaseInvoiceOriginKey == motherKey
+                        && i.FutureDeliveryRole == PurchaseFutureDeliveryRole.Remittance
+                        && i.InvoiceStatus != InvoiceStatus.Cancelled)
+            .OrderBy(i => i.InvoiceNumber)
+            .Take(MaxListedRemittances + 1)
+            .Select(i => i.TaxDocumentNumber == null || i.TaxDocumentNumber == "" ? i.InvoiceNumber : i.TaxDocumentNumber);
+
+    private static string? NumberOf(string? taxDocumentNumber, string? invoiceNumber) =>
+        string.IsNullOrWhiteSpace(taxDocumentNumber) ? invoiceNumber : taxDocumentNumber.Trim();
+}

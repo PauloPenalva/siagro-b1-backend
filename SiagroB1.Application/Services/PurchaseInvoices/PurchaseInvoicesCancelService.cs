@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using SiagroB1.Application.Services.Accounting.Postings;
 using SiagroB1.Application.Services.Financials;
+using SiagroB1.Application.Services.PurchaseFutureDelivery;
 using SiagroB1.Application.Services.StorageCustody;
 using SiagroB1.Application.Services.StorageDeposits;
 using SiagroB1.Domain.Enums;
@@ -27,7 +28,8 @@ public class PurchaseInvoicesCancelService(
     FiscalStockPeriodGuard? periodGuard = null,
     IAccountingPostingService? accounting = null,
     IPurchaseInvoiceErpDocument? erp = null,
-    ILogger<PurchaseInvoicesCancelService>? logger = null)
+    ILogger<PurchaseInvoicesCancelService>? logger = null,
+    PurchaseFutureDeliveryRules? futureDelivery = null)
 {
     private readonly FiscalStockPeriodGuard _periodGuard = periodGuard ?? new FiscalStockPeriodGuard(db);
 
@@ -43,9 +45,16 @@ public class PurchaseInvoicesCancelService(
                       ?? throw new NotFoundException("Documento de entrada não encontrado.");
 
         PurchaseInvoiceSapLock.EnsureNotAdopted(invoice);
+        await EnsureNoLiveRemittancesAsync(invoice);
         await EnsureBusinessRulesAsync(invoice.Key, invoice.InvoiceStatus, invoice.InvoiceNumber);
         await EnsurePeriodOpenAsync(invoice);
     }
+
+    /// <summary>NF mãe de entrega futura com remessa viva não é cancelada pelo usuário (GAC-1226 parte B §6.2).</summary>
+    private Task EnsureNoLiveRemittancesAsync(Domain.Entities.PurchaseInvoice invoice) =>
+        futureDelivery is not null && invoice.FutureDeliveryRole == PurchaseFutureDeliveryRole.Mother
+            ? futureDelivery.EnsureNoLiveRemittancesAsync(invoice.Key)
+            : Task.CompletedTask;
 
     /// <summary>Documento que conta no estoque fiscal não sai de mês fechado (data gravada).</summary>
     private async Task EnsurePeriodOpenAsync(Domain.Entities.PurchaseInvoice invoice)
@@ -79,6 +88,8 @@ public class PurchaseInvoicesCancelService(
             // Contra-nota com nota no SAP: cancelar é no SAP (a sincronização usa o caminho pós-NF-e, que segue livre).
             PurchaseInvoiceSapLock.EnsureNoCounterNoteInSap(invoice);
             PurchaseInvoiceNfeLock.EnsureCancellable(invoice);
+            // Só no cancelamento pedido pelo usuário (e no ensaio acima): depois da SEFAZ/SAP não há mais o que recusar.
+            await EnsureNoLiveRemittancesAsync(invoice);
         }
 
         await EnsureBusinessRulesAsync(invoice.Key, invoice.InvoiceStatus, invoice.InvoiceNumber);

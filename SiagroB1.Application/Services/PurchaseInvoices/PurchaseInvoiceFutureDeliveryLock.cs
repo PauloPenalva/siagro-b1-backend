@@ -26,4 +26,8 @@ public static class PurchaseInvoiceFutureDeliveryLock
 
     /// <summary>PATCH/PUT: o encerramento volta ao gravado.</summary>
     public static void RestoreClosingFields(EntityEntry<PurchaseInvoice> entry) => NfeLockRules.Restore(entry, HeaderFields);
+
+    /// <summary>PATCH/PUT onde a entrega futura não existe (STANDALONE, cobertura desligada): o papel volta ao gravado.</summary>
+    public static void RestoreRole(EntityEntry<PurchaseInvoice> entry) =>
+        NfeLockRules.Restore(entry, [nameof(PurchaseInvoice.FutureDeliveryRole)]);
 }

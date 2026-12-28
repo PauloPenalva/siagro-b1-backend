@@ -2,6 +2,7 @@ using SiagroB1.Application.Services.Accounting;
 using SiagroB1.Application.Services.StorageCustody;
 using SiagroB1.Application.Services.StorageDeposits;
 using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.PurchaseFutureDelivery;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using SiagroB1.Domain.Entities;
@@ -32,7 +33,8 @@ public class PurchaseInvoicesUpdateService(
     AccountingAssignmentValidator? dimensionValidator = null,
     AccountingAssignmentDefaultsResolver? dimensionDefaults = null,
     IPurchaseInvoiceErpDocument? erp = null,
-    IConfiguration? configuration = null)
+    IConfiguration? configuration = null,
+    PurchaseFutureDeliveryRules? futureDelivery = null)
 {
     /// <summary>
     /// Revisão final BE-M4 (GAC-1226 fatia 3): com uma tentativa de lançamento da nota de entrada ainda pendente no SAP (ex.:
@@ -44,10 +46,16 @@ public class PurchaseInvoicesUpdateService(
 
     public async Task ExecuteAsync(Guid key, PurchaseInvoice entity, string userName)
     {
+        // GAC-1226 parte B: trocar o papel ou a NF mãe toma a trava do documento ANTES de ler; o resto grava como sempre.
+        await using var held = futureDelivery is null ? null : await futureDelivery.LockIfChangingAsync(key, entity);
+
         var existing = await db.Context.PurchaseInvoices
                            .Include(x => x.Items)
                            .FirstOrDefaultAsync(x => x.Key == key)
                        ?? throw new NotFoundException("Documento de entrada não encontrado.");
+
+        if (futureDelivery is not null)
+            await futureDelivery.EnsureNotChangingConfirmedAsync(existing, entity);
 
         if (existing.InvoiceStatus != InvoiceStatus.Pending)
             throw new DefaultException(
@@ -138,7 +146,10 @@ public class PurchaseInvoicesUpdateService(
         existing.CteIcmsValue = entity.CteIcmsValue;
         existing.PurchaseInvoiceOriginKey = entity.PurchaseInvoiceOriginKey;
         existing.CustodyStorageTransactionKey = entity.CustodyStorageTransactionKey;
-        existing.FutureDeliveryRole = entity.FutureDeliveryRole;
+        if (futureDelivery is null)
+            PurchaseInvoiceFutureDeliveryLock.RestoreRole(db.Context.Entry(existing));
+        else
+            await futureDelivery.ApplyRoleAsync(existing, entity.FutureDeliveryRole);
 
         // Sair de CT-e: os vínculos com NF-e transportadas só fazem sentido no CT-e, e o ICMS do CT-e também.
         if (storedAuthorizationScope.TaxDocumentKind == TaxDocumentKind.Cte && existing.TaxDocumentKind != TaxDocumentKind.Cte)
@@ -208,6 +219,10 @@ public class PurchaseInvoicesUpdateService(
         // Retorno de depósito sobre a lista final de linhas (mantidas/alteradas + novas), sem as removidas (spec 2026-10-10 §3.3).
         await StorageDepositReturnGuard.EnsureAsync(db.Context, existing.CardCode, existing.Key, existing.Items.ToList());
         await StorageCustodyGuard.EnsurePurchaseAsync(db.Context, existing, existing.Items.ToList());
+
+        // Entrega futura (GAC-1226 parte B), sobre a lista final de linhas; depois da custódia, que grava o papel dela.
+        if (futureDelivery is not null)
+            await futureDelivery.ApplyOnSaveAsync(existing, existing.Items.ToList());
 
         // CT-e (spec 2026-10-17): documento de terceiro Normal, uma linha, UFs e tomador coerentes com a filial.
         if (PurchaseInvoiceCteRules.IsCte(existing))

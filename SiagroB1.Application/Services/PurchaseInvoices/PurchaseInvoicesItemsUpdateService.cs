@@ -1,4 +1,5 @@
 using SiagroB1.Application.Services.Accounting;
+using SiagroB1.Application.Services.PurchaseFutureDelivery;
 using SiagroB1.Application.Services.StorageCustody;
 using SiagroB1.Application.Services.StorageDeposits;
 using Microsoft.EntityFrameworkCore;
@@ -23,7 +24,8 @@ public class PurchaseInvoicesItemsUpdateService(
     IItemService itemService,
     PurchaseInvoicesTaxApplyService taxApply,
     AccountingAssignmentValidator? dimensionValidator = null,
-    AccountingAssignmentDefaultsResolver? dimensionDefaults = null)
+    AccountingAssignmentDefaultsResolver? dimensionDefaults = null,
+    PurchaseFutureDeliveryRules? futureDelivery = null)
 {
     public async Task ExecuteAsync(Guid key, PurchaseInvoiceItem entity, string userName)
     {
@@ -117,6 +119,10 @@ public class PurchaseInvoicesItemsUpdateService(
         await taxApply.EnsureComplementAsync(invoice, [.. others, existing]);
         await StorageDepositReturnGuard.EnsureAsync(db.Context, invoice.CardCode, existing.PurchaseInvoiceKey, [.. others, existing]);
         await StorageCustodyGuard.EnsurePurchaseAsync(db.Context, invoice, [.. others, existing]);
+
+        // Entrega futura (GAC-1226 parte B): a grade grava por aqui, e a linha de origem é do sistema.
+        if (futureDelivery is not null)
+            await futureDelivery.ApplyOnSaveAsync(invoice, [existing]);
 
         // Travas da NF-e: devolução de compra só muda a quantidade e os quatro valores; emitido/em processamento trava a linha.
         var entry = db.Context.Entry(existing);
