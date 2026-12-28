@@ -158,7 +158,7 @@ internal static class PurchaseCoverageLinkRules
     }
 
     /// <summary>
-    /// O que a linha já cobre no banco: vínculos vivos + planos (kg e R$). Teto do vínculo à mão e da conversão da
+    /// O que a linha já cobre no banco: vínculos vivos, de qualquer natureza, + planos (kg e R$). Teto do vínculo à mão e da conversão da
     /// conciliação antiga. Lê só o gravado (<c>AsNoTracking</c>): o que está pendente no change tracker é de quem chama.
     /// </summary>
     public static async Task<(decimal Kg, decimal Amount)> UsedAsync(AppDbContext context, Guid lineKey,

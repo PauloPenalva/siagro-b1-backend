@@ -39,11 +39,25 @@ public static class PurchaseCoverageRules
             : null;
 
     /// <summary>
-    /// Vínculos de compra vigentes (não estornados). Só LINQ traduzível: serve de base para consultas que vão ao SQL.
+    /// Vínculos de compra vigentes (não estornados), de qualquer natureza: teto da linha, guardas e travas. Para somar o que
+    /// está coberto por NF, <see cref="LiveDeliveryCoverage"/>. Só LINQ traduzível: serve de base para consultas que vão ao SQL.
     /// </summary>
     public static IQueryable<FiscalCoverageLink> Live(DbContext context) =>
         context.Set<FiscalCoverageLink>()
             .Where(l => l.Side == FiscalCoverageSide.Purchase && l.Status != FiscalCoverageStatus.Reversed);
+
+    /// <summary>
+    /// O único <c>Kind</c> que cobre entrega, contrato e NF recebida. A NF mãe de entrega futura cobre as mesmas mercadorias que
+    /// as remessas dela cobrem de novo: somar os dois contaria em dobro (GAC-1226 parte B, spec §7.3).
+    /// </summary>
+    public const FiscalCoverageKind DeliveryCoverageKind = FiscalCoverageKind.Invoice;
+
+    /// <summary>
+    /// Vínculos vigentes que cobrem entrega, contrato ou NF recebida (<see cref="DeliveryCoverageKind"/>): a base de toda soma
+    /// de "coberto por NF". Só LINQ traduzível.
+    /// </summary>
+    public static IQueryable<FiscalCoverageLink> LiveDeliveryCoverage(DbContext context) =>
+        Live(context).Where(l => l.Kind == DeliveryCoverageKind);
 
     /// <summary>Estorna o vínculo: nunca se apaga nem se edita. <paramref name="manually"/> impede a sincronização de recriá-lo.</summary>
     public static void Reverse(FiscalCoverageLink link, DateTime now, string userName, string reason, bool manually)

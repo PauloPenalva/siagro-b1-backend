@@ -28,10 +28,10 @@ public static class PurchaseFiscalReconciliationQuery
 
     /// <summary>
     /// GAC-1226 A1: vínculos de compra vivos (Pending/Active) com romaneio — os únicos que a conciliação mostra. O vínculo
-    /// só de contrato não aparece nem é tocado pela tela.
+    /// só de contrato não aparece nem é tocado pela tela. Só os que cobrem entrega: o da NF mãe de entrega futura fica fora.
     /// </summary>
     public static IQueryable<FiscalCoverageLink> CoverageLinks(AppDbContext ctx) =>
-        PurchaseCoverageRules.Live(ctx).AsNoTracking().Where(l => l.StorageTransactionKey != null);
+        PurchaseCoverageRules.LiveDeliveryCoverage(ctx).AsNoTracking().Where(l => l.StorageTransactionKey != null);
 
     public static IQueryable<StorageTransaction> TransactionsBase(AppDbContext ctx, FiscalReconciliationFilter f)
     {
@@ -346,7 +346,8 @@ public static class PurchaseFiscalReconciliationQuery
     /// a NF de produtor sem contranota aparece e o gravar recusa pelo resolvedor. Documento morto (NF-e cancelada, denegada
     /// ou inutilizada) não entra. Documento próprio pendente entra: o vínculo nasce Pending. <c>Linked</c> = Σ kg dos
     /// vínculos vivos da linha (inclusive os só de contrato, que também consomem a linha) + Σ kg dos planos de cobertura da
-    /// linha do produtor (revisão final I1: o plano conta no teto da linha).
+    /// linha do produtor (revisão final I1: o plano conta no teto da linha). É teto da linha: conta todas as naturezas, inclusive
+    /// o vínculo da NF mãe de entrega futura.
     /// </summary>
     private static IQueryable<InvoiceLineRow> CoverageInvoiceLinesBase(AppDbContext ctx, FiscalReconciliationFilter f,
         IReadOnlyCollection<string> issuers)

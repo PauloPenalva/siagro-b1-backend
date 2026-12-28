@@ -90,17 +90,41 @@ internal sealed class PurchaseCoverageSeed
 
     /// <summary>Vínculo de compra gravado direto (sem serviço): Active por padrão.</summary>
     public async Task<FiscalCoverageLink> AddLinkAsync(PurchaseInvoiceItem line, PurchaseContract contract, decimal quantity,
-        decimal amount, StorageTransaction? transaction = null, FiscalCoverageStatus status = FiscalCoverageStatus.Active)
+        decimal amount, StorageTransaction? transaction = null, FiscalCoverageStatus status = FiscalCoverageStatus.Active,
+        FiscalCoverageKind kind = FiscalCoverageKind.Invoice)
     {
         var link = new FiscalCoverageLink
         {
             Key = Guid.NewGuid(), Side = FiscalCoverageSide.Purchase, PurchaseInvoiceItemKey = line.Key,
             PurchaseContractKey = contract.Key, StorageTransactionKey = transaction?.Key, Quantity = quantity, Amount = amount,
-            Status = status, CreatedAt = DateTime.Now, CreatedBy = "teste",
+            Kind = kind, Status = status, CreatedAt = DateTime.Now, CreatedBy = "teste",
         };
         Db.Context.FiscalCoverageLinks.Add(link);
         await Db.SaveChangesAsync();
         return link;
+    }
+
+    /// <summary>
+    /// NF mãe de entrega futura (GAC-1226 parte B) de <paramref name="quantity"/> kg a R$ 2,00, vinculada inteira ao contrato
+    /// (só de contrato, <c>FutureDeliveryInvoice</c>).
+    /// </summary>
+    public async Task<(PurchaseInvoice Invoice, PurchaseInvoiceItem Line, FiscalCoverageLink Link)> AddLinkedMotherAsync(
+        PurchaseContract contract, decimal quantity, FiscalCoverageStatus status = FiscalCoverageStatus.Active)
+    {
+        var (invoice, line) = await AddThirdPartyInvoiceAsync(quantity);
+        invoice.FutureDeliveryRole = PurchaseFutureDeliveryRole.Mother;
+        return (invoice, line, await AddLinkAsync(line, contract, quantity, quantity * 2m, status: status,
+            kind: FiscalCoverageKind.FutureDeliveryInvoice));
+    }
+
+    /// <summary>Remessa da NF mãe, de <paramref name="quantity"/> kg a R$ 2,00, ainda sem vínculo.</summary>
+    public async Task<(PurchaseInvoice Invoice, PurchaseInvoiceItem Line)> AddRemittanceAsync(PurchaseInvoice mother, decimal quantity)
+    {
+        var (invoice, line) = await AddThirdPartyInvoiceAsync(quantity);
+        invoice.FutureDeliveryRole = PurchaseFutureDeliveryRole.Remittance;
+        invoice.PurchaseInvoiceOriginKey = mother.Key;
+        await Db.SaveChangesAsync();
+        return (invoice, line);
     }
 
     /// <summary>Vínculo da conciliação ANTIGA (PURCHASE_FISCAL_RECONCILIATIONS), gravado direto.</summary>

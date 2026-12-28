@@ -197,4 +197,53 @@ public class ReceivedDfeCoverageSituationCalculatorTests
         Assert.Equal(None, await SituationAsync(seed));
     }
 
+    /// <summary>
+    /// GAC-1226 parte B: a NF mãe não cobre entrega, e a régua dela ainda não é esta. A linha da caixa fica com a situação
+    /// gravada, tenha a NF mãe vínculo de contrato ou não.
+    /// </summary>
+    [Theory]
+    [InlineData(Complete)]
+    [InlineData(Partial)]
+    [InlineData(None)]
+    public async Task Mother_row_keeps_the_stored_situation(ReceivedDfeCoverageSituation stored)
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (mother, _, _) = await seed.AddLinkedMotherAsync(seed.Contract1, 100_000m);
+        (await LinkDfeAsync(seed, mother)).CoverageSituation = stored;
+        await seed.Db.SaveChangesAsync();
+
+        Assert.Equal(stored, await SituationAsync(seed));
+    }
+
+    [Fact]
+    public async Task Remittance_follows_its_own_links()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (mother, _, _) = await seed.AddLinkedMotherAsync(seed.Contract1, 100_000m);
+        var (remittance, line) = await seed.AddRemittanceAsync(mother, 60_000m);
+        await LinkDfeAsync(seed, remittance);
+
+        Assert.Equal(None, await SituationAsync(seed));
+
+        await seed.AddLinkAsync(line, seed.Contract1, 20_000m, 40_000m);
+        Assert.Equal(Partial, await SituationAsync(seed));
+
+        await seed.AddLinkAsync(line, seed.Contract1, 40_000m, 80_000m);
+        Assert.Equal(Complete, await SituationAsync(seed));
+    }
+
+    /// <summary>Só <c>Kind = Invoice</c> cobre: na própria nota e na contra-nota.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Future_delivery_links_do_not_cover_other_documents(bool throughCounterNote)
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (invoice, line) = await seed.AddProducerInvoiceAsync();
+        await LinkDfeAsync(seed, invoice);
+        var linked = throughCounterNote ? (await seed.AddCounterNoteAsync(invoice, line)).Line : line;
+        await seed.AddLinkAsync(linked, seed.Contract1, 30_000m, 60_000m, kind: FiscalCoverageKind.FutureDeliveryInvoice);
+
+        Assert.Equal(None, await SituationAsync(seed));
+    }
 }

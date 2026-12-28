@@ -21,6 +21,8 @@ namespace SiagroB1.Application.Services.PurchaseCoverage;
 /// <item>Kg e R$ dos vínculos são sempre positivos; o sinal (devolução negativa) só aparece na visão do contrato.</item>
 /// <item>O que é oferecido espelha o que <see cref="PurchaseCoverageLinkRules.EnsureAsync"/> aceita: fornecedor, aprovado, produto,
 /// alocação no contrato, sentido e tipo do romaneio.</item>
+/// <item>Coberto, pendente e saldo (contrato e entregas) contam só <see cref="PurchaseCoverageRules.DeliveryCoverageKind"/>; o
+/// disponível da linha conta todos os vínculos, e as listas mostram todos, com o <c>Kind</c>.</item>
 /// </list>
 /// </summary>
 public class PurchaseCoverageSummaryService(AppDbContext context, IConfiguration configuration, PurchaseCoverageCarrierResolver carriers)
@@ -45,6 +47,7 @@ public class PurchaseCoverageSummaryService(AppDbContext context, IConfiguration
         public string? StorageTransactionCode { get; init; }
         public decimal Quantity { get; init; }
         public decimal Amount { get; init; }
+        public FiscalCoverageKind Kind { get; init; }
         public FiscalCoverageStatus Status { get; init; }
         public FiscalCoverageOrigin Origin { get; init; }
         public DateTime CreatedAt { get; init; }
@@ -123,6 +126,7 @@ public class PurchaseCoverageSummaryService(AppDbContext context, IConfiguration
             StorageTransactionCode = l.StorageTransaction!.Code,
             Quantity = l.Quantity,
             Amount = l.Amount,
+            Kind = l.Kind,
             Status = l.Status,
             Origin = l.Origin,
             CreatedAt = l.CreatedAt,
@@ -139,12 +143,13 @@ public class PurchaseCoverageSummaryService(AppDbContext context, IConfiguration
     internal static IQueryable<LinkRow> LinksOfContract(AppDbContext c, Guid contractKey) =>
         LinkRows(PurchaseLinks(c).Where(l => l.PurchaseContractKey == contractKey));
 
-    /// <summary>Vínculos vivos do contrato nas entregas dadas (ativos e pendentes).</summary>
+    /// <summary>Vínculos vivos (ativos e pendentes) do contrato que cobrem as entregas dadas.</summary>
     internal static IQueryable<LinkRow> LiveLinksOfDeliveries(AppDbContext c, Guid contractKey, IReadOnlyCollection<Guid> transactionKeys) =>
-        LinkRows(PurchaseLinks(c).Where(l => l.PurchaseContractKey == contractKey && l.Status != FiscalCoverageStatus.Reversed
-                                             && l.StorageTransactionKey != null && transactionKeys.Contains(l.StorageTransactionKey.Value)));
+        LinkRows(PurchaseCoverageRules.LiveDeliveryCoverage(c).AsNoTracking()
+            .Where(l => l.PurchaseContractKey == contractKey
+                        && l.StorageTransactionKey != null && transactionKeys.Contains(l.StorageTransactionKey.Value)));
 
-    /// <summary>Kg e R$ vivos (ativos e pendentes) por linha: o mesmo recorte de <see cref="PurchaseCoverageLinkRules.UsedAsync"/>.</summary>
+    /// <summary>Kg e R$ vivos (ativos e pendentes) por linha, de qualquer natureza: o mesmo recorte de <see cref="PurchaseCoverageLinkRules.UsedAsync"/>.</summary>
     internal static IQueryable<LineTotals> LinkedByLine(AppDbContext c, IReadOnlyCollection<Guid> lineKeys) =>
         PurchaseCoverageRules.Live(c).AsNoTracking()
             .Where(l => l.PurchaseInvoiceItemKey != null && lineKeys.Contains(l.PurchaseInvoiceItemKey.Value))
@@ -380,7 +385,8 @@ public class PurchaseCoverageSummaryService(AppDbContext context, IConfiguration
 
     /// <summary>
     /// Contratado, entregue, coberto, pendente e saldo do contrato, em kg e R$. Entregue = soma das alocações (com o sinal delas);
-    /// coberto e pendente = vínculos vivos <c>Active</c> e <c>Pending</c> do contrato, negativos quando a NF é de devolução;
+    /// coberto e pendente = vínculos vivos <c>Active</c> e <c>Pending</c> do contrato, negativos quando a NF é de devolução, sem
+    /// os da NF mãe de entrega futura (as remessas dela cobrem as mesmas mercadorias; ela só aparece na lista de vínculos);
     /// saldo = entregue − coberto. Quantidades do contrato em unidade comercial passam a kg pelo fator do produto; R$ só com
     /// contrato em R$, preço padrão e fator conhecidos (senão, saldo só em kg). Com a chave desligada: tudo zerado e sem listas.
     /// </summary>
@@ -397,9 +403,11 @@ public class PurchaseCoverageSummaryService(AppDbContext context, IConfiguration
         var links = await LinksOfContract(context, purchaseContractKey).ToListAsync();
         var firms = await FirmCodesAsync(links.Select(l => l.Key).ToList());
 
-        var live = links.Where(l => l.Status != FiscalCoverageStatus.Reversed).ToList();
-        decimal Qty(FiscalCoverageStatus status) => live.Where(l => l.Status == status).Sum(l => l.Sign * l.Quantity);
-        decimal Amt(FiscalCoverageStatus status) => live.Where(l => l.Status == status).Sum(l => l.Sign * l.Amount);
+        var covering = links
+            .Where(l => l.Status != FiscalCoverageStatus.Reversed && l.Kind == PurchaseCoverageRules.DeliveryCoverageKind)
+            .ToList();
+        decimal Qty(FiscalCoverageStatus status) => covering.Where(l => l.Status == status).Sum(l => l.Sign * l.Quantity);
+        decimal Amt(FiscalCoverageStatus status) => covering.Where(l => l.Status == status).Sum(l => l.Sign * l.Amount);
 
         var delivered = Kg(allocations.Sum(a => a.Volume), factor);
         var covered = Qty(FiscalCoverageStatus.Active);
@@ -419,13 +427,13 @@ public class PurchaseCoverageSummaryService(AppDbContext context, IConfiguration
             CoveredQuantity = covered,
             PendingQuantity = Qty(FiscalCoverageStatus.Pending),
             BalanceQuantity = delivered - covered,
-            ContractOnlyQuantity = live.Where(l => l.StorageTransactionKey == null).Sum(l => l.Sign * l.Quantity),
+            ContractOnlyQuantity = covering.Where(l => l.StorageTransactionKey == null).Sum(l => l.Sign * l.Quantity),
             PricePerKg = priced ? decimal.Round(contract.StandardPrice / factor!.Value, 6, MidpointRounding.ToEven) : null,
             DeliveredAmount = deliveredAmount,
             CoveredAmount = coveredAmount,
             PendingAmount = Amt(FiscalCoverageStatus.Pending),
             BalanceAmount = deliveredAmount - coveredAmount,
-            Deliveries = Deliveries(allocations, live, factor),
+            Deliveries = Deliveries(allocations, covering, factor),
             Links = links.OrderBy(l => l.CreatedAt).Select(l => ToDto(l, firms.GetValueOrDefault(l.Key))).ToList(),
         };
     }
@@ -480,13 +488,13 @@ public class PurchaseCoverageSummaryService(AppDbContext context, IConfiguration
     /// NF de devolução), saldo = alocado − coberto e as NFs que o cobrem, sem repetição.
     /// </summary>
     private static List<PurchaseCoverageDeliveryDto> Deliveries(IReadOnlyList<AllocationRow> allocations,
-        IReadOnlyList<LinkRow> liveLinks, decimal? factor) =>
+        IReadOnlyList<LinkRow> coveringLinks, decimal? factor) =>
         allocations
             .GroupBy(a => a.StorageTransactionKey)
             .Select(g =>
             {
                 var first = g.First();
-                var own = liveLinks.Where(l => l.StorageTransactionKey == g.Key && l.Status != FiscalCoverageStatus.Reversed).ToList();
+                var own = coveringLinks.Where(l => l.StorageTransactionKey == g.Key).ToList();
                 var allocated = Kg(g.Sum(a => a.Volume), factor);
                 var covered = own.Where(l => l.Status == FiscalCoverageStatus.Active).Sum(l => l.Sign * l.Quantity);
                 return new PurchaseCoverageDeliveryDto
@@ -522,6 +530,7 @@ public class PurchaseCoverageSummaryService(AppDbContext context, IConfiguration
         StorageTransactionCode = link.StorageTransactionCode,
         Quantity = link.Quantity,
         Amount = link.Amount,
+        Kind = link.Kind,
         Status = link.Status,
         Origin = link.Origin,
         CreatedAt = link.CreatedAt,

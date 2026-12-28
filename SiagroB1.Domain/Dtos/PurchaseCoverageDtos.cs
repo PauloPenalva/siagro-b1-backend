@@ -4,7 +4,7 @@ namespace SiagroB1.Domain.Dtos;
 
 /// <summary>
 /// Vínculo de cobertura fiscal da compra (GAC-1226 A1) como a tela mostra. Kg e R$ sempre positivos: o sentido vem do tipo
-/// da NF (<see cref="InvoiceType"/>). Situação e origem como enum (serializam pelo nome).
+/// da NF (<see cref="InvoiceType"/>). Natureza, situação e origem como enum (serializam pelo nome).
 /// </summary>
 public class PurchaseCoverageLinkDto
 {
@@ -25,6 +25,10 @@ public class PurchaseCoverageLinkDto
     public string? StorageTransactionCode { get; set; }
     public decimal Quantity { get; set; }
     public decimal Amount { get; set; }
+
+    /// <summary><c>FutureDeliveryInvoice</c> = vínculo da NF mãe de entrega futura: aparece na lista, fora das somas de coberto.</summary>
+    public FiscalCoverageKind Kind { get; set; }
+
     public FiscalCoverageStatus Status { get; set; }
     public FiscalCoverageOrigin Origin { get; set; }
     public DateTime CreatedAt { get; set; }
@@ -130,7 +134,7 @@ public class PurchaseCoverageContractDto
     public decimal PendingQuantity { get; set; }
     public decimal BalanceQuantity { get; set; }
 
-    /// <summary>Kg dos vínculos vivos sem romaneio (cobrem o contrato, não uma entrega).</summary>
+    /// <summary>Kg dos vínculos vivos sem romaneio (cobrem o contrato, não uma entrega), sem os da NF mãe de entrega futura.</summary>
     public decimal ContractOnlyQuantity { get; set; }
 
     public decimal? PricePerKg { get; set; }

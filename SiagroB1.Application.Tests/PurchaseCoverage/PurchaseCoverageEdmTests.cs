@@ -82,11 +82,13 @@ public class PurchaseCoverageEdmTests
         var link = ElementOf(invoice, "Links");
         Assert.Equal("PurchaseCoverageLinkDto", link.Name);
         AssertProperties(link, "Key", "PurchaseInvoiceItemKey", "PurchaseInvoiceKey", "InvoiceNumber", "TaxDocument", "InvoiceType",
-            "PurchaseContractKey", "ContractCode", "StorageTransactionKey", "StorageTransactionCode", "Quantity", "Amount", "Status", "Origin",
+            "PurchaseContractKey", "ContractCode", "StorageTransactionKey", "StorageTransactionCode", "Quantity", "Amount", "Kind", "Status", "Origin",
             "CreatedAt", "CreatedBy", "ReversedAt", "ReversedBy", "ReversalReason", "ReplacesLinkKey", "FirmDocumentCode");
         AssertTypes(link, ("Key", "Edm.Guid"), ("PurchaseInvoiceItemKey", "Edm.Guid"), ("PurchaseInvoiceKey", "Edm.Guid"), ("PurchaseContractKey", "Edm.Guid"),
             ("StorageTransactionKey", "Edm.Guid"), ("ReplacesLinkKey", "Edm.Guid"), ("Quantity", "Edm.Decimal"), ("Amount", "Edm.Decimal"));
         // Situação e origem são enum no EDM, como a Apuração (Assessment) do resumo da venda.
+        var kind = Assert.IsAssignableFrom<IEdmEnumType>(link.FindProperty("Kind").Type.Definition);
+        Assert.Contains("FutureDeliveryInvoice", kind.Members.Select(m => m.Name));
         var status = Assert.IsAssignableFrom<IEdmEnumType>(link.FindProperty("Status").Type.Definition);
         Assert.Equal(["Pending", "Active", "Reversed"], status.Members.Select(m => m.Name));
         var origin = Assert.IsAssignableFrom<IEdmEnumType>(link.FindProperty("Origin").Type.Definition);

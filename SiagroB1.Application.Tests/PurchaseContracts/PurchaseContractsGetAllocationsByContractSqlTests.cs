@@ -208,6 +208,21 @@ public class PurchaseContractsGetAllocationsByContractSqlTests
         Assert.Contains("PII.[Key] = FCL.PurchaseInvoiceItemKey", sql);
     }
 
+    /// <summary>
+    /// GAC-1226 parte B, spec §7.3: a coluna do fiscal e as NFs da aba contam só <c>Kind = Invoice</c>, nunca a NF mãe de
+    /// entrega futura. O número no SQL é o do enum: mudar um sem o outro quebra aqui.
+    /// </summary>
+    [Theory]
+    [InlineData("CoverageSql")]
+    [InlineData("CoverageLinksSql")]
+    public void Coverage_queries_count_only_the_invoice_kind(string field)
+    {
+        var sql = Regex.Replace(StripComments(ReadSql(field)), @"\s+", " ");
+
+        Assert.Contains($"AND FCL.Kind = {(int)SiagroB1.Infra.FiscalCoverage.PurchaseCoverageRules.DeliveryCoverageKind}", sql);
+        Assert.Equal(Regex.Matches(sql, "FROM FISCAL_COVERAGE_LINKS").Count, Regex.Matches(sql, @"FCL\.Kind = ").Count);
+    }
+
     [Fact]
     public void Variant_follows_the_purchase_coverage_settings()
     {

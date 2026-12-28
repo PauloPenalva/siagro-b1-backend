@@ -191,7 +191,8 @@ public class PurchaseContractsGetAllocationsByContractService(
 
     /// <summary>
     /// GAC-1226 A1, cobertura de compra ligada: o fiscal é o dos vínculos de compra vivos (Side = 1, Status ≠ 2) do romaneio
-    /// NO CONTRATO DA LINHA. NF cancelada não precisa de filtro: o vínculo dela é estornado (Status = 2).
+    /// NO CONTRATO DA LINHA, só os que cobrem entrega (Kind = 0, <c>PurchaseCoverageRules.DeliveryCoverageKind</c>: a NF mãe de
+    /// entrega futura fica fora). NF cancelada não precisa de filtro: o vínculo dela é estornado (Status = 2).
     /// </summary>
     private static readonly string CoverageFiscalApply = """
         OUTER APPLY (
@@ -200,6 +201,7 @@ public class PurchaseContractsGetAllocationsByContractService(
             FROM FISCAL_COVERAGE_LINKS FCL WITH (NOLOCK)
             WHERE FCL.StorageTransactionKey = ST.[Key]
               AND FCL.Side = 1 AND FCL.Status <> 2 AND FCL.PurchaseContractKey = PA.PurchaseContractKey
+              AND FCL.Kind = 0
         ) FIS
         """;
 
@@ -221,7 +223,7 @@ public class PurchaseContractsGetAllocationsByContractService(
         JOIN PURCHASE_INVOICES_ITEMS PII WITH (NOLOCK) ON PII.[Key] = FCL.PurchaseInvoiceItemKey
         JOIN PURCHASE_INVOICES PI WITH (NOLOCK) ON PI.[Key] = PII.PurchaseInvoiceKey
         WHERE FCL.Side = 1 AND FCL.Status <> 2 AND FCL.PurchaseContractKey = @purchaseContractKey
-          AND FCL.StorageTransactionKey IS NOT NULL
+          AND FCL.StorageTransactionKey IS NOT NULL AND FCL.Kind = 0
         """;
 
     /// <summary>

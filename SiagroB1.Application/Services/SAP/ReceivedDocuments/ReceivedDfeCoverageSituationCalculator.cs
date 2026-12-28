@@ -10,7 +10,8 @@ namespace SiagroB1.Application.Services.SAP.ReceivedDocuments;
 /// <summary>
 /// Quanto da NF-e recebida (cópia do add-on, com entrada) já está coberto por vínculo de compra vivo (GAC-1226 A2):
 /// nenhum vínculo = <c>None</c>; toda linha coberta até o kg dela = <c>Complete</c>; senão <c>Partial</c>. Na NF de produtor
-/// contam os vínculos das linhas da contra-nota que apontam para ela; plano de cobertura não conta.
+/// contam os vínculos das linhas da contra-nota que apontam para ela; plano de cobertura não conta. Só conta o vínculo que
+/// cobre entrega; a NF mãe de entrega futura não segue esta régua: a linha dela fica com a situação gravada.
 /// </summary>
 internal static class ReceivedDfeCoverageSituationCalculator
 {
@@ -65,9 +66,12 @@ internal static class ReceivedDfeCoverageSituationCalculator
 
     // As consultas são separadas para o teste de tradução para SQL Server.
 
+    /// <summary>Linhas da caixa com entrada nas notas dadas, menos as de NF mãe de entrega futura.</summary>
     internal static IQueryable<SituationRow> Rows(AppDbContext context, IReadOnlyCollection<int> rowIds) =>
         context.ReceivedDfes.Where(x => x.Source == ReceivedDfeSource.SapAddon && x.PurchaseInvoiceDocEntry != null
-                                        && rowIds.Contains(x.PurchaseInvoiceDocEntry.Value))
+                                        && rowIds.Contains(x.PurchaseInvoiceDocEntry.Value)
+                                        && !context.PurchaseInvoices.Any(i => i.RowId == x.PurchaseInvoiceDocEntry
+                                            && i.FutureDeliveryRole == PurchaseFutureDeliveryRole.Mother))
             .Select(x => new SituationRow(x.Id, x.PurchaseInvoiceDocEntry!.Value, x.CoverageSituation));
 
     internal static IQueryable<LineRow> Lines(AppDbContext context, IReadOnlyCollection<int> rowIds) =>
@@ -76,17 +80,17 @@ internal static class ReceivedDfeCoverageSituationCalculator
         where rowIds.Contains(invoice.RowId)
         select new LineRow(invoice.RowId, line.Key, line.ItemCode, line.UnitOfMeasureCode, line.Quantity);
 
-    /// <summary>Vínculos vivos das linhas da própria nota.</summary>
+    /// <summary>Vínculos que cobrem entrega das linhas da própria nota.</summary>
     internal static IQueryable<LinkRow> OwnLinks(AppDbContext context, IReadOnlyCollection<int> rowIds) =>
-        from link in PurchaseCoverageRules.Live(context)
+        from link in PurchaseCoverageRules.LiveDeliveryCoverage(context)
         join line in context.PurchaseInvoicesItems on link.PurchaseInvoiceItemKey equals line.Key
         join invoice in context.PurchaseInvoices on line.PurchaseInvoiceKey equals (Guid?)invoice.Key
         where rowIds.Contains(invoice.RowId)
         select new LinkRow(line.Key, link.Quantity);
 
-    /// <summary>Vínculos vivos das linhas da contra-nota, pela linha da NF do produtor que elas referenciam.</summary>
+    /// <summary>Vínculos que cobrem entrega das linhas da contra-nota, pela linha da NF do produtor que elas referenciam.</summary>
     internal static IQueryable<LinkRow> CounterNoteLinks(AppDbContext context, IReadOnlyCollection<int> rowIds) =>
-        from link in PurchaseCoverageRules.Live(context)
+        from link in PurchaseCoverageRules.LiveDeliveryCoverage(context)
         join noteLine in context.PurchaseInvoicesItems on link.PurchaseInvoiceItemKey equals noteLine.Key
         join line in context.PurchaseInvoicesItems on noteLine.ProducerInvoiceItemKey equals line.Key
         join invoice in context.PurchaseInvoices on line.PurchaseInvoiceKey equals (Guid?)invoice.Key

@@ -717,6 +717,39 @@ public class PurchaseFiscalReconciliationCoverageTests
         Assert.Equal((5_000m, 10_000m), (pair.CurrentQuantity, pair.Quantity));
     }
 
+    /// <summary>
+    /// GAC-1226 parte B, spec §7.3: a NF mãe não cobre entrega. O romaneio mostra e oferece só o que as remessas cobrem, mesmo
+    /// que exista um vínculo da mãe com romaneio (a gravação não deixa criar); a linha da mãe segue consumida (teto da linha).
+    /// </summary>
+    [Fact]
+    public async Task Mother_links_are_not_fiscal_quantity_of_a_delivery_but_consume_the_line()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (mother, motherLine) = await InvoiceAsync(seed, quantity: 100_000m);
+        mother.FutureDeliveryRole = PurchaseFutureDeliveryRole.Mother;
+        var (_, line) = await seed.AddRemittanceAsync(mother, 70_000m);
+        var tx = await seed.AddTransactionAsync(seed.Contract1, 70_000m);
+        var onlyMother = await seed.AddTransactionAsync(seed.Contract1, 8_000m);
+        await seed.AddLinkAsync(motherLine, seed.Contract1, 85_000m, 170_000m, kind: FiscalCoverageKind.FutureDeliveryInvoice);
+        await seed.AddLinkAsync(motherLine, seed.Contract1, 7_000m, 14_000m, tx, kind: FiscalCoverageKind.FutureDeliveryInvoice);
+        await seed.AddLinkAsync(motherLine, seed.Contract1, 8_000m, 16_000m, onlyMother, kind: FiscalCoverageKind.FutureDeliveryInvoice);
+        await seed.AddLinkAsync(line, seed.Contract1, 60_000m, 120_000m, tx);
+        var service = Service(seed);
+
+        var row = Assert.Single(await service.ListTransactionsAsync(Filter()), t => t.Key == tx.Key);
+        Assert.Equal((70_000m, 60_000m), (row.PhysicalQuantity, row.FiscalQuantity));
+        Assert.Equal(60_000m, Assert.Single(await service.ListLinksAsync(tx.Key)).Quantity);
+
+        // Saldo da entrega 10 t e da linha da remessa 10 t: a sugestão completa a entrega.
+        var pair = Assert.Single(await service.SuggestAsync([line.Key!.Value], [tx.Key]));
+        Assert.Equal((60_000m, 70_000m), (pair.CurrentQuantity, pair.Quantity));
+
+        Assert.Equal(100_000m, Assert.Single(await service.ListInvoiceLinesAsync(Filter()),
+            l => l.PurchaseInvoiceItemKey == motherLine.Key).LinkedQuantity);
+
+        await Assert.ThrowsAsync<DefaultException>(() => service.ConfirmAsync(onlyMother.Key, "ana"));
+    }
+
     [Fact]
     public async Task Confirm_accepts_a_transaction_linked_only_in_the_coverage()
     {

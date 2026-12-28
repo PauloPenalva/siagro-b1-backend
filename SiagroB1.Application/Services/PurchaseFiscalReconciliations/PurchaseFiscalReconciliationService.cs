@@ -59,8 +59,11 @@ public class PurchaseFiscalReconciliationService(IUnitOfWork db, FinancialDocume
     public async Task<List<FiscalReconciliationLinkDto>> ListLinksAsync(Guid transactionKey) =>
         await PurchaseFiscalReconciliationQuery.LoadLinksAsync(db.Context, [transactionKey], await CoverageEnabledAsync());
 
-    /// <summary>Kg vinculado de um par linha × romaneio (romaneio nulo: vínculo só de contrato, que consome a linha).</summary>
-    private sealed record LinkedQuantity(Guid PurchaseInvoiceItemKey, Guid? StorageTransactionKey, decimal Quantity);
+    /// <summary>
+    /// Kg vinculado de um par linha × romaneio (romaneio nulo: vínculo só de contrato, que consome a linha).
+    /// <c>CoversDelivery</c> falso (NF mãe de entrega futura): consome a linha, mas não o saldo do romaneio.
+    /// </summary>
+    private sealed record LinkedQuantity(Guid PurchaseInvoiceItemKey, Guid? StorageTransactionKey, decimal Quantity, bool CoversDelivery = true);
 
     private async Task<List<LinkedQuantity>> LinkedQuantitiesAsync(IReadOnlyList<Guid> invoiceItemKeys, IReadOnlyList<Guid> transactionKeys)
     {
@@ -76,9 +79,10 @@ public class PurchaseFiscalReconciliationService(IUnitOfWork db, FinancialDocume
         return (await PurchaseCoverageRules.Live(db.Context).AsNoTracking()
                 .Where(l => lineKeys.Contains(l.PurchaseInvoiceItemKey) ||
                             (l.StorageTransactionKey != null && txKeys.Contains(l.StorageTransactionKey)))
-                .Select(l => new { Line = l.PurchaseInvoiceItemKey!.Value, l.StorageTransactionKey, l.Quantity })
+                .Select(l => new { Line = l.PurchaseInvoiceItemKey!.Value, l.StorageTransactionKey, l.Quantity, l.Kind })
                 .ToListAsync())
-            .Select(l => new LinkedQuantity(l.Line, l.StorageTransactionKey, l.Quantity))
+            .Select(l => new LinkedQuantity(l.Line, l.StorageTransactionKey, l.Quantity,
+                l.Kind == PurchaseCoverageRules.DeliveryCoverageKind))
             .ToList();
     }
 
@@ -98,7 +102,8 @@ public class PurchaseFiscalReconciliationService(IUnitOfWork db, FinancialDocume
         // O estorno da troca de fornecedor/armazém nunca recebe NF; o original só oferece o que sobrou da troca.
         var plannerTransactions = transactions.Where(t => !IsChangeReturn(t)).Select(t => new PlannerTransaction(
             t.Key, t.TransactionType, t.TransactionDate, t.Code ?? "",
-            t.NetWeight - changed.GetValueOrDefault(t.Key) - links.Where(x => x.StorageTransactionKey == t.Key).Sum(x => x.Quantity))).ToList();
+            t.NetWeight - changed.GetValueOrDefault(t.Key)
+                - links.Where(x => x.CoversDelivery && x.StorageTransactionKey == t.Key).Sum(x => x.Quantity))).ToList();
 
         var suggested = PurchaseFiscalReconciliationPlanner.Suggest(plannerLines, plannerTransactions)
             .ToDictionary(p => (p.LineKey, p.TransactionKey), p => p.Quantity);

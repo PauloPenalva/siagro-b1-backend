@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using SiagroB1.Application.Services.PurchaseCoverage;
+using SiagroB1.Application.Services.SAP.ReceivedDocuments;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Infra.Context;
 
@@ -36,6 +37,50 @@ public class PurchaseCoverageSummarySqlTranslationTests
         }
 
         Assert.Contains("[Status]", ofDeliveries);
+    }
+
+    /// <summary>
+    /// GAC-1226 parte B, spec §7.3: a cobertura das entregas filtra <c>Kind = Invoice</c> no banco; o teto da linha soma
+    /// todas as naturezas; as listas trazem o <c>Kind</c> sem filtrar.
+    /// </summary>
+    [Fact]
+    public void Delivery_coverage_filters_the_kind_in_the_database_and_the_line_ceiling_does_not()
+    {
+        using var ctx = SqlServer();
+        const string onlyInvoice = "[Kind] = 0";
+
+        var ofDeliveries = PurchaseCoverageSummaryService.LiveLinksOfDeliveries(ctx, Guid.NewGuid(), Keys).ToQueryString();
+        var reconciliation = SiagroB1.Infra.Queries.PurchaseFiscalReconciliationQuery.LinksQuery(ctx, Keys, coverage: true).ToQueryString();
+        foreach (var sql in new[] { ofDeliveries, reconciliation })
+        {
+            Assert.Contains(onlyInvoice, sql);
+            Assert.Contains("[Side] = 1", sql);
+            Assert.Contains("[Status] <> 2", sql);
+        }
+
+        Assert.DoesNotContain("[Kind]", PurchaseCoverageSummaryService.LinkedByLine(ctx, Keys).ToQueryString());
+        foreach (var sql in new[]
+                 {
+                     PurchaseCoverageSummaryService.LinksOfLines(ctx, Keys).ToQueryString(),
+                     PurchaseCoverageSummaryService.LinksOfContract(ctx, Guid.NewGuid()).ToQueryString(),
+                 })
+        {
+            Assert.Contains("[Kind]", sql);
+            Assert.DoesNotContain(onlyInvoice, sql);
+        }
+    }
+
+    /// <summary>A caixa de recebidos: vínculos só <c>Invoice</c>; a linha cuja NF é mãe fica fora do cálculo, no banco.</summary>
+    [Fact]
+    public void Inbox_situation_filters_the_kind_and_skips_mothers_in_the_database()
+    {
+        using var ctx = SqlServer();
+
+        Assert.Contains("[Kind] = 0", ReceivedDfeCoverageSituationCalculator.OwnLinks(ctx, [1, 2]).ToQueryString());
+        Assert.Contains("[Kind] = 0", ReceivedDfeCoverageSituationCalculator.CounterNoteLinks(ctx, [1, 2]).ToQueryString());
+        var rows = ReceivedDfeCoverageSituationCalculator.Rows(ctx, [1, 2]).ToQueryString();
+        Assert.Contains("NOT EXISTS", rows);
+        Assert.Contains($"[FutureDeliveryRole] = {(int)PurchaseFutureDeliveryRole.Mother}", rows);
     }
 
     [Fact]

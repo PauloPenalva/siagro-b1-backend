@@ -585,4 +585,111 @@ public class PurchaseCoverageSummaryServiceTests
         // Existir ou não, com a chave desligada, não se lê: o contrato desconhecido também volta zerado.
         Assert.Empty((await Service(seed).ForContractAsync(Guid.NewGuid())).Deliveries);
     }
+
+    // ---------------------------------------------------------------- NF mãe de entrega futura (GAC-1226 parte B, spec §7.3)
+
+    /// <summary>
+    /// Contrato com 80 t entregues: remessas cobrem 50 t da entrega, 6 t só do contrato e 4 t pendentes. Com
+    /// <paramref name="withMother"/>, a NF mãe de 100 t (e outra pendente, de 10 t) cobre o contrato.
+    /// </summary>
+    private static async Task<(PurchaseCoverageSeed Seed, PurchaseInvoice? Mother, StorageTransaction Delivery)> FutureDeliveryAsync(bool withMother)
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        await ContractAsync(seed, seed.Contract1, c => { c.StandardPrice = 2m; c.StandardCurrency = CurrencyType.Brl; });
+        PurchaseInvoice? mother = null;
+        PurchaseInvoiceItem line;
+        if (withMother)
+        {
+            (mother, _, _) = await seed.AddLinkedMotherAsync(seed.Contract1, 100_000m);
+            await seed.AddLinkedMotherAsync(seed.Contract1, 10_000m, FiscalCoverageStatus.Pending);
+            (_, line) = await seed.AddRemittanceAsync(mother, 60_000m);
+        }
+        else
+            (_, line) = await seed.AddThirdPartyInvoiceAsync(60_000m);
+
+        var delivery = await seed.AddTransactionAsync(seed.Contract1, 80_000m);
+        await seed.AddLinkAsync(line, seed.Contract1, 50_000m, 100_000m, delivery);
+        await seed.AddLinkAsync(line, seed.Contract1, 6_000m, 12_000m);
+        await seed.AddLinkAsync(line, seed.Contract1, 4_000m, 8_000m, delivery, FiscalCoverageStatus.Pending);
+        return (seed, mother, delivery);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Contract_view_sums_are_the_same_with_and_without_a_mother_invoice(bool withMother)
+    {
+        var (seed, _, _) = await FutureDeliveryAsync(withMother);
+
+        var view = await Service(seed).ForContractAsync(seed.Contract1.Key);
+
+        Assert.Equal((80_000m, 56_000m, 4_000m, 24_000m, 6_000m),
+            (view.DeliveredQuantity, view.CoveredQuantity, view.PendingQuantity, view.BalanceQuantity, view.ContractOnlyQuantity));
+        Assert.Equal((160_000m, 112_000m, 8_000m, 48_000m),
+            (view.DeliveredAmount, view.CoveredAmount, view.PendingAmount, view.BalanceAmount));
+        var row = Assert.Single(view.Deliveries);
+        Assert.Equal((80_000m, 50_000m, 4_000m, 30_000m),
+            (row.AllocatedQuantity, row.CoveredQuantity, row.PendingQuantity, row.BalanceQuantity));
+    }
+
+    [Fact]
+    public async Task Mother_of_100_t_and_remittances_of_60_t_cover_60_t_of_the_contract()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (mother, _, _) = await seed.AddLinkedMotherAsync(seed.Contract1, 100_000m);
+        var (_, line) = await seed.AddRemittanceAsync(mother, 60_000m);
+        var delivery = await seed.AddTransactionAsync(seed.Contract1, 60_000m);
+        await seed.AddLinkAsync(line, seed.Contract1, 60_000m, 120_000m, delivery);
+
+        var view = await Service(seed).ForContractAsync(seed.Contract1.Key);
+
+        Assert.Equal((60_000m, 120_000m, 0m, 0m), (view.CoveredQuantity, view.CoveredAmount, view.BalanceQuantity, view.ContractOnlyQuantity));
+    }
+
+    [Fact]
+    public async Task Contract_view_lists_the_mother_link_with_its_kind()
+    {
+        var (seed, mother, _) = await FutureDeliveryAsync(withMother: true);
+
+        var links = (await Service(seed).ForContractAsync(seed.Contract1.Key)).Links;
+
+        Assert.Equal(5, links.Count);
+        Assert.Equal(FiscalCoverageKind.FutureDeliveryInvoice, Assert.Single(links, l => l.PurchaseInvoiceKey == mother!.Key).Kind);
+        Assert.Equal(3, links.Count(l => l.Kind == FiscalCoverageKind.Invoice));
+    }
+
+    [Fact]
+    public async Task Mother_document_shows_its_links_with_the_kind_and_they_consume_the_line()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (mother, line, link) = await seed.AddLinkedMotherAsync(seed.Contract1, 100_000m);
+
+        var dto = await Service(seed).ForInvoiceAsync(mother.Key);
+
+        var row = Assert.Single(dto.Links);
+        Assert.Equal((link.Key, FiscalCoverageKind.FutureDeliveryInvoice), (row.Key, row.Kind));
+        // Teto da linha: conta todos os vínculos, de qualquer natureza.
+        var lineDto = Assert.Single(dto.Lines);
+        Assert.Equal((line.Key!.Value, 100_000m, 0m), (lineDto.PurchaseInvoiceItemKey, lineDto.LinkedQuantity, lineDto.AvailableQuantity));
+    }
+
+    /// <summary>
+    /// A NF mãe não recebe vínculo com romaneio; a leitura não depende disso: se um existir, a entrega não o soma nem o cita.
+    /// </summary>
+    [Fact]
+    public async Task Deliveries_ignore_a_mother_link_even_with_a_transaction()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (mother, motherLine, _) = await seed.AddLinkedMotherAsync(seed.Contract1, 100_000m);
+        var (remittance, line) = await seed.AddRemittanceAsync(mother, 60_000m);
+        var delivery = await seed.AddTransactionAsync(seed.Contract1, 80_000m);
+        await seed.AddLinkAsync(line, seed.Contract1, 50_000m, 100_000m, delivery);
+        await seed.AddLinkAsync(motherLine, seed.Contract1, 7_000m, 14_000m, delivery, kind: FiscalCoverageKind.FutureDeliveryInvoice);
+
+        var ofContract = Assert.Single((await Service(seed).ForContractAsync(seed.Contract1.Key)).Deliveries);
+        var linkable = Assert.Single(await Service(seed).LinkableDeliveriesAsync(line.Key!.Value, seed.Contract1.Key));
+
+        foreach (var row in new[] { ofContract, linkable })
+            Assert.Equal((50_000m, 30_000m, TaxDocument(remittance)), (row.CoveredQuantity, row.BalanceQuantity, row.InvoiceNumbers));
+    }
 }
