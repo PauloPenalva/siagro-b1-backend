@@ -9,6 +9,7 @@ using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra;
+using SiagroB1.Infra.FiscalCoverage;
 using SiagroB1.Infra.Queries;
 using R = SiagroB1.Infra.Queries.PurchaseFiscalReconciliationRules;
 
@@ -56,8 +57,12 @@ public class FinancialDocumentsFirmSyncService(
 
         // Regra 2 / D10: só com "gera financeiro" na natureza da linha e contrato na linha. Sem isso (ou NF cancelada),
         // um firme que exista de antes segue o vínculo desfeito. Entrega futura (GAC-1226 parte B): este vínculo tem sempre
-        // romaneio, então nem a remessa nem a NF mãe geram por ele.
-        if (!PurchaseFirmPayableRules.LinkCarriesFirm(invoice.FutureDeliveryRole, FiscalCoverageKind.Invoice, withDelivery: true) ||
+        // romaneio, então nem a remessa nem a NF mãe geram por ele. Desligada a cobertura de compra, o papel gravado não vale.
+        var role = invoice.FutureDeliveryRole != PurchaseFutureDeliveryRole.None
+                   && await PurchaseCoverageSettings.TryReadAsync(context, configuration) is null
+            ? PurchaseFutureDeliveryRole.None
+            : invoice.FutureDeliveryRole;
+        if (!PurchaseFirmPayableRules.LinkCarriesFirm(role, FiscalCoverageKind.Invoice, withDelivery: true) ||
             line.PurchaseContractKey is null || invoice.InvoiceStatus == InvoiceStatus.Cancelled ||
             !await CreatesFinancialDocumentAsync(line.UsageCode))
         {

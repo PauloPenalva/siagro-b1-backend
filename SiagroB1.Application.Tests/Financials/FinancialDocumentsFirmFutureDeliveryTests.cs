@@ -146,6 +146,29 @@ public class FinancialDocumentsFirmFutureDeliveryTests
         Assert.False(PurchaseFirmPayableRules.GeneratesFirm(FiscalCoverageStatus.Reversed, role, kind, withDelivery));
     }
 
+    /// <summary>Desligada a cobertura de compra, a entrega futura não existe: a conciliação antiga gera o firme de sempre.</summary>
+    [Theory]
+    [InlineData(Mother, false, 1)]
+    [InlineData(Remittance, false, 1)]
+    [InlineData(Mother, true, 0)]
+    [InlineData(Remittance, true, 0)]
+    public async Task Old_reconciliation_ignores_the_role_when_the_coverage_is_off(PurchaseFutureDeliveryRole role, bool coverageOn,
+        int firms)
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, line) = await InvoiceAsync(seed, role);
+        line.PurchaseContractKey = seed.Contract1.Key;
+        (await seed.Db.Context.SapIntegrationSettings.SingleAsync()).PurchaseCoverageEnabled = coverageOn;
+        var row = await seed.AddReconciliationAsync(line, await seed.AddTransactionAsync(seed.Contract1, 10_000m), 10_000m);
+
+        await FinancialDocumentTestServices.FirmSync(seed.Db, null, "SAPB1").EnqueueSyncAsync(row, "ana");
+        await seed.Db.SaveChangesAsync();
+
+        var created = ActiveFirms(seed);
+        Assert.Equal(firms, created.Count);
+        Assert.All(created, f => Assert.Equal((FirmOfTenTons, (Guid?)row.Key), (f.NetAmount, f.OriginKey)));
+    }
+
     // ---------- NF mãe: nasce ----------
 
     [Fact]
@@ -401,13 +424,13 @@ public class FinancialDocumentsFirmFutureDeliveryTests
     // ---------- conciliação antiga (chave desligada) ----------
 
     /// <summary>
-    /// Vínculo antigo tem sempre romaneio: na remessa nunca gera, e na NF mãe também não (só o de contrato dela, na cobertura).
+    /// Desligada a cobertura de compra não há entrega futura: o papel que ficou gravado não tira o firme do vínculo antigo.
     /// </summary>
     [Theory]
-    [InlineData(None, 1)]
-    [InlineData(Mother, 0)]
-    [InlineData(Remittance, 0)]
-    public async Task Old_reconciliation_follows_the_same_decision(PurchaseFutureDeliveryRole role, int firms)
+    [InlineData(None)]
+    [InlineData(Mother)]
+    [InlineData(Remittance)]
+    public async Task Old_reconciliation_creates_the_firm_whatever_the_role(PurchaseFutureDeliveryRole role)
     {
         var seed = await FirmPayableSeed.CreateAsync(erp: "SAPB1");
         var tx = await seed.Fiscal.AddTransactionAsync(10_000m, contract: seed.Contract);
@@ -422,12 +445,12 @@ public class FinancialDocumentsFirmFutureDeliveryTests
         }], "ana");
 
         Assert.Single(seed.Context.PurchaseFiscalReconciliations.AsNoTracking());
-        Assert.Equal(firms, seed.Context.FinancialDocuments.AsNoTracking()
-            .Count(d => d.OriginType == FinancialDocumentOrigin.PurchaseFiscalReconciliation));
+        Assert.Single(seed.Context.FinancialDocuments.AsNoTracking(),
+            d => d.OriginType == FinancialDocumentOrigin.PurchaseFiscalReconciliation);
     }
 
     [Fact]
-    public async Task Old_reconciliation_change_cancels_the_loose_firm_of_a_remittance()
+    public async Task Old_reconciliation_change_recalculates_the_firm_of_a_remittance()
     {
         var seed = await FirmPayableSeed.CreateAsync(erp: "SAPB1");
         var c = await seed.ConciliateAsync();
@@ -436,7 +459,8 @@ public class FinancialDocumentsFirmFutureDeliveryTests
 
         await seed.SaveLinkAsync(c, 15_000m);
 
-        Assert.Equal(FinancialDocumentStatus.Canceled, (await seed.ReloadAsync(c.Firm!.Key)).Status);
+        var firm = await seed.ReloadAsync(c.Firm!.Key);
+        Assert.Equal((FinancialDocumentStatus.Open, 29_592.50m), (firm.Status, firm.NetAmount));
     }
 
     // ---------- cancelar o título à mão ----------
