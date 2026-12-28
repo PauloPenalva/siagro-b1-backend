@@ -55,8 +55,10 @@ public class FinancialDocumentsFirmSyncService(
         var firm = PurchaseFirmPayableRules.ActiveFirmsOf(context, [link.Key]).FirstOrDefault();
 
         // Regra 2 / D10: só com "gera financeiro" na natureza da linha e contrato na linha. Sem isso (ou NF cancelada),
-        // um firme que exista de antes segue o vínculo desfeito.
-        if (line.PurchaseContractKey is null || invoice.InvoiceStatus == InvoiceStatus.Cancelled ||
+        // um firme que exista de antes segue o vínculo desfeito. Entrega futura (GAC-1226 parte B): este vínculo tem sempre
+        // romaneio, então nem a remessa nem a NF mãe geram por ele.
+        if (!PurchaseFirmPayableRules.LinkCarriesFirm(invoice.FutureDeliveryRole, FiscalCoverageKind.Invoice, withDelivery: true) ||
+            line.PurchaseContractKey is null || invoice.InvoiceStatus == InvoiceStatus.Cancelled ||
             !await CreatesFinancialDocumentAsync(line.UsageCode))
         {
             if (firm is not null)

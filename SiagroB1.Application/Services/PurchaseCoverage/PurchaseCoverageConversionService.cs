@@ -115,14 +115,18 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
     }
 
     /// <summary>
-    /// Página de linhas antigas ainda não convertidas (<c>ConvertedAt</c> nulo) e — segunda trava — sem vínculo nem plano
-    /// com a mesma chave, em ordem de chave. Só LINQ traduzível: IS NULL, dois NOT EXISTS por chave e OFFSET/FETCH.
+    /// Linhas antigas ainda não convertidas: <c>ConvertedAt</c> nulo e — segunda trava — sem vínculo nem plano com a mesma
+    /// chave. Só LINQ traduzível: IS NULL e dois NOT EXISTS por chave.
     /// </summary>
-    internal static IQueryable<PurchaseFiscalReconciliation> Candidates(AppDbContext context, int skip) =>
+    internal static IQueryable<PurchaseFiscalReconciliation> UnconvertedRows(AppDbContext context) =>
         context.PurchaseFiscalReconciliations.AsNoTracking()
             .Where(r => r.ConvertedAt == null
                         && !context.FiscalCoverageLinks.Any(l => l.Key == r.Key)
-                        && !context.PurchaseCoveragePlans.Any(p => p.Key == r.Key))
+                        && !context.PurchaseCoveragePlans.Any(p => p.Key == r.Key));
+
+    /// <summary>Página de <see cref="UnconvertedRows"/>, em ordem de chave (OFFSET/FETCH).</summary>
+    internal static IQueryable<PurchaseFiscalReconciliation> Candidates(AppDbContext context, int skip) =>
+        UnconvertedRows(context)
             .OrderBy(r => r.Key)
             .Skip(skip)
             .Take(BatchSize);
@@ -404,8 +408,9 @@ public class PurchaseCoverageConversionService(AppDbContext context, IConfigurat
         // Pending mantém o firme de hoje até a confirmação; Active recalcula (valor igual não toca), move para o contrato do
         // vínculo ou cria o da parte nova; estornado cancela o solto. A remessa de entrega futura nunca tem firme: nem
         // Pending mantém. Uma chamada por vínculo neste SaveChanges.
-        foreach (var link in links.Where(l => l.Status != FiscalCoverageStatus.Pending
-                                               || carrierLine.PurchaseInvoice!.FutureDeliveryRole == PurchaseFutureDeliveryRole.Remittance))
+        foreach (var link in links.Where(l => l.Status != FiscalCoverageStatus.Pending ||
+                     !PurchaseFirmPayableRules.LinkCarriesFirm(carrierLine.PurchaseInvoice!.FutureDeliveryRole, l.Kind,
+                         l.StorageTransactionKey is not null)))
             await firmSync.EnqueueCoverageSyncAsync(link, PurchaseCoverageRules.ConversionUser);
 
         MarkConverted(row);

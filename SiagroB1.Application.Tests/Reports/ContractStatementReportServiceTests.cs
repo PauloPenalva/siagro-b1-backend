@@ -225,6 +225,36 @@ public class ContractStatementReportServiceTests
         }
     }
 
+    /// <summary>
+    /// Entrega futura (GAC-1226 parte B): a NF mãe fatura a mercadoria e gera o título; a remessa só aparece na lista, sem
+    /// quantidade nem valor, para o total da seção (somado pelo template) bater com o quadro.
+    /// </summary>
+    [Fact]
+    public async Task Remittance_is_listed_but_only_the_mother_counts_as_billed()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        var c = Purchase(total: 100_000m, price: 2m);
+        var mother = PurchaseNf("10", PurchaseInvoiceType.Normal, new DateTime(2026, 8, 2));
+        mother.FutureDeliveryRole = PurchaseFutureDeliveryRole.Mother;
+        var remittance = PurchaseNf("11", PurchaseInvoiceType.Normal, new DateTime(2026, 8, 6));
+        remittance.FutureDeliveryRole = PurchaseFutureDeliveryRole.Remittance;
+        db.Context.PurchaseContracts.Add(c);
+        db.Context.PurchaseInvoices.AddRange(mother, remittance);
+        db.Context.PurchaseInvoicesItems.AddRange(
+            PurchaseNfItem(mother, c, 100_000m, 2m), PurchaseNfItem(remittance, c, 60_000m, 2m, icms: 7m));
+        db.Context.FinancialDocuments.Add(Title("T1", FinancialDocumentNature.Firm, 200_000m, purchaseKey: c.Key));
+        await db.Context.SaveChangesAsync();
+
+        var data = await Service(db).PurchaseAsync(c.Key);
+
+        Assert.Equal(new[] { ("10/1", "Normal", 100_000m, 2m, 200_000m, 0m), ("11/1", "Remessa", 0m, 0m, 0m, 7m) },
+            data.Rows.Where(r => r.Section == ContractStatementReportService.FiscalSection)
+                .Select(r => (r.Document, r.Movement, r.Q1, r.Price, r.A1, r.A2)).ToArray());
+        Assert.Matches(@"Quantidade faturada \(líquida de devoluções\) \.*: +100\.000,000 KG", data.Summary);
+        Assert.Matches(@"Valor fiscal \(líquido\) \.*: +200\.000,00", data.Summary);
+        Assert.Matches(@"Diferença fiscal × financeiro \.*: +0,00", data.Summary);
+    }
+
     // O GroupHeader ordena por Section por padrão, e essa ordenação não é estável: embaralhava as
     // datas dentro da seção. O serviço já entrega as linhas na ordem.
     [Fact]

@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.Nfe;
+using SiagroB1.Application.Services.PurchaseCoverage;
 using SiagroB1.Application.Services.SAP;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
@@ -313,8 +314,9 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
     }
 
     /// <summary>
-    /// O vínculo de cobertura nasce pela regra do papel e da NF mãe do momento: com vínculo vigente eles não mudam. Compara com
-    /// o gravado, e o ponteiro só conta na remessa. Sem mudança, ou no documento novo, não consulta nada.
+    /// O vínculo de cobertura nasce pela regra do papel e da NF mãe do momento: com vínculo vigente eles não mudam. A
+    /// conciliação antiga ainda não convertida prende igual: o firme dela somaria com o da NF mãe. Compara com o gravado, e o
+    /// ponteiro só conta na remessa. Sem mudança, ou no documento novo, não consulta nada.
     /// </summary>
     private async Task EnsureNoLiveCoverageWhenChangingAsync(PurchaseInvoice invoice)
     {
@@ -325,7 +327,8 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
         var stored = Effective(StoredRole(invoice),
             (Guid?)entry.OriginalValues[nameof(PurchaseInvoice.PurchaseInvoiceOriginKey)]);
         if (stored != Effective(invoice.FutureDeliveryRole, invoice.PurchaseInvoiceOriginKey)
-            && await LiveCoverageLinks(db.Context, invoice.Key).AnyAsync())
+            && (await LiveCoverageLinks(db.Context, invoice.Key).AnyAsync()
+                || await UnconvertedReconciliations(db.Context, invoice.Key).AnyAsync()))
             throw new DefaultException(LiveCoverageLinksMessage);
 
         static (PurchaseFutureDeliveryRole Role, Guid? Mother) Effective(PurchaseFutureDeliveryRole role, Guid? origin) =>
@@ -477,6 +480,13 @@ public class PurchaseFutureDeliveryRules(IUnitOfWork db, IConfiguration configur
     /// <summary>Vínculos de cobertura vigentes, de qualquer natureza, nas linhas do documento.</summary>
     internal static IQueryable<FiscalCoverageLink> LiveCoverageLinks(AppDbContext context, Guid key) =>
         PurchaseCoverageRules.Live(context).AsNoTracking().Where(l => l.PurchaseInvoiceItem!.PurchaseInvoiceKey == key);
+
+    /// <summary>
+    /// Linhas da conciliação antiga do documento que a conversão ainda não levou: valem como vínculo (têm romaneio e podem ter
+    /// firme) até serem convertidas ou removidas.
+    /// </summary>
+    internal static IQueryable<PurchaseFiscalReconciliation> UnconvertedReconciliations(AppDbContext context, Guid key) =>
+        PurchaseCoverageConversionService.UnconvertedRows(context).Where(r => r.PurchaseInvoiceItem!.PurchaseInvoiceKey == key);
 
     /// <summary>A origem da devolução, quando é NF mãe ou remessa.</summary>
     internal static IQueryable<PurchaseInvoice> OriginsWithRole(AppDbContext context, Guid originKey) =>

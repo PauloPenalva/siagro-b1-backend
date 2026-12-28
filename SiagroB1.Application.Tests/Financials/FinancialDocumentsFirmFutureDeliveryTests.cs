@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using SiagroB1.Application.Services.Financials;
 using SiagroB1.Application.Services.FiscalCoverage;
 using SiagroB1.Application.Services.PurchaseCoverage;
 using SiagroB1.Application.Services.PurchaseFiscalReconciliations;
@@ -374,6 +375,100 @@ public class FinancialDocumentsFirmFutureDeliveryTests
         Assert.Contains(firm.Code!, refusal.Message);
         Assert.Equal(FiscalCoverageStatus.Active, (await ReadLinkAsync(seed, linkKey)).Status);
         Assert.Equal(firm.Key, Assert.Single(ActiveFirms(seed)).Key);
+    }
+
+    // ---------- sync repetido ----------
+
+    [Fact]
+    public async Task Syncing_a_saved_mother_link_twice_keeps_one_firm()
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (mother, line) = await InvoiceAsync(seed, Mother);
+        var link = await seed.AddLinkAsync(line, seed.Contract1, 10_000m, 20_000m, kind: FiscalCoverageKind.FutureDeliveryInvoice);
+
+        Guid? firmKey = null;
+        for (var i = 0; i < 2; i++)
+        {
+            await FinancialDocumentTestServices.FirmSync(seed.Db, null, "SAPB1").EnqueueCoverageSyncAsync(link, "ana");
+            await seed.Db.SaveChangesAsync();
+
+            var firm = Assert.Single(Firms(seed));
+            AssertMotherFirm(firm, mother, link.Key, seed.Contract1);
+            Assert.Equal(firmKey ??= firm.Key, firm.Key);
+        }
+    }
+
+    // ---------- conciliação antiga (chave desligada) ----------
+
+    /// <summary>
+    /// Vínculo antigo tem sempre romaneio: na remessa nunca gera, e na NF mãe também não (só o de contrato dela, na cobertura).
+    /// </summary>
+    [Theory]
+    [InlineData(None, 1)]
+    [InlineData(Mother, 0)]
+    [InlineData(Remittance, 0)]
+    public async Task Old_reconciliation_follows_the_same_decision(PurchaseFutureDeliveryRole role, int firms)
+    {
+        var seed = await FirmPayableSeed.CreateAsync(erp: "SAPB1");
+        var tx = await seed.Fiscal.AddTransactionAsync(10_000m, contract: seed.Contract);
+        var (invoice, line) = await seed.Fiscal.AddInvoiceAsync(30_000m, contract: seed.Contract);
+        invoice.FutureDeliveryRole = role;
+        line.UsageCode = UsageCode;
+        await seed.Db.SaveChangesAsync();
+
+        await seed.Reconciliation().SaveAsync([new FiscalReconciliationPairDto
+        {
+            PurchaseInvoiceItemKey = line.Key!.Value, StorageTransactionKey = tx.Key, Quantity = 10_000m,
+        }], "ana");
+
+        Assert.Single(seed.Context.PurchaseFiscalReconciliations.AsNoTracking());
+        Assert.Equal(firms, seed.Context.FinancialDocuments.AsNoTracking()
+            .Count(d => d.OriginType == FinancialDocumentOrigin.PurchaseFiscalReconciliation));
+    }
+
+    [Fact]
+    public async Task Old_reconciliation_change_cancels_the_loose_firm_of_a_remittance()
+    {
+        var seed = await FirmPayableSeed.CreateAsync(erp: "SAPB1");
+        var c = await seed.ConciliateAsync();
+        (await seed.Context.PurchaseInvoices.SingleAsync(i => i.Key == c.Invoice.Key)).FutureDeliveryRole = Remittance;
+        await seed.Db.SaveChangesAsync();
+
+        await seed.SaveLinkAsync(c, 15_000m);
+
+        Assert.Equal(FinancialDocumentStatus.Canceled, (await seed.ReloadAsync(c.Firm!.Key)).Status);
+    }
+
+    // ---------- cancelar o título à mão ----------
+
+    /// <summary>O firme da NF mãe aponta o Documento de Entrada; o do vínculo comum mantém o texto de sempre.</summary>
+    [Theory]
+    [InlineData(true, "Este título nasceu da cobertura fiscal da NF mãe. Estorne o vínculo no Documento de Entrada para cancelá-lo.")]
+    [InlineData(false, "Título firme nasce e morre com o vínculo da Conciliação Fiscal de Compras: desfaça o vínculo para cancelá-lo.")]
+    public async Task Manual_cancel_points_to_where_the_link_is_undone(bool ofMother, string message)
+    {
+        var seed = await PurchaseCoverageSeed.CreateAsync();
+        var (_, line) = await InvoiceAsync(seed, ofMother ? Mother : None);
+        await CreateAsync(seed, line, seed.Contract1, ofMother ? null : await seed.AddTransactionAsync(seed.Contract1, 10_000m));
+        var firm = Assert.Single(ActiveFirms(seed));
+
+        var refusal = await Assert.ThrowsAsync<ApplicationException>(() =>
+            new FinancialDocumentsCancelService(seed.Db).ExecuteAsync(firm.Key, "teste", "ana"));
+
+        Assert.Equal(message, refusal.Message);
+        Assert.Equal(firm.Key, Assert.Single(ActiveFirms(seed)).Key);
+    }
+
+    [Fact]
+    public void Mother_link_of_a_title_translates_to_sql()
+    {
+        using var context = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+            .UseSqlServer("Server=.;Database=none;Trusted_Connection=True").Options);
+
+        var sql = FinancialDocumentsCancelService.MotherLinkOf(context, Guid.NewGuid()).ToQueryString();
+
+        Assert.Contains("[Kind] = 5", sql);
+        Assert.Contains("[Key] = @", sql);
     }
 
     // ---------- linha da NF mãe editada: o firme acompanha ----------

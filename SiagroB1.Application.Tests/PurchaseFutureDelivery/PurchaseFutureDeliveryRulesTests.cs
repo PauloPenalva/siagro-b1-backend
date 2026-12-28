@@ -433,6 +433,18 @@ public class PurchaseFutureDeliveryRulesTests
     }
 
     [Fact]
+    public void Unconverted_reconciliations_query_translates_to_sql()
+    {
+        using var context = SqlServer();
+
+        var sql = PurchaseFutureDeliveryRules.UnconvertedReconciliations(context, Guid.NewGuid()).ToQueryString();
+
+        foreach (var part in new[] { "PURCHASE_FISCAL_RECONCILIATIONS", "[ConvertedAt] IS NULL", "FISCAL_COVERAGE_LINKS",
+                     "PURCHASE_COVERAGE_PLANS", "[PurchaseInvoiceKey] = @" })
+            Assert.Contains(part, sql);
+    }
+
+    [Fact]
     public void Return_origin_query_translates_to_sql()
     {
         using var context = SqlServer();

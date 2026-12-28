@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
@@ -15,7 +16,16 @@ public class FinancialDocumentsCancelService(
     IUnitOfWork db,
     SiagroB1.Application.Services.Accounting.Postings.IAccountingPostingService? accounting = null)
 {
+    /// <summary>Firme que nasceu do vínculo da NF mãe de entrega futura (GAC-1226 parte B).</summary>
+    public const string FutureDeliveryFirmMessage =
+        "Este título nasceu da cobertura fiscal da NF mãe. Estorne o vínculo no Documento de Entrada para cancelá-lo.";
+
     private AppDbContext Context => db.Context;
+
+    /// <summary>O vínculo da chave, quando é o da NF mãe de entrega futura. Só LINQ traduzível.</summary>
+    internal static IQueryable<FiscalCoverageLink> MotherLinkOf(AppDbContext context, Guid? linkKey) =>
+        context.FiscalCoverageLinks.AsNoTracking()
+            .Where(l => l.Key == linkKey && l.Kind == FiscalCoverageKind.FutureDeliveryInvoice);
 
     /// <summary>Ponto de entrada da tela: cancela um documento e SALVA.</summary>
     public async Task ExecuteAsync(Guid key, string reason, string userName)
@@ -45,6 +55,9 @@ public class FinancialDocumentsCancelService(
         if (document.IsPurchaseFirmPayable && document.OriginType == FinancialDocumentOrigin.PurchaseInvoice)
             throw new ApplicationException(
                 "Título firme do complemento de valor nasce da confirmação do documento de entrada: cancele ou estorne o documento para cancelá-lo.");
+
+        if (document.IsPurchaseFirmPayable && await MotherLinkOf(Context, document.OriginKey).AnyAsync())
+            throw new ApplicationException(FutureDeliveryFirmMessage);
 
         if (document.IsPurchaseFirmPayable)
             throw new ApplicationException(

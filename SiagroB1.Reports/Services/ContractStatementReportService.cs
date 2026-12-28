@@ -112,7 +112,9 @@ public class ContractStatementReportService(IUnitOfWork db, IFastReportService r
         foreach (var w in washouts)
             rows.Add(PurchasePhysical(WashoutRow(w.Sequence, w.CreatedAt, w.Status.ToString(), w.FixedVolume + w.UnfixedVolume)));
 
-        // Fiscal: itens de nota com a chave do contrato, menos as canceladas.
+        // Fiscal: itens de nota com a chave do contrato, menos as canceladas. A remessa de entrega futura aparece sem
+        // quantidade nem valor: a NF mãe já fatura a mesma mercadoria e gera o título (GAC-1226 parte B). Zerada na linha, e
+        // não só no quadro, porque o template soma as linhas no rodapé da seção.
         var items = await context.PurchaseInvoicesItems.AsNoTracking()
             .Where(i => i.PurchaseContractKey == key && i.PurchaseInvoice!.InvoiceStatus != InvoiceStatus.Cancelled)
             .Select(i => new
@@ -120,6 +122,7 @@ public class ContractStatementReportService(IUnitOfWork db, IFastReportService r
                 i.Quantity, i.UnitPrice, i.ComplementAmount, i.IcmsValue, i.Cfop, i.UsageName,
                 i.PurchaseInvoice!.InvoiceType, i.PurchaseInvoice.InvoiceStatus, i.PurchaseInvoice.IssueDate,
                 i.PurchaseInvoice.TaxDocumentNumber, i.PurchaseInvoice.TaxDocumentSeries, i.PurchaseInvoice.InvoiceNumber,
+                i.PurchaseInvoice.FutureDeliveryRole,
             })
             .ToListAsync();
 
@@ -127,8 +130,9 @@ public class ContractStatementReportService(IUnitOfWork db, IFastReportService r
         {
             var sign = i.InvoiceType == PurchaseInvoiceType.Return ? -1m : 1m;
             var isComplement = i.InvoiceType is PurchaseInvoiceType.ValueComplement or PurchaseInvoiceType.IcmsComplement;
-            var quantity = isComplement ? 0m : sign * i.Quantity;
-            var amount = i.InvoiceType switch
+            var isRemittance = i.FutureDeliveryRole == PurchaseFutureDeliveryRole.Remittance;
+            var quantity = isComplement || isRemittance ? 0m : sign * i.Quantity;
+            var amount = isRemittance ? 0m : i.InvoiceType switch
             {
                 PurchaseInvoiceType.ValueComplement => i.ComplementAmount,
                 PurchaseInvoiceType.IcmsComplement => 0m,
@@ -138,11 +142,11 @@ public class ContractStatementReportService(IUnitOfWork db, IFastReportService r
             {
                 Date = Day(i.IssueDate),
                 Document = InvoiceRef(i.TaxDocumentNumber ?? i.InvoiceNumber, i.TaxDocumentSeries),
-                Movement = PurchaseInvoiceTypeText(i.InvoiceType),
+                Movement = isRemittance ? "Remessa" : PurchaseInvoiceTypeText(i.InvoiceType),
                 Detail1 = CfopUsage(i.Cfop, i.UsageName),
                 Detail2 = InvoiceStatusText(i.InvoiceStatus),
                 Q1 = quantity,
-                Price = isComplement ? 0m : i.UnitPrice,
+                Price = isComplement || isRemittance ? 0m : i.UnitPrice,
                 A1 = amount,
                 A2 = sign * i.IcmsValue,
             }));

@@ -310,6 +310,66 @@ public class PurchaseFutureDeliveryServicesTests
         }
     }
 
+    // --- conciliação antiga ainda não convertida ---
+
+    private static async Task<PurchaseFiscalReconciliation> ReconcileOldAsync(Seed seed, PurchaseInvoice invoice)
+    {
+        var tx = await seed.Coverage.AddTransactionAsync(seed.Coverage.Contract1, 1_000m);
+        return await seed.Coverage.AddReconciliationAsync(invoice.Items.Single(), tx, 1_000m);
+    }
+
+    /// <summary>A linha antiga pode ter firme: como mãe somaria com o dela, como remessa ficaria vivo até a conversão.</summary>
+    [Theory]
+    [InlineData(Mother)]
+    [InlineData(Remittance)]
+    public async Task Role_does_not_change_with_an_unconverted_old_reconciliation(PurchaseFutureDeliveryRole to)
+    {
+        var seed = await Seed.CreateAsync();
+        var mother = await seed.AddMotherAsync();
+        var invoice = await seed.AddAsync(None, InvoiceStatus.Pending);
+        await ReconcileOldAsync(seed, invoice);
+
+        await RefusesAsync(ReverseLinksFirst, () => seed.PatchAsync(invoice.Key, b =>
+        {
+            b.FutureDeliveryRole = to;
+            b.PurchaseInvoiceOriginKey = to == Remittance ? mother.Key : null;
+        }));
+
+        Assert.Equal(None, (await seed.LoadAsync(invoice.Key)).FutureDeliveryRole);
+        Assert.Equal("editado", (await seed.PatchAsync(invoice.Key, b => b.Comments = "editado")).Comments);
+    }
+
+    [Theory]
+    [InlineData("convertida e estornada")]
+    [InlineData("vínculo da linha antiga estornado, sem a marca")]
+    [InlineData("removida")]
+    [InlineData("de outro documento")]
+    public async Task Role_changes_when_no_unconverted_reconciliation_is_left(string situation)
+    {
+        var seed = await Seed.CreateAsync();
+        var invoice = await seed.AddAsync(None, InvoiceStatus.Pending);
+        var old = await ReconcileOldAsync(seed,
+            situation == "de outro documento" ? await seed.AddAsync(None, InvoiceStatus.Pending) : invoice);
+        var row = await seed.Db.Context.PurchaseFiscalReconciliations.SingleAsync(r => r.Key == old.Key);
+        if (situation == "removida")
+            seed.Db.Context.Remove(row);
+        else if (situation == "convertida e estornada")
+        {
+            row.ConvertedAt = new DateTime(2026, 12, 2);
+            await LinkAsync(seed, invoice, FiscalCoverageStatus.Reversed);
+        }
+        else if (situation != "de outro documento")
+            seed.Db.Context.FiscalCoverageLinks.Add(new FiscalCoverageLink
+            {
+                Key = old.Key, Side = FiscalCoverageSide.Purchase, PurchaseInvoiceItemKey = old.PurchaseInvoiceItemKey,
+                PurchaseContractKey = seed.Coverage.Contract1.Key, StorageTransactionKey = old.StorageTransactionKey,
+                Quantity = 1_000m, Amount = 2_000m, Status = FiscalCoverageStatus.Reversed, CreatedBy = "teste",
+            });
+        await seed.Db.SaveChangesAsync();
+
+        Assert.Equal(Mother, (await seed.PatchAsync(invoice.Key, b => b.FutureDeliveryRole = Mother)).FutureDeliveryRole);
+    }
+
     /// <summary>As recusas com texto próprio vêm antes: mãe com remessas encerradas.</summary>
     [Fact]
     public async Task Closed_mother_with_a_live_link_keeps_its_own_message()
