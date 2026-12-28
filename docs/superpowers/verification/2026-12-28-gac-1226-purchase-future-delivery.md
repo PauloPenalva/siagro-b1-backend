@@ -59,6 +59,7 @@ saídas em `out\`. O programa usa a injeção de dependência da Web e a API por
 
 `SiagroB1.Application.Tests` completa em `41503d1e`, com EF InMemory: 13.377 verdes, 0 falhas (em `a7a527e4`: 13.363). Não foi
 rodada contra SQL Server. Depois do F7 e da guarda de linha (`1e4af431`): 13.389 verdes, 0 falhas.
+Depois da revisão final (`c94a555b`): 13.405 verdes, 0 falhas.
 
 ## 4. Verificações
 
@@ -477,9 +478,63 @@ Serviço do extrato lido na cópia, antes e depois:
 - **Muda números já vistos na parte A:** nota comum vinculada só pela cobertura passa a contar, e a vinculada a contrato
   diferente do da linha muda de contrato. Sem vínculo, nada muda.
 - No B14-06 a diferença nova é real: nota comum vinculada sem entrega não gera título.
-- **Observado, não corrigido, anterior a esta branch:** com contranota, o extrato lista e soma a NF do produtor e a contranota
-  quando as duas têm o contrato na linha (00001352: a mesma mercadoria conta duas vezes).
-- O PDF não foi gerado de novo: mudaram as linhas de dados, não o modelo.
+- NF do produtor com contranota, linha em outra unidade e PDF: ver "Revisão final — correções".
+
+### Revisão final — correções
+
+| Item | Premissa | Resultado |
+|---|---|---|
+| I1. Extrato mistura kg e a unidade da linha | Confirmada | Corrigido em `e5be9cd6` |
+| I2. NF do produtor e contranota contam duas vezes | Confirmada | Corrigido em `e5be9cd6` |
+| M1. Remessa lançada sem a referência da mãe | **Falsa** | Nada mudou |
+| M2. Remessa sem aviso quando a mãe é cancelada no SAP | Confirmada | Corrigido em `c94a555b` |
+| M3. Papel barra o firme antigo com a cobertura desligada | Confirmada | Corrigido em `ecdd3ac5` |
+
+**I1.** A parte vinculada sai na unidade da linha, na proporção do R$, com o preço da linha.
+
+**I2.** O par conta uma vez:
+
+- Contranota confirmada com contrato na linha: conta ela, e a linha do produtor sai.
+- Contranota sem contrato na linha: conta a parte vinculada dela, e a linha do produtor fica só com o que falta vincular. Sem
+  vínculo nenhum, a do produtor conta inteira: tirá-la faria a compra sumir do extrato.
+- Contranota pendente ou cancelada: conta a do produtor, e a pendente não soma com ela.
+
+Serviço do extrato lido na cópia, antes e depois. Os contratos `FDR-*` foram criados por SQL na cópia para este teste:
+
+| Caso | Contrato | Faturado antes | Faturado depois | Fiscal × financeiro antes → depois |
+|---|---|---|---|---|
+| Mãe de 1.000 SC, só vínculo | FDR-SC1 | 60.000 a R$ 2,10 | 1.000 SC a R$ 126,00 | 0,00 → 0,00 |
+| Linha de 100 SC, 40 vinculadas a outro contrato: o da linha | FDR-SC2 | 60 SC a R$ 120,00 | igual | igual |
+| O outro contrato do caso acima | FDR-SC3 | 2.400 a R$ 2,00 | 40 SC a R$ 120,00 | igual |
+| Par no contrato X, contranota vinculada a Y: X | FDR-AX | 1.000 kg | 0 | 2.000,00 → 0,00 |
+| O contrato Y do caso acima | FDR-AY | 1.000 kg | igual | igual |
+| Contranota sem contrato, vinculada ao do produtor | FDR-BX | 2.000 kg | 1.000 kg | 4.000,00 → 2.000,00 |
+| Pares reais | 00001352 | 136.660 kg, R$ 269.903,50 | 73.330 kg, R$ 144.826,75 | 171.153,50 → 46.076,75 |
+
+- No 00001352 saíram as NFs do produtor 6001, 6002 e 6003 e a contranota pendente DE000045; ficou a NF 6005, dela.
+- B14-01, 00001161 e 00003697: sem mudança.
+- **Muda números já vistos:** todo contrato com NF de produtor e contranota passa a mostrar menos.
+
+**M1.** `SapPurchaseInvoiceDraftBuilder.Build` recusa a remessa com mãe sem `DocEntry`, com "Lance a NF mãe no SAP antes da
+remessa.": nenhum caminho monta o esboço sem a referência. `EnsureCanPostAsync` e `PostAsync` recusam antes, inclusive na nova
+tentativa com esboço que sobrou. A adoção de uma nota já lançada não monta esboço. Os quatro caminhos já têm teste em
+`SapPurchaseInvoiceFutureDeliveryPostingTests`.
+
+**M2.** Quando a sincronização devolve a mãe a Pendente, as remessas não canceladas recebem "A NF mãe desta remessa foi
+cancelada." em `SapPendingReason`, o campo que a faixa do documento já mostra.
+
+- Há um aviso por documento: o que já está lá fica, e o da mãe aparece quando a sincronização tira o outro.
+- Sai quando a mãe é confirmada de novo ou a remessa troca de mãe. Com a cobertura desligada, não é gravado.
+- Se o Siagro recusar o estorno (mês fechado, título baixado), a mãe continua Confirmada e as remessas não avisam.
+
+**M3.** Com a cobertura desligada, a conciliação antiga ignora o papel gravado. Três testes desta branch fixavam o contrário e
+foram ajustados.
+
+**PDF.** Gerado pelo serviço de relatórios local para B14-01, FDR-SC1 e 00001352 e conferido na imagem: linhas e totais iguais
+aos do serviço. No FDR-SC1 o cabeçalho mostra R$ 2,10 porque o contrato de teste foi copiado do B14-01.
+
+**Não verificado nesta rodada:** o aviso do M2 no navegador e contra SQL Server, e o M3 contra SQL Server. Os dois têm só
+testes com banco em memória.
 
 ### Não verificado (14b)
 
