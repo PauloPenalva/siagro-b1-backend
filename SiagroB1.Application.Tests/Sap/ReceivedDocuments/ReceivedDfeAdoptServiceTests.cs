@@ -442,8 +442,8 @@ public class ReceivedDfeAdoptServiceTests
     private static Domain.Entities.SAP.SapPurchaseInvoiceReference Reference(int? docEntry = MotherDocEntry, int lineNum = 0,
         string type = "18", string? referencedKey = null, string? accessKey = null) => new()
     {
-        DocEntry = DocEntry, LineNum = lineNum, RefDocEntr = docEntry, RefObjType = type, RefAccKey = referencedKey,
-        AccessKey = accessKey,
+        DocEntry = DocEntry, LineNum = lineNum, RefType = "A", RefDocEntr = docEntry, RefObjType = type,
+        RefAccKey = referencedKey, AccessKey = accessKey,
     };
 
     private async Task<PurchaseInvoice> AssertAdoptedWithoutMotherAsync()
@@ -511,6 +511,34 @@ public class ReceivedDfeAdoptServiceTests
         var saved = await LoadAsync(await AdoptAsync());
 
         Assert.Equal(((Guid?)mother.Key, (string?)null), (saved.PurchaseInvoiceOriginKey, saved.SapPendingReason));
+    }
+
+    /// <summary>A chave digitada em grupos de quatro, como no DANFE.</summary>
+    [Fact]
+    public async Task Remittance_finds_its_mother_by_an_access_key_typed_in_groups()
+    {
+        await SeedAsync();
+        var mother = await MotherAsync(m => m.ChaveNFe = MotherAccessKey);
+        await RemittanceNoteAsync(Reference(null,
+            referencedKey: string.Join(' ', MotherAccessKey.Chunk(4).Select(group => new string(group)))));
+
+        var saved = await LoadAsync(await AdoptAsync());
+
+        Assert.Equal(((Guid?)mother.Key, (string?)null), (saved.PurchaseInvoiceOriginKey, saved.SapPendingReason));
+    }
+
+    /// <summary>A mãe de outro código de parceiro pede o CNPJ ao SAP; sem resposta, não se decide às cegas que ela não vale.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Sap_failure_while_checking_the_mother_refuses_and_creates_nothing(bool timeout)
+    {
+        await SeedAsync();
+        await MotherAsync(m => m.CardCode = "F-OUTRO");
+        await RemittanceNoteAsync(Reference());
+        _partners.FailGetByIdWith = timeout ? new TimeoutException() : SqlExceptions.Create(-2);
+
+        await AssertRefusesAsync("Não foi possível consultar as notas fiscais no SAP. Tente novamente em instantes.");
     }
 
     [Theory]

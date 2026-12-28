@@ -967,8 +967,10 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             // da releitura; sem ele o SQL Server prefere varrer a tabela.
             e.HasIndex(x => x.AddonDocumentId).IncludeProperties(x => new
                 { x.Source, x.SapDocEntry, x.SapIsDraft, x.PurchaseInvoiceDocEntry, x.Situation });
-            // Linhas com documento de entrada, relidas a cada rodada da cópia para a situação da cobertura.
-            e.HasIndex(x => x.PurchaseInvoiceDocEntry).IncludeProperties(x => new { x.Source, x.CoverageSituation });
+            // Linhas com documento de entrada, relidas a cada rodada da cópia para a situação da cobertura e o papel na entrega
+            // futura.
+            e.HasIndex(x => x.PurchaseInvoiceDocEntry).IncludeProperties(x => new
+                { x.Source, x.CoverageSituation, x.FutureDeliveryRole });
             e.Property(x => x.Source).HasDefaultValue(ReceivedDfeSource.Sefaz);
             e.Property(x => x.CoverageSituation).HasDefaultValue(ReceivedDfeCoverageSituation.None);
             e.Property(x => x.FutureDeliveryRole).HasDefaultValue(PurchaseFutureDeliveryRole.None);

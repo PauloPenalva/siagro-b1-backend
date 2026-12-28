@@ -131,7 +131,7 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
         CancellationToken ct = default) =>
         (await NoteReferencesQuery(sap, docEntry).ToListAsync(ct))
             .Select(r => new SapNoteReference(r.LineNum, r.DocEntry, new[] { r.ReferencedKey, r.AccessKey }
-                .Where(k => !string.IsNullOrWhiteSpace(k)).Select(k => k!.Trim()).Distinct().ToList()))
+                .Select(NormalizeAccessKey).Where(k => k.Length > 0).Distinct().ToList()))
             .ToList();
 
     /// <summary>
@@ -293,7 +293,7 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
     internal static IQueryable<NoteReferenceRow> NoteReferencesQuery(SapErpDbContext sap, int docEntry) =>
         sap.SapPurchaseInvoiceReferences.AsNoTracking()
             .Where(r => r.DocEntry == docEntry && r.RefObjType == PurchaseInvoiceObjectType)
-            .OrderBy(r => r.LineNum)
+            .OrderBy(r => r.LineNum).ThenBy(r => r.RefType)
             .Select(r => new NoteReferenceRow(r.LineNum, r.RefDocEntr, r.RefAccKey, r.AccessKey));
 
     /// <summary>Item, quantidade e total de cada linha da nota (PCH1), por LineNum.</summary>
@@ -444,6 +444,10 @@ public class SapPurchaseInvoiceReader(SapErpDbContext sap)
             return default;
         return new SapTaxAmount(rows.Sum(t => t.BaseSum ?? 0m), rows[0].TaxRate ?? 0m, rows.Sum(t => t.TaxSum ?? 0m));
     }
+
+    /// <summary>Chave de acesso sem espaço nenhum: no SAP ela é digitada, às vezes em grupos de quatro (nula vira vazia).</summary>
+    internal static string NormalizeAccessKey(string? accessKey) =>
+        string.Concat((accessKey ?? string.Empty).Where(c => !char.IsWhiteSpace(c)));
 
     /// <summary>Série sem espaços e sem zeros à esquerda ("007" e "7" são a mesma; nula vira vazia).</summary>
     internal static string NormalizeSeries(string? series) => (series ?? "").Trim().TrimStart('0');

@@ -7063,7 +7063,7 @@ namespace SiagroB1.Migrations.AppContext
 
                     b.HasIndex("PurchaseInvoiceDocEntry");
 
-                    SqlServerIndexBuilderExtensions.IncludeProperties(b.HasIndex("PurchaseInvoiceDocEntry"), new[] { "Source", "CoverageSituation" });
+                    SqlServerIndexBuilderExtensions.IncludeProperties(b.HasIndex("PurchaseInvoiceDocEntry"), new[] { "Source", "CoverageSituation", "FutureDeliveryRole" });
 
                     b.HasIndex("BranchCode", "AccessKey")
                         .IsUnique();

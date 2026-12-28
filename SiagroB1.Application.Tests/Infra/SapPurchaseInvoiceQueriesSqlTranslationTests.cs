@@ -147,7 +147,7 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
         Assert.Contains("[RefDocEntr]", references);
         Assert.Contains("[RefAccKey]", references);
         Assert.Contains("[AccessKey]", references);
-        Assert.Matches(@"ORDER BY \[\w+\]\.\[LineNum\]", references);
+        Assert.Matches(@"ORDER BY \[\w+\]\.\[LineNum\], \[\w+\]\.\[RefType\]", references);
     }
 
     /// <summary>As tabelas do SAP não podem entrar nas migrations do Siagro.</summary>
@@ -161,7 +161,7 @@ public class SapPurchaseInvoiceQueriesSqlTranslationTests
             .UseSqlServer("Server=.;Database=none;Trusted_Connection=True").Options);
         var type = typeof(SiagroB1.Domain.Entities.SAP.SapPurchaseInvoiceReference);
 
-        Assert.Equal(["DocEntry", "LineNum"], sap.Model.FindEntityType(type)!.FindPrimaryKey()!.Properties.Select(p => p.Name));
+        Assert.Equal(["DocEntry", "LineNum", "RefType"], sap.Model.FindEntityType(type)!.FindPrimaryKey()!.Properties.Select(p => p.Name));
         Assert.Null(app.Model.FindEntityType(type));
         Assert.Null(common.Model.FindEntityType(type));
     }

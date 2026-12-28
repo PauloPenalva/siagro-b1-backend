@@ -113,7 +113,8 @@ public class ReceivedDfeAdoptService(IUnitOfWork db, ReceivedDfeEntryPreviewServ
             var valid = false;
             try
             {
-                valid = await futureDelivery.TrySetMotherAsync(invoice, candidate);
+                // A conferência pode ler o CNPJ dos parceiros no SAP: a falha dela recusa, não vale por "mãe inválida".
+                valid = await preview.ReadSapAsync(() => futureDelivery.TrySetMotherAsync(invoice, candidate));
             }
             finally
             {

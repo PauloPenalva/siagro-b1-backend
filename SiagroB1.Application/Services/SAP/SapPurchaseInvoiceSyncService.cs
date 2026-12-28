@@ -13,6 +13,7 @@ using SiagroB1.Domain.Exceptions;
 using SiagroB1.Domain.Interfaces;
 using SiagroB1.Infra.Companies;
 using SiagroB1.Infra.Context;
+using SiagroB1.Infra.FiscalCoverage;
 using SiagroB1.Infra.Sap;
 
 namespace SiagroB1.Application.Services.SAP;
@@ -332,8 +333,10 @@ public class SapPurchaseInvoiceSyncService(AppDbContext context, SapPurchaseInvo
             if (twoNotesLeft || lines.Any(l => l.SapTaxCode is null) || IsTaxWarning(invoice.SapPendingReason))
                 await RereadTaxesAsync(invoice, lines, ct);
 
-            // GAC-1226 parte B: o aviso que saiu podia cobrir o da remessa sem NF mãe.
-            if (invoice.SapAdopted)
+            // GAC-1226 parte B: o aviso que saiu podia cobrir o da remessa sem NF mãe. Com a cobertura de compra desligada não
+            // há entrega futura. Este serviço só existe em SAPB1.
+            if (invoice is { SapAdopted: true, FutureDeliveryRole: PurchaseFutureDeliveryRole.Remittance }
+                && await PurchaseCoverageSettings.TryReadAsync(db, isSapB1: true, ct) is not null)
                 PurchaseFutureDeliveryRules.WarnIfMotherMissing(invoice, clock.GetLocalNow().DateTime);
 
             await db.SaveChangesAsync(ct);

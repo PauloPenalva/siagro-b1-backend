@@ -256,7 +256,7 @@ public class AppDbContextModelTests
         Assert.Equal([false, false, false, true], inbox.IsDescending);
         Assert.Equal(["Situation"], inbox.GetIncludeProperties());
         var entered = Index(nameof(ReceivedDfe.PurchaseInvoiceDocEntry));
-        Assert.Equal(["Source", "CoverageSituation"], entered.GetIncludeProperties());
+        Assert.Equal(["Source", "CoverageSituation", "FutureDeliveryRole"], entered.GetIncludeProperties());
         // Índice filtrado exigiria QUOTED_IDENTIFIER de todo SQL cru que grave na tabela.
         Assert.All([index, inbox, entered], i => Assert.True(!i.IsUnique && i.GetFilter() is null));
 

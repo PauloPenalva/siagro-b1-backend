@@ -593,13 +593,22 @@ public sealed class SapPurchaseInvoiceSyncServiceTests
     /// GAC-1226 parte B: a rodada não tira o aviso da remessa sem NF mãe e, saindo o aviso que o cobria, ele aparece.
     /// </summary>
     [Theory]
-    [InlineData(null, false, null)] // nota sem nada a corrigir: a rodada nem relê o documento
-    [InlineData(PurchaseFutureDeliveryRules.MissingMotherWarning, false, PurchaseFutureDeliveryRules.MissingMotherWarning)]
-    [InlineData(SapPurchaseInvoicePostService.TaxReadFailedMessage, false, PurchaseFutureDeliveryRules.MissingMotherWarning)]
-    [InlineData(SapPurchaseInvoicePostService.TaxReadFailedMessage, true, null)]
-    public async Task Adopted_remittance_without_mother_keeps_its_warning(string? warning, bool hasMother, string? expected)
+    [InlineData(null, false, true, null)] // nota sem nada a corrigir: a rodada nem relê o documento
+    [InlineData(PurchaseFutureDeliveryRules.MissingMotherWarning, false, true, PurchaseFutureDeliveryRules.MissingMotherWarning)]
+    [InlineData(SapPurchaseInvoicePostService.TaxReadFailedMessage, false, true, PurchaseFutureDeliveryRules.MissingMotherWarning)]
+    [InlineData(SapPurchaseInvoicePostService.TaxReadFailedMessage, true, true, null)]
+    // Cobertura de compra desligada: a entrega futura não existe na tela, e o aviso não teria como ser atendido.
+    [InlineData(SapPurchaseInvoicePostService.TaxReadFailedMessage, false, false, null)]
+    public async Task Adopted_remittance_without_mother_keeps_its_warning(string? warning, bool hasMother, bool coverageOn,
+        string? expected)
     {
         var s = await AdoptedWithItemlessLineAsync();
+        var settings = await s.Db.Context.Set<SapIntegrationSettings>().FirstOrDefaultAsync(x => x.Key == 1);
+        if (settings is null)
+            s.Db.Context.Add(settings = new SapIntegrationSettings { Key = 1 });
+        (settings.FiscalCoverageEnabled, settings.PurchaseCoverageEnabled, settings.PurchaseCoverageStartDate) =
+            (true, coverageOn, new DateTime(2026, 1, 1));
+        await s.Db.SaveChangesAsync();
         await s.UpdateAsync(d =>
         {
             d.FutureDeliveryRole = PurchaseFutureDeliveryRole.Remittance;

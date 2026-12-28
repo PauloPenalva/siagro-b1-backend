@@ -128,7 +128,7 @@ namespace SiagroB1.Infra.Context
                 .HasKey(t => new { t.DocEntry, t.LineNum, t.StaType });
 
             modelBuilder.Entity<SapPurchaseInvoiceReference>()
-                .HasKey(r => new { r.DocEntry, r.LineNum });
+                .HasKey(r => new { r.DocEntry, r.LineNum, r.RefType });
 
             modelBuilder.Entity<SapPurchaseInvoiceWithholding>()
                 .HasKey(w => new { w.AbsEntry, w.LineNum });

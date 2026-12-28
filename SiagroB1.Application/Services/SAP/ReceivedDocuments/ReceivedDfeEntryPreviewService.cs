@@ -198,7 +198,7 @@ public class ReceivedDfeEntryPreviewService(IUnitOfWork db, IConfiguration confi
         if (!issuerCardCodes.Any(c => string.Equals(c.Trim(), cardCode?.Trim(), StringComparison.OrdinalIgnoreCase)))
             return false;
 
-        var key = string.Concat((accessKey ?? string.Empty).Where(c => !char.IsWhiteSpace(c)));
+        var key = SapPurchaseInvoiceReader.NormalizeAccessKey(accessKey);
         if (key.Length > 0)
             return string.Equals(key, row.AccessKey, StringComparison.Ordinal);
 

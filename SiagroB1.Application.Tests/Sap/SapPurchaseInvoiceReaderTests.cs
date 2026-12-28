@@ -416,15 +416,16 @@ public class SapPurchaseInvoiceReaderTests
     {
         using var sap = SapLookupTestContext.Create();
         sap.SapPurchaseInvoiceReferences.AddRange(
-            new SapPurchaseInvoiceReference { DocEntry = 5001, LineNum = 2, RefDocEntr = 42, RefObjType = "18" },
-            new SapPurchaseInvoiceReference { DocEntry = 5001, LineNum = 0, RefDocEntr = 40, RefObjType = "13" },
-            new SapPurchaseInvoiceReference { DocEntry = 5001, LineNum = 1, RefObjType = "18", RefAccKey = " KEY-B ", AccessKey = "KEY-A" },
-            new SapPurchaseInvoiceReference { DocEntry = 5002, LineNum = 0, RefDocEntr = 43, RefObjType = "18" });
+            new SapPurchaseInvoiceReference { DocEntry = 5001, LineNum = 2, RefType = "B", RefDocEntr = 44, RefObjType = "18" },
+            new SapPurchaseInvoiceReference { DocEntry = 5001, LineNum = 2, RefType = "A", RefDocEntr = 42, RefObjType = "18" },
+            new SapPurchaseInvoiceReference { DocEntry = 5001, LineNum = 0, RefType = "A", RefDocEntr = 40, RefObjType = "13" },
+            new SapPurchaseInvoiceReference { DocEntry = 5001, LineNum = 1, RefType = "A", RefObjType = "18", RefAccKey = " KEY -\u00A0B\t", AccessKey = "KEY-A" },
+            new SapPurchaseInvoiceReference { DocEntry = 5002, LineNum = 0, RefType = "A", RefDocEntr = 43, RefObjType = "18" });
         await sap.SaveChangesAsync();
 
         var references = await new SapPurchaseInvoiceReader(sap).ReadNoteReferencesAsync(5001);
 
-        Assert.Equal([(1, null), (2, 42)], references.Select(r => (r.LineNum, r.DocEntry)));
+        Assert.Equal([(1, null), (2, 42), (2, 44)], references.Select(r => (r.LineNum, r.DocEntry)));
         Assert.Equal(["KEY-B", "KEY-A"], references[0].AccessKeys);
         Assert.Empty(references[1].AccessKeys);
     }
