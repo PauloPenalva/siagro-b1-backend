@@ -31,6 +31,7 @@ public class PurchaseInvoicesItemsDeleteService(IUnitOfWork db, PurchaseInvoices
         PurchaseInvoiceSapLock.EnsureNoCounterNoteInSap(invoice);
         PurchaseInvoiceNfeLock.EnsureLinesRemovable(invoice);
         await PurchaseInvoiceCounterNote.EnsureLinesNotReferencedAsync(db.Context, [item]);
+        await PurchaseInvoiceReferenceGuard.EnsureLinesNotReferencedAsync(db.Context, invoice.Key, [item]);
 
         // Valor declarado do terceiro Normal: a soma das linhas que ficam, como na emissão própria.
         if (PurchaseInvoiceDeclaredTotal.AppliesTo(invoice) && await taxApply.IsBranchActiveAsync(invoice.BranchCode))

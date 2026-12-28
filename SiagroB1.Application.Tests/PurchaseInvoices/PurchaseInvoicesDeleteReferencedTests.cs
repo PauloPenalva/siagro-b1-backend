@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using SiagroB1.Application.Services.PurchaseInvoices;
 using SiagroB1.Application.Tests.PurchaseFutureDelivery;
+using SiagroB1.Application.Tests.Support;
 using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
@@ -77,5 +78,68 @@ public class PurchaseInvoicesDeleteReferencedTests
         await new PurchaseInvoicesDeleteService(seed.Db).ExecuteAsync(mother.Key);
 
         Assert.False(await seed.Db.Context.PurchaseInvoices.AnyAsync(i => i.Key == mother.Key || i.Key == remittance.Key));
+    }
+
+    // ---------- só a linha ----------
+
+    private static async Task<(PurchaseInvoice Origin, Guid Line, PurchaseInvoice Other)> ReferencedLineAsync(
+        PurchaseFutureDeliverySeed seed, bool complement)
+    {
+        var origin = await seed.AddAsync(PurchaseFutureDeliveryRole.None, InvoiceStatus.Pending);
+        seed.Db.Context.PurchaseInvoicesItems.Add(new PurchaseInvoiceItem
+        {
+            Key = Guid.NewGuid(), PurchaseInvoiceKey = origin.Key, ItemCode = PurchaseFutureDeliverySeed.Product,
+            UnitOfMeasureCode = "KG", Quantity = 5m, UnitPrice = 2m,
+        });
+        var other = await seed.AddAsync(PurchaseFutureDeliveryRole.None, InvoiceStatus.Cancelled);
+        var key = (await seed.LoadAsync(origin.Key)).Items.First(l => l.Quantity != 5m).Key!.Value;
+        var line = await seed.Db.Context.PurchaseInvoicesItems.SingleAsync(l => l.PurchaseInvoiceKey == other.Key);
+        if (complement)
+            line.ComplementedItemKey = key;
+        else
+            line.PurchaseInvoiceItemOriginKey = key;
+        await seed.Db.SaveChangesAsync();
+        seed.Db.Context.ChangeTracker.Clear();
+        return (origin, key, other);
+    }
+
+    private static string LineMessage(string? number) =>
+        $"Esta linha é referenciada por outro documento de entrada (nº {number}). "
+        + "Exclua ou desvincule o documento que a referencia antes de excluir.";
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Deleting_a_referenced_line_is_refused(bool complement)
+    {
+        var seed = await PurchaseFutureDeliverySeed.CreateAsync();
+        var (origin, key, other) = await ReferencedLineAsync(seed, complement);
+        var service = new PurchaseInvoicesItemsDeleteService(seed.Db, TaxTestServices.InactivePurchaseApply(seed.Db));
+
+        var error = await Assert.ThrowsAsync<DefaultException>(() => service.ExecuteAsync(key));
+
+        Assert.Equal(LineMessage(other.InvoiceNumber), error.Message);
+        Assert.Equal(2, (await seed.LoadAsync(origin.Key)).Items.Count);
+
+        await service.ExecuteAsync((await seed.LoadAsync(origin.Key)).Items.Single(l => l.Key != key).Key!.Value);
+        Assert.Equal(key, (await seed.LoadAsync(origin.Key)).Items.Single().Key);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Saving_the_document_without_a_referenced_line_is_refused(bool complement)
+    {
+        var seed = await PurchaseFutureDeliverySeed.CreateAsync();
+        var (origin, key, other) = await ReferencedLineAsync(seed, complement);
+
+        var error = await Assert.ThrowsAsync<DefaultException>(() =>
+            seed.PatchAsync(origin.Key, body => body.Items.Remove(body.Items.Single(l => l.Key == key))));
+
+        Assert.Equal(LineMessage(other.InvoiceNumber), error.Message);
+        Assert.Equal(2, (await seed.LoadAsync(origin.Key)).Items.Count);
+
+        await seed.PatchAsync(origin.Key, body => body.Items.Remove(body.Items.Single(l => l.Key != key)));
+        Assert.Equal(key, (await seed.LoadAsync(origin.Key)).Items.Single().Key);
     }
 }

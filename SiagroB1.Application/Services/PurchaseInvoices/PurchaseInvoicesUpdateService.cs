@@ -307,6 +307,7 @@ public class PurchaseInvoicesUpdateService(
 
             PurchaseInvoiceNfeLock.EnsureLinesRemovable(existing);
             await PurchaseInvoiceCounterNote.EnsureLinesNotReferencedAsync(db.Context, removed);
+            await PurchaseInvoiceReferenceGuard.EnsureLinesNotReferencedAsync(db.Context, existing.Key, removed);
         }
 
         foreach (var line in removed)
