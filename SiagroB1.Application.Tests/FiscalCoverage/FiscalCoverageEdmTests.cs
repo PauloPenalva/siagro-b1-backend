@@ -89,7 +89,8 @@ public class FiscalCoverageEdmTests
 
         Assert.Empty(function.Parameters);
         var type = Assert.IsAssignableFrom<IEdmComplexType>(function.ReturnType.Definition);
-        Assert.Equal(["AdjustmentsEnabled", "AdvanceBillingEnabled", "CanManage", "CanManageAdjustments", "Enabled", "PurchaseEnabled", "StartDate"],
+        Assert.Equal(["AdjustmentsEnabled", "AdvanceBillingEnabled", "CanManage", "CanManageAdjustments", "Enabled", "FutureDeliveryMotherUsageCode",
+             "FutureDeliveryRemittanceUsageCode", "PurchaseEnabled", "StartDate"],
             type.StructuralProperties().Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal));
     }
     [Fact]

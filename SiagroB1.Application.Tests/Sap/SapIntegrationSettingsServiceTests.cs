@@ -416,4 +416,71 @@ public class SapIntegrationSettingsServiceTests
 
         Assert.True((await service.SaveAsync(SaleOn())).FiscalCoverageEnabled);
     }
+
+    // ---------------------------------------------------------------- utilizações padrão da entrega futura (GAC-1226 parte B)
+
+    private static SapIntegrationSettingsModel Usages(int? mother, int? remittance)
+    {
+        var model = Base();
+        model.FutureDeliveryMotherUsageCode = mother;
+        model.FutureDeliveryRemittanceUsageCode = remittance;
+        return model;
+    }
+
+    [Fact]
+    public async Task Future_delivery_usages_are_optional_saved_and_kept_when_omitted()
+    {
+        var service = new SapIntegrationSettingsService(TestDb.CreateUnitOfWork());
+        Assert.Null((await service.GetAsync()).FutureDeliveryMotherUsageCode);
+
+        await service.SaveAsync(Usages(101, 102));
+        var kept = await service.SaveAsync(Base());
+
+        Assert.Equal((101, 102), (kept.FutureDeliveryMotherUsageCode, kept.FutureDeliveryRemittanceUsageCode));
+    }
+
+    [Fact]
+    public async Task Future_delivery_usages_set_to_null_are_cleared_one_by_one()
+    {
+        var service = new SapIntegrationSettingsService(TestDb.CreateUnitOfWork());
+        await service.SaveAsync(Usages(101, 102));
+        var model = Base();
+        model.FutureDeliveryRemittanceUsageCode = null;
+
+        var saved = await service.SaveAsync(model);
+
+        Assert.Equal((101, (int?)null), (saved.FutureDeliveryMotherUsageCode, saved.FutureDeliveryRemittanceUsageCode));
+    }
+
+    [Theory]
+    [InlineData(0, null)]
+    [InlineData(null, -5)]
+    public async Task Future_delivery_usages_must_be_positive(int? mother, int? remittance)
+    {
+        var db = TestDb.CreateUnitOfWork();
+
+        var e = await Assert.ThrowsAsync<DefaultException>(
+            () => new SapIntegrationSettingsService(db).SaveAsync(Usages(mother, remittance)));
+
+        Assert.Equal("O código da utilização da entrega futura deve ser maior que zero.", e.Message);
+        db.Context.ChangeTracker.Clear();
+        Assert.Empty(db.Context.SapIntegrationSettings);
+    }
+
+    /// <summary>Como os outros campos da cobertura de compra: com a chave desligada, fica gravado.</summary>
+    [Fact]
+    public async Task Turning_purchase_coverage_off_keeps_the_future_delivery_usages()
+    {
+        var service = new SapIntegrationSettingsService(TestDb.CreateUnitOfWork(), configuration: WithAddonConnection());
+        var on = PurchaseOn();
+        on.FutureDeliveryMotherUsageCode = 101;
+        await service.SaveAsync(on);
+        var off = Base();
+        off.PurchaseCoverageEnabled = false;
+
+        var saved = await service.SaveAsync(off);
+
+        Assert.False(saved.PurchaseCoverageEnabled);
+        Assert.Equal(101, saved.FutureDeliveryMotherUsageCode);
+    }
 }

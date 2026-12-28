@@ -907,6 +907,9 @@ public static class ODataConfigurations
         sapIntegrationSettingsSave.Parameter<double?>("CoverageToleranceAmount").Optional();
         sapIntegrationSettingsSave.Parameter<int?>("NfeCancellationDeadlineHours").Optional();
         sapIntegrationSettingsSave.Parameter<string>("NfeCancellationWarningText").Optional();
+        // Utilizações padrão da entrega futura na compra: nulo mandado limpa; ausente mantém.
+        sapIntegrationSettingsSave.Parameter<int?>("FutureDeliveryMotherUsageCode").Optional();
+        sapIntegrationSettingsSave.Parameter<int?>("FutureDeliveryRemittanceUsageCode").Optional();
         sapIntegrationSettingsSave.Returns<SapIntegrationSettingsModel>();
 
         // "Sincronizar agora": roda a sincronização da empresa corrente sem esperar o intervalo e devolve a

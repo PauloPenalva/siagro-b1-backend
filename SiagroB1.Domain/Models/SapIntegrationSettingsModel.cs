@@ -26,4 +26,27 @@ public class SapIntegrationSettingsModel
     public decimal? CoverageToleranceAmount { get; set; }
     public int? NfeCancellationDeadlineHours { get; set; }
     public string? NfeCancellationWarningText { get; set; }
+
+    // Utilizações padrão da entrega futura na compra (GAC-1226 parte B). Diferente dos campos acima, aqui nulo mandado
+    // limpa (não há outro jeito de tirar o padrão); só o campo não mandado mantém o gravado. Por isso cada um lembra se
+    // foi atribuído. Os métodos abaixo ficam fora do EDM e do JSON.
+    private int? _futureDeliveryMotherUsageCode;
+    private int? _futureDeliveryRemittanceUsageCode;
+    private bool _motherUsageSent;
+    private bool _remittanceUsageSent;
+
+    public int? FutureDeliveryMotherUsageCode
+    {
+        get => _futureDeliveryMotherUsageCode;
+        set => (_futureDeliveryMotherUsageCode, _motherUsageSent) = (value, true);
+    }
+
+    public int? FutureDeliveryRemittanceUsageCode
+    {
+        get => _futureDeliveryRemittanceUsageCode;
+        set => (_futureDeliveryRemittanceUsageCode, _remittanceUsageSent) = (value, true);
+    }
+
+    public bool SendsFutureDeliveryMotherUsageCode() => _motherUsageSent;
+    public bool SendsFutureDeliveryRemittanceUsageCode() => _remittanceUsageSent;
 }

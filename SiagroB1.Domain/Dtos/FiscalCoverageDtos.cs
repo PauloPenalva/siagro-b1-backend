@@ -226,6 +226,13 @@ public class FiscalCoverageOptionsDto
 
     /// <summary>Cobertura fiscal da compra ligada (SAPB1, cobertura de venda ligada, chave de compra e data de início).</summary>
     public bool PurchaseEnabled { get; set; }
+
+    /// <summary>
+    /// Utilizações padrão da entrega futura na compra, para o formulário do Documento de Entrada pré-preencher as linhas.
+    /// Nulas quando não configuradas ou com <see cref="PurchaseEnabled"/> falso.
+    /// </summary>
+    public int? FutureDeliveryMotherUsageCode { get; set; }
+    public int? FutureDeliveryRemittanceUsageCode { get; set; }
 }
 
 /// <summary>

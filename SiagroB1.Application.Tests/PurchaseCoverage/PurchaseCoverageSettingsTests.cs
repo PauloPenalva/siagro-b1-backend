@@ -86,4 +86,20 @@ public class PurchaseCoverageSettingsTests
         using var db = new AppDbContext(TestDb.Options(Guid.NewGuid().ToString()));
         Assert.Null(PurchaseCoverageSettings.TryRead(db, isSapB1: true));
     }
+
+    [Fact]
+    public async Task Carries_the_future_delivery_default_usages()
+    {
+        var db = TestDb.CreateUnitOfWork();
+        db.Context.SapIntegrationSettings.Add(new SiagroB1.Domain.Entities.SapIntegrationSettings
+        {
+            Key = 1, FiscalCoverageEnabled = true, PurchaseCoverageEnabled = true, PurchaseCoverageStartDate = Start,
+            FutureDeliveryMotherUsageCode = 101, FutureDeliveryRemittanceUsageCode = 102,
+        });
+        await db.SaveChangesAsync();
+
+        var settings = await PurchaseCoverageSettings.TryReadAsync(db.Context, isSapB1: true);
+
+        Assert.Equal((101, 102), (settings!.MotherUsageCode, settings.RemittanceUsageCode));
+    }
 }

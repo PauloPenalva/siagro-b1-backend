@@ -97,7 +97,7 @@ public class SapIntegrationSettingsController(
         try
         {
             // A última execução não é parâmetro: só o serviço de sincronização a grava.
-            return Ok(await settings.SaveAsync(new SapIntegrationSettingsModel
+            var model = new SapIntegrationSettingsModel
             {
                 InvoiceSyncEnabled = System.Convert.ToBoolean(enabled),
                 InvoiceSyncIntervalMinutes = System.Convert.ToInt32(interval),
@@ -115,7 +115,14 @@ public class SapIntegrationSettingsController(
                 CoverageToleranceAmount = OptionalDecimal(parameters, "CoverageToleranceAmount"),
                 NfeCancellationDeadlineHours = OptionalHours(parameters, "NfeCancellationDeadlineHours"),
                 NfeCancellationWarningText = parameters.TryGetValue("NfeCancellationWarningText", out var warning) ? warning as string : null,
-            }));
+            };
+            // Utilizações da entrega futura: só o parâmetro que veio é atribuído (nulo limpa; ausente mantém).
+            if (parameters.ContainsKey("FutureDeliveryMotherUsageCode"))
+                model.FutureDeliveryMotherUsageCode = Optional<int>(parameters, "FutureDeliveryMotherUsageCode");
+            if (parameters.ContainsKey("FutureDeliveryRemittanceUsageCode"))
+                model.FutureDeliveryRemittanceUsageCode = Optional<int>(parameters, "FutureDeliveryRemittanceUsageCode");
+
+            return Ok(await settings.SaveAsync(model));
         }
         catch (Exception e) when (e is DefaultException or InvalidParameterException)
         {

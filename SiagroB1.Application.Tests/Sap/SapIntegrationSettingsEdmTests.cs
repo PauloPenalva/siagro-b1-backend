@@ -27,7 +27,8 @@ public class SapIntegrationSettingsEdmTests
         Assert.Equal(
             [
                 "AdvanceBillingEnabled", "CoverageRequireSameItem", "CoverageToleranceAmount", "CoverageToleranceQuantity", "FiscalAdjustmentsEnabled",
-                "FiscalCoverageEnabled", "FiscalCoverageStartDate", "InvoiceSyncEnabled", "InvoiceSyncIntervalMinutes",
+                "FiscalCoverageEnabled", "FiscalCoverageStartDate", "FutureDeliveryMotherUsageCode",
+                "FutureDeliveryRemittanceUsageCode", "InvoiceSyncEnabled", "InvoiceSyncIntervalMinutes",
                 "InvoiceSyncLastRunAt", "NfeCancellationDeadlineHours", "NfeCancellationWarningText", "PurchaseCoverageEnabled",
                 "PurchaseCoverageStartDate", "RuralProducerGroupCodes",
             ],
@@ -66,6 +67,8 @@ public class SapIntegrationSettingsEdmTests
             ["CoverageToleranceAmount"] = "Edm.Double",
             ["NfeCancellationDeadlineHours"] = "Edm.Int32",
             ["NfeCancellationWarningText"] = "Edm.String",
+            ["FutureDeliveryMotherUsageCode"] = "Edm.Int32",
+            ["FutureDeliveryRemittanceUsageCode"] = "Edm.Int32",
         };
 
         foreach (var (name, type) in expected)

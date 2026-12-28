@@ -164,6 +164,9 @@ public class SapIntegrationSettingsService(
         if (model.NfeCancellationWarningText?.Trim().Length > MaxWarningTextLength)
             throw new DefaultException($"O aviso de cancelamento deve ter no máximo {MaxWarningTextLength} caracteres.");
 
+        if (model.FutureDeliveryMotherUsageCode <= 0 || model.FutureDeliveryRemittanceUsageCode <= 0)
+            throw new DefaultException("O código da utilização da entrega futura deve ser maior que zero.");
+
         // A data decide quais NFs entram na cobertura: com vínculo gravado, mudá-la reescreveria o histórico.
         if (model.FiscalCoverageStartDate is { } newDate && row.FiscalCoverageStartDate is { } oldDate
             && newDate.Date != oldDate.Date
@@ -185,6 +188,11 @@ public class SapIntegrationSettingsService(
             row.NfeCancellationWarningText = string.IsNullOrWhiteSpace(model.NfeCancellationWarningText)
                 ? null
                 : model.NfeCancellationWarningText.Trim();
+        // Gravadas mesmo com a cobertura de compra desligada, como os demais campos dela. Sem conferência na OUSG.
+        if (model.SendsFutureDeliveryMotherUsageCode())
+            row.FutureDeliveryMotherUsageCode = model.FutureDeliveryMotherUsageCode;
+        if (model.SendsFutureDeliveryRemittanceUsageCode())
+            row.FutureDeliveryRemittanceUsageCode = model.FutureDeliveryRemittanceUsageCode;
     }
 
     public const string DeadlineBelowOneMessage = "O prazo de cancelamento deve ser de pelo menos 1 hora.";
@@ -228,5 +236,7 @@ public class SapIntegrationSettingsService(
         NfeCancellationWarningText = string.IsNullOrWhiteSpace(row.NfeCancellationWarningText)
             ? SapIntegrationSettings.DefaultCancellationWarningText
             : row.NfeCancellationWarningText,
+        FutureDeliveryMotherUsageCode = row.FutureDeliveryMotherUsageCode,
+        FutureDeliveryRemittanceUsageCode = row.FutureDeliveryRemittanceUsageCode,
     };
 }

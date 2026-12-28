@@ -8,20 +8,25 @@ namespace SiagroB1.Infra.FiscalCoverage;
 /// Configuração da cobertura fiscal da compra (GAC-1226). Só existe com SAPB1, cobertura de venda ligada,
 /// cobertura de compra ligada e data de início; em qualquer outro caso a leitura devolve nulo e a compra fica como hoje.
 /// </summary>
-public sealed record PurchaseCoverageSettings(DateTime StartDate, bool RequireSameItem)
+public sealed record PurchaseCoverageSettings(
+    DateTime StartDate, bool RequireSameItem, int? MotherUsageCode = null, int? RemittanceUsageCode = null)
 {
     private const int SettingsKey = 1;
 
-    private sealed record Row(bool FiscalCoverageEnabled, bool PurchaseCoverageEnabled, DateTime? PurchaseCoverageStartDate, bool CoverageRequireSameItem);
+    private sealed record Row(
+        bool FiscalCoverageEnabled, bool PurchaseCoverageEnabled, DateTime? PurchaseCoverageStartDate, bool CoverageRequireSameItem,
+        int? FutureDeliveryMotherUsageCode, int? FutureDeliveryRemittanceUsageCode);
 
     private static IQueryable<Row> Query(DbContext context) =>
         context.Set<SapIntegrationSettings>().AsNoTracking()
             .Where(s => s.Key == SettingsKey)
-            .Select(s => new Row(s.FiscalCoverageEnabled, s.PurchaseCoverageEnabled, s.PurchaseCoverageStartDate, s.CoverageRequireSameItem));
+            .Select(s => new Row(s.FiscalCoverageEnabled, s.PurchaseCoverageEnabled, s.PurchaseCoverageStartDate, s.CoverageRequireSameItem,
+                s.FutureDeliveryMotherUsageCode, s.FutureDeliveryRemittanceUsageCode));
 
     private static PurchaseCoverageSettings? From(Row? row) =>
         row is { FiscalCoverageEnabled: true, PurchaseCoverageEnabled: true, PurchaseCoverageStartDate: { } start }
-            ? new PurchaseCoverageSettings(start.Date, row.CoverageRequireSameItem)
+            ? new PurchaseCoverageSettings(start.Date, row.CoverageRequireSameItem,
+                row.FutureDeliveryMotherUsageCode, row.FutureDeliveryRemittanceUsageCode)
             : null;
 
     public static PurchaseCoverageSettings? TryRead(DbContext context, bool isSapB1) =>
