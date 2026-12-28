@@ -11,15 +11,17 @@ não alcançam, conferido em SQL Server local.
 ## 1. Resultado
 
 Backend verificado: `4f6fbb0e`; a partir da verificação 3, `a7a527e4`, que corrige o defeito 1.
+Os defeitos 2 e 3 foram corrigidos em `803cb50d` e `41503d1e`; depois deles rodaram de novo a verificação 2, a corrida "vincular
+remessa × estornar o vínculo da mãe", o cenário (b) e a suíte.
 
 | # | Verificação | Resultado |
 |---|---|---|
 | 1 | Migrations (subir, desfazer, subir) | PASS |
-| 2 | Restrições reais do banco | PASS no banco; a API responde 500 ao excluir mãe referenciada (defeito 2, aberto) |
+| 2 | Restrições reais do banco | PASS, depois de corrigir o defeito 2 |
 | 3 | Tradução das consultas e serviços | PASS, depois de corrigir o defeito 1 |
 | 4 | Volume e planos | PASS; nenhuma consulta nova exige índice; observações na §4.4 |
 | 5 | JSON do esboço para o SAP | PASS na montagem; nomes de campo da Service Layer NÃO PROVADOS |
-| 6 | Concorrência com travas reais | (a) e (b) PASS; (c) FAIL: as duas janelas adiadas existem (defeitos 3 e 4, abertos) |
+| 6 | Concorrência com travas reais | (a) e (b) PASS; (c): a janela do vínculo foi fechada (defeito 3); a da gravação continua, por decisão (defeito 4) |
 | 7 | `READ_COMMITTED_SNAPSHOT` | desligado nos quatro bancos |
 
 ## 2. Ambiente
@@ -54,7 +56,8 @@ saídas em `out\`. O programa usa a injeção de dependência da Web e a API por
 
 ## 3. Suíte
 
-`SiagroB1.Application.Tests` completa em `a7a527e4`, com EF InMemory: 13.363 verdes, 0 falhas. Não foi rodada contra SQL Server.
+`SiagroB1.Application.Tests` completa em `41503d1e`, com EF InMemory: 13.377 verdes, 0 falhas (em `a7a527e4`: 13.363). Não foi
+rodada contra SQL Server.
 
 ## 4. Verificações
 
@@ -81,7 +84,7 @@ O que as duas migrations criam:
 **Nenhum CHECK e nenhum índice filtrado novos.** A armadilha do `QUOTED_IDENTIFIER` não vem destas migrations, mas
 `PURCHASE_INVOICES` já tem índices filtrados: um `UPDATE` por `sqlcmd` sem `-I` falha com o erro 1934 (aconteceu aqui).
 
-### 4.2 Restrições reais — PASS no banco, defeito 2 na API
+### 4.2 Restrições reais — PASS depois da correção
 
 Cada comando rodou em transação desfeita no fim.
 
@@ -100,13 +103,14 @@ Cada comando rodou em transação desfeita no fim.
 
 `DELETE /odata/PurchaseInvoices(chave)` da mãe pendente:
 
-| Situação | Resposta |
-|---|---|
-| Sem remessa | 204 |
-| Com remessa **cancelada** | **500** `An error occurred while saving the entity changes. See the inner exception for details.` |
-| Com remessa confirmada (nota da mãe cancelada no SAP) | **500**, o mesmo texto |
+| Situação | Antes | Depois de `803cb50d` |
+|---|---|---|
+| Sem remessa | 204 | 204 |
+| Com remessa **cancelada** | **500**, texto do EF em inglês | 400, com a mensagem abaixo |
+| Com remessa confirmada (nota da mãe cancelada no SAP) | **500**, o mesmo texto | 400, com a mensagem abaixo |
 
-A mãe não é apagada em nenhum dos dois casos de erro.
+"Este documento é referenciado por outro documento de entrada (nº DE000649). Exclua ou desvincule o documento que o
+referencia antes de excluir." A mãe não é apagada em nenhum dos dois casos.
 
 ### 4.3 Tradução das consultas e serviços — PASS depois da correção
 
@@ -235,10 +239,10 @@ Remessa:
 }
 ```
 
-### 4.6 Concorrência — (a) e (b) PASS, (c) FAIL
+### 4.6 Concorrência — (a) e (b) PASS; (c) com uma janela fechada e uma aberta
 
 Duas tarefas, cada uma com seu escopo e sua conexão, soltas por uma barreira, com atraso aleatório pequeno para varrer as
-janelas. 40 repetições por cenário. Nenhum deadlock e nenhum erro de SQL.
+janelas. 40 repetições por cenário, salvo indicação. Nenhum deadlock e nenhum erro de SQL.
 
 | Cenário | Desfechos | |
 |---|---|---|
@@ -246,15 +250,22 @@ janelas. 40 repetições por cenário. Nenhum deadlock e nenhum erro de SQL.
 | (a) a mesma mãe confirmada duas vezes | 40x uma confirma e a outra é recusada (26 "somente pendente", 14 trava); sempre um título | PASS |
 | (b) marcar mãe × vincular só o contrato | 30x as duas em sequência (`Kind` 5, um título); 10x uma recusada pela trava, com o papel, o `Kind` e o título coerentes | PASS |
 | (b) marcar mãe × vincular entrega | 13x recusa pela trava; 27x recusa pela regra; nunca as duas; `Kind` e título certos | PASS |
-| (c) vincular remessa × estornar o vínculo da mãe | 26x e 11x uma recusa a outra; **3x as duas passam** | **FAIL** (defeito 3) |
+| (c) vincular remessa × estornar o vínculo da mãe, antes da correção | 26x e 11x uma recusa a outra; **3x as duas passam** | **FAIL** (defeito 3) |
+| O mesmo, depois de `41503d1e` (80 repetições) | 54x a remessa é recusada (49 pela regra, 5 pela trava); 26x o estorno é recusado (19 e 7); **0x as duas passam** | PASS |
 | (c) gravar remessa × cancelar a mãe | 13x e 12x uma recusa a outra; **15x as duas passam** | **FAIL** (defeito 4) |
 | (c) confirmar remessa × mãe estornada pela sincronização | 27x as duas passam (previsto no desenho: a remessa fica); 13x a remessa é recusada | sem erro de SQL |
 
 Na primeira rodada, o (b) com entrega acusou FAIL por erro da conferência: ela esperava zero título na NF comum com
 entrega, que gera um. Corrigida a conferência, o (b) rodou de novo e é esse o resultado da tabela.
 
-As frequências do (c) são de um teste feito para forçar a colisão, não uma estimativa de uso. A causa é que cada operação
-trava só o próprio documento: a remessa e a mãe usam travas diferentes.
+As frequências do (c) são de um teste feito para forçar a colisão, não uma estimativa de uso. A causa era que cada operação
+travava só o próprio documento. Desde `41503d1e`, criar vínculo de remessa toma também a trava da mãe, a mesma que o estorno do
+vínculo dela toma, e só depois lê os vínculos da mãe. Gravar a remessa continua sem a trava da mãe (defeito 4).
+
+Só a criação do vínculo à mão foi posta em corrida. Distribuição, conciliação e conversão usam a mesma trava, provada nos
+testes em InMemory.
+
+Depois da correção, o (b) rodou de novo com 80 repetições por variante: PASS nas duas.
 
 ### 4.7 `READ_COMMITTED_SNAPSHOT`
 
@@ -269,13 +280,17 @@ escrita; os resultados da §4.6 valem para essa configuração. A da produção 
    NF. O teste das ações montava o modelo sem namespace, em que `Default` é o padrão, e passava. As quatro ações agora são
    declaradas no namespace `Default` e o teste usa o do `Program.cs`. O frontend não muda, mas **falta conferir as quatro
    ações no navegador**.
-2. **Excluir mãe pendente referenciada por remessa responde 500 — aberto.** O usuário chega lá sem nada incomum: cancela a
-   remessa, estorna a confirmação da mãe e a exclui. Nada se perde, mas a mensagem é técnica e em inglês. Proposta: em
-   `PurchaseInvoicesDeleteService`, recusar quando algum documento, mesmo cancelado, aponta para ela, orientando a cancelar.
-3. **Remessa vinculada a contrato que a mãe deixou de cobrir — aberto, só em corrida.** A entrega fica coberta e sem
-   título. Proposta: ao vincular a remessa, tomar também a trava da mãe.
-4. **Remessa pendente apontando para mãe cancelada — aberto, só em corrida.** Não avança: confirmar é recusado com "A NF
-   mãe informada não é uma NF mãe confirmada deste fornecedor.". Mesma proposta, na gravação.
+2. **Excluir documento referenciado por outro respondia 500 — corrigido em `803cb50d`.** O usuário chegava lá sem nada incomum:
+   cancelava a remessa, estornava a confirmação da mãe e a excluía. A exclusão agora recusa quando outro documento, em
+   qualquer status, aponta para este ou para uma linha dele. A mesma guarda cobre a origem de devolução e a linha
+   complementada, que tinham a mesma FK sem guarda; nesses dois casos o 500 não foi reproduzido no SQL Server.
+   Excluir só a **linha** referenciada (`PurchaseInvoicesItemsDeleteService`) continua sem essa guarda; visto no código, não
+   reproduzido.
+3. **Remessa vinculada a contrato que a mãe deixou de cobrir, só em corrida — corrigido em `41503d1e`.** A entrega ficava
+   coberta e sem título.
+4. **Remessa pendente apontando para mãe cancelada, só em corrida — aberto por decisão do coordenador.** Consequência: a
+   remessa fica pendente e não avança, porque confirmar é recusado com "A NF mãe informada não é uma NF mãe confirmada
+   deste fornecedor.".
 
 ## 6. Não verificado aqui
 
