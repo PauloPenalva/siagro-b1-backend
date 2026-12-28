@@ -26,11 +26,7 @@ internal static class PurchaseFutureDeliveryActionRules
     {
         invoice.UpdatedAt = DateTime.Now;
         invoice.UpdatedBy = userName;
-        await SaveAsync(db);
-    }
 
-    public static async Task SaveAsync(IUnitOfWork db)
-    {
         try
         {
             await db.SaveChangesAsync();

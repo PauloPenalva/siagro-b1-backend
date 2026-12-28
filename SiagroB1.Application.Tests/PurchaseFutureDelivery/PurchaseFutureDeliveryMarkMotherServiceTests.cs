@@ -83,7 +83,7 @@ public class PurchaseFutureDeliveryMarkMotherServiceTests
         Assert.Equal((FiscalCoverageKind.FutureDeliveryInvoice, FiscalCoverageStatus.Pending), links[pending.Key]);
         Assert.Equal((FiscalCoverageKind.Invoice, FiscalCoverageStatus.Reversed), links[reversed.Key]);
 
-        // Só o vínculo ativo tem firme: ele lê do banco o papel já gravado.
+        // Só o vínculo ativo tem firme.
         var firm = Assert.Single(await FirmsAsync(seed));
         Assert.Equal((active.Key, 20_000m, seed.Coverage.Contract1.Key, invoice.Key),
             (firm.OriginKey!.Value, firm.NetAmount, firm.PurchaseContractKey!.Value, firm.PurchaseInvoiceKey!.Value));
@@ -220,26 +220,108 @@ public class PurchaseFutureDeliveryMarkMotherServiceTests
         Assert.Equal(Mother, (await seed.LoadAsync(invoice.Key)).FutureDeliveryRole);
     }
 
-    /// <summary>O firme só é pedido depois de gravado o papel: se ele for recusado, o documento volta a ser comum, e não mãe sem título.</summary>
+    /// <summary>Papel, vínculos e títulos vão numa gravação só: não existe instante com NF mãe sem título.</summary>
     [Fact]
-    public async Task A_refused_firm_undoes_the_mark()
+    public async Task Two_contracts_get_their_firms_in_the_same_save_as_the_role()
     {
         var seed = await Seed.CreateAsync();
         var invoice = await seed.AddAsync(None);
         var line = await LineAsync(seed, invoice);
-        var link = await seed.Coverage.AddLinkAsync(line, seed.Coverage.Contract1, 10_000m, 20_000m);
+        var first = await seed.Coverage.AddLinkAsync(line, seed.Coverage.Contract1, 10_000m, 20_000m);
+        var second = await seed.Coverage.AddLinkAsync(line, seed.Coverage.Contract2, 6_000m, 12_000m);
+        await seed.Coverage.AddLinkAsync(line, seed.Coverage.Contract2, 1_000m, 2_000m, status: FiscalCoverageStatus.Pending);
+        var saves = new List<int>();
+        seed.Db.Context.SavedChanges += (_, e) => saves.Add(e.EntitiesSavedCount);
+
+        await MarkAsync(seed, invoice.Key);
+
+        // Documento, três vínculos e dois títulos. A caixa, sem linha deste documento, não grava nada.
+        Assert.Equal(6, Assert.Single(saves, n => n > 0));
+        Assert.Equal(new[] { (first.Key, seed.Coverage.Contract1.Key, 20_000m), (second.Key, seed.Coverage.Contract2.Key, 12_000m) }.Order(),
+            (await FirmsAsync(seed)).Select(f => (f.OriginKey!.Value, f.PurchaseContractKey!.Value, f.NetAmount)).Order());
+        Assert.All(await seed.Coverage.ReadLinksAsync(), l => Assert.Equal(FiscalCoverageKind.FutureDeliveryInvoice, l.Kind));
+    }
+
+    /// <summary>A linha sem fator de kg recusa o título dela, seja a primeira ou a segunda: nada é gravado.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task A_refused_firm_saves_nothing(int withoutFactor)
+    {
+        var seed = await Seed.CreateAsync();
+        var invoice = await seed.AddAsync(None);
+        var firstLine = await LineAsync(seed, invoice);
+        var secondLine = new PurchaseInvoiceItem
+        {
+            Key = Guid.NewGuid(), PurchaseInvoiceKey = invoice.Key, ItemCode = Seed.Product, UnitOfMeasureCode = "KG",
+            Quantity = 10_000m, UnitPrice = 2m, UsageCode = 1,
+        };
         seed.Db.Context.ChangeTracker.Clear();
-        (await seed.Db.Context.PurchaseInvoicesItems.SingleAsync(i => i.Key == line.Key)).UnitOfMeasureCode = "SC";
+        seed.Db.Context.PurchaseInvoicesItems.Add(secondLine);
         await seed.Db.SaveChangesAsync();
+        await seed.Coverage.AddLinkAsync(firstLine, seed.Coverage.Contract1, 10_000m, 20_000m);
+        await seed.Coverage.AddLinkAsync(secondLine, seed.Coverage.Contract2, 10_000m, 20_000m);
+        var bad = new[] { firstLine, secondLine }[withoutFactor].Key;
+        seed.Db.Context.ChangeTracker.Clear();
+        (await seed.Db.Context.PurchaseInvoicesItems.SingleAsync(i => i.Key == bad)).UnitOfMeasureCode = "SC";
+        await seed.Db.SaveChangesAsync();
+        var saves = 0;
+        seed.Db.Context.SavedChanges += (_, _) => saves++;
 
         var refusal = await Assert.ThrowsAsync<DefaultException>(() => MarkAsync(seed, invoice.Key));
 
         Assert.StartsWith("Cadastre o fator da unidade SC", refusal.Message);
+        Assert.Equal(0, saves);
         Assert.Equal(None, (await seed.LoadAsync(invoice.Key)).FutureDeliveryRole);
-        Assert.Equal((link.Key, FiscalCoverageKind.Invoice, FiscalCoverageStatus.Active),
-            (await seed.Coverage.ReadLinksAsync()).Select(l => (l.Key, l.Kind, l.Status)).Single());
+        Assert.All(await seed.Coverage.ReadLinksAsync(), l => Assert.Equal(FiscalCoverageKind.Invoice, l.Kind));
         Assert.Empty(await FirmsAsync(seed));
         Assert.Equal(0, seed.Locks.LocksHeld);
+    }
+
+    [Theory]
+    [InlineData(ContractStatus.Finished, FiscalCoverageStatus.Active)]
+    [InlineData(ContractStatus.Canceled, FiscalCoverageStatus.Active)]
+    [InlineData(ContractStatus.Finished, FiscalCoverageStatus.Pending)]
+    public async Task A_live_link_on_a_contract_that_is_not_approved_is_refused(ContractStatus status, FiscalCoverageStatus link)
+    {
+        var seed = await Seed.CreateAsync();
+        var invoice = await seed.AddAsync(None);
+        var line = await LineAsync(seed, invoice);
+        await seed.Coverage.AddLinkAsync(line, seed.Coverage.Contract1, 10_000m, 20_000m);
+        await seed.Coverage.AddLinkAsync(line, seed.Coverage.Contract2, 5_000m, 10_000m, status: link);
+        await SetContractAsync(seed, seed.Coverage.Contract2.Key, status);
+
+        await AssertRefusedAsync(seed, invoice.Key, "Reabra o contrato PC-2 antes de marcar como NF mãe.");
+
+        // Com os dois fora de Aprovado, o primeiro pelo código.
+        await SetContractAsync(seed, seed.Coverage.Contract1.Key, status);
+        await AssertRefusedAsync(seed, invoice.Key, "Reabra o contrato PC-1 antes de marcar como NF mãe.");
+
+        await SetContractAsync(seed, seed.Coverage.Contract1.Key, ContractStatus.Approved);
+        await SetContractAsync(seed, seed.Coverage.Contract2.Key, ContractStatus.Approved);
+        await MarkAsync(seed, invoice.Key);
+        Assert.Equal(Mother, (await seed.LoadAsync(invoice.Key)).FutureDeliveryRole);
+    }
+
+    [Fact]
+    public async Task A_reversed_link_on_a_finished_contract_does_not_count()
+    {
+        var seed = await Seed.CreateAsync();
+        var invoice = await seed.AddAsync(None);
+        await seed.Coverage.AddLinkAsync(await LineAsync(seed, invoice), seed.Coverage.Contract1, 10_000m, 20_000m,
+            status: FiscalCoverageStatus.Reversed);
+        await SetContractAsync(seed, seed.Coverage.Contract1.Key, ContractStatus.Finished);
+
+        await MarkAsync(seed, invoice.Key);
+
+        Assert.Equal(Mother, (await seed.LoadAsync(invoice.Key)).FutureDeliveryRole);
+    }
+
+    private static async Task SetContractAsync(Seed seed, Guid key, ContractStatus status)
+    {
+        seed.Db.Context.ChangeTracker.Clear();
+        (await seed.Db.Context.PurchaseContracts.SingleAsync(c => c.Key == key)).Status = status;
+        await seed.Db.SaveChangesAsync();
     }
 
     [Fact]
@@ -273,6 +355,17 @@ public class PurchaseFutureDeliveryMarkMotherServiceTests
         var seed = await Seed.CreateAsync();
 
         await Assert.ThrowsAsync<NotFoundException>(() => MarkAsync(seed, Guid.NewGuid()));
+    }
+
+    [Fact]
+    public void Unapproved_contracts_query_translates_to_sql()
+    {
+        using var context = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseSqlServer("Server=.;Database=x").Options);
+
+        var sql = PurchaseFutureDeliveryMarkMotherService.UnapprovedContractCodes(context, Guid.NewGuid()).ToQueryString();
+
+        foreach (var part in new[] { "FISCAL_COVERAGE_LINKS", "PURCHASE_CONTRACTS", "[PurchaseInvoiceKey] = @", "[Status] <> ", "ORDER BY", "[Code]" })
+            Assert.Contains(part, sql);
     }
 
     [Fact]

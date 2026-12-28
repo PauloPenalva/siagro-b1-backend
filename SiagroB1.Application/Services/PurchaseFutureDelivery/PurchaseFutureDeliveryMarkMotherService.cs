@@ -9,6 +9,7 @@ using SiagroB1.Domain.Entities;
 using SiagroB1.Domain.Enums;
 using SiagroB1.Domain.Exceptions;
 using SiagroB1.Infra;
+using SiagroB1.Infra.Context;
 
 namespace SiagroB1.Application.Services.PurchaseFutureDelivery;
 
@@ -18,8 +19,8 @@ namespace SiagroB1.Application.Services.PurchaseFutureDelivery;
 /// desfazer: para voltar atrás, estorna-se a confirmação.
 /// </summary>
 /// <remarks>
-/// O firme de cada vínculo é pedido DEPOIS de gravado o papel, porque o sync relê o documento do banco, e fora de transação, por
-/// causa da numeração. Se ele falhar, a marcação é desfeita: NF mãe sem o título ficaria sem conserto pela tela.
+/// Papel, vínculos e títulos firmes vão num único <c>SaveChanges</c>: se um título for recusado, nada é gravado. O número do título
+/// é tirado antes, em conexão própria, como em todo firme.
 /// </remarks>
 public class PurchaseFutureDeliveryMarkMotherService(IUnitOfWork db, IConfiguration configuration,
     NfeNumberReservationService reservation, PurchaseFutureDeliveryRules rules, FinancialDocumentsFirmSyncService firmSync,
@@ -28,6 +29,8 @@ public class PurchaseFutureDeliveryMarkMotherService(IUnitOfWork db, IConfigurat
     public const string NotConfirmedMessage = "Só documento confirmado pode ser marcado como NF mãe.";
     public const string AlreadyHasRoleMessage = "Este documento já é NF mãe ou remessa de entrega futura.";
     public const string DeliveryLinksMessage = "Estorne os vínculos com entregas antes de marcar como NF mãe.";
+    /// <summary>{0} = código do contrato.</summary>
+    public const string ContractNotApprovedMessage = "Reabra o contrato {0} antes de marcar como NF mãe.";
 
     public async Task ExecuteAsync(Guid key, string userName)
     {
@@ -51,21 +54,17 @@ public class PurchaseFutureDeliveryMarkMotherService(IUnitOfWork db, IConfigurat
             || await PurchaseFutureDeliveryRules.UnconvertedReconciliations(db.Context, key).AnyAsync())
             throw new DefaultException(DeliveryLinksMessage);
 
-        foreach (var link in links)
-            link.Kind = FiscalCoverageKind.FutureDeliveryInvoice;
-        await PurchaseFutureDeliveryActionRules.SaveAsync(db, invoice, userName);
+        if (await UnapprovedContractCodes(db.Context, key).FirstOrDefaultAsync() is { } contractCode)
+            throw new DefaultException(string.Format(ContractNotApprovedMessage, contractCode));
 
-        try
+        foreach (var link in links)
         {
-            foreach (var link in links)
-                await firmSync.EnqueueCoverageSyncAsync(link, userName);
-            await PurchaseFutureDeliveryActionRules.SaveAsync(db);
+            // O Kind antes do sync: ele decide pela entidade que recebe.
+            link.Kind = FiscalCoverageKind.FutureDeliveryInvoice;
+            await firmSync.EnqueueCoverageSyncAsync(link, userName, stagedRole: invoice.FutureDeliveryRole);
         }
-        catch (Exception e)
-        {
-            await UndoAsync(key, links.Select(l => l.Key).ToList(), e);
-            throw;
-        }
+
+        await PurchaseFutureDeliveryActionRules.SaveAsync(db, invoice, userName);
 
         await ReceivedDfeCoverageSituationCalculator.TryRefreshAndSaveAsync(db, invoice, logger);
     }
@@ -82,23 +81,13 @@ public class PurchaseFutureDeliveryMarkMotherService(IUnitOfWork db, IConfigurat
             throw new DefaultException(PurchaseFutureDeliveryRules.ReturnNotAvailableMessage);
     }
 
-    /// <summary>Volta o papel e os vínculos ao que eram. Uma falha aqui vai para o log e não esconde a original.</summary>
-    private async Task UndoAsync(Guid key, List<Guid> linkKeys, Exception cause)
-    {
-        logger?.LogError(cause, "Título firme da NF mãe {Key} não gerado; desfazendo a marcação.", key);
-        try
-        {
-            // Tira do contexto os títulos que não puderam ser gravados.
-            db.Context.ChangeTracker.Clear();
-            var invoice = await PurchaseFutureDeliveryActionRules.LoadAsync(db, key);
-            invoice.FutureDeliveryRole = PurchaseFutureDeliveryRole.None;
-            foreach (var link in await db.Context.FiscalCoverageLinks.Where(l => linkKeys.Contains(l.Key)).ToListAsync())
-                link.Kind = FiscalCoverageKind.Invoice;
-            await db.SaveChangesAsync();
-        }
-        catch (Exception e)
-        {
-            logger?.LogError(e, "Marcação da NF mãe {Key} não desfeita: ela ficou sem o título firme.", key);
-        }
-    }
+    /// <summary>
+    /// Contratos, pelo código, com vínculo vigente do documento e fora de Aprovado: o mesmo critério do vínculo à mão
+    /// (<c>PurchaseCoverageLinkRules.EnsureAsync</c>). O contrato encerrado não pode ganhar título firme em aberto.
+    /// </summary>
+    internal static IQueryable<string> UnapprovedContractCodes(AppDbContext context, Guid key) =>
+        PurchaseFutureDeliveryRules.LiveCoverageLinks(context, key)
+            .Where(l => l.PurchaseContract!.Status != ContractStatus.Approved)
+            .OrderBy(l => l.PurchaseContract!.Code)
+            .Select(l => l.PurchaseContract!.Code!);
 }

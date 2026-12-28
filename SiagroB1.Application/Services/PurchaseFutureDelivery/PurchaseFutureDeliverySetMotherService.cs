@@ -27,7 +27,8 @@ public class PurchaseFutureDeliverySetMotherService(IUnitOfWork db, IConfigurati
     {
         await PurchaseFutureDeliveryActionRules.EnsureEnabledAsync(db, configuration);
 
-        await using var documentLock = await FiscalCoverageManualGuard.LockAsync(reservation, key);
+        // A mãe também: sem a trava dela, um cancelamento no mesmo instante não veria esta remessa. As duas são lidas depois.
+        await using var documentLocks = await FiscalCoverageManualGuard.LockAsync(reservation, motherKey is { } mother ? [key, mother] : [key]);
 
         var remittance = await PurchaseFutureDeliveryActionRules.LoadAsync(db, key);
         if (remittance is not

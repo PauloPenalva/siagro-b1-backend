@@ -97,7 +97,9 @@ public class FinancialDocumentsFirmSyncService(
     /// Vínculo que não gera firme, documento cancelado ou natureza sem financeiro: cancela o firme solto e sai.
     /// ENQUEUE-ONLY e fora de transação (numeração por Dapper), como <see cref="EnqueueSyncAsync"/>.
     /// </summary>
-    public async Task EnqueueCoverageSyncAsync(FiscalCoverageLink link, string userName)
+    /// <param name="stagedRole">Papel de entrega futura que a mesma gravação põe no documento do vínculo ("Marcar como NF mãe").
+    /// Nulo: vale o gravado no banco.</param>
+    public async Task EnqueueCoverageSyncAsync(FiscalCoverageLink link, string userName, PurchaseFutureDeliveryRole? stagedRole = null)
     {
         var context = db.Context;
         var firm = PurchaseFirmPayableRules.ActiveFirmsOf(context, [link.Key]).FirstOrDefault();
@@ -117,7 +119,7 @@ public class FinancialDocumentsFirmSyncService(
 
         var line = await LineWithInvoiceAsync(link.PurchaseInvoiceItemKey
                                               ?? throw new NotFoundException("Linha de documento de entrada não encontrada."));
-        if (!PurchaseFirmPayableRules.GeneratesFirm(link.Status, line.PurchaseInvoice!.FutureDeliveryRole, link.Kind,
+        if (!PurchaseFirmPayableRules.GeneratesFirm(link.Status, stagedRole ?? line.PurchaseInvoice!.FutureDeliveryRole, link.Kind,
                 link.StorageTransactionKey is not null))
         {
             CancelLooseFirm();
@@ -129,7 +131,7 @@ public class FinancialDocumentsFirmSyncService(
             : line;
         var baseInvoice = baseLine.PurchaseInvoice!;
 
-        if (line.PurchaseInvoice.InvoiceStatus == InvoiceStatus.Cancelled ||
+        if (line.PurchaseInvoice!.InvoiceStatus == InvoiceStatus.Cancelled ||
             baseInvoice.InvoiceStatus == InvoiceStatus.Cancelled ||
             !await CreatesFinancialDocumentAsync(baseLine.UsageCode))
         {

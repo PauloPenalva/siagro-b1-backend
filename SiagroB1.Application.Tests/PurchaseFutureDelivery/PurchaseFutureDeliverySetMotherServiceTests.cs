@@ -84,7 +84,7 @@ public class PurchaseFutureDeliverySetMotherServiceTests
         var inbox = await fresh.ReceivedDfes.ToDictionaryAsync(x => x.PurchaseInvoiceDocEntry!.Value, x => x.CoverageSituation);
         Assert.Equal((ReceivedDfeCoverageSituation.Complete, ReceivedDfeCoverageSituation.None), (inbox[MotherRowId], inbox[RemittanceRowId]));
         Assert.Empty(await fresh.FinancialDocuments.ToListAsync());
-        Assert.Equal([remittance.Key], seed.Locks.LockedKeys);
+        Assert.Equal(new[] { remittance.Key, mother.Key }.Order(), seed.Locks.LockedKeys);
         Assert.Equal(0, seed.Locks.LocksHeld);
     }
 
@@ -203,13 +203,16 @@ public class PurchaseFutureDeliverySetMotherServiceTests
         await AssertRefusedAsync(seed, remittance.Key, mother.Key, PurchaseFutureDeliveryRules.LiveCoverageLinksMessage);
     }
 
-    [Fact]
-    public async Task Busy_lock_refuses_and_writes_nothing()
+    /// <summary>As duas travas: a mãe em cancelamento não recebe remessa no mesmo instante.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_busy_remittance_or_mother_refuses_and_writes_nothing(bool motherBusy)
     {
         var seed = await Seed.CreateAsync();
         var mother = await seed.AddMotherAsync();
         var remittance = await AdoptedAsync(seed);
-        seed.Locks.EmissionBusy = true;
+        seed.Locks.BusyKeys.Add(motherBusy ? mother.Key : remittance.Key);
 
         await AssertRefusedAsync(seed, remittance.Key, mother.Key, FiscalCoverageManualGuard.BusyMessage);
     }
