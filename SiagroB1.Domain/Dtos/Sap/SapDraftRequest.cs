@@ -72,7 +72,8 @@ public record SapDraftRequest(
 /// <summary>
 /// Referência a outro documento do SAP (<c>DocumentReferences</c>): <c>RefObjType</c> = "rot_SalesInvoice" e
 /// <c>LinkRefTyp</c> = "lrt_00" (valores lidos na Service Layer de teste, nota 309604); <c>RefDocEntr</c> = DocEntry da nota citada.
-/// Na compra (remessa de entrega futura) o tipo é "rot_PurchaseInvoice", ainda não conferido na Service Layer.
+/// Na compra (remessa de entrega futura) o tipo é "rot_PurchaseInvoice" (conferido na Service Layer de teste, nota 139160).
+/// O SAP grava a referência do esboço com <c>LinkRefTyp</c> nulo, mesmo recebendo "lrt_00".
 /// </summary>
 public record SapDraftDocumentReference(int RefDocEntr, string RefObjType, string LinkRefTyp);
 

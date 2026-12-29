@@ -667,3 +667,67 @@ e unit 1244/1245.
 - Exportação com a cobertura desligada: o botão fica desabilitado, porque a tela não consulta nada nesse estado.
 - Aviso da mãe cancelada pela rodada automática: só pelo "Atualizar situação".
 - SAP, Service Layer e TaxPlus reais.
+
+## 14c — SAP de teste real
+
+Feita em 28/12/2026, com autorização do usuário dada na hora ("pode"). Backend `78dbbdaa`, `Erp=SAPB1`. As duas escritas
+no SAP saíram da confirmação do Documento de Entrada pela API da aplicação (Gateway local); da minha parte só houve
+leitura (SELECT e GET na Service Layer). A tela não foi usada: ela já foi conferida na 14b.
+
+### Prova do ambiente
+
+- Siagro: cópias locais novas `IDX_SIAGRO_DEV_GAC1226FD_REAL` e `IDX_SIAGRO_COMMON_GAC1226FD_REAL`, tiradas das cópias
+  `_GAC1226PC_REAL` e migradas com `--connection` explícito. Sessões SQL da Web só nessas duas.
+- A linha de `COMPANIES` da cópia ainda apontava para o banco de origem; a Web recusou subir (migration pendente) e o
+  apontamento foi corrigido na cópia antes de qualquer chamada.
+- SAP: `ConnectionStrings:SapDB` e `SAPB1:CompanyDB` = `SBO_YOKOTOBI_YJ_TST` (o lançador aborta se não forem);
+  `db_name()` = `SBO_YOKOTOBI_YJ_TST`, empresa "Z261117 Empresa Teste".
+- Add-on fiscal: banco local vazio. O `DBInvOne` não foi lido. O único erro no log da Web é a cópia das NF-e recebidas
+  reclamando desse banco vazio.
+- Nenhum pedido ao SAP estava pendente na cópia antes de subir. Nada foi transmitido à SEFAZ nem ao TaxPlus: as duas
+  notas são de terceiro, com chave sintética de dígito verificador correto.
+- Gateway de produção não chamado. Web 51110 e Gateway 51120, parados pelo PID; usuário descartável apagado.
+
+### Resultado — PASS
+
+| Documento | Siagro | SAP |
+|---|---|---|
+| NF mãe, 1.000 kg de P026031 a R$ 2,00, F022920, filial 3 | `DE000022`, Confirmado, papel NF mãe | Esboço 131491 → `OPCH` 139159 |
+| Remessa, 400 kg, apontando a mãe | `DE000023`, Confirmado, papel Remessa | Esboço 131492 → `OPCH` 139160 |
+
+NF mãe (`OPCH` 139159):
+
+- `isIns` = 'Y'; pela Service Layer, `ReserveInvoice` = "tYES". O nome do campo está certo e a marca sobrevive a
+  `Drafts` + `SaveDraftToDocument`.
+- Utilização 62, CFOP 1922, código de imposto `1922-F01`, depósito 02, `SeqCode` −2, modelo 39, `DocTotal` 2.000,00.
+- `DocStatus` O, `InvntSttus` O, nenhuma linha em `OINM`: igual à mãe 139003 lançada pela Yokotobi.
+
+Remessa (`OPCH` 139160):
+
+- `isIns` = 'N', utilização 56, CFOP 1117, `1117-F01`, `DocTotal` 0,00, `DocStatus` C, sem `OINM`: igual às remessas
+  reais (139085, 139086).
+- `PCH21`: uma linha, `RefDocEntr` 139159, `RefObjType` 18 ("rot_PurchaseInvoice" na Service Layer), `RefType` S,
+  com CNPJ, modelo, série e número da mãe preenchidos pelo SAP.
+
+Uma rodada da sincronização passou depois dos dois lançamentos: os documentos seguiram Confirmados, com o papel e sem
+aviso. O CFOP e o código de imposto voltaram do SAP para as linhas.
+
+### Observado
+
+- **A linha de `PCH21` difere das digitadas no SAP em duas colunas:** `ObjectType` 112 (o do esboço) em vez de 18, e
+  `LinkRefTyp` nulo em vez de '00', embora o Siagro envie "lrt_00". O esboço já volta da Service Layer com
+  `LinkRefTyp` nulo. As notas de venda com referência que o Siagro lança desde o projeto 2 ficam iguais (`INV21`, 4
+  linhas com 112 e nulo). Não foi conferido se a aba "Referência NF" do SAP mostra a linha.
+- `AccessKey` da referência fica nulo, como em todas as remessas reais menos uma.
+
+### Não verificado (14c)
+
+- A tela do SAP (aba Imposto, "Referência NF") para a nota 139160.
+- Cancelamento de NF mãe e de remessa pelo Siagro no SAP real.
+- Adoção de mãe e remessa lançadas direto no SAP, com dado real.
+- Vínculo de cobertura e título no SAP real: as duas notas foram lançadas sem contrato.
+
+### Deixado na `SBO_YOKOTOBI_YJ_TST`
+
+`OPCH` 139159 (NF mãe) e 139160 (remessa), fornecedor F022920, comentários "SIAGRO … DOC DE000022/DE000023". Os esboços
+131491 e 131492 ficaram fechados.
