@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using SiagroB1.Application.Services.PurchaseContracts;
 using SiagroB1.Application.Services.Royalties;
 using SiagroB1.Application.Services.ShipmentReleases;
+using SiagroB1.Application.Services.ShippingTransactions;
 using SiagroB1.Application.Services.StorageCustody;
 using SiagroB1.Application.Services.StorageDeposits;
 using SiagroB1.Domain.Enums;
@@ -40,6 +41,10 @@ public class StorageTransactionsCancelService(
                 $"O romaneio {doc.Code} está montado na carga {loadCode}. " +
                 "Cancele a carga na Montagem de Carga antes de cancelar o romaneio.");
         }
+
+        // GAC-1237: perna de Expedição de Grãos (compra ou saída) só se desfaz junto com o par,
+        // pelo Estornar Embarque. Vem depois do guard de carga, cuja mensagem é mais específica.
+        await ShippingLegGuard.EnsureNotShippingLegAsync(db.Context, doc, "cancelado");
 
         // Devolução gerada pela RECUSA de uma carga. Ela tem ShipmentLoadKey NULO de propósito
         // (senão infla o volume embarcado da carga), então escapava do guard acima — e
