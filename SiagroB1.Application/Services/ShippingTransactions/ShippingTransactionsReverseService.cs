@@ -36,7 +36,8 @@ public class ShippingTransactionsReverseService(
                            .Include(x => x.PurchaseStorageTransaction)
                            .Include(x => x.SalesStorageTransaction)
                 .FirstOrDefaultAsync(x => x.SalesStorageTransactionKey == key) ??
-            throw new NotFoundException("Shipping not found.");
+            throw new NotFoundException(
+                "Este romaneio não tem embarque a estornar: ele já foi estornado ou não nasceu da Expedição de Grãos.");
 
         // Troca nota: quebra/sobra de descarga ATIVA lançada no contrato de compra a partir desta
         // Expedição — o acerto do fornecedor ficaria órfão se o par fosse cancelado por baixo dele.
