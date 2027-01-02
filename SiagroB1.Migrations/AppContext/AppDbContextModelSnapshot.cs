@@ -531,6 +531,9 @@ namespace SiagroB1.Migrations.AppContext
                     b.Property<Guid?>("DocNumberKey")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<string>("IntegrationKey")
+                        .HasColumnType("VARCHAR(20)");
+
                     b.Property<bool>("IsRuralProducer")
                         .HasColumnType("bit");
 
@@ -567,6 +570,8 @@ namespace SiagroB1.Migrations.AppContext
                         .HasColumnName("U_YKT_CNPJ_CPF");
 
                     b.HasKey("CardCode");
+
+                    b.HasIndex("IntegrationKey");
 
                     b.ToTable("BUSINESS_PARTNERS");
                 });

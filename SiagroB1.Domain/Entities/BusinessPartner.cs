@@ -1,10 +1,12 @@
 using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
+using Microsoft.EntityFrameworkCore;
 using SiagroB1.Domain.Enums;
 
 namespace SiagroB1.Domain.Entities;
 
 [Table("BUSINESS_PARTNERS")]
+[Index(nameof(IntegrationKey))]
 public class BusinessPartner
 {
     [Key]
@@ -72,4 +74,11 @@ public class BusinessPartner
 
     /// <summary>Opção pela contribuição sobre a folha de pagamento (retém apenas o SENAR).</summary>
     public bool RuralPayrollOption { get; set; }
+
+    /// <summary>
+    /// Código do parceiro no sistema de origem (ex.: chave_integracao do Siagro Java). Opcional e informativo:
+    /// nenhuma integração lê este campo. Único entre parceiros, validado no serviço. Só STANDALONE.
+    /// </summary>
+    [Column(TypeName = "VARCHAR(20)")]
+    public string? IntegrationKey { get; set; }
 }

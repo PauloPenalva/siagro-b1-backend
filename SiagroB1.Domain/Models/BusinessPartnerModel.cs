@@ -48,6 +48,9 @@ public class BusinessPartnerModel
 
     public bool RuralPayrollOption { get; set; }
 
+    /// <summary>Código do parceiro no sistema de origem. Opcional. Só STANDALONE.</summary>
+    public string? IntegrationKey { get; set; }
+
     /// <summary>Conta contábil e item contábil padrão. Só STANDALONE.</summary>
     public string? DefaultLedgerAccountCode { get; set; }
 

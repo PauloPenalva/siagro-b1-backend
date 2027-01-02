@@ -56,6 +56,7 @@ public class BusinessPartnerService(
                     RuralProducerType = x.RuralProducerType,
                     RuralProducerCpf = x.RuralProducerCpf,
                     RuralPayrollOption = x.RuralPayrollOption,
+                    IntegrationKey = x.IntegrationKey,
                     DefaultLedgerAccountCode = x.DefaultLedgerAccountCode,
                     DefaultAccountingItemCode = x.DefaultAccountingItemCode,
                     // O Include acima é decorativo sem esta projeção: o EF materializa o
@@ -101,6 +102,7 @@ public class BusinessPartnerService(
             AddressTypes.EnsureValid(address.AdresType, resource);
 
         await ResolveCardCodeAsync(model);
+        await NormalizeAndValidateIntegrationKeyAsync(model);
 
         var entity = new BusinessPartner()
         {
@@ -119,6 +121,7 @@ public class BusinessPartnerService(
             RuralProducerType = model.RuralProducerType,
             RuralProducerCpf = model.RuralProducerCpf,
             RuralPayrollOption = model.RuralPayrollOption,
+            IntegrationKey = model.IntegrationKey,
             DefaultLedgerAccountCode = model.DefaultLedgerAccountCode,
             DefaultAccountingItemCode = model.DefaultAccountingItemCode,
         };
@@ -211,6 +214,8 @@ public class BusinessPartnerService(
             AccountingItemCode = entity.DefaultAccountingItemCode,
         });
         
+        await NormalizeAndValidateIntegrationKeyAsync(model);
+
         db.Context.Entry(entity).State = EntityState.Modified;
 
         entity.CardName = model.CardName;
@@ -226,6 +231,7 @@ public class BusinessPartnerService(
         entity.RuralProducerType = model.RuralProducerType;
         entity.RuralProducerCpf = model.RuralProducerCpf;
         entity.RuralPayrollOption = model.RuralPayrollOption;
+        entity.IntegrationKey = model.IntegrationKey;
         entity.DefaultLedgerAccountCode = model.DefaultLedgerAccountCode;
         entity.DefaultAccountingItemCode = model.DefaultAccountingItemCode;
 
@@ -247,6 +253,28 @@ public class BusinessPartnerService(
         // A série é imutável: devolve a gravada, não a que veio no corpo.
         model.DocNumberKey = entity.DocNumberKey;
         return model;
+    }
+
+    /// <summary>
+    /// Chave de integração: opcional, sem espaços nas pontas, até 20 caracteres e única entre parceiros.
+    /// A unicidade fica aqui, e não num índice único, para devolver mensagem de negócio.
+    /// </summary>
+    private async Task NormalizeAndValidateIntegrationKeyAsync(BusinessPartnerModel model)
+    {
+        var key = model.IntegrationKey?.Trim();
+        model.IntegrationKey = string.IsNullOrEmpty(key) ? null : key;
+        if (model.IntegrationKey is null)
+            return;
+
+        if (model.IntegrationKey.Length > 20)
+            throw new DefaultException("A chave de integração aceita no máximo 20 caracteres.");
+
+        var owner = await db.Context.BusinessPartners
+            .Where(b => b.IntegrationKey == model.IntegrationKey && b.CardCode != model.CardCode)
+            .Select(b => b.CardCode)
+            .FirstOrDefaultAsync();
+        if (owner is not null)
+            throw new DefaultException($"A chave de integração {model.IntegrationKey} já está em uso pelo parceiro {owner}.");
     }
 
     /// <summary>
@@ -368,6 +396,7 @@ public class BusinessPartnerService(
                 RuralProducerType = x.RuralProducerType,
                 RuralProducerCpf = x.RuralProducerCpf,
                 RuralPayrollOption = x.RuralPayrollOption,
+                    IntegrationKey = x.IntegrationKey,
                 DefaultLedgerAccountCode = x.DefaultLedgerAccountCode,
                     DefaultAccountingItemCode = x.DefaultAccountingItemCode,
                 Addresses = x.Addresses
